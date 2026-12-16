@@ -1,0 +1,20 @@
+[package]
+name = "nemesis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nemesis"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+nemesis-nbd = { path = "../nemesis-nbd" }
+nemesis-oracle = { path = "../nemesis-oracle" }
+nemesis-vm = { path = "../nemesis-vm" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,11 @@
+/target
+/.nemesis-cache
+/*.sock
+/*.img
+/*.raw
+/*.cow
+/*.zst
+/runs
+/tmp
+**/*.rs.bk
+.DS_Store

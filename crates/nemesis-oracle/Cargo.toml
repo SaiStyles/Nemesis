@@ -1,0 +1,17 @@
+[package]
+name = "nemesis-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+nemesis-nbd = { path = "../nemesis-nbd" }
+nemesis-vm = { path = "../nemesis-vm" }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
