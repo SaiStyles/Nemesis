@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "valkey-9.2.2-concurrent",
+    "tools_img": "runs/week3/packs/valkey.img",
+    "tools_sha256": "0b01f58cea770cf0060e914da8233017eea79478094a11b52be830f63804e2af",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"aof_use_rdb_preamble\":false,\"rewrite_every\":2,\"wait_rewrite\":false}",
+    "mix_deletes": true,
+    "memory_mb": 384
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 12,
+    "crash_after_op": 12,
+    "value_bytes": 1024,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 3039158,
+    "policy": {
+      "mode": "torn_write4_k",
+      "keep_prob_pct": 83,
+      "tear_prob_pct": 64,
+      "pattern": "random"
+    },
+    "accel": "kvm",
+    "freeze_before_flush": 18
+  },
+  "acked_op_count": 2,
+  "in_flight_op": 3,
+  "bootstrap_completed": false,
+  "acknowledged_count": 2,
+  "expected_failure": {
+    "violation_kinds": [
+      "integrity_corruption",
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 1,
+    "mismatched_key_count": 0,
+    "integrity_ok": false,
+    "mount_ok": true,
+    "digest_sha256": "60b19ae96edfb40da0477f276b7b68ac06b52ac024503947085ecc5063cfa447"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "5f11de171ed22631470e88aba8084f75045bcf3189316b3911a217f398dee2c2",
+    "post_crash_disk_sha256": "5aeb66808332690de27d3063b90427e080b5ab539d686ca5b36fdf565d66e167",
+    "writes": 24,
+    "fua_writes": 0,
+    "flushes": 17,
+    "volatile_ops_total": 1,
+    "volatile_ops_kept": 1,
+    "volatile_ops_dropped": 0,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 512
+  },
+  "exact_disk_patch_file": "valkey-9.2.2-aof-zero-pad-1148.seed.cow.json"
+}

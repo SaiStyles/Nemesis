@@ -1,0 +1,87 @@
+name: "Nemesis Crash-Consistency Gate"
+description: "Rootless deterministic crash-consistency and chaos-replay PR merge gate for unmodified Linux binaries."
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  config:
+    description: "Path to nemesis.toml gate manifest"
+    required: true
+    default: "nemesis.toml"
+  accel:
+    description: "QEMU acceleration mode: auto (uses /dev/kvm if R/W else deterministic TCG), kvm, or tcg"
+    required: false
+    default: "auto"
+  cache-dir:
+    description: "Directory holding pinned Nemesis guest assets"
+    required: false
+    default: ".nemesis-cache"
+  out-dir:
+    description: "Output directory for bug.seed and trace.jsonl artifacts"
+    required: false
+    default: "nemesis-gate-out"
+  nemesis-bin:
+    description: "Path to prebuilt nemesis binary (builds from source if absent)"
+    required: false
+    default: "target/release/nemesis"
+
+outputs:
+  exit-code:
+    description: "Nemesis gate exit code (0 = passed, 2 = crash-consistency violation caught)"
+    value: ${{ steps.gate.outputs.exit_code }}
+  bug-seed:
+    description: "Path to generated bug.seed if a violation was caught"
+    value: ${{ steps.gate.outputs.bug_seed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect KVM & QEMU availability
+      shell: bash
+      run: |
+        if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
+        fi
+        if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+          echo "Nemesis runner mode: KVM hardware-accelerated parallel NBD-barrier sweep"
+        else
+          echo "Nemesis runner mode: TCG deterministic icount (no /dev/kvm R/W access)"
+        fi
+
+    - name: Build Nemesis CLI & reproducible guest assets (if missing)
+      shell: bash
+      run: |
+        if [ ! -x "${{ inputs.nemesis-bin }}" ]; then
+          cargo build --release --bin nemesis
+        fi
+        if [ ! -f "${{ inputs.cache-dir }}/guest/initramfs.cpio" ] || [ ! -f "${{ inputs.cache-dir }}/guest/base-ext4-32m.img" ]; then
+          ./scripts/build-guest.sh
+        fi
+
+    - name: Run Nemesis PR Gate
+      id: gate
+      shell: bash
+      run: |
+        set +e
+        "${{ inputs.nemesis-bin }}" --cache-dir "${{ inputs.cache-dir }}" gate "${{ inputs.config }}" \
+          --accel "${{ inputs.accel }}" \
+          --out-dir "${{ inputs.out-dir }}"
+        RC=$?
+        set -e
+        echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
+        if [ -f "${{ inputs.out-dir }}/bug.seed" ]; then
+          echo "bug_seed=${{ inputs.out-dir }}/bug.seed" >> "$GITHUB_OUTPUT"
+        fi
+        exit "${RC}"
+
+    - name: Upload <5 KB bug.seed reproducer artifact on violation
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: nemesis-bug-seed
+        path: |
+          ${{ inputs.out-dir }}/bug.seed
+          ${{ inputs.out-dir }}/bug.seed.cow.json
+          ${{ inputs.out-dir }}/trace.jsonl
+        if-no-files-found: ignore

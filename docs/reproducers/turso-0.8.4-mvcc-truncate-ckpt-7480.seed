@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "turso-0.8.4-mvcc-nowb",
+    "tools_img": "runs/week3/packs/turso.img",
+    "tools_sha256": "b4e07a6d85c91336e47110b2ce11661b2c358681e12b0f3b3da089fd174399c9",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"journal_mode\":\"mvcc\",\"synchronous\":\"FULL\",\"checkpoint_every\":2,\"checkpoint_mode\":\"TRUNCATE\",\"mvcc_checkpoint\":true}",
+    "mix_deletes": false,
+    "memory_mb": 384
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 4,
+    "crash_after_op": 4,
+    "value_bytes": 4096,
+    "trigger_writeback": false
+  },
+  "crash": {
+    "seed": 2515513,
+    "policy": {
+      "mode": "torn_write4_k",
+      "keep_prob_pct": 71,
+      "tear_prob_pct": 86,
+      "pattern": "random"
+    },
+    "accel": "kvm",
+    "freeze_before_flush": 39
+  },
+  "acked_op_count": 1,
+  "in_flight_op": 2,
+  "bootstrap_completed": false,
+  "acknowledged_count": 1,
+  "expected_failure": {
+    "violation_kinds": [
+      "integrity_corruption",
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 1,
+    "mismatched_key_count": 0,
+    "integrity_ok": false,
+    "mount_ok": true,
+    "digest_sha256": "347df3ec568c63bc92f9d86398d49e31ad97899da574dfe5fda0ad40e97b6950"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "6240a0d8f624aeee7babca386f9ca385a1b07efddfce728157c375681fa37997",
+    "post_crash_disk_sha256": "d6036841caea4b04286000ec4be6a68762ea43a73422197029da79885a574b87",
+    "writes": 57,
+    "fua_writes": 0,
+    "flushes": 38,
+    "volatile_ops_total": 1,
+    "volatile_ops_kept": 1,
+    "volatile_ops_dropped": 0,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 904
+  },
+  "exact_disk_patch_file": "turso-0.8.4-mvcc-truncate-ckpt-7480.seed.cow.json"
+}

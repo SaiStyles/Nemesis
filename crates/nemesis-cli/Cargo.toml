@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true }
 nemesis-nbd = { path = "../nemesis-nbd" }
+nemesis-net = { path = "../nemesis-net" }
 nemesis-oracle = { path = "../nemesis-oracle" }
 nemesis-vm = { path = "../nemesis-vm" }
 serde = { workspace = true }

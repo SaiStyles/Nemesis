@@ -1,13 +1,13 @@
 # nemesis-guest-agent — Context Contract (ICM)
 
 ## Purpose
-Minimal static `x86_64-unknown-linux-musl` daemon running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over framed `nemesis-protocol` v3 NDJSON on the `nemesis.ctl` `virtio-serial` port.
+Minimal static `x86_64-unknown-linux-musl` daemon running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over framed `nemesis-protocol` v4 NDJSON on the `nemesis.ctl` `virtio-serial` port.
 
 ## Owned Interfaces
-- Implements `nemesis-protocol` v3 (`RpcRequest`/`RpcResponse` with `id` framing, `ReadyInfo` with `sqlite_version`, `duckdb_version`, `remounted_ro`, `ext4_errors_count`, and dynamic `--block-name` sysfs discovery).
-- **Shared dual-fence `PersistentSqlCli`:** Single-threaded `libc::poll(2)` draining stdout + stderr with in-band dual-stream fences (`.output stderr`/`stdout`) used by BOTH `/usr/bin/sqlite3` and `/mnt/tools/bin/duckdb`.
-- **Corruption-as-data recovery:** `KvState`, `SqliteVerify`, and `DuckdbVerify` (single-shot WAL recovery, `count(*) == count(DISTINCT k)` ART PK index check, hex row scan, optional post-recovery `CHECKPOINT;`, and ext4 health checks).
+- Implements `nemesis-protocol` v4 (`ReadyInfo` with `tools_mounted`, `data2_mounted`, `node_id`, `--block-name`, `--block-name2`).
+- **Dual-fence `PersistentSqlCli`:** Single-threaded `libc::poll(2)` with 8s monotonic deadline draining stdout + stderr for `/usr/bin/sqlite3` and `/mnt/tools/bin/duckdb`.
+- **`PersistentPackAdapter` & `handle_pack_verify`:** Spawns arbitrary `/mnt/tools/<adapter>` binaries over NDJSON stdin/stdout (`open`/`put`/`close` and one-shot `verify`), enforcing safe relative paths, 8s deadline, reaping `Drop`, and ext4 health checks on `/mnt/data` & `/mnt/data2`.
 
 ## Hard Rules
 - Pure Rust (`std` + `libc` + `serde`/`serde_json` + `nemesis-protocol`) for zero-dependency musl builds.
-- Never mask upstream SQLite or DuckDB durability with extra manual `fsync`s during active workloads.
+- Never mask target durability with extra manual `fsync`s during active workloads.

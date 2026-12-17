@@ -1,0 +1,118 @@
+#!/bin/sh
+# Minimal zero-dependency POSIX GenericPack adapter for the AI-PR Payment Ledger Gate example.
+# Uses /usr/bin/sqlite3 already baked into the Nemesis guest image.
+# Config JSON: {"synchronous":"OFF"} (buggy AI PR) or {"synchronous":"FULL"} (fixed PR).
+set -eu
+
+MODE="${1:-}"
+shift || true
+
+DATA_DIR="/mnt/data"
+CONFIG_JSON=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --data) DATA_DIR="$2"; shift 2 ;;
+    --config) CONFIG_JSON="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+SYNC_MODE="FULL"
+case "$CONFIG_JSON" in
+  *'"synchronous":"OFF"'*|*'"synchronous": "OFF"'*) SYNC_MODE="OFF" ;;
+  *'"synchronous":"NORMAL"'*|*'"synchronous": "NORMAL"'*) SYNC_MODE="NORMAL" ;;
+  *'"synchronous":"FULL"'*|*'"synchronous": "FULL"'*) SYNC_MODE="FULL" ;;
+esac
+
+DB="$DATA_DIR/ledger.db"
+SQLITE="/usr/bin/sqlite3"
+
+json_field() {
+  # Extract simple string JSON value for key $1 from line $2 (ASCII keys/values used by Nemesis workload).
+  printf '%s' "$2" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+if [ "$MODE" = "open" ]; then
+  "$SQLITE" -batch "$DB" <<SQL >/dev/null
+.bail on
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = $SYNC_MODE;
+CREATE TABLE IF NOT EXISTS ledger (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+SQL
+  printf '{"ok":true,"info":"payment-ledger-sqlite synchronous=%s"}\n' "$SYNC_MODE"
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      *'"cmd":"close"'*|*'"cmd": "close"'*)
+        exit 0
+        ;;
+      *'"cmd":"put"'*|*'"cmd": "put"'*)
+        KEY="$(json_field key "$line")"
+        VAL="$(json_field value "$line")"
+        DEL="$(json_field delete_key "$line")"
+        if [ -n "$DEL" ]; then
+          "$SQLITE" -batch "$DB" <<SQL >/dev/null
+.bail on
+PRAGMA synchronous = $SYNC_MODE;
+BEGIN IMMEDIATE;
+INSERT OR REPLACE INTO ledger(k, v) VALUES('$KEY', '$VAL');
+DELETE FROM ledger WHERE k = '$DEL';
+COMMIT;
+SQL
+        else
+          "$SQLITE" -batch "$DB" <<SQL >/dev/null
+.bail on
+PRAGMA synchronous = $SYNC_MODE;
+BEGIN IMMEDIATE;
+INSERT OR REPLACE INTO ledger(k, v) VALUES('$KEY', '$VAL');
+COMMIT;
+SQL
+        fi
+        printf '{"ok":true}\n'
+        ;;
+      *)
+        printf '{"ok":false,"error":"unknown command"}\n'
+        exit 1
+        ;;
+    esac
+  done
+  exit 0
+fi
+
+if [ "$MODE" = "verify" ]; then
+  if [ ! -f "$DB" ]; then
+    printf '{"integrity_ok":true,"integrity_output":"ok (no ledger.db yet)","entries":{}}\n'
+    exit 0
+  fi
+
+  CHECK_OUT="$("$SQLITE" -batch "$DB" "PRAGMA integrity_check;" 2>&1 || true)"
+  if [ "$CHECK_OUT" != "ok" ]; then
+    ESC="$(printf '%s' "$CHECK_OUT" | tr '\n\r"' '   ')"
+    printf '{"integrity_ok":false,"integrity_output":"%s","entries":{},"error":"%s"}\n' "$ESC" "$ESC"
+    exit 1
+  fi
+
+  ROWS="$("$SQLITE" -batch -separator '|' "$DB" "SELECT k, v FROM ledger ORDER BY k;" 2>/dev/null || true)"
+  ENTRIES="{"
+  FIRST=1
+  if [ -n "$ROWS" ]; then
+    while IFS='|' read -r k v; do
+      [ -n "$k" ] || continue
+      if [ "$FIRST" -eq 1 ]; then
+        FIRST=0
+      else
+        ENTRIES="$ENTRIES,"
+      fi
+      ENTRIES="$ENTRIES\"$k\":\"$v\""
+    done <<EOF
+$ROWS
+EOF
+  fi
+  ENTRIES="$ENTRIES}"
+  printf '{"integrity_ok":true,"integrity_output":"ok","entries":%s}\n' "$ENTRIES"
+  exit 0
+fi
+
+printf '{"ok":false,"error":"usage: nemesis-adapter <open|verify>"}\n'
+exit 2

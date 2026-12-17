@@ -1,3 +1,4 @@
+mod net_smoke;
 mod pack;
 
 use anyhow::{bail, Context, Result};
@@ -538,6 +539,18 @@ enum Commands {
 
         #[arg(long)]
         out_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Boot a live 3-node rootless microVM cluster on `nemesis-net` and verify L2 switching, asymmetric partition, duplication, and dual-node power-cut reboot
+    NetSmoke {
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
 
         #[arg(long)]
         json: bool,
@@ -1611,6 +1624,38 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     ExitCode::from(2)
                 })
             }
+        }
+        Commands::NetSmoke { accel, seed, json } => {
+            let assets = GuestAssets::from_cache_dir(&cli.cache_dir);
+            assets.validate()?;
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let vm_accel = VmAccel::from(accel);
+            let report = net_smoke::run_net_smoke(&assets, &base_disk, vm_accel, seed).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[NET-SMOKE {}] accel={} boot_3nodes={}ms mesh={} asym_part={} dup={} dual_cut_reboot={} total={}ms rx={} fwd={} bcast={} part_drop={} dup_frames={}",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.accel,
+                    report.boot_3nodes_wall_ms,
+                    report.full_mesh_ok,
+                    report.asymmetric_partition_ok,
+                    report.duplication_ok,
+                    report.dual_power_cut_reboot_ok,
+                    report.total_wall_ms,
+                    report.switch_stats.frames_rx,
+                    report.switch_stats.frames_forwarded,
+                    report.switch_stats.frames_broadcast,
+                    report.switch_stats.frames_dropped_partition,
+                    report.switch_stats.frames_duplicated
+                );
+            }
+            Ok(if report.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
         }
     }
 }

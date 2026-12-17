@@ -1,0 +1,23 @@
+# Fixed PR restoring crash-safe `PRAGMA synchronous = FULL`:
+# Passes both fast parallel KVM NBD-barrier sweeps and free-CI TCG smoke checks with exit 0.
+
+[target]
+name = "ai-pr-ledger-fixed"
+pack_dir = "pack"
+adapter = "bin/nemesis-adapter"
+config_json = '{"synchronous":"FULL"}'
+mix_deletes = false
+memory_mb = 256
+size_mb = 8
+
+[workload]
+ops = 6
+value_bytes = 256
+workload_seed = 1
+trigger_writeback = true
+
+[sweep]
+base_seed = 4000
+branches_per_barrier = 3
+torn_4k = true
+nested_crash = false

@@ -327,6 +327,7 @@ dependencies = [
  "anyhow",
  "clap",
  "nemesis-nbd",
+ "nemesis-net",
  "nemesis-oracle",
  "nemesis-vm",
  "serde",
@@ -359,6 +360,18 @@ dependencies = [
  "rand_chacha",
  "serde",
  "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nemesis-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rand",
+ "rand_chacha",
+ "serde",
  "tokio",
  "tracing",
 ]

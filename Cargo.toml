@@ -1,8 +1,14 @@
 [workspace]
 resolver = "2"
+exclude = [
+    "targets/rust-adapters",
+    "targets/turso-adapter",
+    "targets/tantivy-adapter",
+]
 members = [
     "crates/nemesis-protocol",
     "crates/nemesis-nbd",
+    "crates/nemesis-net",
     "crates/nemesis-vm",
     "crates/nemesis-guest-agent",
     "crates/nemesis-search",

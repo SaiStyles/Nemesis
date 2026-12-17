@@ -1,23 +1,25 @@
 # Nemesis
 
-**Open-Core, Local-First, 100% Rootless Deterministic Crash-Consistency & Chaos-Replay Engine for Unmodified Linux Binaries.**
+**Open-Core, Local-First, 100% Rootless Deterministic Crash-Consistency, Chaos-Replay & AI-Agent PR Verification Engine for Unmodified Linux Binaries.**
 
 - **Zero `sudo`, zero Docker, zero host kernel patches, zero host `/dev/nbd0`.**
-- Runs unmodified Linux databases, storage engines, and stateful backends inside fast **~305–390 ms KVM `microvm`** guests (or deterministic single-vCPU `TCG -icount` fallback) backed by a custom async Rust **NBD server over a local Unix socket**.
-- Captures **100% of `mmap(MAP_SHARED)` dirty flushes (`SQLite WAL`, `PostgreSQL`), `ext4` journal writes, and `fsync`/`fdatasync` (`NBD_CMD_FLUSH` / `NBD_CMD_FLAG_FUA`) barriers** as exact 512-byte sector operations.
-- **NBD-Barrier CoW Branching (`nemesis sweep`) + Recursive Nested Recovery Crashes (`--nested-crash`):** records one workload run, branches crash-amnesia snapshots right before *every* `NBD_CMD_FLUSH` barrier in 0 ms via CoW, and recursively injects Crash #2 during WAL replay / recovery checkpointing.
-- Automatically shrinks failing volatile-write crashes down to the minimal causal write mask (`<5 KB` `bug.seed`) with **1-command `<2s` live replay (`nemesis replay bug.seed`)** and **`<500ms` bit-exact replay (`--exact-disk`)**.
+- Runs unmodified Linux databases, storage engines, and stateful backends inside fast **~305–390 ms KVM `microvm`** guests (or deterministic single-vCPU `TCG -icount` fallback for free GitHub Actions `ubuntu-latest`) backed by a custom async Rust **NBD server over a local Unix socket**.
+- Captures **100% of `mmap(MAP_SHARED)` dirty flushes, `ext4` journal writes, and `fsync`/`fdatasync` (`NBD_CMD_FLUSH` / `NBD_CMD_FLAG_FUA`) barriers** as exact 512-byte sector operations, with strictly 4 KiB-page-atomic `TornWrite4K` and live `EIO`/`ENOSPC` block fault injection.
+- **Parallel KVM NBD-Barrier CoW Sweeps (`--jobs N`), UCB1 Guided Fault Search (`nemesis search`), Recursive Nested Recovery Crashes (`--nested-crash`), and Rootless Multi-Node L2 Networking (`nemesis-net`).**
+- **Pluggable `GenericPack` + `nemesis pack` + `nemesis gate` + GitHub Action (`nemesis-action/`):** test any Linux binary or AI-agent PR in CI with `<5 KB` 1-command reproducible `bug.seed` artifacts (`nemesis replay bug.seed` in `<1.5s`).
 
-## Real Upstream Bug Independently Discovered (Week 2)
+## Real Upstream Crash-Consistency Reproducers Caught Automatically
 
-- **Official `DuckDB v2.0.1 (Cyanoptera)` — Independent Automated Discovery of [`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837) (unfixed in `v2.0.1`, fix PRs `#29393`/`#29518` open):**
-  - Caught autonomously in `28.2 s` under default durable `fsync_mode=STANDARD`: in-place 256 KiB metadata block rewrite (`Block ID 0`, offset `12,288`) while active `DatabaseHeader` slots still reference `Block ID 0`; any partial write even at strict **4 KiB-page atomicity** (0 512B tearing, in-order or out-of-order) permanently bricks the database (`Data Corruption Error: computed checksum ... does not match stored checksum ... in block at location 12288`).
-  - Full forensic report: [docs/WEEK2_DUCKDB_HUNT.md](docs/WEEK2_DUCKDB_HUNT.md)
-  - Reproduce in **~1.1 s** live (or **~0.5 s** `--exact-disk`) from a **2.4 KB** seed:
-    ```bash
-    ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed
-    ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
-    ```
+Across **6,534 clean 4 KiB-atomic & nested-recovery verification states (`0` false positives)** across `SQLite 3.54.1`, `Fjall 3.1.13`, `Redb 5.0.1`, `Valkey 9.2.2`, `Litestream v0.5.21`, `NATS Server v2.15.4`, `Turso v0.8.4`, and `Tantivy v0.27.0`, Nemesis independently caught **4 real crash-consistency bugs** — **3 still open on upstream `main`** and **1 broken in latest stable release**:
+
+| Target (Version) | Upstream Status (Verified Live) | Discovery Time | Replay (`--exact-disk` / live) | Reproducer (`<2.5 KB`) |
+|---|---|---|---|---|
+| **DuckDB `v2.0.1`** | **OPEN** ([`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837)) — Block-0 256 KiB in-place overwrite corruption | **1.26 s** (**1 boot** via UCB1 `nemesis search`!) | `512 ms` / `1.05 s` | [duckdb-v2.0.1-block0-inplace-corruption.seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
+| **Valkey `9.2.2`** | **OPEN** ([`valkey-io/valkey#1148`](https://github.com/valkey-io/valkey/issues/1148)) — ext4 `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof`, bricking boot (`Bad file format`) with 0 torn sectors | **6.88 s** | `413 ms` | [valkey-9.2.2-aof-zero-pad-1148.seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
+| **Tantivy `v0.27.0`** | **OPEN** ([`quickwit-oss/tantivy#3276`](https://github.com/quickwit-oss/tantivy/issues/3276)) — `save_metas()` omits trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` docs on `DropAllUnflushed` | **51.1 s** | `392 ms` / `789 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
+| **Turso `v0.8.4`** | **Broken in stable `v0.8.4`** (fixed on `main` as `#7480`) — MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal`, bricking reopen on clean power-cut | **4.88 s** (`4` ops) | `406 ms` / `808 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+
+Full forensic reports & byte-level `debugfs` evidence: [docs/WEEK2_DUCKDB_HUNT.md](docs/WEEK2_DUCKDB_HUNT.md) and [docs/WEEK3_HUNT.md](docs/WEEK3_HUNT.md).
 
 ## Quickstart (Linux x86_64 with `/dev/kvm` or TCG)
 
@@ -28,30 +30,36 @@
 # 2. Build the CLI
 cargo build --release --bin nemesis
 
-# 3. Catch a real missing-parent-dir-fsync crash bug on ext4 and shrink it to a <5 KB bug.seed
-./target/release/nemesis run --target kv-no-dir-fsync --policy drop-all --shrink --out-seed runs/nodir.seed --trace runs/nodir.trace.jsonl
+# 3. UCB1 Guided Fault Search (catches DuckDB #27837 in 1 boot / ~1.3s under 4 KiB-page-atomic --torn-4k)
+./target/release/nemesis search --target duckdb-wal-standard --ops 8 --checkpoint-every 2 --torn-4k --budget 20 --stop-on-fail
 
-# 4. Reproduce any bug.seed in one command (<2s live, or <0.5s bit-exact disk replay)
-./target/release/nemesis replay runs/nodir.seed
-./target/release/nemesis replay runs/nodir.seed --exact-disk
+# 4. Reproduce any bug.seed in one command (<1.5s live, or <0.5s bit-exact disk replay)
+./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
 
-# 5. Exhaustive NBD-Barrier CoW Sweep + Nested Recovery Crashes (0 FP on SQLite 3.54.1 WAL FULL)
-./target/release/nemesis sweep --target sqlite-wal-full --bootstrap-durable --ops 12 --checkpoint-every 4 --branches-per-barrier 3 --nested-crash
+# 5. Parallel KVM NBD-Barrier CoW Sweep + Nested Recovery Crashes (0 FP on SQLite 3.54.1 WAL FULL)
+./target/release/nemesis sweep --target sqlite-wal-full --bootstrap-durable --ops 12 --checkpoint-every 4 --torn-4k --nested-crash --jobs 6
 
-# 6. Sweep real unmodified upstream DuckDB v2.0.1 under documented durable config
-./target/release/nemesis sweep --target duckdb-wal-standard --bootstrap-durable --mix-deletes --ops 15 --checkpoint-every 5 --branches-per-barrier 3 --nested-crash --nested-checkpoint
+# 6. Boot a live 3-node rootless KVM cluster on nemesis-net (383ms boot, asymmetric partition, duplication, dual power-cut reboot)
+./target/release/nemesis net-smoke
+
+# 7. Run the AI-Agent PR Merge Gate example (works on /dev/kvm OR free GitHub Actions TCG via --accel auto)
+./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-buggy.toml --accel auto   # exits 2 + <5 KB bug.seed
+./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-fixed.toml --accel auto   # exits 0
 ```
 
 ## Workspace Architecture
 
-| Crate | Layer | Responsibility |
+| Crate / Dir | Layer | Responsibility |
 |---|---|---|
-| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v3 protocol shared by host & guest |
-| `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, CoW 512B sector store, faithful `FLUSH`/`FUA` volatile cache, `PreFlushBarrier` recorder, deterministic crash-amnesia + `CowDiskPatch` |
-| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM` + `TCG -icount shift=2`) launcher, cancellable boot, read-only tools disk, `virtio-serial` client, `SIGKILL` power-cut & recovery |
-| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` PID-1 daemon (`poll(2)` dual-fence `PersistentSqlCli` for `sqlite3` & `duckdb`, corruption-as-data verifiers, ext4 health) |
-| `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, Durability/Integrity/Zombie-Delete/Atomicity oracles, NBD-Barrier CoW Sweep, Nested Recovery Crashes, campaigns, memoized `ddmin` shrinker |
-| `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `replay`, `inspect`) |
+| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v4 protocol shared by host & guest |
+| `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, CoW 512B store, `TornWrite4K`, live `EIO`/`ENOSPC` fault schedule, `PreFlushBarrier` recorder |
+| `crates/nemesis-net` | Layer 2 | Rootless async Rust L2 Ethernet switch over Unix sockets (QEMU `-netdev stream` 4B-BE framing), asymmetric partitions, duplication, jitter |
+| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM` + `TCG -icount shift=2`) launcher, tools & `data2` disks, `virtio-net-device`, `virtio-serial` client, `SIGKILL` power-cut |
+| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` PID-1 daemon (`PersistentSqlCli`, `PersistentPackAdapter`, corruption-as-data verifiers, ext4 health) |
+| `crates/nemesis-search` | Layer 3 | UCB1 Guided Fault Optimizer (`BarrierClass` structural priors + novelty/violation rewards) |
+| `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, oracles, parallel KVM pool (`--jobs`), sweeps, guided search, nested recovery crashes, `ddmin` shrinker |
+| `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `search`, `pack`, `gate`, `net-smoke`, `replay`, `inspect`) |
+| `nemesis-action/` & `examples/` | CI Gate | Composite GitHub Action (`auto` KVM/TCG detection) + zero-compile AI-PR payment ledger merge gate |
 
 ## License
 

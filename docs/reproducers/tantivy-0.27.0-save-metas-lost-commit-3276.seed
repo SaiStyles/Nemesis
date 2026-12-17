@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "tantivy-0.27.0",
+    "tools_img": "runs/week3/packs/tantivy.img",
+    "tools_sha256": "c43b794b0414bb97d12baff3ec20ac066150a1c18e5d290baaa3e26280b0cd98",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"merge_every\":3}",
+    "mix_deletes": true,
+    "memory_mb": 384
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 10,
+    "crash_after_op": 10,
+    "value_bytes": 1024,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 8275608,
+    "policy": {
+      "mode": "drop_all_unflushed"
+    },
+    "accel": "kvm",
+    "freeze_before_flush": 38
+  },
+  "acked_op_count": 1,
+  "in_flight_op": 2,
+  "bootstrap_completed": false,
+  "acknowledged_count": 1,
+  "expected_failure": {
+    "violation_kinds": [
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 1,
+    "mismatched_key_count": 0,
+    "integrity_ok": true,
+    "mount_ok": true,
+    "digest_sha256": "24f3a36c84b103b4194bbb094e9ad570c448d24e020c74482f08570a30ebdd26"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "0300ff72ffa1ae1845382f83a4dcfb2fd01cc12ad86b0595d34bc8f69dd1d38c",
+    "post_crash_disk_sha256": "0300ff72ffa1ae1845382f83a4dcfb2fd01cc12ad86b0595d34bc8f69dd1d38c",
+    "writes": 57,
+    "fua_writes": 0,
+    "flushes": 37,
+    "volatile_ops_total": 2,
+    "volatile_ops_kept": 0,
+    "volatile_ops_dropped": 2,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 1152
+  },
+  "exact_disk_patch_file": "tantivy-0.27.0-save-metas-lost-commit-3276.seed.cow.json",
+  "highlighted_decisions": [
+    {
+      "op_seq": 56,
+      "flush_epoch": 37,
+      "offset": 6541312,
+      "len": 4096,
+      "total_sectors": 8,
+      "action": {
+        "action": "drop"
+      }
+    },
+    {
+      "op_seq": 57,
+      "flush_epoch": 37,
+      "offset": 2674688,
+      "len": 32768,
+      "total_sectors": 64,
+      "action": {
+        "action": "drop"
+      }
+    }
+  ]
+}
