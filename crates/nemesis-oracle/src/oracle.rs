@@ -1,7 +1,7 @@
 use crate::schema::FailureSignature;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +10,14 @@ pub enum ViolationKind {
     IntegrityCorruption,
     LostAcknowledgedWrite,
     CorruptedWriteValue,
+    ZombieDeletedKey,
+    NonAtomicTransaction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightTx {
+    pub put: (String, String),
+    pub delete_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +46,8 @@ pub struct OracleVerdict {
     pub integrity_output: String,
     pub missing_keys: Vec<String>,
     pub mismatched_values: Vec<ValueMismatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zombie_keys: Vec<String>,
     pub violations: Vec<Violation>,
     pub failure_signature: Option<FailureSignature>,
 }
@@ -51,9 +61,39 @@ pub fn evaluate_oracles(
     in_flight: Option<&(String, String)>,
     recovered: &BTreeMap<String, String>,
 ) -> OracleVerdict {
+    let empty_deleted = BTreeSet::new();
+    let tx = in_flight.map(|(k, v)| InFlightTx {
+        put: (k.clone(), v.clone()),
+        delete_key: None,
+    });
+    evaluate_oracles_full(
+        mount_ok,
+        mount_err,
+        integrity_ok,
+        integrity_output,
+        acknowledged,
+        &empty_deleted,
+        tx.as_ref(),
+        recovered,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_oracles_full(
+    mount_ok: bool,
+    mount_err: Option<String>,
+    integrity_ok: bool,
+    integrity_output: String,
+    acknowledged: &BTreeMap<String, String>,
+    deleted: &BTreeSet<String>,
+    in_flight: Option<&InFlightTx>,
+    recovered: &BTreeMap<String, String>,
+) -> OracleVerdict {
     let mut violations = Vec::new();
     let mut missing_keys = Vec::new();
     let mut mismatched_values = Vec::new();
+    let mut zombie_keys = Vec::new();
+    let mut non_atomic_msg: Option<String> = None;
 
     if !mount_ok {
         violations.push(Violation {
@@ -71,48 +111,76 @@ pub fn evaluate_oracles(
             });
         }
 
+        let in_flight_del = in_flight.and_then(|tx| tx.delete_key.as_deref());
+
         for (k, expected_v) in acknowledged {
+            // If this key is being deleted by an interrupted in-flight transaction, it may legally
+            // be absent (tx committed) OR retain its prior acknowledged value (tx rolled back).
+            if in_flight_del == Some(k.as_str()) {
+                if let Some(actual_v) = recovered.get(k) {
+                    if actual_v != expected_v {
+                        mismatched_values.push(make_mismatch(k, expected_v, actual_v));
+                    }
+                }
+                continue;
+            }
+
             // An interrupted in-flight overwrite of an existing durable key may legally recover
             // as EITHER the prior acknowledged value OR the new in-flight value (never missing or torn).
             let in_flight_alt = in_flight
-                .filter(|(ik, _)| ik == k)
-                .map(|(_, iv)| iv.as_str());
+                .filter(|tx| tx.put.0 == *k)
+                .map(|tx| tx.put.1.as_str());
             match recovered.get(k) {
                 None => missing_keys.push(k.clone()),
                 Some(actual_v)
                     if actual_v != expected_v && Some(actual_v.as_str()) != in_flight_alt =>
                 {
-                    mismatched_values.push(ValueMismatch {
-                        key: k.clone(),
-                        expected_len: expected_v.len(),
-                        actual_len: actual_v.len(),
-                        expected_sha256_prefix: sha256_short(expected_v.as_bytes()),
-                        actual_sha256_prefix: sha256_short(actual_v.as_bytes()),
-                        expected_preview: preview_utf8_safe(expected_v, 32),
-                        actual_preview: preview_utf8_safe(actual_v, 32),
-                    });
+                    mismatched_values.push(make_mismatch(k, expected_v, actual_v));
                 }
                 Some(_) => {}
             }
         }
 
         // If an in-flight write targeted a brand-new key not in `acknowledged`, it may be absent
-        // OR equal to `in_flight_val`, but if present with torn/corrupted bytes, flag it!
-        if let Some((ik, iv)) = in_flight {
+        // OR equal to `tx.put.1`, but if present with torn/corrupted bytes, flag it!
+        if let Some(tx) = in_flight {
+            let (ik, iv) = &tx.put;
             if !acknowledged.contains_key(ik) {
                 if let Some(actual_v) = recovered.get(ik) {
                     if actual_v != iv {
-                        mismatched_values.push(ValueMismatch {
-                            key: ik.clone(),
-                            expected_len: iv.len(),
-                            actual_len: actual_v.len(),
-                            expected_sha256_prefix: sha256_short(iv.as_bytes()),
-                            actual_sha256_prefix: sha256_short(actual_v.as_bytes()),
-                            expected_preview: preview_utf8_safe(iv, 32),
-                            actual_preview: preview_utf8_safe(actual_v, 32),
-                        });
+                        mismatched_values.push(make_mismatch(ik, iv, actual_v));
                     }
                 }
+            }
+
+            // Multi-statement SQL transaction atomicity check: if a transaction both inserts/updates `ik`
+            // (with a distinguishable new value) AND deletes an existing acknowledged key `dk != ik`,
+            // both effects must be all-or-nothing after recovery!
+            if let Some(dk) = &tx.delete_key {
+                if dk != ik && acknowledged.contains_key(dk) {
+                    let put_distinguishable = acknowledged
+                        .get(ik)
+                        .is_none_or(|old_v| old_v != iv);
+                    if put_distinguishable {
+                        let put_applied = recovered.get(ik).is_some_and(|v| v == iv);
+                        let del_applied = !recovered.contains_key(dk);
+                        if put_applied != del_applied {
+                            non_atomic_msg = Some(format!(
+                                "non-atomic transaction after crash: put({ik}) applied={put_applied}, delete({dk}) applied={del_applied}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Durably deleted keys (that are not currently being re-inserted in-flight) must never resurrect!
+        for dk in deleted {
+            if in_flight.is_some_and(|tx| tx.put.0 == *dk) {
+                continue;
+            }
+            if recovered.contains_key(dk) {
+                zombie_keys.push(dk.clone());
             }
         }
     }
@@ -140,6 +208,24 @@ pub fn evaluate_oracles(
         });
     }
 
+    if !zombie_keys.is_empty() {
+        violations.push(Violation {
+            kind: ViolationKind::ZombieDeletedKey,
+            message: format!(
+                "{} durably deleted keys resurrected after crash (first: {:?})",
+                zombie_keys.len(),
+                &zombie_keys[..zombie_keys.len().min(5)]
+            ),
+        });
+    }
+
+    if let Some(msg) = non_atomic_msg {
+        violations.push(Violation {
+            kind: ViolationKind::NonAtomicTransaction,
+            message: msg,
+        });
+    }
+
     let passed = violations.is_empty();
     let failure_signature = if passed {
         None
@@ -154,6 +240,7 @@ pub fn evaluate_oracles(
             integrity_ok,
             &missing_keys,
             &mismatched_values,
+            &zombie_keys,
         );
         Some(FailureSignature {
             violation_kinds: kinds,
@@ -173,8 +260,21 @@ pub fn evaluate_oracles(
         integrity_output,
         missing_keys,
         mismatched_values,
+        zombie_keys,
         violations,
         failure_signature,
+    }
+}
+
+fn make_mismatch(key: &str, expected_v: &str, actual_v: &str) -> ValueMismatch {
+    ValueMismatch {
+        key: key.to_string(),
+        expected_len: expected_v.len(),
+        actual_len: actual_v.len(),
+        expected_sha256_prefix: sha256_short(expected_v.as_bytes()),
+        actual_sha256_prefix: sha256_short(actual_v.as_bytes()),
+        expected_preview: preview_utf8_safe(expected_v, 32),
+        actual_preview: preview_utf8_safe(actual_v, 32),
     }
 }
 
@@ -206,6 +306,7 @@ fn compute_failure_digest(
     integrity_ok: bool,
     missing_keys: &[String],
     mismatched_values: &[ValueMismatch],
+    zombie_keys: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
     for k in kinds {
@@ -227,6 +328,9 @@ fn compute_failure_digest(
             )
             .as_bytes(),
         );
+    }
+    for zk in zombie_keys {
+        hasher.update(format!("Z:{zk}|").as_bytes());
     }
     let bytes = hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -273,6 +377,88 @@ mod tests {
         assert_eq!(
             bad.failure_signature.unwrap().violation_kinds,
             vec![ViolationKind::CorruptedWriteValue]
+        );
+    }
+
+    #[test]
+    fn zombie_deleted_key_and_non_atomic_tx_are_caught() {
+        let mut ack = BTreeMap::new();
+        ack.insert("k0001".into(), "v1".into());
+        ack.insert("k0002".into(), "v2".into());
+        let mut deleted = BTreeSet::new();
+        deleted.insert("k0000".into());
+
+        // Resurrected deleted key -> ZombieDeletedKey
+        let mut rec_zombie = ack.clone();
+        rec_zombie.insert("k0000".into(), "old_dead".into());
+        let vz = evaluate_oracles_full(
+            true,
+            None,
+            true,
+            "ok".into(),
+            &ack,
+            &deleted,
+            None,
+            &rec_zombie,
+        );
+        assert!(!vz.passed);
+        assert_eq!(
+            vz.failure_signature.unwrap().violation_kinds,
+            vec![ViolationKind::ZombieDeletedKey]
+        );
+
+        // In-flight tx inserting k0003 and deleting k0001:
+        let tx = InFlightTx {
+            put: ("k0003".into(), "v3".into()),
+            delete_key: Some("k0001".into()),
+        };
+
+        // Case A: rolled back cleanly (k0001 present, k0003 absent) -> PASS
+        assert!(evaluate_oracles_full(
+            true,
+            None,
+            true,
+            "ok".into(),
+            &ack,
+            &deleted,
+            Some(&tx),
+            &ack,
+        )
+        .passed);
+
+        // Case B: committed cleanly (k0003 present, k0001 absent) -> PASS
+        let mut rec_committed = ack.clone();
+        rec_committed.remove("k0001");
+        rec_committed.insert("k0003".into(), "v3".into());
+        assert!(evaluate_oracles_full(
+            true,
+            None,
+            true,
+            "ok".into(),
+            &ack,
+            &deleted,
+            Some(&tx),
+            &rec_committed,
+        )
+        .passed);
+
+        // Case C: HALF-COMMITTED (k0003 present AND k0001 STILL present) -> NonAtomicTransaction!
+        let mut rec_half = ack.clone();
+        rec_half.insert("k0003".into(), "v3".into());
+        let vh = evaluate_oracles_full(
+            true,
+            None,
+            true,
+            "ok".into(),
+            &ack,
+            &deleted,
+            Some(&tx),
+            &rec_half,
+        );
+        assert!(!vh.passed);
+        assert_eq!(
+            vh.failure_signature.unwrap().violation_kinds,
+            vec![ViolationKind::NonAtomicTransaction]
         );
     }
 

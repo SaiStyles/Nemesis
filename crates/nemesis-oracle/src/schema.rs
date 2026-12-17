@@ -27,10 +27,34 @@ pub enum TargetSpec {
         #[serde(default)]
         bootstrap_durable: bool,
     },
+    DuckdbWal {
+        #[serde(default = "default_duckdb_db")]
+        db: String,
+        /// "STANDARD", "FULL", or "NONE"
+        fsync_mode: String,
+        #[serde(default)]
+        wal_autocheckpoint_entries: u64,
+        /// Issue an explicit CHECKPOINT every N ops (0 = rely only on autocheckpoint).
+        #[serde(default)]
+        checkpoint_every: u64,
+        /// Bootstrap the DuckDB database durably under fsync_mode=STANDARD before workload.
+        #[serde(default)]
+        bootstrap_durable: bool,
+        /// Mix deterministic DELETEs into transactions (stresses delete bitmaps, ART index, and atomicity).
+        #[serde(default)]
+        mix_deletes: bool,
+        /// Run CHECKPOINT inside the final recovery verifier after scanning rows.
+        #[serde(default)]
+        verify_checkpoint: bool,
+    },
 }
 
 fn default_sqlite_db() -> String {
     "test.db".to_string()
+}
+
+fn default_duckdb_db() -> String {
+    "test.duckdb".to_string()
 }
 
 fn default_wal_autocheckpoint() -> i64 {
@@ -44,7 +68,27 @@ impl TargetSpec {
             TargetSpec::SqliteWal { synchronous, .. } => {
                 format!("sqlite-wal-{}", synchronous.to_lowercase())
             }
+            TargetSpec::DuckdbWal { fsync_mode, .. } => {
+                format!("duckdb-wal-{}", fsync_mode.to_lowercase())
+            }
         }
+    }
+
+    pub fn is_duckdb(&self) -> bool {
+        matches!(self, TargetSpec::DuckdbWal { .. })
+    }
+
+    pub fn has_bootstrap_durable(&self) -> bool {
+        matches!(
+            self,
+            TargetSpec::SqliteWal {
+                bootstrap_durable: true,
+                ..
+            } | TargetSpec::DuckdbWal {
+                bootstrap_durable: true,
+                ..
+            }
+        )
     }
 }
 
@@ -70,6 +114,31 @@ fn default_true() -> bool {
     true
 }
 
+/// Specification for a nested second power-cut during crash recovery (Crash #2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NestedCrashSpec {
+    /// 1-based NBD_CMD_FLUSH index during Recovery VM #1 at which power is yanked a second time.
+    pub recovery_flush: u64,
+    pub policy: CrashPolicy,
+    pub seed: u64,
+    /// If true, Recovery VM #1 also runs CHECKPOINT after opening the DB (for DuckDB recovery torture).
+    #[serde(default)]
+    pub run_recovery_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NestedCrashSummary {
+    pub recovery_flush_target: u64,
+    pub frozen_by_barrier: bool,
+    pub recovery_boot_ms: u64,
+    pub flushes_observed: u64,
+    pub volatile_ops_total: usize,
+    pub volatile_ops_kept: usize,
+    pub volatile_ops_dropped: usize,
+    pub volatile_ops_torn: usize,
+    pub post_nested_disk_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrashSpec {
     pub seed: u64,
@@ -77,6 +146,8 @@ pub struct CrashSpec {
     pub accel: VmAccel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_before_flush: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_crash: Option<NestedCrashSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,14 +218,40 @@ pub struct RunReport {
     pub total_wall_ms: u64,
     pub guest_write_cache: String,
     pub guest_sqlite_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_duckdb_version: Option<String>,
     pub acked_op_count: u64,
     pub acknowledged_count: usize,
     pub recovered_count: usize,
     pub nbd_metrics: StoreMetrics,
     pub nbd_summary: NbdSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_summary: Option<NestedCrashSummary>,
     pub verdict: OracleVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shrink: Option<crate::shrink::ShrinkReport>,
+}
+
+/// Summary report emitted by `nemesis sweep` (NBD-Barrier CoW Branching + optional Nested Recovery Crashes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepSummary {
+    pub schema_version: u32,
+    pub target: TargetSpec,
+    pub workload: WorkloadSpec,
+    pub recording_boot_ms: u64,
+    pub recording_flushes: u64,
+    pub barriers_captured: usize,
+    pub barriers_tested: usize,
+    pub trailing_volatile_tested: bool,
+    pub unique_crashed_disks_tested: usize,
+    pub nested_recovery_barriers_captured: usize,
+    pub nested_crashes_tested: usize,
+    pub passed_states: usize,
+    pub failed_states: usize,
+    pub deduped_snapshots_skipped: usize,
+    pub policy_counts: BTreeMap<String, usize>,
+    pub total_wall_ms: u64,
+    pub first_bug_seed_path: Option<String>,
 }
 
 /// Versioned chronological NDJSON record for `trace.jsonl`.
@@ -202,6 +299,17 @@ pub enum TraceRecord {
         volatile_ops_dropped: usize,
         volatile_ops_torn: usize,
         decisions: Vec<CrashDecision>,
+    },
+    NestedPowerCut {
+        recovery_flush_target: u64,
+        frozen_by_barrier: bool,
+        policy: CrashPolicy,
+        pre_nested_durable_sha256: String,
+        post_nested_disk_sha256: String,
+        volatile_ops_total: usize,
+        volatile_ops_kept: usize,
+        volatile_ops_dropped: usize,
+        volatile_ops_torn: usize,
     },
     OracleResult {
         passed: bool,

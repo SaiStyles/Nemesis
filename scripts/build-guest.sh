@@ -2,8 +2,9 @@
 # 100% Rootless, Hermetic, Byte-Reproducible, SHA-256 Pinned Guest Image Builder for Nemesis
 # Produces byte-identical artifacts across rebuilds and Linux distros:
 #   .nemesis-cache/guest/vmlinuz-virt        (Alpine Linux 7.3.9-0-virt kernel)
-#   .nemesis-cache/guest/initramfs.cpio      (Normalized, reproducible Alpine 3.25.1 + 8 .ko + sqlite 3.54.1 + e2fsprogs + static musl guest-agent)
+#   .nemesis-cache/guest/initramfs.cpio      (Normalized, reproducible Alpine 3.25.1 + 8 .ko + sqlite 3.54.1 + e2fsprogs + libstdc++/libgcc + static musl guest-agent)
 #   .nemesis-cache/guest/base-ext4-32m.img   (Deterministic 32 MiB ext4 built with pinned Alpine mke2fs 1.47.4, fixed timestamps/UUID/hash_seed)
+#   .nemesis-cache/guest/tools-duckdb.img    (Deterministic read-only ext4 disk with official upstream DuckDB v2.0.1 musl CLI, mounted at /mnt/tools via /dev/vdb)
 set -euo pipefail
 umask 022
 
@@ -14,6 +15,9 @@ OUT_DIR="$CACHE_DIR/guest"
 WORK_DIR="$CACHE_DIR/work-initramfs"
 
 ALPINE_BASE="https://dl-cdn.alpinelinux.org/alpine/v3.25"
+DUCKDB_URL="https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64-musl.tar.gz"
+DUCKDB_TAR="duckdb-cli-v2.0.1-linux-amd64-musl.tar.gz"
+DUCKDB_SHA256="a4b71ca703c143b1ee198a1d2d4c49778fc6660157098782acb94973a3ebcea1"
 KVER="7.3.9-0-virt"
 
 # Fixed build-reproducibility epoch and ext4 seeds (guarantee identical SHA-256 across rebuilds & hosts)
@@ -21,6 +25,8 @@ export SOURCE_DATE_EPOCH=1765929600
 export E2FSPROGS_FAKE_TIME=1765929600
 BASE_EXT4_UUID="11111111-2222-4333-8444-555555555555"
 BASE_EXT4_HASH_SEED="22222222-3333-4444-8555-666666666666"
+DUCKDB_TOOLS_UUID="33333333-4444-4555-8666-777777777777"
+DUCKDB_TOOLS_HASH_SEED="44444444-5555-4666-8777-888888888888"
 
 mkdir -p "$DL_DIR" "$OUT_DIR"
 
@@ -38,6 +44,8 @@ ARTIFACTS=(
   "main/x86_64/libcom_err-1.47.4-r0.apk|cabba48c794d9cf74f74b6d2455c3337ccda190aa328e3ddc51f3c920b72a1cf"
   "main/x86_64/libeconf-0.8.8-r0.apk|fc55659af035ee48370ec45d60e14d4c5d4aa332fd9836663216e96663fce587"
   "main/x86_64/libuuid-2.42.4-r3.apk|d1a8276a8f57514f5a35dc8fca7b6ecea109ce5f6e228ebd6278eca5aa8ec561"
+  "main/x86_64/libgcc-15.2.0-r9.apk|fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16"
+  "main/x86_64/libstdc++-15.2.0-r9.apk|f4929ec367086be137ccf13149faae1675e3a6d5affaa9ed3bb21d8202c3f37f"
 )
 
 verify_sha256() {
@@ -54,7 +62,7 @@ verify_sha256() {
   fi
 }
 
-echo "[1/5] Fetching and verifying 12 pinned Alpine v3.25.1 artifacts..."
+echo "[1/6] Fetching and verifying 14 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
 for item in "${ARTIFACTS[@]}"; do
   rel="${item%%|*}"
   expected="${item##*|}"
@@ -68,7 +76,15 @@ for item in "${ARTIFACTS[@]}"; do
   verify_sha256 "$dest" "$expected"
 done
 
-echo "[2/5] Building static musl nemesis-guest-agent (with remapped paths)..."
+DUCK_DEST="$DL_DIR/$DUCKDB_TAR"
+if [[ ! -f "$DUCK_DEST" ]]; then
+  echo "  downloading $DUCKDB_TAR..."
+  curl -sSfL --retry 3 "$DUCKDB_URL" -o "$DUCK_DEST.tmp"
+  mv "$DUCK_DEST.tmp" "$DUCK_DEST"
+fi
+verify_sha256 "$DUCK_DEST" "$DUCKDB_SHA256"
+
+echo "[2/6] Building static musl nemesis-guest-agent (with remapped paths)..."
 export PATH="$HOME/.cargo/bin:$PATH"
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTFLAGS="--remap-path-prefix=$ROOT_DIR=/nemesis --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$HOME=/home/build" \
@@ -80,7 +96,7 @@ if [[ ! -x "$AGENT_BIN" ]]; then
   exit 1
 fi
 
-echo "[3/5] Extracting Alpine minirootfs, kernel, 8 decompressed .ko modules, sqlite, e2fsprogs..."
+echo "[3/6] Extracting Alpine minirootfs, kernel, 8 decompressed .ko modules, sqlite, e2fsprogs, libstdc++..."
 rm -rf "$WORK_DIR" "$CACHE_DIR/work-kernel"
 mkdir -p "$WORK_DIR" "$CACHE_DIR/work-kernel"
 
@@ -107,7 +123,9 @@ for pkg in \
   libblkid-2.42.4-r3.apk \
   libcom_err-1.47.4-r0.apk \
   libeconf-0.8.8-r0.apk \
-  libuuid-2.42.4-r3.apk; do
+  libuuid-2.42.4-r3.apk \
+  libgcc-15.2.0-r9.apk \
+  libstdc++-15.2.0-r9.apk; do
   extract_apk "$DL_DIR/$pkg" "$WORK_DIR"
 done
 
@@ -132,17 +150,18 @@ for mod in "${MODULES[@]}"; do
   chmod 0644 "$MOD_DST/$base"
 done
 
-mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
+mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/mnt/tools" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
 cp "$AGENT_BIN" "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
 chmod 0755 "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
 
 # Hardened minimal PID-1 /init:
 # - Fails loudly on insmod error
 # - Waits up to 5s for /dev/vda AND virtio-serial port nemesis.ctl (+ /dev node)
+# - If optional read-only /dev/vdb (tools disk, e.g. DuckDB v2.0.1) is attached, mounts it ro at /mnt/tools
 # - Runs umount ONLY on clean agent exit (code 0), never masking unexpected crash dirty buffers
 cat > "$WORK_DIR/init" <<'EOF'
 #!/bin/sh
-export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/mnt/tools/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -156,16 +175,52 @@ for m in virtio_blk crc16 mbcache jbd2 ext4; do
   fi
 done
 
-# Wait up to 5s for /dev/vda (accommodates TCG -icount boots)
+# Discover data disk (serial=nemesis-data) and optional read-only tools disk (serial=nemesis-tools)
+# dynamically via /sys/block/vd*/serial so virtio-mmio slot order can NEVER swap vda/vdb!
+DATA_DEV=""
+DATA_NAME=""
+TOOLS_DEV=""
 i=0
-while [ ! -b /dev/vda ] && [ "$i" -lt 1000 ]; do
-  usleep 5000 2>/dev/null || sleep 1
-  i=$((i + 1))
+while [ -z "$DATA_DEV" ] && [ "$i" -lt 1000 ]; do
+  for d in /sys/block/vd*; do
+    [ -r "$d/serial" ] || continue
+    ser="$(cat "$d/serial" 2>/dev/null || true)"
+    bname="$(basename "$d")"
+    if [ "$ser" = "nemesis-data" ] && [ -b "/dev/$bname" ]; then
+      DATA_DEV="/dev/$bname"
+      DATA_NAME="$bname"
+    elif [ "$ser" = "nemesis-tools" ] && [ -b "/dev/$bname" ]; then
+      TOOLS_DEV="/dev/$bname"
+    fi
+  done
+  if [ -z "$DATA_DEV" ]; then
+    usleep 5000 2>/dev/null || sleep 1
+    i=$((i + 1))
+  fi
 done
-if [ ! -b /dev/vda ]; then
-  echo "NEMESIS_INIT_FATAL: /dev/vda did not appear within 5s"
+if [ -z "$DATA_DEV" ]; then
+  echo "NEMESIS_INIT_FATAL: block device serial=nemesis-data did not appear within 5s"
   reboot -f
   exit 1
+fi
+
+# Re-check once for tools disk in case it initialized alongside data disk
+if [ -z "$TOOLS_DEV" ]; then
+  for d in /sys/block/vd*; do
+    [ -r "$d/serial" ] || continue
+    if [ "$(cat "$d/serial" 2>/dev/null || true)" = "nemesis-tools" ]; then
+      bname="$(basename "$d")"
+      [ -b "/dev/$bname" ] && TOOLS_DEV="/dev/$bname"
+    fi
+  done
+fi
+
+if [ -n "$TOOLS_DEV" ]; then
+  if ! mount -t ext4 -o ro "$TOOLS_DEV" /mnt/tools; then
+    echo "NEMESIS_INIT_FATAL: failed to mount read-only tools disk $TOOLS_DEV"
+    reboot -f
+    exit 1
+  fi
 fi
 
 # Discover virtio-serial port named "nemesis.ctl" dynamically (may be vport1p1!)
@@ -193,18 +248,17 @@ if [ -z "$CTL_DEV" ]; then
   exit 1
 fi
 
-MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro /dev/vda /mnt/data 2>&1)"
+MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA_DEV" /mnt/data 2>&1)"
 MOUNT_RC=$?
 
 if [ "$MOUNT_RC" -eq 0 ]; then
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME"
   AGENT_RC=$?
 else
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --mount-failed "$MOUNT_ERR"
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" --mount-failed "$MOUNT_ERR"
   AGENT_RC=$?
 fi
 
-# Only unmount cleanly when guest agent exited cleanly via Shutdown RPC (rc=0)
 if [ "$AGENT_RC" -eq 0 ]; then
   umount /mnt/data 2>/dev/null || true
 fi
@@ -215,7 +269,14 @@ chmod 0755 "$WORK_DIR/init"
 
 rm -rf "$WORK_DIR/usr/share/man" "$WORK_DIR/usr/share/doc" "$WORK_DIR/var/cache/apk" "$CACHE_DIR/work-kernel"
 
-echo "[4/5] Creating deterministic 32 MiB ext4 base disk with PINNED Alpine mke2fs 1.47.4..."
+run_pinned_mke2fs() {
+  MKE2FS_CONFIG="$WORK_DIR/etc/mke2fs.conf" \
+    "$WORK_DIR/lib/ld-musl-x86_64.so.1" \
+    --library-path "$WORK_DIR/lib:$WORK_DIR/usr/lib" \
+    "$WORK_DIR/sbin/mke2fs" "$@"
+}
+
+echo "[4/6] Creating deterministic 32 MiB ext4 base disk with PINNED Alpine mke2fs 1.47.4..."
 EMPTY_DIR="$CACHE_DIR/empty-ext4"
 rm -rf "$EMPTY_DIR"
 mkdir -p "$EMPTY_DIR"
@@ -224,13 +285,7 @@ BASE_IMG="$OUT_DIR/base-ext4-32m.img"
 BASE_TMP="$OUT_DIR/base-ext4-32m.img.tmp"
 rm -f "$BASE_TMP"
 truncate -s 32M "$BASE_TMP"
-
-# Run the pinned Alpine e2fsprogs 1.47.4 mke2fs via Alpine's musl dynamic loader
-# so host distro e2fsprogs versions & /etc/mke2fs.conf can NEVER cause SHA-256 drift!
-MKE2FS_CONFIG="$WORK_DIR/etc/mke2fs.conf" \
-  "$WORK_DIR/lib/ld-musl-x86_64.so.1" \
-  --library-path "$WORK_DIR/lib:$WORK_DIR/usr/lib" \
-  "$WORK_DIR/sbin/mke2fs" \
+run_pinned_mke2fs \
   -t ext4 -b 4096 \
   -O has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
   -J size=4 \
@@ -241,7 +296,28 @@ MKE2FS_CONFIG="$WORK_DIR/etc/mke2fs.conf" \
 mv "$BASE_TMP" "$BASE_IMG"
 rm -rf "$EMPTY_DIR"
 
-echo "[5/5] Normalizing timestamps/ownership and packing reproducible initramfs.cpio..."
+echo "[5/6] Creating deterministic read-only DuckDB v2.0.1 tools disk (tools-duckdb.img)..."
+DUCK_STAGE="$CACHE_DIR/work-tools-duckdb"
+rm -rf "$DUCK_STAGE"
+mkdir -p "$DUCK_STAGE/bin"
+tar -xzf "$DUCK_DEST" -C "$DUCK_STAGE/bin" duckdb
+chmod 0755 "$DUCK_STAGE/bin/duckdb"
+find "$DUCK_STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+TOOLS_IMG="$OUT_DIR/tools-duckdb.img"
+TOOLS_TMP="$OUT_DIR/tools-duckdb.img.tmp"
+rm -f "$TOOLS_TMP"
+truncate -s 84M "$TOOLS_TMP"
+run_pinned_mke2fs \
+  -t ext4 -b 4096 \
+  -O ^has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
+  -E "lazy_itable_init=0,nodiscard,hash_seed=$DUCKDB_TOOLS_HASH_SEED,root_owner=0:0" \
+  -U "$DUCKDB_TOOLS_UUID" \
+  -d "$DUCK_STAGE" \
+  -F -q "$TOOLS_TMP"
+mv "$TOOLS_TMP" "$TOOLS_IMG"
+rm -rf "$DUCK_STAGE"
+
+echo "[6/6] Normalizing timestamps/ownership and packing reproducible initramfs.cpio..."
 find "$WORK_DIR" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 (
   cd "$WORK_DIR"
@@ -251,9 +327,9 @@ mv "$OUT_DIR/initramfs.cpio.tmp" "$OUT_DIR/initramfs.cpio"
 rm -rf "$WORK_DIR"
 
 echo "=== Guest Build Complete ==="
-ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img"
+ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img" "$OUT_DIR/tools-duckdb.img"
 (
   cd "$OUT_DIR"
-  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img > manifest.sha256
+  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img tools-duckdb.img > manifest.sha256
   cat manifest.sha256
 )

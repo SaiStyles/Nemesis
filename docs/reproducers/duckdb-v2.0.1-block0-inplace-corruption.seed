@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "duckdb_wal",
+    "db": "test.duckdb",
+    "fsync_mode": "STANDARD",
+    "wal_autocheckpoint_entries": 0,
+    "checkpoint_every": 2,
+    "bootstrap_durable": false,
+    "mix_deletes": false,
+    "verify_checkpoint": false
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 8,
+    "crash_after_op": 8,
+    "value_bytes": 1024,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 10265459,
+    "policy": {
+      "mode": "explicit_mask",
+      "actions": [
+        {
+          "op_seq": 57,
+          "offset": 8572928,
+          "len": 262144,
+          "action": {
+            "action": "keep_sectors",
+            "indices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          }
+        }
+      ]
+    },
+    "accel": "kvm",
+    "freeze_before_flush": 38
+  },
+  "acked_op_count": 7,
+  "in_flight_op": 8,
+  "bootstrap_completed": false,
+  "acknowledged_count": 7,
+  "expected_failure": {
+    "violation_kinds": [
+      "integrity_corruption",
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 7,
+    "mismatched_key_count": 0,
+    "integrity_ok": false,
+    "mount_ok": true,
+    "digest_sha256": "a50b03fa5adabbe91c4d1df1030d45c2a24eb4c0cfcbe645556a76d2815cbcef"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "6f94b0d20a8b0faa6220dcfa708d748b31a044c05b1a6d4e2f5be6c6f38b9b1f",
+    "post_crash_disk_sha256": "5eddafdf8689e997d6ec15c207f4b4479dcf5fdf112862518dd5d4b987b5b590",
+    "writes": 61,
+    "fua_writes": 0,
+    "flushes": 40,
+    "volatile_ops_total": 3,
+    "volatile_ops_kept": 0,
+    "volatile_ops_dropped": 2,
+    "volatile_ops_torn": 1,
+    "dirty_sectors_post_crash": 3240
+  },
+  "exact_disk_patch_file": null,
+  "highlighted_decisions": []
+}

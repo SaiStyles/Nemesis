@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +56,31 @@ pub enum GuestRequest {
     SqliteVerify {
         db: String,
     },
+    DuckdbOpen {
+        db: String,
+        /// "STANDARD", "FULL", or "NONE"
+        fsync_mode: String,
+        #[serde(default)]
+        wal_autocheckpoint_entries: u64,
+        #[serde(default)]
+        bootstrap_durable: bool,
+    },
+    DuckdbPut {
+        seq: u64,
+        key: String,
+        value: String,
+        /// Optional key to delete within the same transaction (stresses ART index + delete bitmaps).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delete_key: Option<String>,
+        #[serde(default)]
+        checkpoint: bool,
+    },
+    DuckdbVerify {
+        db: String,
+        /// If true, run CHECKPOINT after recovery scan to exercise post-recovery checkpointing too.
+        #[serde(default)]
+        run_checkpoint: bool,
+    },
     Exec {
         program: String,
         #[serde(default)]
@@ -87,6 +112,8 @@ pub struct ReadyInfo {
     pub remounted_ro: bool,
     pub ext4_errors_count: u64,
     pub sqlite_version: Option<String>,
+    #[serde(default)]
+    pub duckdb_version: Option<String>,
     pub uptime_ms: u64,
 }
 
@@ -122,6 +149,20 @@ pub struct SqliteVerifyResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuckdbVerifyResult {
+    pub db_exists: bool,
+    pub db_size_bytes: u64,
+    pub wal_exists: bool,
+    pub wal_size_bytes: u64,
+    pub integrity_ok: bool,
+    pub integrity_output: String,
+    pub entries: BTreeMap<String, String>,
+    pub remounted_ro: bool,
+    pub ext4_errors_count: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GuestResponse {
     Ready(ReadyInfo),
@@ -140,6 +181,11 @@ pub enum GuestResponse {
         synchronous: String,
     },
     SqliteState(SqliteVerifyResult),
+    DuckdbOpened {
+        ok: bool,
+        fsync_mode: String,
+    },
+    DuckdbState(DuckdbVerifyResult),
     ExecResult {
         ok: bool,
         exit_code: i32,

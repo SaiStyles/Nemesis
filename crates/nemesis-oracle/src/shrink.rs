@@ -42,6 +42,9 @@ pub async fn shrink_crash(
     if trial.report.passed {
         bail!("cannot shrink a passing trial");
     }
+    if trial.report.crash.nested_crash.is_some() {
+        bail!("cannot ddmin-shrink a nested double-crash trial yet (use --exact-disk replay on the saved bug.seed)");
+    }
     let orig_sig = trial
         .report
         .verdict
@@ -114,6 +117,7 @@ pub async fn shrink_crash(
             trial.report.crash.accel,
             out.snapshot.clone(),
             &trial.acknowledged,
+            &trial.deleted,
             trial.in_flight.as_ref(),
             expected_db_exists,
         )
@@ -285,6 +289,7 @@ async fn try_candidate(
         trial.report.crash.accel,
         outcome.snapshot.clone(),
         &trial.acknowledged,
+        &trial.deleted,
         trial.in_flight.as_ref(),
         expected_db_exists,
     )

@@ -1,6 +1,6 @@
 use nemesis_protocol::{
-    CorruptFileEntry, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo,
-    RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
+    ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -12,7 +12,13 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct PersistentSqlite {
+const DUCKDB_BIN: &str = "/mnt/tools/bin/duckdb";
+const SQLITE_BIN: &str = "/usr/bin/sqlite3";
+
+/// Reusable single-threaded `poll(2)` + dual-stream fenced persistent SQL CLI driver
+/// shared cleanly by both `sqlite3` and `duckdb` (eliminates detached stderr thread races).
+struct PersistentSqlCli {
+    label: &'static str,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
@@ -23,48 +29,35 @@ struct PersistentSqlite {
     exited: bool,
 }
 
-impl PersistentSqlite {
-    fn open(
-        db_path: &Path,
-        journal_mode: &str,
-        synchronous: &str,
-        wal_autocheckpoint: i64,
-        bootstrap_durable: bool,
-    ) -> Result<(Self, String, String), String> {
-        let jm_expected = validate_journal_mode(journal_mode)?;
-        let sync_expected = validate_synchronous_mode(synchronous)?;
-
-        if bootstrap_durable {
-            Self::run_bootstrap(db_path, &jm_expected)?;
-        }
-
-        let mut child = Command::new("/usr/bin/sqlite3")
-            .arg("-batch")
-            .arg("-noheader")
+impl PersistentSqlCli {
+    fn spawn(label: &'static str, bin: &str, args: &[&str], db_path: &Path) -> Result<Self, String> {
+        let mut child = Command::new(bin)
+            .args(args)
             .arg(db_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to spawn /usr/bin/sqlite3: {e}"))?;
+            .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
 
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "missing sqlite3 stdin".to_string())?;
+            .ok_or_else(|| format!("missing {label} stdin"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "missing sqlite3 stdout".to_string())?;
+            .ok_or_else(|| format!("missing {label} stdout"))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| "missing sqlite3 stderr".to_string())?;
+            .ok_or_else(|| format!("missing {label} stderr"))?;
 
         set_nonblocking(stdout.as_raw_fd())?;
         set_nonblocking(stderr.as_raw_fd())?;
 
-        let mut sess = Self {
+        Ok(Self {
+            label,
             child,
             stdin: Some(stdin),
             stdout,
@@ -73,118 +66,9 @@ impl PersistentSqlite {
             stderr_buf: Vec::new(),
             ack_counter: 0,
             exited: false,
-        };
-
-        let init_sql = format!(
-            ".bail on\n\
-             PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = {jm_expected};\n\
-             PRAGMA synchronous = {sync_expected};\n\
-             PRAGMA wal_autocheckpoint = {wal_autocheckpoint};\n\
-             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
-             SELECT '__JM__=' || (SELECT * FROM pragma_journal_mode);\n\
-             SELECT '__SYNC__=' || (SELECT * FROM pragma_synchronous);\n"
-        );
-        let output = sess.exec_and_wait(&init_sql)?;
-
-        let actual_jm = output
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("__JM__="))
-            .map(|s| s.to_ascii_lowercase())
-            .ok_or_else(|| format!("failed to verify PRAGMA journal_mode in output: {output:?}"))?;
-        let actual_sync_num = output
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("__SYNC__="))
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| format!("failed to verify PRAGMA synchronous in output: {output:?}"))?;
-
-        let expected_sync_num = match sync_expected.as_str() {
-            "OFF" => "0",
-            "NORMAL" => "1",
-            "FULL" => "2",
-            "EXTRA" => "3",
-            _ => unreachable!(),
-        };
-        if actual_jm != jm_expected.to_ascii_lowercase() {
-            return Err(format!(
-                "SQLite journal_mode mismatch: requested {jm_expected}, got {actual_jm}"
-            ));
-        }
-        if actual_sync_num != expected_sync_num {
-            return Err(format!(
-                "SQLite synchronous mismatch: requested {sync_expected} ({expected_sync_num}), got {actual_sync_num}"
-            ));
-        }
-
-        Ok((sess, actual_jm, sync_expected))
+        })
     }
 
-    fn run_bootstrap(db_path: &Path, journal_mode: &str) -> Result<(), String> {
-        let mut seed_inserts = String::new();
-        let pad = "B".repeat(1500);
-        for i in 1..=16 {
-            seed_inserts.push_str(&format!(
-                "INSERT OR REPLACE INTO kv(k, v) VALUES('k{i:04}', 'boot_{i:04}_{pad}');\n"
-            ));
-        }
-        let boot_sql = format!(
-            ".bail on\n\
-             PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = {journal_mode};\n\
-             PRAGMA synchronous = FULL;\n\
-             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
-             BEGIN IMMEDIATE;\n\
-             {seed_inserts}\
-             COMMIT;\n\
-             PRAGMA wal_checkpoint(TRUNCATE);\n"
-        );
-        let mut child = Command::new("/usr/bin/sqlite3")
-            .arg("-batch")
-            .arg("-noheader")
-            .arg(db_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("bootstrap sqlite3 spawn failed: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(boot_sql.as_bytes())
-                .map_err(|e| format!("bootstrap sqlite3 stdin write failed: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("bootstrap sqlite3 wait failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "bootstrap sqlite3 exited {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        // Check wal_checkpoint(TRUNCATE) busy flag (last non-empty line: "busy|log|checkpointed")
-        let stdout_s = String::from_utf8_lossy(&out.stdout);
-        if let Some(last) = stdout_s.lines().rev().find(|l| !l.trim().is_empty()) {
-            if let Some(busy) = last.trim().split('|').next() {
-                if busy != "0" {
-                    return Err(format!("bootstrap wal_checkpoint reported busy: {last:?}"));
-                }
-            }
-        }
-        // Guarantee pre-existing production DB & directory are 100% durable before workload opens it.
-        File::open(db_path)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("bootstrap fsync db failed: {e}"))?;
-        if let Some(parent) = db_path.parent() {
-            File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| format!("bootstrap fsync parent dir failed: {e}"))?;
-        }
-        Ok(())
-    }
-
-    /// Execute SQL and drain BOTH stdout and stderr via single-threaded `poll(2)` + dual-stream fences.
-    /// Eliminates the detached-thread stderr race completely.
     fn exec_and_wait(&mut self, sql: &str) -> Result<String, String> {
         self.ack_counter += 1;
         let err_fence = format!("__NEMESIS_ERR_{}__", self.ack_counter);
@@ -201,11 +85,11 @@ impl PersistentSqlite {
             let stdin = self
                 .stdin
                 .as_mut()
-                .ok_or_else(|| "sqlite3 stdin already closed".to_string())?;
+                .ok_or_else(|| format!("{} stdin already closed", self.label))?;
             stdin
                 .write_all(full_sql.as_bytes())
                 .and_then(|()| stdin.flush())
-                .map_err(|e| format!("sqlite3 write failed: {e}"))?;
+                .map_err(|e| format!("{} write failed: {e}", self.label))?;
         }
 
         let mut stdout_done = false;
@@ -219,7 +103,6 @@ impl PersistentSqlite {
         let err_fd = self.stderr.as_raw_fd();
 
         while !(stdout_done && stderr_done) {
-            // Drain any complete lines already buffered before polling
             while let Some(line) = take_line(&mut self.stdout_buf) {
                 if line == out_fence {
                     stdout_done = true;
@@ -245,7 +128,8 @@ impl PersistentSqlite {
                     err_lines.push(leftover_err);
                 }
                 return Err(format!(
-                    "sqlite3 exited unexpectedly ({status:?}): {}",
+                    "{} exited unexpectedly ({status:?}): {}",
+                    self.label,
                     err_lines.join(" | ")
                 ));
             }
@@ -262,17 +146,18 @@ impl PersistentSqlite {
                     revents: 0,
                 },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 15_000) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(format!("poll on sqlite3 pipes failed: {err}"));
+                return Err(format!("poll on {} pipes failed: {err}", self.label));
             }
             if rc == 0 {
                 return Err(format!(
-                    "timed out waiting for sqlite3 fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
+                    "timed out waiting for {} fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
+                    self.label,
                     err_lines.join(" | ")
                 ));
             }
@@ -281,20 +166,20 @@ impl PersistentSqlite {
                 match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
-                    Err(e) => return Err(format!("sqlite3 stdout read failed: {e}")),
+                    Err(e) => return Err(format!("{} stdout read failed: {e}", self.label)),
                 }
             }
             if fds[1].revents != 0 {
                 match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
-                    Err(e) => return Err(format!("sqlite3 stderr read failed: {e}")),
+                    Err(e) => return Err(format!("{} stderr read failed: {e}", self.label)),
                 }
             }
         }
 
         if !err_lines.is_empty() {
-            return Err(format!("sqlite3 stderr: {}", err_lines.join(" | ")));
+            return Err(format!("{} stderr: {}", self.label, err_lines.join(" | ")));
         }
         Ok(out_lines.join("\n"))
     }
@@ -308,7 +193,6 @@ impl PersistentSqlite {
             let _ = stdin.flush();
             drop(stdin);
         }
-        // Bounded wait so shutdown can never deadlock on a stuck child
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -323,20 +207,247 @@ impl PersistentSqlite {
     }
 }
 
-impl Drop for PersistentSqlite {
+impl Drop for PersistentSqlCli {
     fn drop(&mut self) {
         self.close_graceful();
     }
 }
 
+fn open_sqlite(
+    db_path: &Path,
+    journal_mode: &str,
+    synchronous: &str,
+    wal_autocheckpoint: i64,
+    bootstrap_durable: bool,
+) -> Result<(PersistentSqlCli, String, String), String> {
+    let jm_expected = validate_journal_mode(journal_mode)?;
+    let sync_expected = validate_synchronous_mode(synchronous)?;
+
+    if bootstrap_durable {
+        bootstrap_sqlite(db_path, &jm_expected)?;
+    }
+
+    let mut sess = PersistentSqlCli::spawn("sqlite3", SQLITE_BIN, &["-batch", "-noheader"], db_path)?;
+    let init_sql = format!(
+        ".bail on\n\
+         PRAGMA busy_timeout = 5000;\n\
+         PRAGMA journal_mode = {jm_expected};\n\
+         PRAGMA synchronous = {sync_expected};\n\
+         PRAGMA wal_autocheckpoint = {wal_autocheckpoint};\n\
+         CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
+         SELECT '__JM__=' || (SELECT * FROM pragma_journal_mode);\n\
+         SELECT '__SYNC__=' || (SELECT * FROM pragma_synchronous);\n"
+    );
+    let output = sess.exec_and_wait(&init_sql)?;
+
+    let actual_jm = output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("__JM__="))
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| format!("failed to verify PRAGMA journal_mode in output: {output:?}"))?;
+    let actual_sync_num = output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("__SYNC__="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| format!("failed to verify PRAGMA synchronous in output: {output:?}"))?;
+
+    let expected_sync_num = match sync_expected.as_str() {
+        "OFF" => "0",
+        "NORMAL" => "1",
+        "FULL" => "2",
+        "EXTRA" => "3",
+        _ => unreachable!(),
+    };
+    if actual_jm != jm_expected.to_ascii_lowercase() {
+        return Err(format!(
+            "SQLite journal_mode mismatch: requested {jm_expected}, got {actual_jm}"
+        ));
+    }
+    if actual_sync_num != expected_sync_num {
+        return Err(format!(
+            "SQLite synchronous mismatch: requested {sync_expected} ({expected_sync_num}), got {actual_sync_num}"
+        ));
+    }
+
+    Ok((sess, actual_jm, sync_expected))
+}
+
+fn bootstrap_sqlite(db_path: &Path, journal_mode: &str) -> Result<(), String> {
+    let mut seed_inserts = String::new();
+    let pad = "B".repeat(1500);
+    for i in 1..=16 {
+        seed_inserts.push_str(&format!(
+            "INSERT OR REPLACE INTO kv(k, v) VALUES('k{i:04}', 'boot_{i:04}_{pad}');\n"
+        ));
+    }
+    let boot_sql = format!(
+        ".bail on\n\
+         PRAGMA busy_timeout = 5000;\n\
+         PRAGMA journal_mode = {journal_mode};\n\
+         PRAGMA synchronous = FULL;\n\
+         CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
+         BEGIN IMMEDIATE;\n\
+         {seed_inserts}\
+         COMMIT;\n\
+         PRAGMA wal_checkpoint(TRUNCATE);\n"
+    );
+    let mut child = Command::new(SQLITE_BIN)
+        .args(["-batch", "-noheader"])
+        .arg(db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("bootstrap sqlite3 spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(boot_sql.as_bytes())
+            .map_err(|e| format!("bootstrap sqlite3 stdin write failed: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("bootstrap sqlite3 wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "bootstrap sqlite3 exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    if let Some(last) = stdout_s.lines().rev().find(|l| !l.trim().is_empty()) {
+        if let Some(busy) = last.trim().split('|').next() {
+            if busy != "0" {
+                return Err(format!("bootstrap wal_checkpoint reported busy: {last:?}"));
+            }
+        }
+    }
+    File::open(db_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("bootstrap fsync db failed: {e}"))?;
+    if let Some(parent) = db_path.parent() {
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("bootstrap fsync parent dir failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn open_duckdb(
+    db_path: &Path,
+    fsync_mode: &str,
+    wal_autocheckpoint_entries: u64,
+    bootstrap_durable: bool,
+) -> Result<(PersistentSqlCli, String), String> {
+    let fsync_expected = validate_duckdb_fsync_mode(fsync_mode)?;
+
+    if bootstrap_durable {
+        bootstrap_duckdb(db_path)?;
+    }
+
+    let mut sess = PersistentSqlCli::spawn("duckdb", DUCKDB_BIN, &["-batch"], db_path)?;
+    let mut init_sql = format!(
+        ".bail on\n\
+         .mode list\n\
+         .headers off\n\
+         SET memory_limit = '128MB';\n\
+         SET threads = 1;\n\
+         SET fsync_mode = '{fsync_expected}';\n"
+    );
+    if wal_autocheckpoint_entries > 0 {
+        init_sql.push_str(&format!(
+            "SET wal_autocheckpoint_entries = {wal_autocheckpoint_entries};\n"
+        ));
+    }
+    init_sql.push_str(
+        "CREATE TABLE IF NOT EXISTS kv (k VARCHAR PRIMARY KEY, v VARCHAR NOT NULL);\n\
+         SELECT '__FSYNC__=' || current_setting('fsync_mode');\n",
+    );
+
+    let output = sess.exec_and_wait(&init_sql)?;
+    let actual_fsync = output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("__FSYNC__="))
+        .map(|s| s.trim().to_ascii_uppercase())
+        .ok_or_else(|| format!("failed to verify DuckDB fsync_mode in output: {output:?}"))?;
+
+    if actual_fsync != fsync_expected {
+        return Err(format!(
+            "DuckDB fsync_mode mismatch: requested {fsync_expected}, got {actual_fsync}"
+        ));
+    }
+    Ok((sess, actual_fsync))
+}
+
+fn bootstrap_duckdb(db_path: &Path) -> Result<(), String> {
+    let mut seed_inserts = String::new();
+    let pad = "B".repeat(1500);
+    for i in 1..=16 {
+        seed_inserts.push_str(&format!(
+            "INSERT INTO kv(k, v) VALUES('k{i:04}', 'boot_{i:04}_{pad}') ON CONFLICT(k) DO UPDATE SET v = excluded.v;\n"
+        ));
+    }
+    let boot_sql = format!(
+        ".bail on\n\
+         .mode list\n\
+         .headers off\n\
+         SET memory_limit = '128MB';\n\
+         SET threads = 1;\n\
+         SET fsync_mode = 'STANDARD';\n\
+         CREATE TABLE IF NOT EXISTS kv (k VARCHAR PRIMARY KEY, v VARCHAR NOT NULL);\n\
+         BEGIN TRANSACTION;\n\
+         {seed_inserts}\
+         COMMIT;\n\
+         CHECKPOINT;\n"
+    );
+    let mut child = Command::new(DUCKDB_BIN)
+        .arg("-batch")
+        .arg(db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("bootstrap duckdb spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(boot_sql.as_bytes())
+            .map_err(|e| format!("bootstrap duckdb stdin write failed: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("bootstrap duckdb wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "bootstrap duckdb exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    File::open(db_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("bootstrap fsync duckdb failed: {e}"))?;
+    if let Some(parent) = db_path.parent() {
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("bootstrap fsync parent dir failed: {e}"))?;
+    }
+    Ok(())
+}
+
 fn set_nonblocking(fd: i32) -> Result<(), String> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return Err(format!("fcntl F_GETFL failed: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "fcntl F_GETFL failed: {}",
+            io::Error::last_os_error()
+        ));
     }
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     if rc < 0 {
-        return Err(format!("fcntl F_SETFL failed: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "fcntl F_SETFL failed: {}",
+            io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -387,6 +498,14 @@ fn validate_synchronous_mode(raw: &str) -> Result<String, String> {
     }
 }
 
+fn validate_duckdb_fsync_mode(raw: &str) -> Result<String, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "STANDARD" | "FULL" | "NONE" => Ok(up),
+        _ => Err(format!("unsupported DuckDB fsync_mode: {raw:?}")),
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -420,13 +539,13 @@ fn from_hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
-fn read_write_cache() -> String {
-    fs::read_to_string("/sys/block/vda/queue/write_cache")
+fn read_write_cache(block_name: &str) -> String {
+    fs::read_to_string(format!("/sys/block/{block_name}/queue/write_cache"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|e| format!("unreadable: {e}"))
 }
 
-fn read_ext4_health(mount_point: &Path) -> (bool, u64) {
+fn read_ext4_health(mount_point: &Path, block_name: &str) -> (bool, u64) {
     let mp = mount_point.to_string_lossy();
     let remounted_ro = fs::read_to_string("/proc/mounts")
         .map(|content| {
@@ -442,7 +561,7 @@ fn read_ext4_health(mount_point: &Path) -> (bool, u64) {
         })
         .unwrap_or(false);
 
-    let errors_count = fs::read_to_string("/sys/fs/ext4/vda/errors_count")
+    let errors_count = fs::read_to_string(format!("/sys/fs/ext4/{block_name}/errors_count"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
@@ -450,11 +569,8 @@ fn read_ext4_health(mount_point: &Path) -> (bool, u64) {
     (remounted_ro, errors_count)
 }
 
-fn read_sqlite_version() -> Option<String> {
-    let out = Command::new("/usr/bin/sqlite3")
-        .arg("--version")
-        .output()
-        .ok()?;
+fn read_cmd_version(bin: &str) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -536,10 +652,8 @@ fn handle_kv_put(data_dir: &Path, mode: KvSyncMode, key: &str, value: &str) -> R
     Ok(())
 }
 
-/// Corruption-as-data recovery scanner for KV store: non-UTF-8 / EIO / non-regular `.val` files
-/// are reported cleanly in `corrupt_files` instead of crashing the RPC channel.
-fn handle_kv_read_all(data_dir: &Path) -> KvVerifyResult {
-    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir);
+fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
+    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
     let kv_dir = data_dir.join("kv");
     let mut entries = BTreeMap::new();
     let mut corrupt_files = Vec::new();
@@ -636,12 +750,11 @@ fn handle_kv_read_all(data_dir: &Path) -> KvVerifyResult {
     }
 }
 
-/// Single-invocation SQLite recovery + `PRAGMA integrity_check` + lossless hex row scan.
-fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
+fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
-    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir);
+    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
     let db_path = data_dir.join(db);
     let wal_path = data_dir.join(format!("{db}-wal"));
     let shm_path = data_dir.join(format!("{db}-shm"));
@@ -692,9 +805,6 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
     };
 
     let db_size_bytes = db_meta.len();
-
-    // Single sqlite3 invocation prevents inter-step WAL auto-checkpointing/unlinking and uses
-    // lossless hex(CAST(... AS BLOB)) so newlines/tabs/NULs/corrupt bytes never break framing.
     let verify_sql = "\
         .bail on\n\
         PRAGMA busy_timeout = 5000;\n\
@@ -703,9 +813,8 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
         SELECT '__IC_END__';\n\
         SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM kv ORDER BY k;\n";
 
-    let spawn_res = Command::new("/usr/bin/sqlite3")
-        .arg("-batch")
-        .arg("-noheader")
+    let spawn_res = Command::new(SQLITE_BIN)
+        .args(["-batch", "-noheader"])
         .arg(&db_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -799,13 +908,17 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
     let query_failed = !out.status.success() && !no_such_table;
     let unexpected_stderr = !stderr.is_empty() && !no_such_table;
 
-    let (post_ro, post_ext4_err) = read_ext4_health(data_dir);
+    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
     let final_ro = remounted_ro || post_ro;
     let final_ext4_err = ext4_errors_count.max(post_ext4_err);
 
     let ic_passed = saw_ic_end && ic_text == "ok";
-    let integrity_ok =
-        ic_passed && !query_failed && !unexpected_stderr && parse_err.is_none() && !final_ro && final_ext4_err == 0;
+    let integrity_ok = ic_passed
+        && !query_failed
+        && !unexpected_stderr
+        && parse_err.is_none()
+        && !final_ro
+        && final_ext4_err == 0;
 
     let mut diag_parts = Vec::new();
     if !ic_text.is_empty() && ic_text != "ok" {
@@ -843,6 +956,254 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
         db_size_bytes,
         wal_exists,
         shm_exists,
+        integrity_ok,
+        integrity_output,
+        entries,
+        remounted_ro: final_ro,
+        ext4_errors_count: final_ext4_err,
+        error,
+    })
+}
+
+fn handle_duckdb_verify(
+    data_dir: &Path,
+    db: &str,
+    run_checkpoint: bool,
+    block_name: &str,
+) -> GuestResponse {
+    if let Err(e) = validate_safe_name(db) {
+        return GuestResponse::Error { ok: false, error: e };
+    }
+    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
+    let db_path = data_dir.join(db);
+    let wal_path = data_dir.join(format!("{db}.wal"));
+
+    let (wal_exists, wal_size_bytes) = match fs::symlink_metadata(&wal_path) {
+        Ok(m) => (true, m.len()),
+        Err(_) => (false, 0),
+    };
+
+    let db_meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let integrity_ok = !remounted_ro && ext4_errors_count == 0 && !wal_exists;
+            let err = if wal_exists {
+                Some("orphaned .wal file present while main DuckDB file is missing".to_string())
+            } else {
+                None
+            };
+            return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                db_exists: false,
+                db_size_bytes: 0,
+                wal_exists,
+                wal_size_bytes,
+                integrity_ok,
+                integrity_output: if wal_exists {
+                    "orphaned_wal_db_missing".to_string()
+                } else {
+                    "db_missing".to_string()
+                },
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: err,
+            });
+        }
+        Err(e) => {
+            return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                db_exists: false,
+                db_size_bytes: 0,
+                wal_exists,
+                wal_size_bytes,
+                integrity_ok: false,
+                integrity_output: format!("stat duckdb failed: {e}"),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(format!("stat duckdb failed: {e}")),
+            });
+        }
+    };
+
+    let db_size_bytes = db_meta.len();
+    let mut verify_sql = String::from(
+        ".bail on\n\
+         .mode list\n\
+         .headers off\n\
+         SET memory_limit = '128MB';\n\
+         SET threads = 1;\n\
+         SELECT '__DUCK_START__';\n\
+         SELECT count(*) || '|' || count(DISTINCT k) FROM kv;\n\
+         SELECT '__DUCK_ROWS__';\n\
+         SELECT hex(k::BLOB) || '|' || hex(v::BLOB) FROM kv ORDER BY k;\n\
+         SELECT '__DUCK_END__';\n",
+    );
+    if run_checkpoint {
+        verify_sql.push_str("CHECKPOINT;\nSELECT '__DUCK_CKPT_OK__';\n");
+    }
+
+    let spawn_res = Command::new(DUCKDB_BIN)
+        .arg("-batch")
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let out = match spawn_res {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(verify_sql.as_bytes());
+            }
+            match child.wait_with_output() {
+                Ok(o) => o,
+                Err(e) => {
+                    return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                        db_exists: true,
+                        db_size_bytes,
+                        wal_exists,
+                        wal_size_bytes,
+                        integrity_ok: false,
+                        integrity_output: format!("duckdb wait failed: {e}"),
+                        entries: BTreeMap::new(),
+                        remounted_ro,
+                        ext4_errors_count,
+                        error: Some(format!("duckdb wait failed: {e}")),
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                wal_size_bytes,
+                integrity_ok: false,
+                integrity_output: format!("spawn duckdb failed: {e}"),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(format!("spawn duckdb failed: {e}")),
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let mut stage = 0u8; // 0=pre, 1=counts, 2=rows, 3=done
+    let mut saw_end = false;
+    let mut saw_ckpt = !run_checkpoint;
+    let mut count_mismatch: Option<String> = None;
+    let mut entries = BTreeMap::new();
+    let mut parse_err: Option<String> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        match line {
+            "__DUCK_START__" => stage = 1,
+            "__DUCK_ROWS__" => stage = 2,
+            "__DUCK_END__" => {
+                stage = 3;
+                saw_end = true;
+            }
+            "__DUCK_CKPT_OK__" => saw_ckpt = true,
+            "" => {}
+            other => {
+                if stage == 1 {
+                    if let Some((c_all, c_dist)) = other.split_once('|') {
+                        if c_all != c_dist {
+                            count_mismatch = Some(format!(
+                                "PK uniqueness/index corruption: count(*)={c_all} != count(DISTINCT k)={c_dist}"
+                            ));
+                        }
+                    }
+                } else if stage == 2 {
+                    if let Some((kh, vh)) = other.split_once('|') {
+                        match (hex_decode(kh), hex_decode(vh)) {
+                            (Ok(kb), Ok(vb)) => match (String::from_utf8(kb), String::from_utf8(vb))
+                            {
+                                (Ok(k), Ok(v)) => {
+                                    entries.insert(k, v);
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    parse_err =
+                                        Some(format!("corrupt non-UTF-8 row bytes in duckdb: {e}"));
+                                }
+                            },
+                            (Err(e), _) | (_, Err(e)) => {
+                                parse_err = Some(format!("hex decode failed on duckdb row: {e}"));
+                            }
+                        }
+                    } else {
+                        parse_err = Some(format!("unexpected row format from duckdb: {other:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let no_such_table = stderr.contains("Table with name kv does not exist");
+    let query_failed = !out.status.success() && !no_such_table;
+    let unexpected_stderr = !stderr.is_empty() && !no_such_table;
+
+    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
+    let final_ro = remounted_ro || post_ro;
+    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+
+    let structural_ok = (saw_end && saw_ckpt) || no_such_table;
+    let integrity_ok = structural_ok
+        && !query_failed
+        && !unexpected_stderr
+        && count_mismatch.is_none()
+        && parse_err.is_none()
+        && !final_ro
+        && final_ext4_err == 0;
+
+    let mut diag_parts = Vec::new();
+    if query_failed {
+        diag_parts.push(format!("duckdb exit={:?}: {stderr}", out.status));
+    } else if unexpected_stderr {
+        diag_parts.push(stderr.clone());
+    }
+    if let Some(cm) = count_mismatch {
+        diag_parts.push(cm);
+    }
+    if let Some(pe) = parse_err {
+        diag_parts.push(pe);
+    }
+    if !structural_ok {
+        diag_parts.push(format!(
+            "duckdb verification incomplete (saw_end={saw_end}, saw_ckpt={saw_ckpt})"
+        ));
+    }
+    if final_ro {
+        diag_parts.push("ext4 remounted read-only".to_string());
+    }
+    if final_ext4_err > 0 {
+        diag_parts.push(format!("ext4 errors_count={final_ext4_err}"));
+    }
+
+    let error = if integrity_ok {
+        None
+    } else if diag_parts.is_empty() {
+        Some("duckdb verification failed".to_string())
+    } else {
+        Some(diag_parts.join("; "))
+    };
+
+    let integrity_output = if integrity_ok {
+        "ok".to_string()
+    } else {
+        error.clone().unwrap_or_else(|| "duckdb_corrupt".to_string())
+    };
+
+    GuestResponse::DuckdbState(DuckdbVerifyResult {
+        db_exists: true,
+        db_size_bytes,
+        wal_exists,
+        wal_size_bytes,
         integrity_ok,
         integrity_output,
         entries,
@@ -911,7 +1272,11 @@ fn trigger_writeback_dir(dir: &Path, errors: &mut Vec<String>) -> usize {
     count
 }
 
-fn write_response_with_retry(writer: &mut File, resp: &RpcResponse, retry_epipe: bool) -> io::Result<()> {
+fn write_response_with_retry(
+    writer: &mut File,
+    resp: &RpcResponse,
+    retry_epipe: bool,
+) -> io::Result<()> {
     let mut line = serde_json::to_string(resp).map_err(io::Error::other)?;
     line.push('\n');
     let bytes = line.as_bytes();
@@ -919,7 +1284,11 @@ fn write_response_with_retry(writer: &mut File, resp: &RpcResponse, retry_epipe:
     for attempt in 0..attempts {
         match writer.write_all(bytes).and_then(|()| writer.flush()) {
             Ok(()) => return Ok(()),
-            Err(e) if retry_epipe && e.kind() == ErrorKind::BrokenPipe && attempt + 1 < attempts => {
+            Err(e)
+                if retry_epipe
+                    && e.kind() == ErrorKind::BrokenPipe
+                    && attempt + 1 < attempts =>
+            {
                 thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e),
@@ -928,9 +1297,10 @@ fn write_response_with_retry(writer: &mut File, resp: &RpcResponse, retry_epipe:
     unreachable!()
 }
 
-fn parse_args() -> (PathBuf, PathBuf, bool, Option<String>) {
+fn parse_args() -> (PathBuf, PathBuf, String, bool, Option<String>) {
     let mut ctl = PathBuf::from("/dev/vport0p1");
     let mut data = PathBuf::from("/mnt/data");
+    let mut block_name = "vda".to_string();
     let mut mount_ok = true;
     let mut mount_err = None;
 
@@ -946,6 +1316,10 @@ fn parse_args() -> (PathBuf, PathBuf, bool, Option<String>) {
                 data = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--block-name" if i + 1 < args.len() => {
+                block_name = args[i + 1].clone();
+                i += 2;
+            }
             "--mount-failed" if i + 1 < args.len() => {
                 mount_ok = false;
                 mount_err = Some(args[i + 1].clone());
@@ -956,12 +1330,12 @@ fn parse_args() -> (PathBuf, PathBuf, bool, Option<String>) {
             }
         }
     }
-    (ctl, data, mount_ok, mount_err)
+    (ctl, data, block_name, mount_ok, mount_err)
 }
 
 fn main() {
     let start = Instant::now();
-    let (ctl_path, data_dir, mount_ok, mount_err) = parse_args();
+    let (ctl_path, data_dir, block_name, mount_ok, mount_err) = parse_args();
 
     let ctl_read = OpenOptions::new()
         .read(true)
@@ -977,7 +1351,7 @@ fn main() {
     });
 
     let (remounted_ro, ext4_errors_count) = if mount_ok {
-        read_ext4_health(&data_dir)
+        read_ext4_health(&data_dir, &block_name)
     } else {
         (false, 0)
     };
@@ -986,12 +1360,13 @@ fn main() {
         id: 0,
         payload: GuestResponse::Ready(ReadyInfo {
             protocol_version: PROTOCOL_VERSION,
-            write_cache: read_write_cache(),
+            write_cache: read_write_cache(&block_name),
             mount_ok,
             mount_err,
             remounted_ro,
             ext4_errors_count,
-            sqlite_version: read_sqlite_version(),
+            sqlite_version: read_cmd_version(SQLITE_BIN),
+            duckdb_version: read_cmd_version(DUCKDB_BIN),
             uptime_ms: start.elapsed().as_millis() as u64,
         }),
     };
@@ -1001,7 +1376,8 @@ fn main() {
     }
 
     let mut reader = BufReader::new(ctl_read);
-    let mut sqlite_sess: Option<PersistentSqlite> = None;
+    let mut sqlite_sess: Option<PersistentSqlCli> = None;
+    let mut duckdb_sess: Option<PersistentSqlCli> = None;
     let mut mounted = mount_ok;
     let mut line = String::new();
     let mut clean_shutdown = false;
@@ -1066,7 +1442,7 @@ fn main() {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
-                    GuestResponse::KvState(handle_kv_read_all(&data_dir))
+                    GuestResponse::KvState(handle_kv_read_all(&data_dir, &block_name))
                 }
             }
             GuestRequest::SqliteOpen {
@@ -1089,7 +1465,7 @@ fn main() {
                         Err(error) => GuestResponse::Error { ok: false, error },
                         Ok(()) => {
                             let db_path = data_dir.join(&db);
-                            match PersistentSqlite::open(
+                            match open_sqlite(
                                 &db_path,
                                 &journal_mode,
                                 &synchronous,
@@ -1117,7 +1493,6 @@ fn main() {
                 checkpoint,
             } => {
                 if let Some(sess) = sqlite_sess.as_mut() {
-                    // Hex-encode key and value so NUL bytes, quotes, and newlines can NEVER break SQL framing.
                     let k_hex = hex_encode(key.as_bytes());
                     let v_hex = hex_encode(value.as_bytes());
                     let mut sql = format!(
@@ -1185,7 +1560,100 @@ fn main() {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
-                    handle_sqlite_verify(&data_dir, &db)
+                    handle_sqlite_verify(&data_dir, &db, &block_name)
+                }
+            }
+            GuestRequest::DuckdbOpen {
+                db,
+                fsync_mode,
+                wal_autocheckpoint_entries,
+                bootstrap_durable,
+            } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    if let Some(mut old) = duckdb_sess.take() {
+                        old.close_graceful();
+                    }
+                    match validate_safe_name(&db) {
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                        Ok(()) => {
+                            let db_path = data_dir.join(&db);
+                            match open_duckdb(
+                                &db_path,
+                                &fsync_mode,
+                                wal_autocheckpoint_entries,
+                                bootstrap_durable,
+                            ) {
+                                Ok((sess, actual_fsync)) => {
+                                    duckdb_sess = Some(sess);
+                                    GuestResponse::DuckdbOpened {
+                                        ok: true,
+                                        fsync_mode: actual_fsync,
+                                    }
+                                }
+                                Err(error) => GuestResponse::Error { ok: false, error },
+                            }
+                        }
+                    }
+                }
+            }
+            GuestRequest::DuckdbPut {
+                seq,
+                key,
+                value,
+                delete_key,
+                checkpoint,
+            } => {
+                if let Some(sess) = duckdb_sess.as_mut() {
+                    let k_hex = hex_encode(key.as_bytes());
+                    let v_hex = hex_encode(value.as_bytes());
+                    let mut sql = format!(
+                        "BEGIN TRANSACTION;\n\
+                         INSERT INTO kv(k, v) VALUES(CAST(from_hex('{k_hex}') AS VARCHAR), CAST(from_hex('{v_hex}') AS VARCHAR)) \
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v;\n"
+                    );
+                    if let Some(dk) = delete_key {
+                        let dk_hex = hex_encode(dk.as_bytes());
+                        sql.push_str(&format!(
+                            "DELETE FROM kv WHERE k = CAST(from_hex('{dk_hex}') AS VARCHAR);\n"
+                        ));
+                    }
+                    sql.push_str("COMMIT;");
+                    if checkpoint {
+                        sql.push_str("\nCHECKPOINT;");
+                    }
+                    match sess.exec_and_wait(&sql) {
+                        Ok(_) => GuestResponse::Ack {
+                            ok: true,
+                            key: Some(key),
+                            seq: Some(seq),
+                        },
+                        Err(error) => {
+                            if sess.exited {
+                                duckdb_sess = None;
+                            }
+                            GuestResponse::Error { ok: false, error }
+                        }
+                    }
+                } else {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "duckdb session not open".to_string(),
+                    }
+                }
+            }
+            GuestRequest::DuckdbVerify { db, run_checkpoint } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    handle_duckdb_verify(&data_dir, &db, run_checkpoint, &block_name)
                 }
             }
             GuestRequest::Exec { program, args } => {
@@ -1210,6 +1678,9 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
+                        old.close_graceful();
+                    }
+                    if let Some(mut old) = duckdb_sess.take() {
                         old.close_graceful();
                     }
                     let umount_ok = if mounted {
@@ -1272,6 +1743,9 @@ fn main() {
                 if let Some(mut old) = sqlite_sess.take() {
                     old.close_graceful();
                 }
+                if let Some(mut old) = duckdb_sess.take() {
+                    old.close_graceful();
+                }
                 if mounted {
                     let _ = Command::new("/bin/umount").arg(&data_dir).status();
                     mounted = false;
@@ -1290,7 +1764,6 @@ fn main() {
             break;
         }
         if clean_shutdown {
-            // Brief grace pause so host reads Bye before /init executes triple-fault reboot -f
             thread::sleep(Duration::from_millis(15));
             break;
         }
@@ -1299,7 +1772,6 @@ fn main() {
     if clean_shutdown {
         std::process::exit(0);
     } else {
-        // Non-zero exit tells /init NOT to umount /mnt/data (preserving dirty state on unexpected failure)
         std::process::exit(1);
     }
 }

@@ -2,8 +2,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use nemesis_nbd::{BaseDisk, CrashPolicy, NbdEventKind};
 use nemesis_oracle::{
-    replay_seed, run_campaign, run_trial, shrink_crash, BugSeed, CampaignConfig, CrashSpec,
-    ReplayMode, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
+    replay_seed, run_barrier_sweep, run_campaign, run_trial, shrink_crash, BugSeed, CampaignConfig,
+    CrashSpec, NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord, WorkloadSpec,
+    SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::fs;
@@ -33,6 +34,9 @@ enum TargetArg {
     SqliteWalOff,
     SqliteWalNormal,
     SqliteWalFull,
+    DuckdbWalStandard,
+    DuckdbWalFull,
+    DuckdbWalNone,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -90,9 +94,17 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         checkpoint_every: u64,
 
-        /// Bootstrap SQLite DB durably before switching synchronous mode (models existing production DB)
+        /// Bootstrap SQLite/DuckDB durably before workload (models existing production DB)
         #[arg(long)]
         bootstrap_durable: bool,
+
+        /// Mix deterministic DELETEs into transactions (DuckDB: tests delete durability & atomicity)
+        #[arg(long)]
+        mix_deletes: bool,
+
+        /// Run CHECKPOINT inside the final recovery verifier (DuckDB)
+        #[arg(long)]
+        verify_checkpoint: bool,
 
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         keep_prob: u8,
@@ -105,6 +117,26 @@ enum Commands {
 
         #[arg(long)]
         freeze_before_flush: Option<u64>,
+
+        /// Inject a nested second power-cut (SIGKILL #2) during crash recovery
+        #[arg(long)]
+        nested_crash: bool,
+
+        /// 1-based NBD_CMD_FLUSH index during Recovery VM #1 at which Crash #2 strikes
+        #[arg(long, default_value_t = 1)]
+        nested_flush: u64,
+
+        /// Crash-amnesia policy for nested Crash #2 during recovery
+        #[arg(long, value_enum, default_value = "torn")]
+        nested_policy: PolicyArg,
+
+        /// Deterministic PRNG seed for nested Crash #2
+        #[arg(long, default_value_t = 999)]
+        nested_seed: u64,
+
+        /// Run CHECKPOINT during Recovery VM #1 before Crash #2 (DuckDB)
+        #[arg(long)]
+        nested_checkpoint: bool,
 
         /// Disable pre-crash sync_file_range writeback (leave dirty pages in guest RAM page cache only)
         #[arg(long)]
@@ -153,9 +185,83 @@ enum Commands {
         #[arg(long)]
         bootstrap_durable: bool,
 
+        #[arg(long)]
+        mix_deletes: bool,
+
+        #[arg(long)]
+        verify_checkpoint: bool,
+
         /// Number of crash-amnesia CoW branches per live QEMU run when volatile_ops is non-empty
         #[arg(long, default_value_t = 1)]
         cow_branches: usize,
+
+        #[arg(long, value_enum, default_value = "kvm")]
+        accel: AccelArg,
+
+        #[arg(long)]
+        stop_on_fail: bool,
+
+        #[arg(long)]
+        no_writeback: bool,
+
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Exhaustive NBD-Barrier CoW Branching sweep (+ optional recursive Nested Crash During Recovery)
+    Sweep {
+        #[arg(long, value_enum)]
+        target: TargetArg,
+
+        #[arg(long, default_value_t = 12)]
+        ops: u64,
+
+        #[arg(long, default_value_t = 512)]
+        value_bytes: usize,
+
+        #[arg(long, default_value_t = 1)]
+        workload_seed: u64,
+
+        #[arg(long, default_value_t = 2000)]
+        base_seed: u64,
+
+        #[arg(long, default_value_t = 4)]
+        wal_autocheckpoint: i64,
+
+        #[arg(long, default_value_t = 0)]
+        checkpoint_every: u64,
+
+        #[arg(long)]
+        bootstrap_durable: bool,
+
+        #[arg(long)]
+        mix_deletes: bool,
+
+        #[arg(long)]
+        verify_checkpoint: bool,
+
+        /// Number of crash-amnesia policies branched per captured NBD_CMD_FLUSH barrier
+        #[arg(long, default_value_t = 3)]
+        branches_per_barrier: usize,
+
+        /// Also branch barriers captured during target open/bootstrap
+        #[arg(long)]
+        include_init_barriers: bool,
+
+        /// Recursively record recovery NBD barriers and inject Crash #2 during crash recovery
+        #[arg(long)]
+        nested_crash: bool,
+
+        /// Max recovery flush barriers branched per single-crash disk when --nested-crash is set
+        #[arg(long, default_value_t = 3)]
+        max_nested_barriers: usize,
+
+        /// Run CHECKPOINT inside Recovery VM #1 (DuckDB) so nested crashes torture recovery checkpoints
+        #[arg(long)]
+        nested_checkpoint: bool,
 
         #[arg(long, value_enum, default_value = "kvm")]
         accel: AccelArg,
@@ -199,6 +305,8 @@ fn build_target(
     wal_autocheckpoint: i64,
     checkpoint_every: u64,
     bootstrap_durable: bool,
+    mix_deletes: bool,
+    verify_checkpoint: bool,
 ) -> TargetSpec {
     match arg {
         TargetArg::KvNaive => TargetSpec::Kv {
@@ -230,6 +338,33 @@ fn build_target(
             wal_autocheckpoint,
             checkpoint_every,
             bootstrap_durable,
+        },
+        TargetArg::DuckdbWalStandard => TargetSpec::DuckdbWal {
+            db: "test.duckdb".to_string(),
+            fsync_mode: "STANDARD".to_string(),
+            wal_autocheckpoint_entries: wal_autocheckpoint.max(0) as u64,
+            checkpoint_every,
+            bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
+        },
+        TargetArg::DuckdbWalFull => TargetSpec::DuckdbWal {
+            db: "test.duckdb".to_string(),
+            fsync_mode: "FULL".to_string(),
+            wal_autocheckpoint_entries: wal_autocheckpoint.max(0) as u64,
+            checkpoint_every,
+            bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
+        },
+        TargetArg::DuckdbWalNone => TargetSpec::DuckdbWal {
+            db: "test.duckdb".to_string(),
+            fsync_mode: "NONE".to_string(),
+            wal_autocheckpoint_entries: wal_autocheckpoint.max(0) as u64,
+            checkpoint_every,
+            bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
         },
     }
 }
@@ -305,6 +440,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         seed.crash.seed, seed.crash.accel, seed.crash.freeze_before_flush
     );
     println!("Crash Policy:     {:?}", seed.crash.policy);
+    if let Some(nc) = &seed.crash.nested_crash {
+        println!(
+            "Nested Crash #2:  recovery_flush={} seed={} run_ckpt={} policy={:?}",
+            nc.recovery_flush, nc.seed, nc.run_recovery_checkpoint, nc.policy
+        );
+    }
     println!(
         "Violations:       {:?} (missing={} mismatched={} integrity_ok={} mount_ok={})",
         seed.expected_failure.violation_kinds,
@@ -428,6 +569,18 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         "  [POWERCUT] acked_ops={acked_ops} barrier_cut={frozen_by_barrier} unflushed={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn} total_flushes={flush_count}"
                     );
                 }
+                TraceRecord::NestedPowerCut {
+                    recovery_flush_target,
+                    frozen_by_barrier,
+                    volatile_ops_total,
+                    volatile_ops_dropped,
+                    volatile_ops_torn,
+                    ..
+                } => {
+                    println!(
+                        "  [NESTED#2] recovery_flush={recovery_flush_target} barrier_cut={frozen_by_barrier} unflushed={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn}"
+                    );
+                }
                 TraceRecord::OracleResult {
                     passed,
                     acknowledged_count,
@@ -463,10 +616,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             wal_autocheckpoint,
             checkpoint_every,
             bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
             keep_prob,
             tear_prob,
             accel,
             freeze_before_flush,
+            nested_crash,
+            nested_flush,
+            nested_policy,
+            nested_seed,
+            nested_checkpoint,
             no_writeback,
             out_seed,
             trace,
@@ -474,10 +634,23 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             validate_common_args(ops, crash_after, value_bytes, freeze_before_flush)?;
-            assets.validate()?;
+            if nested_crash && nested_flush == 0 {
+                bail!("--nested-flush is 1-based and must be >= 1");
+            }
+            let target_spec = build_target(
+                target,
+                wal_autocheckpoint,
+                checkpoint_every,
+                bootstrap_durable,
+                mix_deletes,
+                verify_checkpoint,
+            );
+            if target_spec.is_duckdb() {
+                assets.validate_duckdb()?;
+            } else {
+                assets.validate()?;
+            }
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
-            let target_spec =
-                build_target(target, wal_autocheckpoint, checkpoint_every, bootstrap_durable);
             let workload = WorkloadSpec {
                 workload_seed,
                 total_ops: ops,
@@ -485,17 +658,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 value_bytes,
                 trigger_writeback: !no_writeback,
             };
+            let nested_spec = if nested_crash {
+                Some(NestedCrashSpec {
+                    recovery_flush: nested_flush,
+                    policy: build_policy(nested_policy, keep_prob, tear_prob),
+                    seed: nested_seed,
+                    run_recovery_checkpoint: nested_checkpoint,
+                })
+            } else {
+                None
+            };
             let crash = CrashSpec {
                 seed,
                 policy: build_policy(policy, keep_prob, tear_prob),
                 accel: accel.into(),
                 freeze_before_flush,
+                nested_crash: nested_spec,
             };
 
             let mut trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
 
             // Apply --shrink atomically BEFORE writing trace.jsonl, bug.seed, or printing stdout/JSON!
-            if !trial.report.passed && shrink {
+            if !trial.report.passed && shrink && trial.report.crash.nested_crash.is_none() {
                 let shrunk = shrink_crash(&assets, &trial).await?;
                 if !json {
                     println!(
@@ -530,8 +714,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 let r = &trial.report;
                 let status = if r.passed { "PASS" } else { "BUG CAUGHT" };
+                let nested_tag = r
+                    .nested_summary
+                    .as_ref()
+                    .map(|n| {
+                        format!(
+                            " nested(flush={},cut={},vol={},drop={},torn={})",
+                            n.recovery_flush_target,
+                            n.frozen_by_barrier,
+                            n.volatile_ops_total,
+                            n.volatile_ops_dropped,
+                            n.volatile_ops_torn
+                        )
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "[{status}] target={} ack={}/{} recovered={} flushes={} volatile={} (dropped={} torn={}) wall={}ms (boot1={}ms boot2={}ms)",
+                    "[{status}] target={} ack={}/{} recovered={} flushes={} volatile={} (dropped={} torn={}){nested_tag} wall={}ms (boot1={}ms boot2={}ms)",
                     r.target.short_name(),
                     r.acked_op_count,
                     r.workload.total_ops,
@@ -576,6 +774,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             wal_autocheckpoint,
             checkpoint_every,
             bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
             cow_branches,
             accel,
             stop_on_fail,
@@ -590,10 +790,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 bail!("--cow-branches must be >= 1");
             }
             validate_common_args(ops, None, value_bytes, None)?;
-            assets.validate()?;
+            let target_spec = build_target(
+                target,
+                wal_autocheckpoint,
+                checkpoint_every,
+                bootstrap_durable,
+                mix_deletes,
+                verify_checkpoint,
+            );
+            if target_spec.is_duckdb() {
+                assets.validate_duckdb()?;
+            } else {
+                assets.validate()?;
+            }
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
-            let target_spec =
-                build_target(target, wal_autocheckpoint, checkpoint_every, bootstrap_durable);
             let cfg = CampaignConfig {
                 target: target_spec,
                 accel: accel.into(),
@@ -634,6 +844,103 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             Ok(if summary.failed_seeds == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
+        Commands::Sweep {
+            target,
+            ops,
+            value_bytes,
+            workload_seed,
+            base_seed,
+            wal_autocheckpoint,
+            checkpoint_every,
+            bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
+            branches_per_barrier,
+            include_init_barriers,
+            nested_crash,
+            max_nested_barriers,
+            nested_checkpoint,
+            accel,
+            stop_on_fail,
+            no_writeback,
+            out_dir,
+            json,
+        } => {
+            if branches_per_barrier == 0 {
+                bail!("--branches-per-barrier must be >= 1");
+            }
+            validate_common_args(ops, None, value_bytes, None)?;
+            let target_spec = build_target(
+                target,
+                wal_autocheckpoint,
+                checkpoint_every,
+                bootstrap_durable,
+                mix_deletes,
+                verify_checkpoint,
+            );
+            if target_spec.is_duckdb() {
+                assets.validate_duckdb()?;
+            } else {
+                assets.validate()?;
+            }
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let workload = WorkloadSpec {
+                workload_seed,
+                total_ops: ops,
+                crash_after_op: ops,
+                value_bytes,
+                trigger_writeback: !no_writeback,
+            };
+            let cfg = SweepConfig {
+                target: target_spec,
+                accel: accel.into(),
+                workload,
+                base_seed,
+                branches_per_barrier,
+                include_init_barriers,
+                nested_crash,
+                max_nested_barriers_per_cut: max_nested_barriers,
+                nested_recovery_checkpoint: nested_checkpoint,
+                stop_on_first_failure: stop_on_fail,
+                output_dir: out_dir,
+            };
+
+            let (summary, _first_fail) = run_barrier_sweep(&assets, &base_disk, cfg).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "=== NBD-Barrier CoW Sweep Complete: {} ===",
+                    summary.target.short_name()
+                );
+                println!(
+                    "States: {}/{} PASSED, {} FAILED | barriers={}/{} (rec_flushes={}, trailing={}) | unique_disks={} | nested_tested={} (rec_barriers={}) | deduped={} | wall={:.2}s",
+                    summary.passed_states,
+                    summary.passed_states + summary.failed_states,
+                    summary.failed_states,
+                    summary.barriers_tested,
+                    summary.barriers_captured,
+                    summary.recording_flushes,
+                    summary.trailing_volatile_tested,
+                    summary.unique_crashed_disks_tested,
+                    summary.nested_crashes_tested,
+                    summary.nested_recovery_barriers_captured,
+                    summary.deduped_snapshots_skipped,
+                    (summary.total_wall_ms as f64) / 1000.0
+                );
+                println!("Policies: {:?}", summary.policy_counts);
+                if let Some(sp) = &summary.first_bug_seed_path {
+                    println!("First bug seed saved: {sp}");
+                }
+            }
+
+            Ok(if summary.failed_states == 0 {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)

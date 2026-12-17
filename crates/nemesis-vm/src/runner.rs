@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
-    GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo, RpcRequest, RpcResponse,
-    SqliteVerifyResult, PROTOCOL_VERSION,
+    DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo,
+    RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -32,6 +32,7 @@ pub struct GuestAssets {
     pub kernel: PathBuf,
     pub initramfs: PathBuf,
     pub base_ext4: PathBuf,
+    pub tools_duckdb: PathBuf,
 }
 
 impl GuestAssets {
@@ -41,7 +42,19 @@ impl GuestAssets {
             kernel: guest.join("vmlinuz-virt"),
             initramfs: guest.join("initramfs.cpio"),
             base_ext4: guest.join("base-ext4-32m.img"),
+            tools_duckdb: guest.join("tools-duckdb.img"),
         }
+    }
+
+    pub fn validate_duckdb(&self) -> Result<()> {
+        self.validate()?;
+        if !self.tools_duckdb.is_file() {
+            bail!(
+                "missing DuckDB tools disk at {} — run `./scripts/build-guest.sh` first",
+                self.tools_duckdb.display()
+            );
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -71,6 +84,8 @@ pub struct VmConfig {
     pub stderr_log: PathBuf,
     pub accel: VmAccel,
     pub memory_mb: u32,
+    /// Optional read-only ext4 disk attached as `/dev/vdb` -> `/mnt/tools` (e.g., DuckDB v2.0.1).
+    pub tools_disk: Option<PathBuf>,
     pub boot_timeout: Duration,
     pub rpc_timeout: Duration,
     /// If true, fail boot immediately when guest mount fails (false during post-crash recovery checks!).
@@ -96,6 +111,7 @@ impl VmConfig {
             stderr_log: work_dir.join("qemu.stderr.log"),
             accel,
             memory_mb: 256,
+            tools_disk: None,
             boot_timeout,
             rpc_timeout,
             require_mount_ok: true,
@@ -179,7 +195,24 @@ pub struct RunningVm {
 
 impl RunningVm {
     pub async fn boot(cfg: VmConfig) -> Result<Self> {
-        cfg.assets.validate()?;
+        Self::boot_cancellable(cfg, std::future::pending())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("VM boot unexpectedly cancelled"))
+    }
+
+    /// Boot a microVM while racing `accept()` and `Ready` handshake against a cancellation future
+    /// (e.g. `nbd.wait_until_frozen()` when a pre-flush barrier fires during ext4 journal replay).
+    /// On cancellation, cleanly SIGKILLs and reaps QEMU before returning `Ok(None)`.
+    pub async fn boot_cancellable<F>(cfg: VmConfig, cancel: F) -> Result<Option<Self>>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(cancel);
+        if cfg.tools_disk.is_some() {
+            cfg.assets.validate_duckdb()?;
+        } else {
+            cfg.assets.validate()?;
+        }
         let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
         let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
 
@@ -284,8 +317,30 @@ impl RunningVm {
             .arg("-blockdev")
             .arg(&blockdev_json)
             .arg("-device")
-            .arg("virtio-blk-device,drive=disk0,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096")
-            .arg("-chardev")
+            .arg("virtio-blk-device,drive=disk0,serial=nemesis-data,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
+
+        if let Some(tools_path) = &cfg.tools_disk {
+            let tools_str = tools_path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 tools_disk path"))?;
+            let tools_blockdev = serde_json::json!({
+                "driver": "raw",
+                "node-name": "tools0",
+                "read-only": true,
+                "file": {
+                    "driver": "file",
+                    "filename": tools_str,
+                    "locking": "off"
+                }
+            })
+            .to_string();
+            cmd.arg("-blockdev")
+                .arg(&tools_blockdev)
+                .arg("-device")
+                .arg("virtio-blk-device,drive=tools0,serial=nemesis-tools");
+        }
+
+        cmd.arg("-chardev")
             .arg(&chardev_arg)
             .arg("-device")
             .arg("virtio-serial-device")
@@ -297,22 +352,28 @@ impl RunningVm {
             .spawn()
             .with_context(|| format!("failed to spawn {}", cfg.qemu_bin.display()))?;
 
-        // Race ctl.sock accept() against child.wait() under a SINGLE shared boot deadline
+        // Race ctl.sock accept() against child.wait() and cancellation under a SINGLE shared boot deadline
         let accept_stream = timeout_at(boot_deadline, async {
             tokio::select! {
-                res = listener.accept() => Ok(res),
-                status = child.wait() => Err(status),
+                biased;
+                _ = &mut cancel => None,
+                res = listener.accept() => Some(Ok(res)),
+                status = child.wait() => Some(Err(status)),
             }
         })
         .await;
 
         let stream = match accept_stream {
-            Ok(Ok(Ok((s, _)))) => s,
-            Ok(Ok(Err(e))) => {
+            Ok(None) => {
+                kill_and_reap(&mut child).await;
+                return Ok(None);
+            }
+            Ok(Some(Ok(Ok((s, _))))) => s,
+            Ok(Some(Ok(Err(e)))) => {
                 kill_and_reap(&mut child).await;
                 bail!("ctl.sock accept failed: {e}");
             }
-            Ok(Err(status_res)) => {
+            Ok(Some(Err(status_res))) => {
                 let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
                 bail!(
                     "QEMU exited early before virtio-serial connect ({status_res:?})\n{diag}"
@@ -331,28 +392,34 @@ impl RunningVm {
         let (read_half, write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        // Race Ready greeting read against child.wait() under the SAME boot deadline
+        // Race Ready greeting read against child.wait() and cancellation under the SAME boot deadline
         let mut line = String::new();
         let ready_read = timeout_at(boot_deadline, async {
             tokio::select! {
-                res = reader.read_line(&mut line) => Ok(res),
-                status = child.wait() => Err(status),
+                biased;
+                _ = &mut cancel => None,
+                res = reader.read_line(&mut line) => Some(Ok(res)),
+                status = child.wait() => Some(Err(status)),
             }
         })
         .await;
 
         match ready_read {
-            Ok(Ok(Ok(0))) => {
+            Ok(None) => {
+                kill_and_reap(&mut child).await;
+                return Ok(None);
+            }
+            Ok(Some(Ok(Ok(0)))) => {
                 kill_and_reap(&mut child).await;
                 let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
                 bail!("guest closed virtio-serial before Ready greeting\n{diag}");
             }
-            Ok(Ok(Ok(_))) => {}
-            Ok(Ok(Err(e))) => {
+            Ok(Some(Ok(Ok(_)))) => {}
+            Ok(Some(Ok(Err(e)))) => {
                 kill_and_reap(&mut child).await;
                 bail!("failed reading Ready greeting: {e}");
             }
-            Ok(Err(status_res)) => {
+            Ok(Some(Err(status_res))) => {
                 let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
                 bail!("QEMU exited before Ready greeting ({status_res:?})\n{diag}");
             }
@@ -410,7 +477,7 @@ impl RunningVm {
             );
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             child,
             reader,
             writer: write_half,
@@ -423,7 +490,7 @@ impl RunningVm {
             next_req_id: 1,
             stream_poisoned: false,
             exited: false,
-        })
+        }))
     }
 
     pub fn ready_info(&self) -> &ReadyInfo {
@@ -578,6 +645,80 @@ impl RunningVm {
             GuestResponse::SqliteState(state) => Ok(state),
             GuestResponse::Error { error, .. } => bail!("sqlite_verify failed: {error}"),
             other => bail!("unexpected sqlite_verify response: {other:?}"),
+        }
+    }
+
+    pub async fn duckdb_open(
+        &mut self,
+        db: &str,
+        fsync_mode: &str,
+        wal_autocheckpoint_entries: u64,
+        bootstrap_durable: bool,
+    ) -> Result<()> {
+        let resp = self
+            .call(GuestRequest::DuckdbOpen {
+                db: db.to_string(),
+                fsync_mode: fsync_mode.to_string(),
+                wal_autocheckpoint_entries,
+                bootstrap_durable,
+            })
+            .await?;
+        match resp {
+            GuestResponse::DuckdbOpened {
+                ok: true,
+                fsync_mode: actual_fsync,
+            } => {
+                if !actual_fsync.eq_ignore_ascii_case(fsync_mode) {
+                    bail!(
+                        "duckdb_open fsync_mode mismatch: requested {fsync_mode}, got {actual_fsync}"
+                    );
+                }
+                Ok(())
+            }
+            GuestResponse::Error { error, .. } => bail!("duckdb_open failed: {error}"),
+            other => bail!("unexpected duckdb_open response: {other:?}"),
+        }
+    }
+
+    pub async fn duckdb_put(
+        &mut self,
+        seq: u64,
+        key: &str,
+        value: &str,
+        delete_key: Option<String>,
+        checkpoint: bool,
+    ) -> Result<()> {
+        let resp = self
+            .call(GuestRequest::DuckdbPut {
+                seq,
+                key: key.to_string(),
+                value: value.to_string(),
+                delete_key,
+                checkpoint,
+            })
+            .await?;
+        match resp {
+            GuestResponse::Ack { ok: true, .. } => Ok(()),
+            GuestResponse::Error { error, .. } => bail!("duckdb_put failed: {error}"),
+            other => bail!("unexpected duckdb_put response: {other:?}"),
+        }
+    }
+
+    pub async fn duckdb_verify(
+        &mut self,
+        db: &str,
+        run_checkpoint: bool,
+    ) -> Result<DuckdbVerifyResult> {
+        let resp = self
+            .call(GuestRequest::DuckdbVerify {
+                db: db.to_string(),
+                run_checkpoint,
+            })
+            .await?;
+        match resp {
+            GuestResponse::DuckdbState(state) => Ok(state),
+            GuestResponse::Error { error, .. } => bail!("duckdb_verify failed: {error}"),
+            other => bail!("unexpected duckdb_verify response: {other:?}"),
         }
     }
 

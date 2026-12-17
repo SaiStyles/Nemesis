@@ -4,12 +4,15 @@ pub mod schema;
 pub mod shrink;
 
 pub use engine::{
-    replay_seed, run_campaign, run_trial, CampaignConfig, CampaignSummary, ReplayMode,
-    ReplayResult, TrialArtifacts,
+    replay_seed, run_barrier_sweep, run_campaign, run_trial, CampaignConfig, CampaignSummary,
+    ReplayMode, ReplayResult, SweepConfig, TrialArtifacts,
 };
-pub use oracle::{evaluate_oracles, OracleVerdict, ValueMismatch, Violation, ViolationKind};
+pub use oracle::{
+    evaluate_oracles, evaluate_oracles_full, InFlightTx, OracleVerdict, ValueMismatch, Violation,
+    ViolationKind,
+};
 pub use schema::{
-    BugSeed, CrashSpec, FailureSignature, NbdSummary, RunReport, TargetSpec, TraceRecord,
-    WorkloadSpec, SCHEMA_VERSION,
+    BugSeed, CrashSpec, FailureSignature, NbdSummary, NestedCrashSpec, NestedCrashSummary,
+    RunReport, SweepSummary, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
 };
 pub use shrink::{shrink_crash, ShrinkReport};
