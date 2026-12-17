@@ -9,7 +9,7 @@ use std::path::Path;
 
 const KV_TABLE: TableDefinition<&str, &str> = TableDefinition::new("kv");
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RedbConfig {
     two_phase_commit: bool,
@@ -17,18 +17,6 @@ struct RedbConfig {
     compact_every: u64,
     compact_full: bool,
     bootstrap_durable: bool,
-}
-
-impl Default for RedbConfig {
-    fn default() -> Self {
-        Self {
-            two_phase_commit: false,
-            quick_repair: false,
-            compact_every: 0,
-            compact_full: false,
-            bootstrap_durable: false,
-        }
-    }
 }
 
 fn parse_cfg(raw: &str) -> Result<RedbConfig, String> {
@@ -109,7 +97,7 @@ impl NemesisAdapter for RedbAdapter {
         tx.commit()
             .map_err(|e| format!("redb commit seq={seq} failed: {e}"))?;
 
-        if self.cfg.compact_every > 0 && seq % self.cfg.compact_every == 0 {
+        if self.cfg.compact_every > 0 && seq.is_multiple_of(self.cfg.compact_every) {
             let mode = if self.cfg.compact_full {
                 CompactionMode::Maximum
             } else {

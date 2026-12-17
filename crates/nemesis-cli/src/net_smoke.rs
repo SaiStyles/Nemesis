@@ -7,10 +7,7 @@ use nemesis_vm::{GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-static NET_SMOKE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Serialize)]
 pub struct NetSmokeReport {
@@ -165,12 +162,7 @@ pub async fn run_net_smoke(
     seed: u64,
 ) -> Result<NetSmokeReport> {
     let total_start = Instant::now();
-    let seq = NET_SMOKE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_dir = std::env::temp_dir().join(format!(
-        "nemesis-netsmoke-{}-{seq}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&run_dir)?;
+    let run_dir = crate::pack::create_private_temp_dir("netsmoke")?;
     let _dir_guard = RunDirGuard(run_dir.clone());
 
     let sw = NetSwitchHandle::start(NetSwitchConfig {

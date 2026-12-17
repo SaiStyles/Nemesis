@@ -28,7 +28,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: "Nemesis gate exit code (0 = passed, 2 = crash-consistency violation caught)"
+    description: "Nemesis gate exit code (0 = passed, 2 = crash-consistency violation caught, 3 = oracle budget exceeded / inconclusive)"
     value: ${{ steps.gate.outputs.exit_code }}
   bug-seed:
     description: "Path to generated bug.seed if a violation was caught"
@@ -41,6 +41,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # Note: apt-get is only for installing the host QEMU package on bare GitHub runners;
+        # Nemesis itself executes 100% rootlessly (zero sudo, zero Docker, zero /dev/nbd0).
         if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
         fi
@@ -73,6 +75,9 @@ runs:
           || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
           || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
           || [ ! -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]; then
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add x86_64-unknown-linux-musl
+          fi
           NEMESIS_CACHE_DIR="$INPUT_CACHE_DIR" "$ACTION_ROOT/scripts/build-guest.sh"
         fi
         {
@@ -94,9 +99,13 @@ runs:
         set +e
         "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" gate "$INPUT_CONFIG" \
           --accel "$INPUT_ACCEL" \
-          --out-dir "$INPUT_OUT_DIR"
+          --out-dir "$INPUT_OUT_DIR" \
+          --markdown "$INPUT_OUT_DIR/summary.md"
         RC=$?
         set -e
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ]; then
+          cat "$INPUT_OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
         echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
         if [ "$RC" -eq 2 ] && [ -f "$INPUT_OUT_DIR/bug.seed" ]; then
           {
@@ -116,5 +125,5 @@ runs:
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json
           ${{ inputs.out-dir }}/trace.jsonl
-          ${{ inputs.out-dir }}/*.tools.img
+          ${{ inputs.out-dir }}/summary.md
         if-no-files-found: ignore

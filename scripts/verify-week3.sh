@@ -133,12 +133,13 @@ test -f "$WORK/gate_tcg_buggy/bug.seed"
 "$NEMESIS" gate examples/ai-pr-ledger-gate/nemesis-fixed.toml --accel tcg --out-dir "$WORK/gate_tcg_fixed"
 
 # Verify nemesis gate regression rebinding against PR pack (buggy must fail with exit 2; fixed must pass with exit 0)
+cp -r "$ROOT/examples/ai-pr-ledger-gate/pack" "$WORK/pack"
 cat > "$WORK/gate-reg-buggy.toml" <<EOF
-regressions = ["$WORK/gate_tcg_buggy/bug.seed"]
+regressions = ["gate_tcg_buggy/bug.seed"]
 
 [target]
 name = "ledger-reg-buggy"
-pack_dir = "$ROOT/examples/ai-pr-ledger-gate/pack"
+pack_dir = "pack"
 adapter = "bin/nemesis-adapter"
 config_json = '{"synchronous":"OFF"}'
 mix_deletes = false
@@ -159,11 +160,11 @@ nested_crash = false
 EOF
 
 cat > "$WORK/gate-reg-fixed.toml" <<EOF
-regressions = ["$WORK/gate_tcg_buggy/bug.seed"]
+regressions = ["gate_tcg_buggy/bug.seed"]
 
 [target]
 name = "ledger-reg-fixed"
-pack_dir = "$ROOT/examples/ai-pr-ledger-gate/pack"
+pack_dir = "pack"
 adapter = "bin/nemesis-adapter"
 config_json = '{"synchronous":"FULL"}'
 mix_deletes = false

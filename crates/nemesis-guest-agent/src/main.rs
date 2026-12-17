@@ -1,3 +1,5 @@
+mod client_ops;
+
 use nemesis_protocol::{
     CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
     PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
@@ -11,6 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,16 +92,23 @@ fn run_command_with_timeout(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = spawn_in_new_pgroup(cmd).map_err(OneshotErr::Spawn)?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(bytes) {
-                if e.kind() != ErrorKind::BrokenPipe {
-                    let _ = kill_pgroup_and_reap(&mut child);
-                    return Err(OneshotErr::Io(format!("stdin write failed: {e}")));
-                }
-            }
-            drop(stdin);
+    let mut stdin = if stdin_bytes.is_some() {
+        let s = child
+            .stdin
+            .take()
+            .ok_or_else(|| OneshotErr::Io("missing child stdin".to_string()))?;
+        if let Err(e) = set_nonblocking(s.as_raw_fd()) {
+            let _ = kill_pgroup_and_reap(&mut child);
+            return Err(OneshotErr::Io(e));
         }
+        Some(s)
+    } else {
+        None
+    };
+    let in_slice = stdin_bytes.unwrap_or(&[]);
+    let mut write_pos = 0usize;
+    if in_slice.is_empty() {
+        stdin = None;
     }
 
     let mut stdout = child
@@ -126,10 +136,12 @@ fn run_command_with_timeout(
     while !(out_eof && err_eof) {
         let now = Instant::now();
         if now >= deadline {
+            let _ = stdin.take();
             let _ = kill_pgroup_and_reap(&mut child);
             return Err(OneshotErr::TimedOut);
         }
         let rem_ms = (deadline - now).as_millis().clamp(1, 5_000) as libc::c_int;
+        let in_fd = stdin.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1);
         let mut fds = [
             libc::pollfd {
                 fd: if out_eof { -1 } else { out_fd },
@@ -141,24 +153,55 @@ fn run_command_with_timeout(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: in_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, rem_ms) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == ErrorKind::Interrupted {
                 continue;
             }
+            let _ = stdin.take();
             let _ = kill_pgroup_and_reap(&mut child);
             return Err(OneshotErr::Io(format!("poll failed: {e}")));
         }
         if rc == 0 {
             continue;
         }
+        if fds[2].revents != 0 {
+            if let Some(s) = stdin.as_mut() {
+                match s.write(&in_slice[write_pos..]) {
+                    Ok(0) => {
+                        stdin = None;
+                    }
+                    Ok(n) => {
+                        write_pos += n;
+                        if write_pos >= in_slice.len() {
+                            stdin = None;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                        stdin = None;
+                    }
+                    Err(e) => {
+                        let _ = stdin.take();
+                        let _ = kill_pgroup_and_reap(&mut child);
+                        return Err(OneshotErr::Io(format!("stdin write failed: {e}")));
+                    }
+                }
+            }
+        }
         if fds[0].revents != 0 {
             match read_nonblocking_capped(&mut stdout, &mut out_buf, MAX_ONESHOT_OUTPUT_BYTES) {
                 Ok(true) => {}
                 Ok(false) => out_eof = true,
                 Err(e) => {
+                    let _ = stdin.take();
                     let _ = kill_pgroup_and_reap(&mut child);
                     return Err(OneshotErr::Io(format!("stdout read failed: {e}")));
                 }
@@ -173,6 +216,7 @@ fn run_command_with_timeout(
         }
     }
 
+    drop(stdin);
     let status = reap_with_deadline(&mut child, Duration::from_millis(500))
         .ok_or_else(|| OneshotErr::Io("failed to reap child exit status".to_string()))?;
     Ok(OneshotOutput {
@@ -227,8 +271,13 @@ impl PersistentSqlCli {
             .take()
             .ok_or_else(|| format!("missing {label} stderr"))?;
 
-        set_nonblocking(stdout.as_raw_fd())?;
-        set_nonblocking(stderr.as_raw_fd())?;
+        if let Err(e) = set_nonblocking(stdin.as_raw_fd())
+            .and_then(|()| set_nonblocking(stdout.as_raw_fd()))
+            .and_then(|()| set_nonblocking(stderr.as_raw_fd()))
+        {
+            let _ = kill_pgroup_and_reap(&mut child);
+            return Err(e);
+        }
 
         Ok(Self {
             label,
@@ -255,17 +304,13 @@ impl PersistentSqlCli {
              .output stdout\n\
              SELECT '{out_fence}';\n"
         );
-
-        {
-            let stdin = self
-                .stdin
-                .as_mut()
-                .ok_or_else(|| format!("{} stdin already closed", self.label))?;
-            if let Err(e) = stdin.write_all(full_sql.as_bytes()).and_then(|()| stdin.flush()) {
-                self.close_graceful();
-                return Err(format!("{} write failed: {e}", self.label));
-            }
-        }
+        let sql_bytes = full_sql.as_bytes();
+        let mut write_pos = 0usize;
+        let in_fd = self
+            .stdin
+            .as_ref()
+            .ok_or_else(|| format!("{} stdin already closed", self.label))?
+            .as_raw_fd();
 
         let mut stdout_done = false;
         let mut stderr_done = false;
@@ -273,6 +318,7 @@ impl PersistentSqlCli {
         let mut stderr_eof = false;
         let mut out_lines = Vec::new();
         let mut err_lines = Vec::new();
+        let mut err_bytes = 0usize;
 
         let out_fd = self.stdout.as_raw_fd();
         let err_fd = self.stderr.as_raw_fd();
@@ -291,9 +337,12 @@ impl PersistentSqlCli {
                     stderr_done = true;
                     break;
                 }
-                err_lines.push(line);
+                if err_bytes < MAX_STDERR_BYTES {
+                    err_bytes += line.len() + 1;
+                    err_lines.push(line);
+                }
             }
-            if stdout_done && stderr_done {
+            if stdout_done && stderr_done && write_pos >= sql_bytes.len() {
                 break;
             }
             // Break whenever no active pipe remains (never call unbounded blocking child.wait()!)
@@ -303,7 +352,7 @@ impl PersistentSqlCli {
                 let status = reap_with_deadline(&mut self.child, Duration::from_millis(500));
                 self.exited = true;
                 let leftover_err = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
-                if !leftover_err.is_empty() {
+                if !leftover_err.is_empty() && err_bytes < MAX_STDERR_BYTES {
                     err_lines.push(leftover_err);
                 }
                 return Err(format!(
@@ -315,7 +364,7 @@ impl PersistentSqlCli {
 
             let now = Instant::now();
             if now >= deadline {
-                self.close_graceful();
+                self.close_graceful(false);
                 return Err(format!(
                     "timed out waiting for {} fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
                     self.label,
@@ -335,36 +384,64 @@ impl PersistentSqlCli {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: if write_pos < sql_bytes.len() {
+                        in_fd
+                    } else {
+                        -1
+                    },
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, remaining_ms) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, remaining_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
-                self.close_graceful();
+                self.close_graceful(false);
                 return Err(format!("poll on {} pipes failed: {err}", self.label));
             }
             if rc == 0 {
                 continue;
             }
 
+            if fds[2].revents != 0 && write_pos < sql_bytes.len() {
+                if let Some(stdin) = self.stdin.as_mut() {
+                    match stdin.write(&sql_bytes[write_pos..]) {
+                        Ok(0) => {
+                            self.close_graceful(false);
+                            return Err(format!("{} stdin closed mid-write", self.label));
+                        }
+                        Ok(n) => {
+                            write_pos += n;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            self.close_graceful(false);
+                            return Err(format!("{} write failed: {e}", self.label));
+                        }
+                    }
+                }
+            }
+
             if fds[0].revents != 0 {
-                match read_nonblocking_capped(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
+                match read_nonblocking_chunk(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
                     Err(e) => {
-                        self.close_graceful();
+                        self.close_graceful(false);
                         return Err(format!("{} stdout read failed: {e}", self.label));
                     }
                 }
             }
             if fds[1].revents != 0 {
-                match read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES) {
+                match read_nonblocking_chunk(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
                     Err(e) => {
-                        self.close_graceful();
+                        self.close_graceful(false);
                         return Err(format!("{} stderr read failed: {e}", self.label));
                     }
                 }
@@ -373,20 +450,29 @@ impl PersistentSqlCli {
 
         if !err_lines.is_empty() {
             // Invalidate session on any SQL/CLI stderr so wedged transactions are never reused
-            self.close_graceful();
+            self.close_graceful(true);
             return Err(format!("{} stderr: {}", self.label, err_lines.join(" | ")));
         }
         Ok(out_lines.join("\n"))
     }
 
-    fn close_graceful(&mut self) {
+    fn close_graceful(&mut self, send_quit: bool) {
         if self.exited {
             return;
         }
         if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(b".quit\n");
-            let _ = stdin.flush();
+            if send_quit {
+                let _ = stdin.write(b".quit\n");
+            }
             drop(stdin);
+        }
+        if !send_quit {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
+            }
         }
         let _ = reap_with_deadline(&mut self.child, Duration::from_millis(500));
         self.exited = true;
@@ -395,7 +481,7 @@ impl PersistentSqlCli {
 
 impl Drop for PersistentSqlCli {
     fn drop(&mut self) {
-        self.close_graceful();
+        self.close_graceful(true);
     }
 }
 
@@ -654,6 +740,42 @@ fn read_nonblocking_capped(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+    }
+    Ok(!got_eof)
+}
+
+/// Non-blocking line-safe chunk reader for fenced persistent streams:
+/// pauses reading once `dst.len() >= max_buf` so the caller can drain lines via `take_line()`
+/// without ever discarding fence tokens during >64 KiB output bursts.
+/// If a single unterminated line exceeds `max_buf`, trims its prefix while keeping a 128B tail.
+fn read_nonblocking_chunk(
+    src: &mut impl Read,
+    dst: &mut Vec<u8>,
+    max_buf: usize,
+) -> io::Result<bool> {
+    let mut tmp = [0u8; 4096];
+    let mut got_eof = false;
+    while dst.len() < max_buf {
+        let want = (max_buf - dst.len()).min(tmp.len());
+        match src.read(&mut tmp[..want]) {
+            Ok(0) => {
+                got_eof = true;
+                break;
+            }
+            Ok(n) => {
+                dst.extend_from_slice(&tmp[..n]);
+                if tmp[..n].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if dst.len() >= max_buf && !dst.contains(&b'\n') && dst.len() > 128 {
+        let drop_n = dst.len() - 128;
+        dst.drain(..drop_n);
     }
     Ok(!got_eof)
 }
@@ -924,18 +1046,43 @@ fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
         }
     }
 
+    // Re-read ext4 health AFTER scanning kv_dir so read-triggered ext4 errors are captured.
+    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
+    let final_ro = remounted_ro || post_ro;
+    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+
     // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
-    let integrity_ok = error.is_none() && corrupt_files.is_empty() && !remounted_ro;
+    let integrity_ok = error.is_none() && corrupt_files.is_empty() && !final_ro;
 
     KvVerifyResult {
         dir_exists,
         integrity_ok,
         corrupt_files,
         entries,
-        remounted_ro,
-        ext4_errors_count,
+        remounted_ro: final_ro,
+        ext4_errors_count: final_ext4_err,
         error,
     }
+}
+
+fn validate_safe_rel_db_path(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with('/')
+        || name.starts_with('-')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        return Err(format!("invalid relative sqlite db path: {name:?}"));
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("invalid path segment in sqlite db path: {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn handle_sqlite_verify(
@@ -944,11 +1091,23 @@ fn handle_sqlite_verify(
     block_name: &str,
     timeout: Duration,
 ) -> GuestResponse {
-    if let Err(e) = validate_safe_name(db) {
+    if let Err(e) = validate_safe_rel_db_path(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
     let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
     let db_path = data_dir.join(db);
+    if db_path.exists() {
+        if let (Ok(canon_root), Ok(canon_db)) =
+            (fs::canonicalize(data_dir), fs::canonicalize(&db_path))
+        {
+            if !canon_db.starts_with(&canon_root) {
+                return GuestResponse::Error {
+                    ok: false,
+                    error: format!("sqlite db path {db:?} escapes data_dir"),
+                };
+            }
+        }
+    }
     let wal_path = data_dir.join(format!("{db}-wal"));
     let shm_path = data_dir.join(format!("{db}-shm"));
 
@@ -1548,7 +1707,22 @@ fn validate_adapter_rel_path(adapter: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("invalid GenericPack adapter path: {adapter:?}"));
     }
-    Ok(PathBuf::from("/mnt/tools").join(adapter))
+    let tools_root = PathBuf::from("/mnt/tools");
+    let candidate = tools_root.join(adapter);
+    if candidate.exists() {
+        let canon_root = fs::canonicalize(&tools_root).unwrap_or(tools_root);
+        let canon_cand = fs::canonicalize(&candidate)
+            .map_err(|e| format!("failed to canonicalize adapter {}: {e}", candidate.display()))?;
+        if !canon_cand.starts_with(&canon_root) {
+            return Err(format!(
+                "adapter symlink {} escapes /mnt/tools ({})",
+                candidate.display(),
+                canon_cand.display()
+            ));
+        }
+        return Ok(canon_cand);
+    }
+    Ok(candidate)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1596,6 +1770,7 @@ impl PersistentPackAdapter {
         data_dir: &Path,
         config_json: &str,
         data2_mounted: bool,
+        node_id: Option<u8>,
         timeout: Duration,
     ) -> Result<(Self, String), String> {
         let bin = validate_adapter_rel_path(adapter)?;
@@ -1614,14 +1789,20 @@ impl PersistentPackAdapter {
         } else {
             cmd.env_remove("NEMESIS_DATA2");
         }
+        client_ops::apply_node_env(&mut cmd, node_id);
         let mut child = spawn_in_new_pgroup(&mut cmd)
             .map_err(|e| format!("failed to spawn adapter {}: {e}", bin.display()))?;
 
         let stdin = child.stdin.take().ok_or("missing adapter stdin")?;
         let stdout = child.stdout.take().ok_or("missing adapter stdout")?;
         let stderr = child.stderr.take().ok_or("missing adapter stderr")?;
-        set_nonblocking(stdout.as_raw_fd())?;
-        set_nonblocking(stderr.as_raw_fd())?;
+        if let Err(e) = set_nonblocking(stdin.as_raw_fd())
+            .and_then(|()| set_nonblocking(stdout.as_raw_fd()))
+            .and_then(|()| set_nonblocking(stderr.as_raw_fd()))
+        {
+            let _ = kill_pgroup_and_reap(&mut child);
+            return Err(e);
+        }
 
         let mut sess = Self {
             child,
@@ -1633,13 +1814,13 @@ impl PersistentPackAdapter {
             timeout,
             exited: false,
         };
-        let line = sess.read_line_with_timeout(timeout)?;
+        let line = sess.write_and_read_line_with_timeout(None, timeout)?;
         let parsed: AdapterOpenResp = serde_json::from_str(&line).map_err(|e| {
-            sess.close_graceful();
+            sess.close_graceful(false);
             format!("invalid adapter open JSON ({e}): {line:?}")
         })?;
         if !parsed.ok {
-            sess.close_graceful();
+            sess.close_graceful(true);
             return Err(parsed
                 .error
                 .unwrap_or_else(|| "adapter open returned ok=false".to_string()));
@@ -1665,20 +1846,13 @@ impl PersistentPackAdapter {
         });
         let mut wire = serde_json::to_string(&req).map_err(|e| format!("json encode failed: {e}"))?;
         wire.push('\n');
-        {
-            let stdin = self.stdin.as_mut().ok_or("adapter stdin already closed")?;
-            if let Err(e) = stdin.write_all(wire.as_bytes()).and_then(|()| stdin.flush()) {
-                self.close_graceful();
-                return Err(format!("adapter stdin write failed: {e}"));
-            }
-        }
-        let line = self.read_line_with_timeout(self.timeout)?;
+        let line = self.write_and_read_line_with_timeout(Some(wire.as_bytes()), self.timeout)?;
         let parsed: AdapterStepResp = serde_json::from_str(&line).map_err(|e| {
-            self.close_graceful();
+            self.close_graceful(false);
             format!("invalid adapter step JSON ({e}): {line:?}")
         })?;
         if !parsed.ok {
-            self.close_graceful();
+            self.close_graceful(true);
             return Err(parsed
                 .error
                 .unwrap_or_else(|| format!("adapter step #{seq} returned ok=false")));
@@ -1686,7 +1860,21 @@ impl PersistentPackAdapter {
         Ok(())
     }
 
-    fn read_line_with_timeout(&mut self, timeout: Duration) -> Result<String, String> {
+    fn write_and_read_line_with_timeout(
+        &mut self,
+        wire: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let write_slice = wire.unwrap_or(&[]);
+        let mut write_pos = 0usize;
+        let in_fd = if !write_slice.is_empty() {
+            self.stdin
+                .as_ref()
+                .ok_or_else(|| "adapter stdin already closed".to_string())?
+                .as_raw_fd()
+        } else {
+            -1
+        };
         let out_fd = self.stdout.as_raw_fd();
         let err_fd = self.stderr.as_raw_fd();
         let mut stdout_eof = false;
@@ -1694,9 +1882,11 @@ impl PersistentPackAdapter {
         let deadline = Instant::now() + timeout;
 
         loop {
-            while let Some(line) = take_line(&mut self.stdout_buf) {
-                if !line.trim().is_empty() {
-                    return Ok(line);
+            if write_pos >= write_slice.len() {
+                while let Some(line) = take_line(&mut self.stdout_buf) {
+                    if !line.trim().is_empty() {
+                        return Ok(line);
+                    }
                 }
             }
             if stdout_eof {
@@ -1711,7 +1901,7 @@ impl PersistentPackAdapter {
             }
             let now = Instant::now();
             if now >= deadline {
-                self.close_graceful();
+                self.close_graceful(false);
                 let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
                 return Err(format!("adapter timed out waiting for JSON response (stderr={err_txt:?})"));
             }
@@ -1727,25 +1917,52 @@ impl PersistentPackAdapter {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: if write_pos < write_slice.len() {
+                        in_fd
+                    } else {
+                        -1
+                    },
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, rem_ms) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == ErrorKind::Interrupted {
                     continue;
                 }
-                self.close_graceful();
+                self.close_graceful(false);
                 return Err(format!("adapter poll failed: {e}"));
             }
             if rc == 0 {
                 continue;
+            }
+            if fds[2].revents != 0 && write_pos < write_slice.len() {
+                if let Some(stdin) = self.stdin.as_mut() {
+                    match stdin.write(&write_slice[write_pos..]) {
+                        Ok(0) => {
+                            self.close_graceful(false);
+                            return Err("adapter stdin closed mid-write".to_string());
+                        }
+                        Ok(n) => {
+                            write_pos += n;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            self.close_graceful(false);
+                            return Err(format!("adapter stdin write failed: {e}"));
+                        }
+                    }
+                }
             }
             if fds[0].revents != 0 {
                 match read_nonblocking_capped(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
                     Err(e) => {
-                        self.close_graceful();
+                        self.close_graceful(false);
                         return Err(format!("adapter stdout read failed: {e}"));
                     }
                 }
@@ -1760,14 +1977,23 @@ impl PersistentPackAdapter {
         }
     }
 
-    fn close_graceful(&mut self) {
+    fn close_graceful(&mut self, send_close: bool) {
         if self.exited {
             return;
         }
         if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(b"{\"cmd\":\"close\"}\n");
-            let _ = stdin.flush();
+            if send_close {
+                let _ = stdin.write(b"{\"cmd\":\"close\"}\n");
+            }
             drop(stdin);
+        }
+        if !send_close {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
+            }
         }
         let _ = reap_with_deadline(&mut self.child, Duration::from_millis(500));
         self.exited = true;
@@ -1776,7 +2002,7 @@ impl PersistentPackAdapter {
 
 impl Drop for PersistentPackAdapter {
     fn drop(&mut self) {
-        self.close_graceful();
+        self.close_graceful(true);
     }
 }
 
@@ -1789,13 +2015,15 @@ fn handle_pack_verify(
     block_name2: Option<&str>,
     data2_mounted: bool,
     data2_mount_err: Option<&str>,
+    node_id: Option<u8>,
     timeout: Duration,
 ) -> GuestResponse {
     let bin = match validate_adapter_rel_path(adapter) {
         Ok(p) => p,
         Err(error) => return GuestResponse::Error { ok: false, error },
     };
-    let (mut remounted_ro, mut ext4_errors_count) = read_ext4_health(data_dir, block_name);
+    let (mut remounted_ro, mut err1) = read_ext4_health(data_dir, block_name);
+    let mut err2 = 0u64;
     if let Some(b2) = block_name2 {
         if !data2_mounted {
             let msg = format!(
@@ -1807,13 +2035,13 @@ fn handle_pack_verify(
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
                 remounted_ro,
-                ext4_errors_count,
+                ext4_errors_count: err1,
                 error: Some(msg),
             });
         }
-        let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+        let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
         remounted_ro |= ro2;
-        ext4_errors_count = ext4_errors_count.max(err2);
+        err2 = err2.max(e2);
     }
 
     let mut cmd = Command::new(&bin);
@@ -1828,6 +2056,7 @@ fn handle_pack_verify(
     } else {
         cmd.env_remove("NEMESIS_DATA2");
     }
+    client_ops::apply_node_env(&mut cmd, node_id);
 
     let out = match run_command_with_timeout(&mut cmd, None, timeout) {
         Ok(o) => o,
@@ -1840,7 +2069,14 @@ fn handle_pack_verify(
         Err(OneshotErr::TimedOut) => {
             let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
             remounted_ro |= post_ro;
-            ext4_errors_count = ext4_errors_count.max(post_err);
+            err1 = err1.max(post_err);
+            if data2_mounted {
+                if let Some(b2) = block_name2 {
+                    let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+                    remounted_ro |= ro2;
+                    err2 = err2.max(e2);
+                }
+            }
             let msg = format!(
                 "adapter {} verify timed out after {}ms",
                 bin.display(),
@@ -1851,7 +2087,7 @@ fn handle_pack_verify(
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
                 remounted_ro,
-                ext4_errors_count,
+                ext4_errors_count: err1.saturating_add(err2),
                 error: Some(msg),
             });
         }
@@ -1862,7 +2098,7 @@ fn handle_pack_verify(
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
                 remounted_ro,
-                ext4_errors_count,
+                ext4_errors_count: err1.saturating_add(err2),
                 error: Some(msg),
             });
         }
@@ -1870,14 +2106,15 @@ fn handle_pack_verify(
 
     let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
     remounted_ro |= post_ro;
-    ext4_errors_count = ext4_errors_count.max(post_err);
+    err1 = err1.max(post_err);
     if data2_mounted {
         if let Some(b2) = block_name2 {
-            let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+            let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
             remounted_ro |= ro2;
-            ext4_errors_count = ext4_errors_count.max(err2);
+            err2 = err2.max(e2);
         }
     }
+    let ext4_errors_count = err1.saturating_add(err2);
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2022,7 +2259,21 @@ fn parse_args() -> AgentArgs {
     out
 }
 
+fn umount_with_timeout(target: &Path) -> bool {
+    let mut cmd = Command::new("/bin/umount");
+    cmd.arg(target);
+    matches!(
+        run_command_with_timeout(&mut cmd, None, Duration::from_secs(5)),
+        Ok(out) if out.status.success()
+    )
+}
+
 fn main() {
+    let exit_code = run_agent();
+    std::process::exit(exit_code);
+}
+
+fn run_agent() -> i32 {
     let start = Instant::now();
     let cfg = parse_args();
     let ctl_path = cfg.ctl;
@@ -2037,18 +2288,21 @@ fn main() {
     let mount_err = cfg.mount_err;
     let child_timeout = Duration::from_millis(cfg.rpc_timeout_ms);
 
-    let ctl_read = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&ctl_path)
-        .unwrap_or_else(|e| {
+    let ctl_read = match OpenOptions::new().read(true).write(true).open(&ctl_path) {
+        Ok(f) => f,
+        Err(e) => {
             eprintln!("nemesis-guest-agent: failed to open {}: {e}", ctl_path.display());
-            std::process::exit(1);
-        });
-    let mut ctl_write = ctl_read.try_clone().unwrap_or_else(|e| {
-        eprintln!("nemesis-guest-agent: failed to clone ctl fd: {e}");
-        std::process::exit(1);
-    });
+            return 1;
+        }
+    };
+    let ctl_write_file = match ctl_read.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("nemesis-guest-agent: failed to clone ctl fd: {e}");
+            return 1;
+        }
+    };
+    let ctl_write = Arc::new(Mutex::new(ctl_write_file));
 
     let (mut remounted_ro, mut ext4_errors_count) = if mount_ok {
         read_ext4_health(&data_dir, &block_name)
@@ -2059,7 +2313,7 @@ fn main() {
         if let Some(b2) = block_name2.as_deref() {
             let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
             remounted_ro |= ro2;
-            ext4_errors_count = ext4_errors_count.max(err2);
+            ext4_errors_count = ext4_errors_count.saturating_add(err2);
         }
     }
     let data2_write_cache = block_name2.as_deref().map(read_write_cache);
@@ -2083,15 +2337,21 @@ fn main() {
             uptime_ms: start.elapsed().as_millis() as u64,
         }),
     };
-    if let Err(e) = write_response_with_retry(&mut ctl_write, &ready, true) {
+    if let Err(e) = write_response_with_retry(
+        &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
+        &ready,
+        true,
+    ) {
         eprintln!("nemesis-guest-agent: failed to send ready: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     let mut reader = BufReader::new(ctl_read);
     let mut sqlite_sess: Option<PersistentSqlCli> = None;
     let mut duckdb_sess: Option<PersistentSqlCli> = None;
     let mut pack_sess: Option<PersistentPackAdapter> = None;
+    let mut services: Vec<client_ops::ManagedService> = Vec::new();
+    let client_pool = Arc::new(client_ops::ClientWorkerPool::new());
     let mut mounted = mount_ok;
     let mut line = String::new();
     let mut clean_shutdown = false;
@@ -2115,7 +2375,7 @@ fn main() {
             Ok(r) => r,
             Err(e) => {
                 let _ = write_response_with_retry(
-                    &mut ctl_write,
+                    &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
                     &RpcResponse {
                         id: 0,
                         payload: GuestResponse::Error {
@@ -2130,7 +2390,79 @@ fn main() {
         };
 
         let req_id = rpc.id;
+        // Concurrent ClientOp runs on a bounded worker thread so overlapping HTTP/cluster
+        // operations never block ctl_read or stall other workers.
+        if let GuestRequest::ClientOp {
+            worker_id,
+            adapter,
+            op_json,
+            timeout_ms,
+        } = rpc.payload
+        {
+            let Some(active_guard) = client_pool.try_acquire_slot() else {
+                let _ = write_response_with_retry(
+                    &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
+                    &RpcResponse {
+                        id: req_id,
+                        payload: GuestResponse::ClientOpResult {
+                            ok: false,
+                            timed_out: false,
+                            result_json: String::new(),
+                            error: Some("guest ClientWorkerPool saturated or shutting down".to_string()),
+                        },
+                    },
+                    false,
+                );
+                continue;
+            };
+            let pool = Arc::clone(&client_pool);
+            let cw = Arc::clone(&ctl_write);
+            let dd = data_dir.clone();
+            let d2 = data2_mounted;
+            let nid = node_id;
+            let op_timeout = Duration::from_millis(timeout_ms.clamp(100, 120_000));
+            let spawn_res = thread::Builder::new()
+                .name(format!("client-op-{worker_id}"))
+                .spawn(move || {
+                    let _guard = active_guard;
+                    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pool.execute(worker_id, &adapter, &op_json, op_timeout, &dd, d2, nid)
+                    })) {
+                        Ok(p) => p,
+                        Err(_) => GuestResponse::ClientOpResult {
+                            ok: false,
+                            timed_out: false,
+                            result_json: String::new(),
+                            error: Some("guest client worker panicked".to_string()),
+                        },
+                    };
+                    let resp = RpcResponse {
+                        id: req_id,
+                        payload,
+                    };
+                    let mut f = cw.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = write_response_with_retry(&mut f, &resp, false);
+                });
+            if let Err(e) = spawn_res {
+                let _ = write_response_with_retry(
+                    &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
+                    &RpcResponse {
+                        id: req_id,
+                        payload: GuestResponse::ClientOpResult {
+                            ok: false,
+                            timed_out: false,
+                            result_json: String::new(),
+                            error: Some(format!("failed to spawn client worker thread: {e}")),
+                        },
+                    },
+                    false,
+                );
+            }
+            continue;
+        }
+
         let payload = match rpc.payload {
+            GuestRequest::ClientOp { .. } => unreachable!(),
             GuestRequest::Ping => GuestResponse::Pong { ok: true },
             GuestRequest::KvPut { mode, key, value } => {
                 if !mounted {
@@ -2173,7 +2505,7 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     match validate_safe_name(&db) {
                         Err(error) => GuestResponse::Error { ok: false, error },
@@ -2276,7 +2608,7 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     handle_sqlite_verify(&data_dir, &db, &block_name, child_timeout)
                 }
@@ -2294,11 +2626,15 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = duckdb_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     if let Some(mut old) = pack_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
+                    for mut svc in services.drain(..).rev() {
+                        svc.stop_graceful();
+                    }
+                    client_pool.shutdown_all(false);
                     match validate_safe_name(&db) {
                         Err(error) => GuestResponse::Error { ok: false, error },
                         Ok(()) => {
@@ -2380,7 +2716,7 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = duckdb_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     handle_duckdb_verify(
                         &data_dir,
@@ -2403,13 +2739,18 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = pack_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
+                    for mut svc in services.drain(..).rev() {
+                        svc.stop_graceful();
+                    }
+                    client_pool.shutdown_all(false);
                     match PersistentPackAdapter::open(
                         &adapter,
                         &data_dir,
                         &config_json,
                         data2_mounted,
+                        node_id,
                         child_timeout,
                     ) {
                         Ok((sess, info)) => {
@@ -2458,8 +2799,12 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = pack_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
+                    for mut svc in services.drain(..).rev() {
+                        svc.stop_graceful();
+                    }
+                    client_pool.shutdown_all(false);
                     handle_pack_verify(
                         &data_dir,
                         &adapter,
@@ -2468,6 +2813,7 @@ fn main() {
                         block_name2.as_deref(),
                         data2_mounted,
                         data2_mount_err.as_deref(),
+                        node_id,
                         child_timeout,
                     )
                 }
@@ -2519,39 +2865,41 @@ fn main() {
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     if let Some(mut old) = duckdb_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
                     if let Some(mut old) = pack_sess.take() {
-                        old.close_graceful();
+                        old.close_graceful(true);
                     }
+                    for mut svc in services.drain(..).rev() {
+                        svc.stop_graceful();
+                    }
+                    client_pool.shutdown_all(true);
                     let umount_res: Result<(), String> = if target_dev == primary_dev {
                         if mounted {
-                            match Command::new("/bin/umount").arg(&data_dir).status() {
-                                Ok(st) if st.success() => {
-                                    mounted = false;
-                                    Ok(())
-                                }
-                                _ => Err(
-                                    "umount /mnt/data failed; refusing to run e2fsck on mounted fs"
+                            if umount_with_timeout(&data_dir) {
+                                mounted = false;
+                                Ok(())
+                            } else {
+                                Err(
+                                    "umount /mnt/data failed or timed out; refusing to run e2fsck on mounted fs"
                                         .to_string(),
-                                ),
+                                )
                             }
                         } else {
                             Ok(())
                         }
                     } else if data2_mounted {
-                        match Command::new("/bin/umount").arg("/mnt/data2").status() {
-                            Ok(st) if st.success() => {
-                                data2_mounted = false;
-                                Ok(())
-                            }
-                            _ => Err(
-                                "umount /mnt/data2 failed; refusing to run e2fsck on mounted fs"
+                        if umount_with_timeout(Path::new("/mnt/data2")) {
+                            data2_mounted = false;
+                            Ok(())
+                        } else {
+                            Err(
+                                "umount /mnt/data2 failed or timed out; refusing to run e2fsck on mounted fs"
                                     .to_string(),
-                            ),
+                            )
                         }
                     } else {
                         Ok(())
@@ -2592,6 +2940,70 @@ fn main() {
                     }
                 }
             }
+            GuestRequest::ServiceStart {
+                program,
+                args,
+                env,
+                ready_tcp,
+                ready_http_path,
+                ready_timeout_ms,
+            } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    let ready_to = Duration::from_millis(ready_timeout_ms.clamp(500, 60_000));
+                    match client_ops::ManagedService::start(
+                        &program,
+                        &args,
+                        &env,
+                        &data_dir,
+                        data2_mounted,
+                        node_id,
+                        ready_tcp.as_deref(),
+                        ready_http_path.as_deref(),
+                        ready_to,
+                    ) {
+                        Ok((svc, pid, info)) => {
+                            services.push(svc);
+                            GuestResponse::ServiceStarted {
+                                ok: true,
+                                pid,
+                                info,
+                            }
+                        }
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                    }
+                }
+            }
+            GuestRequest::ServiceStop => {
+                let stopped = services.len();
+                for mut svc in services.drain(..).rev() {
+                    svc.stop_graceful();
+                }
+                GuestResponse::ServiceStopped { ok: true, stopped }
+            }
+            GuestRequest::Ext4Health => {
+                let (mut ro, mut errs) = if mounted {
+                    read_ext4_health(&data_dir, &block_name)
+                } else {
+                    (false, 0)
+                };
+                if data2_mounted {
+                    if let Some(b2) = block_name2.as_deref() {
+                        let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+                        ro |= ro2;
+                        errs = errs.saturating_add(e2);
+                    }
+                }
+                GuestResponse::Ext4HealthState {
+                    ok: true,
+                    remounted_ro: ro,
+                    ext4_errors_count: errs,
+                }
+            }
             GuestRequest::TriggerWriteback => {
                 if !mounted {
                     GuestResponse::Error {
@@ -2613,20 +3025,24 @@ fn main() {
             }
             GuestRequest::Shutdown => {
                 if let Some(mut old) = sqlite_sess.take() {
-                    old.close_graceful();
+                    old.close_graceful(true);
                 }
                 if let Some(mut old) = duckdb_sess.take() {
-                    old.close_graceful();
+                    old.close_graceful(true);
                 }
                 if let Some(mut old) = pack_sess.take() {
-                    old.close_graceful();
+                    old.close_graceful(true);
                 }
+                for mut svc in services.drain(..).rev() {
+                    svc.stop_graceful();
+                }
+                client_pool.shutdown_all(true);
                 if data2_mounted {
-                    let _ = Command::new("/bin/umount").arg("/mnt/data2").status();
+                    let _ = umount_with_timeout(Path::new("/mnt/data2"));
                     data2_mounted = false;
                 }
                 if mounted {
-                    let _ = Command::new("/bin/umount").arg(&data_dir).status();
+                    let _ = umount_with_timeout(&data_dir);
                     mounted = false;
                 }
                 clean_shutdown = true;
@@ -2638,7 +3054,11 @@ fn main() {
             id: req_id,
             payload,
         };
-        if let Err(e) = write_response_with_retry(&mut ctl_write, &resp, false) {
+        if let Err(e) = write_response_with_retry(
+            &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
+            &resp,
+            false,
+        ) {
             eprintln!("nemesis-guest-agent: write error: {e}");
             break;
         }
@@ -2648,9 +3068,7 @@ fn main() {
         }
     }
 
-    if clean_shutdown {
-        std::process::exit(0);
-    } else {
-        std::process::exit(1);
-    }
+    // Ensure all child sessions, services, and client pool workers tear down cleanly even on EOF/error.
+    client_pool.shutdown_all(true);
+    if clean_shutdown { 0 } else { 1 }
 }

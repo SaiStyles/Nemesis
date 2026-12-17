@@ -374,7 +374,7 @@ impl NemesisAdapter for ValkeyAdapter {
             }
         }
 
-        if self.cfg.rewrite_every > 0 && seq % self.cfg.rewrite_every == 0 {
+        if self.cfg.rewrite_every > 0 && seq.is_multiple_of(self.cfg.rewrite_every) {
             match self.conn.cmd(&[b"BGREWRITEAOF"])? {
                 RespVal::Simple(_) => {}
                 RespVal::Error(e) if e.contains("already in progress") => {}

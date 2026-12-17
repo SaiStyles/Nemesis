@@ -1,0 +1,28 @@
+# Simulated AI PR #1 ("Faster transfers — check idempotency before acquiring write lock"):
+# Passes sunny-day unit tests & sequential retries 100%, caught by Nemesis concurrent duplicate storm (`IdempotencyViolation`).
+[service]
+name = "payment-ledger-double-charge"
+binary = "ledger-api/target/x86_64-unknown-linux-musl/release/ledger-api"
+args = ["--addr", "0.0.0.0:8080", "--db", "/mnt/data/ledger.redb", "--bug", "double-charge"]
+port = 8080
+health = "GET /healthz"
+memory_mb = 256
+
+[workload]
+ops = 8
+accounts = ["acct_alice", "acct_bob", "acct_carol", "acct_dave"]
+initial_balance = 10000
+
+[workload.http]
+seed = "POST /v1/accounts"
+transfer = "POST /v1/transfers"
+transfer_body = '{"from":"{{from}}","to":"{{to}}","amount":{{amount}}}'
+idempotency_header = "Idempotency-Key"
+balances = "GET /v1/accounts"
+transfer_lookup = "GET /v1/transfers/{{idempotency_key}}"
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+branches_per_barrier = 2

@@ -1,5 +1,6 @@
 /target
 targets/*/target
+examples/**/target
 /.nemesis-cache
 /*.sock
 /*.img

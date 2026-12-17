@@ -1,3 +1,4 @@
+mod dx;
 mod net_smoke;
 mod pack;
 
@@ -7,15 +8,20 @@ use nemesis_nbd::{
     BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultSchedule, Tear4kPattern,
 };
 use nemesis_oracle::{
-    replay_seed, replay_seed_with_overrides, run_barrier_sweep, run_campaign, run_guided_search,
-    run_trial, shrink_crash, BugSeed, CampaignConfig, CrashSpec, GuidedSearchConfig,
-    NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord, WorkloadSpec,
-    SCHEMA_VERSION,
+    check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed,
+    replay_http_service_seed, replay_seed, replay_seed_with_overrides, resolve_confined_rel_path,
+    run_barrier_sweep, run_campaign, run_cluster_trial, run_guided_search, run_http_service_gate,
+    run_trial, shrink_crash, BugSeed, CampaignConfig, ClusterFaultSchedule, ClusterReplayMode,
+    ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig, ClusterWorkloadSpec,
+    CrashSpec, GuidedSearchConfig, HttpGateConfig, HttpLedgerWorkloadSpec, HttpServiceSeed,
+    HttpServiceSpec, NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord,
+    WorkloadSpec, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -519,13 +525,21 @@ enum Commands {
         json: bool,
     },
 
-    /// Deterministically replay a saved bug.seed in <10s
+    /// Deterministically replay a saved bug.seed, http_service_seed, or cluster.seed in <10s
     Replay {
         seed_file: PathBuf,
 
-        /// Replay bit-identical crashed disk directly from CoW patch sidecar (<1s, 100% deterministic)
-        #[arg(long)]
+        /// Replay bit-identical crashed disk(s) directly from CoW patch sidecar (<2s, 100% deterministic)
+        #[arg(long, alias = "exact-disks")]
         exact_disk: bool,
+
+        /// For cluster seeds: offline zero-VM Porcupine linearizability check on a saved cluster-history.jsonl (<5ms)
+        #[arg(long)]
+        check_history: bool,
+
+        /// For live cluster seeds: max retry attempts on KVM scheduling jitter
+        #[arg(long, default_value_t = 1)]
+        retries: usize,
 
         /// QEMU acceleration override (`auto` works on BOTH KVM and free TCG CI runners; `seed` uses recorded accel)
         #[arg(long, value_enum, default_value = "auto")]
@@ -554,7 +568,7 @@ enum Commands {
         size_mb: Option<u64>,
     },
 
-    /// Run a zero-config CI/PR verification gate from `nemesis.toml` (auto-detects KVM vs TCG)
+    /// Run a zero-config CI/PR verification gate from `nemesis.toml` (supports both `[service]` HTTP mode and `[target]` packs; auto-detects KVM vs TCG)
     Gate {
         #[arg(default_value = "nemesis.toml")]
         config_file: PathBuf,
@@ -568,8 +582,117 @@ enum Commands {
         #[arg(long)]
         out_dir: Option<PathBuf>,
 
+        /// Write a Markdown PR summary report (e.g. `--markdown "$GITHUB_STEP_SUMMARY"`)
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+
         #[arg(long)]
         json: bool,
+    },
+
+    /// Run a multi-node rootless distributed cluster chaos trial with Porcupine linearizability verification
+    Cluster {
+        #[arg(long)]
+        tools_img: PathBuf,
+
+        #[arg(long, default_value = "cluster-target")]
+        name: String,
+
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        adapter: String,
+
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        client_adapter: String,
+
+        #[arg(long, default_value = "")]
+        server_config: String,
+
+        /// Number of server nodes (`1..=5`, default 3 -> 10.77.0.1..=3 + Client VM 10.77.0.10)
+        #[arg(long, default_value_t = 3)]
+        nodes: u8,
+
+        #[arg(long, default_value_t = 256)]
+        server_memory_mb: u32,
+
+        /// Optional ext4 data disk image override (e.g. `.nemesis-cache/base-ext4-256m.img` for etcd 64 MiB WAL)
+        #[arg(long)]
+        data_disk_img: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 30)]
+        ops: usize,
+
+        #[arg(long, default_value_t = 3)]
+        clients: usize,
+
+        #[arg(long, default_value_t = 3)]
+        keys: usize,
+
+        #[arg(long, default_value_t = 45)]
+        write_pct: u8,
+
+        #[arg(long, default_value_t = 0)]
+        cas_pct: u8,
+
+        #[arg(long, default_value_t = 2500)]
+        op_timeout_ms: u64,
+
+        #[arg(long, default_value_t = 2000)]
+        settle_ms: u64,
+
+        /// Built-in chaos preset (`none`, `split-brain`, `asym-partition`, `power-cut-leader`, `partition-and-cut`, `fsyncgate-eio`)
+        #[arg(long, default_value = "split-brain")]
+        preset: String,
+
+        /// Optional JSON file containing a custom `ClusterFaultSchedule` (overrides `--preset`)
+        #[arg(long)]
+        schedule_file: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        #[arg(long)]
+        run_pack_verify: bool,
+
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check host environment (QEMU, /dev/kvm vs TCG, pinned guest cache, and optional ELF static/musl binary pre-flight)
+    Doctor {
+        /// Optional Linux binary to inspect for musl/static compatibility before microVM boot
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Scaffold a minimal `nemesis.toml` and `.github/workflows/nemesis-gate.yml` in <5 minutes
+    Init {
+        /// Generate Zero-Adapter HTTP Service (`[service]`) config instead of `[target]` pack config
+        #[arg(long)]
+        http: bool,
+
+        #[arg(long, default_value = "my-backend")]
+        name: String,
+
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        #[arg(long)]
+        force: bool,
     },
 
     /// Boot a live 3-node rootless microVM cluster on `nemesis-net` and verify L2 switching, asymmetric partition, duplication, and dual-node power-cut reboot
@@ -730,7 +853,101 @@ fn validate_common_args(
 
 fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     let raw = fs::read_to_string(seed_file)?;
-    let seed: BugSeed = serde_json::from_str(&raw)?;
+    let size_bytes = raw.len();
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    match val.get("kind").and_then(|k| k.as_str()) {
+        Some("http_service_seed") => {
+            let seed: HttpServiceSeed = serde_json::from_value(val)?;
+            println!(
+                "=== Nemesis HTTP Service Seed ({size_bytes} bytes, schema v{}) ===",
+                seed.schema_version
+            );
+            println!("Service:          {} (program={}, port={})", seed.service.name, seed.service.program, seed.service.port);
+            println!("Tools Image:      {}", seed.service.tools_img);
+            println!(
+                "Workload:         ops={} accounts={} initial_balance={} seed={}",
+                seed.workload.ops,
+                seed.workload.accounts.len(),
+                seed.workload.initial_balance,
+                seed.workload.workload_seed
+            );
+            println!(
+                "Faults:           power_cut={} network_chaos={} torn_4k={} branches={} base_seed={}",
+                seed.faults.power_cut,
+                seed.faults.network_chaos,
+                seed.faults.torn_4k,
+                seed.faults.branches_per_barrier,
+                seed.faults.base_seed
+            );
+            println!(
+                "Expected Failure: {:?} (phase={}, barrier_flush={:?})",
+                seed.expected_failure.violation_kinds,
+                seed.expected_failure.phase,
+                seed.expected_failure.failing_barrier_flush
+            );
+            println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
+            println!("Base Disk SHA:    {}", seed.base_disk_sha256);
+            if let Some(rk) = &seed.post_crash_replay_key {
+                println!("Post-Crash Retry: {rk}");
+            }
+            if let Some(cow) = &seed.exact_disk_patch_file {
+                println!("Exact Disk Patch: {cow} ({} attempts)", seed.exact_disk_attempts.len());
+            }
+            return Ok(());
+        }
+        Some("cluster_seed") => {
+            let seed: ClusterSeed = serde_json::from_value(val)?;
+            println!(
+                "=== Nemesis Cluster Seed ({size_bytes} bytes, schema v{}) ===",
+                seed.schema_version
+            );
+            println!(
+                "Target:           {} (nodes={:?}, client={}, accel={:?})",
+                seed.target.name, seed.topology.server_nodes, seed.topology.client_node, seed.accel
+            );
+            println!("Tools Image:      {}", seed.target.tools_img);
+            println!(
+                "Workload:         seed={} ops={} clients={} keys={} write_pct={} cas_pct={}",
+                seed.workload.workload_seed,
+                seed.workload.total_ops,
+                seed.workload.num_clients,
+                seed.workload.key_space,
+                seed.workload.write_pct,
+                seed.workload.cas_pct
+            );
+            println!(
+                "Fault Schedule:   net_seed={} faults={}",
+                seed.fault_schedule.net_seed,
+                seed.fault_schedule.faults.len()
+            );
+            println!(
+                "Expected Failure: {:?} (key={:?}, witness_ops={:?})",
+                seed.expected_failure.violation_kinds,
+                seed.expected_failure.offending_key,
+                seed.expected_failure.witness_op_ids
+            );
+            println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
+            println!(
+                "Summary:          attempted={} ok={} indet={} err={} wall={}ms",
+                seed.summary.ops_attempted,
+                seed.summary.ops_ok,
+                seed.summary.ops_indeterminate,
+                seed.summary.ops_err,
+                seed.summary.total_wall_ms
+            );
+            println!("Base Disk SHA:    {}", seed.base_disk_sha256);
+            if let Some(hist) = &seed.recorded_history_file {
+                println!("History File:     {hist}");
+            }
+            if let Some(disks) = &seed.exact_disks_patch_file {
+                println!("Exact Disks:      {disks}");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let seed: BugSeed = serde_json::from_value(val)?;
     if seed.schema_version != SCHEMA_VERSION {
         bail!(
             "unsupported bug.seed schema_version {} (expected {})",
@@ -738,7 +955,6 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             SCHEMA_VERSION
         );
     }
-    let size_bytes = raw.len();
 
     println!("=== Nemesis Bug Seed ({size_bytes} bytes, schema v{}) ===", seed.schema_version);
     println!("Target:           {:?}", seed.target);
@@ -1465,11 +1681,131 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Replay {
             seed_file,
             exact_disk,
+            check_history,
+            retries,
             accel,
             json,
         } => {
+            if check_history {
+                // Accept either a raw `cluster-history.jsonl` OR a `cluster.seed` (auto-resolving confined `recorded_history_file`).
+                let seed_dir = seed_file.parent().unwrap_or_else(|| Path::new("."));
+                let history_path = match fs::read_to_string(&seed_file)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                {
+                    Some(v)
+                        if v.get("kind").and_then(|k| k.as_str()) == Some("cluster_seed") =>
+                    {
+                        let rel = v
+                            .get("recorded_history_file")
+                            .and_then(|f| f.as_str())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "cluster.seed {} has no `recorded_history_file` field; pass the .jsonl file directly",
+                                    seed_file.display()
+                                )
+                            })?;
+                        resolve_confined_rel_path(seed_dir, rel)?
+                    }
+                    _ => seed_file.clone(),
+                };
+                let verdict = check_cluster_history_file(&history_path)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&verdict)?);
+                } else {
+                    println!("[HISTORY CHECK] {verdict:?}");
+                }
+                return Ok(match verdict {
+                    nemesis_oracle::LinearizabilityVerdict::Linearizable { .. } => {
+                        ExitCode::SUCCESS
+                    }
+                    nemesis_oracle::LinearizabilityVerdict::NonLinearizable { .. } => {
+                        ExitCode::from(2)
+                    }
+                    nemesis_oracle::LinearizabilityVerdict::BudgetExceeded { .. } => {
+                        ExitCode::from(3)
+                    }
+                });
+            }
+
+            let raw_seed = fs::read_to_string(&seed_file)
+                .with_context(|| format!("failed to read seed {}", seed_file.display()))?;
+            let kind_tag = serde_json::from_str::<serde_json::Value>(&raw_seed)
+                .ok()
+                .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()));
+
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+
+            if kind_tag.as_deref() == Some("cluster_seed") {
+                let mode = if exact_disk {
+                    ClusterReplayMode::ExactDisks
+                } else {
+                    ClusterReplayMode::LiveEndToEnd
+                };
+                let res = replay_cluster_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    mode,
+                    accel.to_override(),
+                    retries,
+                )
+                .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let tag = if res.reproduced_failure && res.kinds_match {
+                        "REPRODUCED"
+                    } else {
+                        "REPLAY MISMATCH"
+                    };
+                    println!(
+                        "[{tag}] kind=cluster_seed wall={}ms attempts={} kinds_match={}",
+                        res.wall_ms, res.attempts_run, res.kinds_match
+                    );
+                    for v in &res.violations {
+                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    }
+                }
+                if !res.reproduced_failure || !res.kinds_match {
+                    bail!("cluster replay did not reproduce recorded failure kinds");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if kind_tag.as_deref() == Some("http_service_seed") {
+                let res = replay_http_service_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    exact_disk,
+                    accel.to_override(),
+                    None,
+                )
+                .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let tag = if res.reproduced_failure && res.kinds_match {
+                        "REPRODUCED"
+                    } else {
+                        "REPLAY MISMATCH"
+                    };
+                    println!(
+                        "[{tag}] kind=http_service_seed exact_disk={} wall={}ms kinds_match={}",
+                        exact_disk, res.wall_ms, res.kinds_match
+                    );
+                    for v in &res.violations {
+                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    }
+                }
+                if !res.reproduced_failure || !res.kinds_match {
+                    bail!("HTTP service replay did not reproduce recorded failure kinds");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let mode = if exact_disk {
                 ReplayMode::ExactDisk
             } else {
@@ -1539,6 +1875,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             accel,
             jobs,
             out_dir,
+            markdown,
             json,
         } => {
             assets.validate()?;
@@ -1551,23 +1888,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
 
-            // Validate TOML & CLI inputs strictly before executing any VMs!
-            pack::validate_target_name(&cfg_toml.target.name)?;
-            validate_common_args(cfg_toml.workload.ops, None, cfg_toml.workload.value_bytes, None)?;
-            if cfg_toml.sweep.branches_per_barrier == 0 {
-                bail!("nemesis.toml sweep.branches_per_barrier must be >= 1");
-            }
-            if cfg_toml.sweep.nested_crash && cfg_toml.sweep.max_nested_barriers == 0 {
-                bail!("nemesis.toml sweep.max_nested_barriers must be >= 1 when nested_crash = true");
-            }
             if jobs == Some(0) {
                 bail!("--jobs must be >= 1");
             }
-
             let resolved_accel: VmAccel = accel.into();
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
 
-            // 1. Prepare output directory, clearing stale artifacts so passing runs never leak old bug.seed!
+            // Prepare output directory, clearing stale artifacts so passing runs never leak old bug.seed!
             let work_out = out_dir.unwrap_or_else(|| cfg_dir.join("nemesis-gate-out"));
             fs::create_dir_all(&work_out)?;
             for stale in ["bug.seed", "bug.seed.cow.json", "trace.jsonl"] {
@@ -1577,31 +1904,214 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
+            // Route A: Zero-Adapter HTTP Service Mode (`[service]`)
+            if let Some(svc_toml) = cfg_toml.service {
+                if cfg_toml.target.is_some() {
+                    bail!("nemesis.toml cannot define both [service] and [target]");
+                }
+                pack::validate_target_name(&svc_toml.name)?;
+                anyhow::ensure!(svc_toml.port > 0, "[service].port must be > 0");
+                anyhow::ensure!(cfg_toml.workload.ops > 0, "[workload].ops must be >= 1");
+                anyhow::ensure!(
+                    cfg_toml.faults.branches_per_barrier > 0,
+                    "[faults].branches_per_barrier must be >= 1"
+                );
+                let tools_out = work_out.join(format!("{}.tools.img", svc_toml.name));
+                let (tools_path, tools_sha, program) = match (&svc_toml.binary, &svc_toml.pack_dir) {
+                    (Some(bin_rel), None) => {
+                        let bin_path = resolve_confined_rel_path(cfg_dir, bin_rel)?;
+                        dx::assert_binary_microvm_compatible(&bin_path)?;
+                        let (tp, sha, _) = pack::build_single_binary_pack(
+                            &cli.cache_dir,
+                            &bin_path,
+                            &tools_out,
+                            svc_toml.size_mb,
+                        )?;
+                        (tp, sha, "bin/app".to_string())
+                    }
+                    (None, Some(dir_rel)) => {
+                        let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
+                        let prog_host = resolve_confined_rel_path(&pack_src, &svc_toml.program)?;
+                        if prog_host.is_file() {
+                            dx::assert_binary_microvm_compatible(&prog_host)?;
+                        }
+                        for sc in &svc_toml.sidecars {
+                            if !sc.program.starts_with('/') {
+                                let sc_host = resolve_confined_rel_path(&pack_src, &sc.program)?;
+                                if sc_host.is_file() {
+                                    dx::assert_binary_microvm_compatible(&sc_host)?;
+                                }
+                            }
+                        }
+                        let (tp, sha, _) = pack::build_tools_pack(
+                            &cli.cache_dir,
+                            &pack_src,
+                            &tools_out,
+                            svc_toml.size_mb,
+                        )?;
+                        (tp, sha, svc_toml.program.clone())
+                    }
+                    _ => bail!("[service] must set exactly one of `binary` or `pack_dir`"),
+                };
+
+                let service_spec = HttpServiceSpec {
+                    name: svc_toml.name.clone(),
+                    tools_img: tools_path.to_string_lossy().into_owned(),
+                    tools_sha256: Some(tools_sha),
+                    program,
+                    args: svc_toml.args,
+                    env: svc_toml.env,
+                    port: svc_toml.port,
+                    health: svc_toml.health,
+                    memory_mb: svc_toml.memory_mb,
+                    sidecars: svc_toml.sidecars,
+                };
+
+                let base_arc = Arc::new(base_disk);
+                // Replay any checked-in HTTP regression seeds against the PR's newly packed binary!
+                for reg_rel in &cfg_toml.regressions {
+                    let reg_path = resolve_confined_rel_path(cfg_dir, reg_rel)?;
+                    let res = replay_http_service_seed(
+                        &assets,
+                        &base_arc,
+                        &reg_path,
+                        false,
+                        Some(resolved_accel),
+                        Some(service_spec.clone()),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("HTTP regression seed failed to run: {}", reg_path.display())
+                    })?;
+                    if res.reproduced_failure {
+                        if let Some(md_path) = &markdown {
+                            let md = dx::render_pack_gate_markdown(
+                                &svc_toml.name,
+                                false,
+                                &format!("{resolved_accel:?}"),
+                                0,
+                                1,
+                                res.wall_ms,
+                                &res.violations,
+                                Some(&reg_path.display().to_string()),
+                            );
+                            fs::write(md_path, md)?;
+                        }
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                        } else {
+                            println!(
+                                "[GATE HTTP REGRESSION] PR re-introduced bug from {} ({:?})",
+                                reg_path.display(),
+                                res.violations
+                            );
+                        }
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+
+                let gate_cfg = HttpGateConfig {
+                    service: service_spec,
+                    workload: HttpLedgerWorkloadSpec {
+                        ops: cfg_toml.workload.ops as usize,
+                        accounts: cfg_toml.workload.accounts,
+                        initial_balance: cfg_toml.workload.initial_balance,
+                        min_balance: cfg_toml.workload.min_balance,
+                        workload_seed: cfg_toml.workload.workload_seed,
+                        http: cfg_toml.workload.http,
+                    },
+                    faults: cfg_toml.faults,
+                    sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
+                    accel: resolved_accel,
+                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    out_dir: Some(work_out),
+                };
+
+                let report = run_http_service_gate(&assets, &base_arc, &gate_cfg).await?;
+                if let Some(md_path) = markdown {
+                    let md = dx::render_http_gate_markdown(&report, &config_file);
+                    fs::write(&md_path, md)?;
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let st = if report.passed {
+                        "PASS"
+                    } else if report.budget_exceeded && report.violations.is_empty() {
+                        "INCONCLUSIVE"
+                    } else {
+                        "BUG CAUGHT"
+                    };
+                    println!(
+                        "[GATE HTTP {st}] service={} accel={:?} live_committed={} crash_states={} failed={} barriers={} wall={:.2}s",
+                        report.service_name,
+                        report.accel,
+                        report.live_transfers_committed,
+                        report.crash_states_evaluated,
+                        report.crash_states_failed,
+                        report.barriers_captured,
+                        (report.wall_ms as f64) / 1000.0
+                    );
+                    for v in &report.violations {
+                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    }
+                    if let Some(sp) = &report.saved_seed {
+                        println!("  Bug seed saved: {sp} -> replay via `nemesis replay {sp}`");
+                    }
+                }
+                return Ok(if report.passed {
+                    ExitCode::SUCCESS
+                } else if report.budget_exceeded && report.violations.is_empty() {
+                    ExitCode::from(3)
+                } else {
+                    ExitCode::from(2)
+                });
+            }
+
+            // Route B: Legacy GenericPack Mode (`[target]`)
+            let target_toml = cfg_toml.target.ok_or_else(|| {
+                anyhow::anyhow!("nemesis.toml must define either `[service]` or `[target]`")
+            })?;
+
+            // Validate TOML & CLI inputs strictly before executing any VMs!
+            pack::validate_target_name(&target_toml.name)?;
+            validate_common_args(cfg_toml.workload.ops, None, cfg_toml.workload.value_bytes, None)?;
+            if cfg_toml.sweep.branches_per_barrier == 0 {
+                bail!("nemesis.toml sweep.branches_per_barrier must be >= 1");
+            }
+            if cfg_toml.sweep.nested_crash && cfg_toml.sweep.max_nested_barriers == 0 {
+                bail!("nemesis.toml sweep.max_nested_barriers must be >= 1 when nested_crash = true");
+            }
+
             // 2. Pack PR's target directory FIRST into work_out/<name>.tools.img so BOTH regressions
             //    and the new sweep test the PR's actual build!
-            let pack_src = cfg_dir.join(&cfg_toml.target.pack_dir);
-            let tools_out = work_out.join(format!("{}.tools.img", cfg_toml.target.name));
+            let pack_src = resolve_confined_rel_path(cfg_dir, &target_toml.pack_dir)?;
+            let adapter_host = resolve_confined_rel_path(&pack_src, &target_toml.adapter)?;
+            if adapter_host.is_file() {
+                dx::assert_binary_microvm_compatible(&adapter_host)?;
+            }
+            let tools_out = work_out.join(format!("{}.tools.img", target_toml.name));
             let (tools_path, tools_sha, _) = pack::build_tools_pack(
                 &cli.cache_dir,
                 &pack_src,
                 &tools_out,
-                cfg_toml.target.size_mb,
+                target_toml.size_mb,
             )?;
 
             let target_spec = TargetSpec::GenericPack {
-                name: cfg_toml.target.name.clone(),
+                name: target_toml.name.clone(),
                 tools_img: tools_path.to_string_lossy().into_owned(),
                 tools_sha256: Some(tools_sha),
-                adapter: cfg_toml.target.adapter.clone(),
-                config_json: cfg_toml.target.config_json.clone(),
-                mix_deletes: cfg_toml.target.mix_deletes,
-                memory_mb: cfg_toml.target.memory_mb,
+                adapter: target_toml.adapter.clone(),
+                config_json: target_toml.config_json.clone(),
+                mix_deletes: target_toml.mix_deletes,
+                memory_mb: target_toml.memory_mb,
             };
 
             // 3. Re-test checked-in regression seeds against the PR's newly packed image (`FullEndToEnd`):
             //    a previously fixed bug MUST NOT regress (i.e., `res.reproduced_failure` MUST be false!).
             for reg_rel in &cfg_toml.regressions {
-                let reg_path = cfg_dir.join(reg_rel);
+                let reg_path = resolve_confined_rel_path(cfg_dir, reg_rel)?;
                 let res = replay_seed_with_overrides(
                     &assets,
                     &base_disk,
@@ -1613,6 +2123,19 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .await
                 .with_context(|| format!("regression seed failed to run: {}", reg_path.display()))?;
                 if res.reproduced_failure {
+                    if let Some(md_path) = &markdown {
+                        let md = dx::render_pack_gate_markdown(
+                            &target_toml.name,
+                            false,
+                            &format!("{resolved_accel:?}"),
+                            0,
+                            1,
+                            res.wall_ms,
+                            &res.verdict.violations,
+                            Some(&reg_path.display().to_string()),
+                        );
+                        fs::write(md_path, md)?;
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
@@ -1650,7 +2173,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     stop_on_first_failure: true,
                     output_dir: Some(work_out.clone()),
                 };
-                let (summary, _fail) = run_barrier_sweep(&assets, &base_disk, sweep_cfg).await?;
+                let (summary, fail_opt) = run_barrier_sweep(&assets, &base_disk, sweep_cfg).await?;
+                if let Some(md_path) = &markdown {
+                    let viols = fail_opt
+                        .as_ref()
+                        .map(|f| f.report.verdict.violations.as_slice())
+                        .unwrap_or(&[]);
+                    let md = dx::render_pack_gate_markdown(
+                        &summary.target.short_name(),
+                        summary.failed_states == 0,
+                        "KVM",
+                        summary.passed_states,
+                        summary.failed_states,
+                        summary.total_wall_ms,
+                        viols,
+                        summary.first_bug_seed_path.as_deref(),
+                    );
+                    fs::write(md_path, md)?;
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&summary)?);
                 } else {
@@ -1704,9 +2244,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     nested_crash: None,
                 };
                 let trial = run_trial(&assets, &base_disk, target_spec, wl, crash).await?;
+                let seed_out = work_out.join("bug.seed");
                 if !trial.report.passed {
-                    trial.write_bug_seed(&work_out.join("bug.seed"), true)?;
+                    trial.write_bug_seed(&seed_out, true)?;
                     trial.write_trace_jsonl(&work_out.join("trace.jsonl"))?;
+                }
+                if let Some(md_path) = &markdown {
+                    let seed_s = if trial.report.passed {
+                        None
+                    } else {
+                        Some(seed_out.display().to_string())
+                    };
+                    let md = dx::render_pack_gate_markdown(
+                        &trial.report.target.short_name(),
+                        trial.report.passed,
+                        "TCG",
+                        usize::from(trial.report.passed),
+                        usize::from(!trial.report.passed),
+                        trial.report.total_wall_ms,
+                        &trial.report.verdict.violations,
+                        seed_s.as_deref(),
+                    );
+                    fs::write(md_path, md)?;
                 }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&trial.report)?);
@@ -1727,6 +2286,128 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     ExitCode::from(2)
                 })
             }
+        }
+        Commands::Cluster {
+            tools_img,
+            name,
+            adapter,
+            client_adapter,
+            server_config,
+            nodes,
+            server_memory_mb,
+            data_disk_img,
+            ops,
+            clients,
+            keys,
+            write_pct,
+            cas_pct,
+            op_timeout_ms,
+            settle_ms,
+            preset,
+            schedule_file,
+            seed,
+            accel,
+            run_pack_verify,
+            out_dir,
+            json,
+        } => {
+            anyhow::ensure!((1..=5).contains(&nodes), "--nodes must be in 1..=5");
+            assets.validate()?;
+            let base_disk = Arc::new(BaseDisk::from_file(&assets.base_ext4)?);
+            let fault_schedule = if let Some(sf) = schedule_file {
+                let raw = fs::read_to_string(&sf)?;
+                serde_json::from_str::<ClusterFaultSchedule>(&raw)?
+            } else {
+                preset_cluster_schedule(&preset, seed, ops)?
+            };
+            let cfg = ClusterTrialConfig {
+                topology: ClusterTopologySpec {
+                    server_nodes: (1..=nodes).collect(),
+                    client_node: 10,
+                    server_memory_mb,
+                    client_memory_mb: 128,
+                },
+                target: ClusterTargetSpec {
+                    name,
+                    tools_img: tools_img.to_string_lossy().into_owned(),
+                    adapter,
+                    server_config_json: server_config,
+                    client_adapter,
+                    cluster_settle_ms: settle_ms,
+                    run_pack_verify,
+                    data_disk_img: data_disk_img.map(|p| p.to_string_lossy().into_owned()),
+                },
+                workload: ClusterWorkloadSpec {
+                    workload_seed: seed,
+                    num_clients: clients,
+                    total_ops: ops,
+                    key_space: keys,
+                    op_timeout_ms,
+                    write_pct,
+                    cas_pct,
+                },
+                fault_schedule,
+                accel: VmAccel::from(accel),
+                out_dir,
+            };
+            let report = run_cluster_trial(&assets, &base_disk, &cfg).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let st = if report.passed {
+                    "PASS"
+                } else if report.budget_exceeded && report.violations.is_empty() {
+                    "INCONCLUSIVE"
+                } else {
+                    "BUG CAUGHT"
+                };
+                println!(
+                    "[CLUSTER {st}] target={} nodes={} ops={} (ok={} indet={} err={}) boot={}ms total={}ms",
+                    report.target_name,
+                    nodes,
+                    report.summary.ops_attempted,
+                    report.summary.ops_ok,
+                    report.summary.ops_indeterminate,
+                    report.summary.ops_err,
+                    report.summary.boot_wall_ms,
+                    report.summary.total_wall_ms
+                );
+                for v in &report.violations {
+                    println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                }
+                if report.budget_exceeded {
+                    println!("  ORACLE BUDGET EXCEEDED: {:?}", report.linearizability);
+                }
+                if let Some(sp) = &report.saved_seed {
+                    println!("  Cluster seed saved: {sp} -> replay via `nemesis replay {sp}`");
+                }
+            }
+            Ok(if report.passed {
+                ExitCode::SUCCESS
+            } else if report.budget_exceeded && report.violations.is_empty() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        Commands::Doctor { binary, json } => {
+            let ok = dx::run_doctor(&cli.cache_dir, binary.as_deref(), json)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        Commands::Init {
+            http,
+            name,
+            binary,
+            port,
+            dir,
+            force,
+        } => {
+            dx::run_init(http, &name, binary.as_deref(), port, &dir, force)?;
+            Ok(ExitCode::SUCCESS)
         }
         Commands::NetSmoke { accel, seed, json } => {
             let assets = GuestAssets::from_cache_dir(&cli.cache_dir);
@@ -1774,11 +2455,29 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    match run_cli(cli).await {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("Error: {e:?}");
-            ExitCode::FAILURE
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    tokio::select! {
+        res = run_cli(cli) => match res {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                ExitCode::FAILURE
+            }
+        },
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("nemesis: received SIGINT — cancelling active microVMs and cleaning up...");
+            ExitCode::from(130)
+        }
+        _ = async {
+            if let Some(s) = sigterm.as_mut() {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            eprintln!("nemesis: received SIGTERM — cancelling active microVMs and cleaning up...");
+            ExitCode::from(143)
         }
     }
 }

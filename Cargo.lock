@@ -383,6 +383,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nemesis-nbd",
+ "nemesis-net",
  "nemesis-search",
  "nemesis-vm",
  "rand",
@@ -414,6 +415,7 @@ name = "nemesis-vm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "nemesis-protocol",
  "serde",
  "serde_json",

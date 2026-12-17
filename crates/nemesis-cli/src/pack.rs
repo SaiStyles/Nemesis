@@ -1,12 +1,15 @@
 use anyhow::{bail, Context, Result};
-use nemesis_oracle::compute_file_sha256;
+use nemesis_oracle::{
+    compute_file_sha256, HttpEndpointsSpec, HttpFaultsSpec, HttpSidecarSpec,
+};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::fs::{self, Permissions};
-use std::io::Write;
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,18 +17,99 @@ const PACK_EPOCH_I64: i64 = 1_765_929_600;
 const PACK_EPOCH: &str = "1765929600";
 const PACK_UUID: &str = "44444444-5555-4666-8777-888888888888";
 const PACK_HASH_SEED: &str = "44444444-5555-4666-8777-888888888889";
+const MAX_PACK_DEPTH: usize = 64;
 
 static PACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn random_u64_os() -> u64 {
+    let mut buf = [0u8; 8];
+    let rc = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+    if rc == 8 {
+        u64::from_le_bytes(buf)
+    } else {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        t ^ (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+    }
+}
+
+pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rnd = random_u64_os();
+        let dir = base.join(format!("nemesis-{prefix}-{pid}-{seq}-{rnd:08x}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("failed to create unique 0o700 temp directory for {prefix:?}")
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NemesisToml {
-    pub target: TomlTarget,
+    /// Legacy GenericPack target (`[target]`). Mutually exclusive with `[service]`.
+    #[serde(default)]
+    pub target: Option<TomlTarget>,
+    /// Zero-Adapter HTTP Service target (`[service]`). Mutually exclusive with `[target]`.
+    #[serde(default)]
+    pub service: Option<TomlService>,
     #[serde(default)]
     pub workload: TomlWorkload,
     #[serde(default)]
     pub sweep: TomlSweep,
     #[serde(default)]
+    pub faults: HttpFaultsSpec,
+    #[serde(default)]
+    pub oracle: TomlOracle,
+    #[serde(default)]
     pub regressions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TomlService {
+    pub name: String,
+    /// Single static/musl Linux binary auto-staged as `/mnt/tools/bin/app`.
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// Optional multi-file directory packed into `/mnt/tools/`.
+    #[serde(default)]
+    pub pack_dir: Option<String>,
+    /// Relative binary path inside `/mnt/tools/` when `pack_dir` is used (default `bin/app`).
+    #[serde(default = "default_service_program")]
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub port: u16,
+    #[serde(default = "default_health")]
+    pub health: String,
+    #[serde(default = "default_mem_mb")]
+    pub memory_mb: u32,
+    #[serde(default)]
+    pub size_mb: Option<u64>,
+    #[serde(default)]
+    pub sidecars: Vec<HttpSidecarSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TomlOracle {
+    #[serde(default)]
+    pub sqlite_integrity_check: Option<String>,
+}
+
+fn default_service_program() -> String {
+    "bin/app".to_string()
+}
+
+fn default_health() -> String {
+    "GET /healthz".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +138,28 @@ pub struct TomlWorkload {
     pub workload_seed: u64,
     #[serde(default = "default_true")]
     pub trigger_writeback: bool,
+    // Optional HTTP ledger fields (used when `[service]` is present)
+    #[serde(default = "default_accounts")]
+    pub accounts: Vec<String>,
+    #[serde(default = "default_initial_balance")]
+    pub initial_balance: i64,
+    #[serde(default)]
+    pub min_balance: i64,
+    #[serde(default)]
+    pub http: HttpEndpointsSpec,
+}
+
+fn default_accounts() -> Vec<String> {
+    vec![
+        "acct_alice".to_string(),
+        "acct_bob".to_string(),
+        "acct_carol".to_string(),
+        "acct_dave".to_string(),
+    ]
+}
+
+fn default_initial_balance() -> i64 {
+    10_000
 }
 
 impl Default for TomlWorkload {
@@ -63,6 +169,10 @@ impl Default for TomlWorkload {
             value_bytes: default_val_bytes(),
             workload_seed: default_wl_seed(),
             trigger_writeback: true,
+            accounts: default_accounts(),
+            initial_balance: default_initial_balance(),
+            min_balance: 0,
+            http: HttpEndpointsSpec::default(),
         }
     }
 }
@@ -173,7 +283,13 @@ impl Drop for FileCleanupGuard {
 
 /// Measure BOTH 4 KiB-rounded data blocks AND inode count without following symlinks,
 /// rejecting FIFOs, sockets, or device nodes before staging.
-fn measure_tree(path: &Path) -> Result<(u64, u64)> {
+fn measure_tree(path: &Path, depth: usize) -> Result<(u64, u64)> {
+    if depth > MAX_PACK_DEPTH {
+        bail!(
+            "pack directory nesting depth exceeded {MAX_PACK_DEPTH} at {}",
+            path.display()
+        );
+    }
     let mut rounded_bytes = 4096u64; // root dir block
     let mut inodes = 1u64;
     let mut entries: Vec<_> = fs::read_dir(path)
@@ -187,7 +303,7 @@ fn measure_tree(path: &Path) -> Result<(u64, u64)> {
             .with_context(|| format!("failed lstat on {}", p.display()))?;
         let ft = meta.file_type();
         if ft.is_dir() {
-            let (sub_bytes, sub_inodes) = measure_tree(&p)?;
+            let (sub_bytes, sub_inodes) = measure_tree(&p, depth + 1)?;
             rounded_bytes = rounded_bytes.saturating_add(sub_bytes);
             inodes = inodes.saturating_add(sub_inodes);
         } else if ft.is_symlink() {
@@ -244,6 +360,41 @@ fn set_fixed_mtime_nofollow(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validate that a symlink inside `rel_dir` (e.g. `"/lib"`) does not use an absolute target
+/// or traverse above the pack root via `..`.
+fn validate_pack_symlink(link_rel: &str, rel_dir: &str, target: &Path) -> Result<()> {
+    if target.is_absolute() {
+        bail!(
+            "pack symlink {link_rel:?} -> {} rejected (absolute symlink targets are forbidden)",
+            target.display()
+        );
+    }
+    let mut stack: Vec<&str> = rel_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                stack.push(seg.to_str().unwrap_or(""));
+            }
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    bail!(
+                        "pack symlink {link_rel:?} -> {} escapes pack root directory",
+                        target.display()
+                    );
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "pack symlink {link_rel:?} -> {} rejected (absolute target)",
+                    target.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copy `src` into `dst` in sorted order with deterministic umask-immune POSIX modes
 /// (`0o755` for dirs & executable files, `0o644` for non-executable files) and pinned mtimes.
 /// Records ext4 paths (e.g. `"/bin"`, `"/bin/app"`) into `ext4_paths` for `debugfs` normalization.
@@ -251,8 +402,15 @@ fn copy_dir_normalized(
     src: &Path,
     dst: &Path,
     rel_prefix: &str,
+    depth: usize,
     ext4_paths: &mut Vec<String>,
 ) -> Result<()> {
+    if depth > MAX_PACK_DEPTH {
+        bail!(
+            "pack directory nesting depth exceeded {MAX_PACK_DEPTH} at {}",
+            src.display()
+        );
+    }
     fs::create_dir_all(dst)?;
     fs::set_permissions(dst, Permissions::from_mode(0o755))?;
 
@@ -279,9 +437,10 @@ fn copy_dir_normalized(
         ext4_paths.push(rel.clone());
 
         if ft.is_dir() {
-            copy_dir_normalized(&from, &to, &rel, ext4_paths)?;
+            copy_dir_normalized(&from, &to, &rel, depth + 1, ext4_paths)?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&from)?;
+            validate_pack_symlink(&rel, rel_prefix, &target)?;
             std::os::unix::fs::symlink(target, &to)?;
             set_fixed_mtime_nofollow(&to)?;
         } else if ft.is_file() {
@@ -304,8 +463,10 @@ fn copy_dir_normalized(
 }
 
 fn escape_debugfs_path(p: &str) -> Result<String> {
-    if p.contains('"') || p.contains('\n') || p.contains('\r') {
-        bail!("pack filename contains unsupported quote/newline character: {p:?}");
+    if p.bytes()
+        .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        bail!("pack filename contains unsupported quote/backslash/control character: {p:?}");
     }
     Ok(format!("\"{p}\""))
 }
@@ -338,9 +499,14 @@ pub fn build_tools_pack(
         );
     }
 
-    let (rounded_bytes, inode_count) = measure_tree(src_dir)?;
+    let (rounded_bytes, inode_count) = measure_tree(src_dir, 0)?;
     // Account for BOTH 4 KiB-rounded data blocks AND default ext4 inode ratio (16 KiB/inode = 64 inodes/MiB)
-    let data_mb = (rounded_bytes.div_ceil(1024 * 1024)) * 13 / 10 + 12;
+    let data_mb = rounded_bytes
+        .div_ceil(1024 * 1024)
+        .checked_mul(13)
+        .ok_or_else(|| anyhow::anyhow!("pack size overflow for {}", src_dir.display()))?
+        / 10
+        + 12;
     let inode_mb = (inode_count.saturating_add(256).saturating_mul(16_384)).div_ceil(1024 * 1024);
     let auto_mb = data_mb.max(inode_mb).max(16);
 
@@ -360,12 +526,11 @@ pub fn build_tools_pack(
     let seq = PACK_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
 
-    // Stage into a unique RAII-guarded temp dir with deterministic modes & timestamps
-    let stage_path = std::env::temp_dir().join(format!("nemesis-pack-stage-{pid}-{seq}"));
-    let _ = fs::remove_dir_all(&stage_path);
+    // Stage into a unique private 0o700 RAII-guarded temp dir with deterministic modes & timestamps
+    let stage_path = create_private_temp_dir("pack-stage")?;
     let _stage_guard = DirCleanupGuard(stage_path.clone());
     let mut ext4_paths = Vec::new();
-    copy_dir_normalized(src_dir, &stage_path, "", &mut ext4_paths)?;
+    copy_dir_normalized(src_dir, &stage_path, "", 0, &mut ext4_paths)?;
     ext4_paths.sort();
 
     if let Some(parent) = out_img.parent() {
@@ -434,8 +599,8 @@ pub fn build_tools_pack(
         script.push_str(&format!(
             "set_inode_field {qp} uid 0\n\
              set_inode_field {qp} gid 0\n\
-             set_inode_field {qp} osd2.linux2.l_i_uid_high 0\n\
-             set_inode_field {qp} osd2.linux2.l_i_gid_high 0\n\
+             set_inode_field {qp} uid_hi 0\n\
+             set_inode_field {qp} gid_hi 0\n\
              set_inode_field {qp} ctime @{PACK_EPOCH}\n\
              set_inode_field {qp} crtime @{PACK_EPOCH}\n\
              set_inode_field {qp} mtime @{PACK_EPOCH}\n\
@@ -448,30 +613,47 @@ pub fn build_tools_pack(
     }
     script.push_str(&format!("set_super_value wtime @{PACK_EPOCH}\n"));
 
-    let mut dbg_child = Command::new(&loader)
+    // Write debugfs command script to a private sibling O_EXCL 0o600 temp file OUTSIDE `stage_path`
+    // so untrusted files/symlinks inside `src_dir` can NEVER redirect the host write!
+    let script_dir = create_private_temp_dir("debugfs-cmd")?;
+    let _script_dir_guard = DirCleanupGuard(script_dir.clone());
+    let script_path = script_dir.join("normalize.cmd");
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&script_path)
+            .with_context(|| format!("failed creating debugfs script {}", script_path.display()))?;
+        f.write_all(script.as_bytes())
+            .with_context(|| format!("failed writing debugfs script {}", script_path.display()))?;
+    }
+
+    let dbg_out = Command::new(&loader)
         .arg("--library-path")
         .arg(&lib_dir)
         .arg(&debugfs)
-        .args(["-w", "-f", "-"])
+        .args(["-w", "-f"])
+        .arg(&script_path)
         .arg(&tmp_img)
         .env("SOURCE_DATE_EPOCH", PACK_EPOCH)
         .env("E2FSPROGS_FAKE_TIME", PACK_EPOCH)
         .env("TZ", "UTC")
         .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed spawning pinned Alpine debugfs")?;
-    if let Some(mut stdin) = dbg_child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-    }
-    let dbg_out = dbg_child.wait_with_output()?;
-    if !dbg_out.status.success() {
+        .stdin(Stdio::null())
+        .output()
+        .context("failed running pinned Alpine debugfs")?;
+    let dbg_stderr = String::from_utf8_lossy(&dbg_out.stderr);
+    let unexpected_dbg_stderr: Vec<&str> = dbg_stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("debugfs "))
+        .collect();
+    if !dbg_out.status.success() || !unexpected_dbg_stderr.is_empty() {
         bail!(
             "pinned debugfs normalization failed ({:?}): {}",
             dbg_out.status,
-            String::from_utf8_lossy(&dbg_out.stderr).trim()
+            dbg_stderr.trim()
         );
     }
 
@@ -479,6 +661,32 @@ pub fn build_tools_pack(
     tmp_guard.disarm();
     let sha = sha256_file(out_img)?;
     Ok((out_img.to_path_buf(), sha, final_mb))
+}
+
+/// Auto-stage a single Linux binary into an ephemeral `bin/app` directory and pack it into `out_img`.
+pub fn build_single_binary_pack(
+    cache_dir: &Path,
+    binary_path: &Path,
+    out_img: &Path,
+    size_mb: Option<u64>,
+) -> Result<(PathBuf, String, u64)> {
+    if !binary_path.is_file() {
+        bail!("service binary not found: {}", binary_path.display());
+    }
+    let stage = create_private_temp_dir("bin-stage")?;
+    let _stage_guard = DirCleanupGuard(stage.clone());
+    let bin_dir = stage.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let dst = bin_dir.join("app");
+    fs::copy(binary_path, &dst).with_context(|| {
+        format!(
+            "failed staging binary {} into {}",
+            binary_path.display(),
+            dst.display()
+        )
+    })?;
+    fs::set_permissions(&dst, Permissions::from_mode(0o755))?;
+    build_tools_pack(cache_dir, &stage, out_img, size_mb)
 }
 
 #[cfg(test)]
@@ -498,17 +706,24 @@ mod tests {
 
     #[test]
     fn measure_tree_counts_inodes_and_4k_blocks() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("nemesis-pack-measure-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = create_private_temp_dir("pack-measure")?;
         let _guard = DirCleanupGuard(dir.clone());
         fs::create_dir_all(dir.join("files"))?;
         for i in 0..100 {
             fs::write(dir.join("files").join(format!("f{i}.txt")), b"x")?;
         }
-        let (rounded_bytes, inodes) = measure_tree(&dir)?;
+        let (rounded_bytes, inodes) = measure_tree(&dir, 0)?;
         // 100 tiny files occupy 100 * 4096 bytes on 4K ext4 + 2 dir blocks
         assert!(rounded_bytes >= 100 * 4096);
         assert!(inodes >= 102);
         Ok(())
+    }
+
+    #[test]
+    fn symlink_escape_validation_blocks_abs_and_parent_escape() {
+        assert!(validate_pack_symlink("/lib/a.so", "/lib", Path::new("a.so.1")).is_ok());
+        assert!(validate_pack_symlink("/lib/sub/a.so", "/lib/sub", Path::new("../a.so.1")).is_ok());
+        assert!(validate_pack_symlink("/lib/bad", "/lib", Path::new("/etc/passwd")).is_err());
+        assert!(validate_pack_symlink("/lib/bad", "/lib", Path::new("../../etc/passwd")).is_err());
     }
 }

@@ -12,6 +12,15 @@ pub enum ViolationKind {
     CorruptedWriteValue,
     ZombieDeletedKey,
     NonAtomicTransaction,
+    LinearizabilityViolation,
+    ConservationViolation,
+    NegativeBalance,
+    IdempotencyViolation,
+    LostCommittedTransfer,
+    RejectedTransferApplied,
+    DivergentClusterState,
+    QuorumUnavailable,
+    RecoveryHealthViolation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +102,7 @@ pub fn evaluate_oracles_full(
     let mut missing_keys = Vec::new();
     let mut mismatched_values = Vec::new();
     let mut zombie_keys = Vec::new();
+    let mut phantoms = Vec::new();
     let mut non_atomic_msg: Option<String> = None;
 
     if !mount_ok {
@@ -114,22 +124,24 @@ pub fn evaluate_oracles_full(
         let in_flight_del = in_flight.and_then(|tx| tx.delete_key.as_deref());
 
         for (k, expected_v) in acknowledged {
+            // An interrupted in-flight overwrite of an existing durable key may legally recover
+            // as EITHER the prior acknowledged value OR the new in-flight value (never missing or torn).
+            let in_flight_alt = in_flight
+                .filter(|tx| tx.put.0 == *k)
+                .map(|tx| tx.put.1.as_str());
+
             // If this key is being deleted by an interrupted in-flight transaction, it may legally
-            // be absent (tx committed) OR retain its prior acknowledged value (tx rolled back).
+            // be absent (tx committed) OR retain its prior acknowledged value (tx rolled back)
+            // OR hold `in_flight_alt` when the same tx both put and deleted `k`.
             if in_flight_del == Some(k.as_str()) {
                 if let Some(actual_v) = recovered.get(k) {
-                    if actual_v != expected_v {
+                    if actual_v != expected_v && Some(actual_v.as_str()) != in_flight_alt {
                         mismatched_values.push(make_mismatch(k, expected_v, actual_v));
                     }
                 }
                 continue;
             }
 
-            // An interrupted in-flight overwrite of an existing durable key may legally recover
-            // as EITHER the prior acknowledged value OR the new in-flight value (never missing or torn).
-            let in_flight_alt = in_flight
-                .filter(|tx| tx.put.0 == *k)
-                .map(|tx| tx.put.1.as_str());
             match recovered.get(k) {
                 None => missing_keys.push(k.clone()),
                 Some(actual_v)
@@ -156,8 +168,10 @@ pub fn evaluate_oracles_full(
             // Multi-statement SQL transaction atomicity check: if a transaction both inserts/updates `ik`
             // (with a distinguishable new value) AND deletes an existing acknowledged key `dk != ik`,
             // both effects must be all-or-nothing after recovery!
-            // Guard: when `!integrity_ok && recovered.is_empty()` (e.g. corrupt/unopenable DB), do NOT
-            // fabricate a bogus NonAtomicTransaction from an empty scan!
+            // Guard:
+            // - `put_applied && !del_applied` is always a real half-commit whenever DB opened/returned rows.
+            // - `!put_applied && del_applied` is gated on `integrity_ok && missing_keys.is_empty()` so
+            //   broader durability loss (`LostAcknowledgedWrite`) or corruption isn't misclassified as NonAtomicTransaction.
             if integrity_ok || !recovered.is_empty() {
                 if let Some(dk) = &tx.delete_key {
                     if dk != ik && acknowledged.contains_key(dk) {
@@ -167,7 +181,10 @@ pub fn evaluate_oracles_full(
                         if put_distinguishable {
                             let put_applied = recovered.get(ik).is_some_and(|v| v == iv);
                             let del_applied = !recovered.contains_key(dk);
-                            if put_applied != del_applied {
+                            let half_put_only = put_applied && !del_applied;
+                            let half_del_only =
+                                !put_applied && del_applied && integrity_ok && missing_keys.is_empty();
+                            if half_put_only || half_del_only {
                                 non_atomic_msg = Some(format!(
                                     "non-atomic transaction after crash: put({ik}) applied={put_applied}, delete({dk}) applied={del_applied}"
                                 ));
@@ -188,9 +205,8 @@ pub fn evaluate_oracles_full(
             }
         }
 
-        // Detect unexpected phantom keys when DB opened cleanly and at least one workload/bootstrap op completed
-        if integrity_ok && (!acknowledged.is_empty() || !deleted.is_empty()) {
-            let mut phantoms = Vec::new();
+        // Always detect unexpected phantom keys when DB opened cleanly (including on op #1 when acknowledged is empty!).
+        if integrity_ok {
             for rk in recovered.keys() {
                 let is_expected = acknowledged.contains_key(rk)
                     || in_flight.is_some_and(|tx| tx.put.0 == *rk)
@@ -245,10 +261,10 @@ pub fn evaluate_oracles_full(
         });
     }
 
-    if let Some(msg) = non_atomic_msg {
+    if let Some(msg) = &non_atomic_msg {
         violations.push(Violation {
             kind: ViolationKind::NonAtomicTransaction,
-            message: msg,
+            message: msg.clone(),
         });
     }
 
@@ -267,6 +283,8 @@ pub fn evaluate_oracles_full(
             &missing_keys,
             &mismatched_values,
             &zombie_keys,
+            &phantoms,
+            non_atomic_msg.as_deref(),
         );
         Some(FailureSignature {
             violation_kinds: kinds,
@@ -326,6 +344,7 @@ fn sha256_short(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_failure_digest(
     kinds: &[ViolationKind],
     mount_ok: bool,
@@ -333,6 +352,8 @@ fn compute_failure_digest(
     missing_keys: &[String],
     mismatched_values: &[ValueMismatch],
     zombie_keys: &[String],
+    phantoms: &[String],
+    non_atomic_msg: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
     for k in kinds {
@@ -357,6 +378,12 @@ fn compute_failure_digest(
     }
     for zk in zombie_keys {
         hasher.update(format!("Z:{zk}|").as_bytes());
+    }
+    for pk in phantoms {
+        hasher.update(format!("P:{pk}|").as_bytes());
+    }
+    if let Some(na) = non_atomic_msg {
+        hasher.update(format!("NA:{na}|").as_bytes());
     }
     let bytes = hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -529,6 +556,47 @@ mod tests {
         assert_ne!(
             v1.failure_signature.as_ref().unwrap().digest_sha256,
             v2.failure_signature.as_ref().unwrap().digest_sha256
+        );
+    }
+
+    #[test]
+    fn phantom_key_caught_even_when_acknowledged_is_empty() {
+        let ack = BTreeMap::new();
+        let mut rec = BTreeMap::new();
+        rec.insert("ghost".into(), "bad".into());
+        let v = evaluate_oracles(true, None, true, "ok".into(), &ack, None, &rec);
+        assert!(!v.passed);
+        assert_eq!(
+            v.failure_signature.unwrap().violation_kinds,
+            vec![ViolationKind::IntegrityCorruption]
+        );
+    }
+
+    #[test]
+    fn missing_keys_do_not_fabricate_non_atomic_transaction() {
+        let mut ack = BTreeMap::new();
+        ack.insert("k0001".into(), "v1".into());
+        ack.insert("k0002".into(), "v2".into());
+        let tx = InFlightTx {
+            put: ("k0003".into(), "v3".into()),
+            delete_key: Some("k0001".into()),
+        };
+        // Complete durability loss (empty recovered DB): k0002 is missing, so missing k0001
+        // is LostAcknowledgedWrite, NOT NonAtomicTransaction!
+        let v = evaluate_oracles_full(
+            true,
+            None,
+            true,
+            "ok".into(),
+            &ack,
+            &BTreeSet::new(),
+            Some(&tx),
+            &BTreeMap::new(),
+        );
+        assert!(!v.passed);
+        assert_eq!(
+            v.failure_signature.unwrap().violation_kinds,
+            vec![ViolationKind::LostAcknowledgedWrite]
         );
     }
 }

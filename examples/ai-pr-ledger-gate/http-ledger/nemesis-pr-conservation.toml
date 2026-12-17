@@ -1,0 +1,28 @@
+# Simulated AI PR #3 ("Refactor transfer into clean debit() and credit() helper functions"):
+# Passes unit tests 100%! Caught deterministically at NBD flush barrier between debit & credit (`ConservationViolation`).
+[service]
+name = "payment-ledger-split-tx"
+binary = "ledger-api/target/x86_64-unknown-linux-musl/release/ledger-api"
+args = ["--addr", "0.0.0.0:8080", "--db", "/mnt/data/ledger.redb", "--bug", "split-tx"]
+port = 8080
+health = "GET /healthz"
+memory_mb = 256
+
+[workload]
+ops = 8
+accounts = ["acct_alice", "acct_bob", "acct_carol", "acct_dave"]
+initial_balance = 10000
+
+[workload.http]
+seed = "POST /v1/accounts"
+transfer = "POST /v1/transfers"
+transfer_body = '{"from":"{{from}}","to":"{{to}}","amount":{{amount}}}'
+idempotency_header = "Idempotency-Key"
+balances = "GET /v1/accounts"
+transfer_lookup = "GET /v1/transfers/{{idempotency_key}}"
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+branches_per_barrier = 2

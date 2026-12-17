@@ -1,13 +1,16 @@
 # nemesis-oracle — Context Contract (ICM)
 
 ## Purpose
-Layer 4 Versioned Artifacts, Oracles, Parallel KVM Barrier-Sweep Engine, UCB1 Guided Search Runner, Nested Recovery Crash Injector, and Causal Delta-Shrinker.
+Layer 4 Versioned Artifacts, Single-Node & Distributed Oracles (Wing-Gong/Porcupine Linearizability + Ledger Conservation/Idempotency), Multi-Node Cluster Chaos Orchestrator, Zero-Adapter HTTP Service Gate, Parallel KVM Barrier-Sweep Engine, UCB1 Guided Search Runner, Nested Recovery Crash Injector, and Causal Delta-Shrinker.
 
 ## Owned Interfaces
-- `schema.rs` — Versioned v1 schemas (`TargetSpec` including `GenericPack`, `WorkloadSpec`, `CrashSpec` with `NbdFaultSchedule` & `NestedCrashSpec`, `BugSeed` `<5 KB`, `RunReport`, `SweepSummary`, `TraceRecord`, `NbdSummary.faults_injected`).
-- `oracle.rs` — Panic-free `evaluate_oracles_full` checking `MountFailure`, `IntegrityCorruption`, `LostAcknowledgedWrite`, `CorruptedWriteValue`, `ZombieDeletedKey`, `NonAtomicTransaction`, and unexpected phantom keys.
-- `engine.rs` — `GuidedSearchReport`, `validate_target_assets` (streaming `tools_sha256` verification), RAII `TempDirGuard`, `run_trial` (per-RPC `faults_injected()` delta handling + ext4 `s_error_count` delta tracking `post_errs <= boot_ext4_errors`), gap-free bounded parallel KVM pool (`Arc<Semaphore>` + `JoinSet` with deterministic `0..m-1` evaluation matching `--jobs 1`) in `run_barrier_sweep`, UCB1 `run_guided_search` (always evaluating final post-workload cut), `run_campaign`, and strict `replay_seed` / `replay_seed_with_overrides` (`FullEndToEnd` & `ExactDisk`, `--accel` override, PR target rebinding).
-- `shrink.rs` — Violation-preserving, memoized Zeller `ddmin` shrinker preserving recovered values, ext4 error-count delta semantics, and verifying `(op_seq, offset, len)` match counts.
+- `schema.rs` — Versioned v1 schemas (`TargetSpec`, `WorkloadSpec`, `CrashSpec`, `BugSeed` `<5 KB`, `RunReport`, `SweepSummary`, `TraceRecord`).
+- `oracle.rs` — Panic-free `evaluate_oracles_full` + additive distributed/ledger `ViolationKind` variants.
+- `linearizability.rs` — Pure-Rust Wing-Gong/Porcupine single-key linearizability oracle (`u32` interning, `BitSet512`, multi-exit component propagation, Herlihy-Wing `Indeterminate`, eager matching-read/failed-CAS reduction, 3-way verdict).
+- `ledger.rs` — Conservation (`i128`), non-negativity, exact-once idempotency (white-box `committed_keys` + black-box meet-in-the-middle subset-sum over `<=24` indeterminate keys), and cross-node convergence.
+- `cluster.rs` — Multi-node `nemesis cluster` orchestrator (`10.77.0.1..=N` + Client VM `10.77.0.10`, optional `data_disk_img`, 6 chaos presets + custom JSON schedules, `<5 KB` `ClusterSeed`, 3 replay modes: live, `--exact-disks`, `<10ms` offline `--check-history`).
+- `http_gate.rs` — Zero-adapter `[service]` HTTP merge gate (2-VM KVM asymmetric response blackhole + concurrent retry storm + NBD-Barrier CoW parallel sweep + post-crash reboot retry; 1-VM loopback TCG fallback).
+- `engine.rs` & `shrink.rs` — Bounded parallel KVM pool, deferred post-`TargetReady` barrier recording (`set_barrier_recording` / zero-copy `take_barriers`), UCB1 search, campaigns, strict replay, and `ddmin` shrinker.
 
 ## Hard Invariants
 - Never modify `schema_version = 1` field semantics silently; record breaking changes in `_shared/change-impact.md`.

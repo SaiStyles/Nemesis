@@ -10,11 +10,11 @@
 
 ## 1. Real Upstream Crash-Consistency Bugs Caught & Deterministic Reproducers
 
-Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistency bugs across 4 iconic production storage/search/DB engines** — **3 still open and unfixed on upstream `main`** (`DuckDB v2.0.1`, `Valkey 9.2.2`, `Tantivy v0.27.0`) and **1 still broken in latest stable release** (`Turso v0.8.4`, fixed ahead of `v0.9`):
+Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistency bugs across 4 iconic production storage/search/DB engines** — **2 still open and unfixed on upstream `main`** (`Valkey 9.2.2`, `Tantivy v0.27.0`) and **2 broken in their latest stable releases** (`DuckDB v2.0.1` — `#27837` closed `2026-12-17` after Week-2 discovery; `Turso v0.8.4` — `#7480` fixed ahead of `v0.9`):
 
-| Target (Version) | Upstream Status (Verified Live) | Crash Fault Required | Discovery Wall Time | Replay Wall Time (`exact-disk` / `live`) | Reproducer (`.seed`) |
+| Target (Version) | Upstream Status (Verified Live 2026-12-17) | Crash Fault Required | Discovery Wall Time | Replay Wall Time (`exact-disk` / `live`) | Reproducer (`.seed`) |
 |---|---|---|---|---|---|
-| **DuckDB `v2.0.1`** | **OPEN** (`duckdb/duckdb#27837`; PRs `#29393`/`#29518` unmerged) | `TornWrite4K` (`head_only`, 4 KiB-atomic) | **1.25 s** (**1 boot** via UCB1 `nemesis search`!) | `494 ms` / `1,068 ms` | [duckdb-v2.0.1-block0-inplace-corruption.seed](reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) (`2.1 KB`) |
+| **DuckDB `v2.0.1`** | **BROKEN in stable `v2.0.1`** (`duckdb/duckdb#27837`, closed `2026-12-17` after Week-2 catch) | `TornWrite4K` (`head_only`, 4 KiB-atomic) | **1.25 s** (**1 boot** via UCB1 `nemesis search`!) | `494 ms` / `1,068 ms` | [duckdb-v2.0.1-block0-inplace-corruption.seed](reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) (`2.1 KB`) |
 | **Valkey `9.2.2`** | **OPEN** (`valkey-io/valkey#1148` / `redis/redis#5177`; previously had **no deterministic reproducer**) | **`KeepAllUnflushed`** (zero torn/dropped sectors; clean power-cut during concurrent `BGREWRITEAOF`) | **6.88 s** (`17` states) | `411 ms` (`--exact-disk`\* required) | [valkey-9.2.2-aof-zero-pad-1148.seed](reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) (`1.8 KB`) |
 | **Tantivy `v0.27.0`** | **OPEN** (`quickwit-oss/tantivy#3276`; unfixed on `main`) | **`DropAllUnflushed`** (zero torn writes) | **24.7 s** (`27` states) | `404 ms` / `801 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) (`2.1 KB`) |
 | **Turso `v0.8.4`** | **BROKEN in latest stable `v0.8.4`** (fixed on `main` as `tursodatabase/turso#7480`) | **`KeepAllUnflushed`** (zero torn/dropped sectors; clean power-cut, `--no-writeback`) | **5.67 s** (`22` states, `4` ops) | `400 ms` / `792 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) (`1.9 KB`) |

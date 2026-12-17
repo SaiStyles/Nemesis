@@ -125,7 +125,7 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
                 op_pages += 1;
                 prev_blk = Some(blk);
             }
-            if durable_secs.contains_key(&sec) {
+            if durable_secs.get(&sec).is_some_and(|dur| dur.seq < op.op_seq) {
                 op_inplace += 1;
             }
         });
@@ -257,12 +257,23 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
         }
 
         let ln_total = ((self.total_pulls + 2) as f64).ln();
+        // Scale exploration constant by the max observed/prior reward scale so a single high-reward
+        // bug hit cannot starve lower-prior arms across multi-bug campaigns.
+        let reward_scale = self
+            .stats
+            .values()
+            .map(|st| {
+                let avg = (st.prior + st.total_reward) / ((st.pulls + 1) as f64);
+                st.prior.max(avg)
+            })
+            .fold(1.0_f64, f64::max);
+        let scaled_c = self.exploration_c * reward_scale;
         let mut best: Option<(&A, f64)> = None;
         for arm in candidates {
             if let Some(st) = self.stats.get(arm) {
                 let denom = (st.pulls + 1) as f64;
                 let mean = (st.prior + st.total_reward) / denom;
-                let bonus = self.exploration_c * (ln_total / denom).sqrt();
+                let bonus = scaled_c * (ln_total / denom).sqrt();
                 let score = mean + bonus;
                 if best.is_none_or(|(b_arm, b_s)| match score.total_cmp(&b_s) {
                     std::cmp::Ordering::Greater => true,

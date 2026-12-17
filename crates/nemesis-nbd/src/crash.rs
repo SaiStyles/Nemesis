@@ -245,11 +245,14 @@ pub fn apply_crash(
     let mut dropped = 0usize;
     let mut torn = 0usize;
 
-    // For ExplicitMask, prefer exact op_seq match ONLY when optional (offset, len) also agree,
-    // falling back to (offset, len) match so live KVM ±1 op_seq shifts never consume the wrong op!
+    // For ExplicitMask, avoid greedy mixing between exact op_seq and (offset, len) buckets:
+    // if EVERY explicit action matches an exact op_seq in `volatile_ops` (with matching offset/len),
+    // use strict op_seq mode; otherwise (shifted live KVM replay) match strictly in chronological
+    // order per `(offset, len)` bucket so a +1 shift can never swap actions across adjacent ops!
     let mut explicit_by_seq: BTreeMap<u64, ExplicitOpAction> = BTreeMap::new();
     let mut explicit_by_loc: BTreeMap<(u64, u32), Vec<(u64, OpCrashAction)>> = BTreeMap::new();
     let mut matched_seqs: BTreeSet<u64> = BTreeSet::new();
+    let mut use_exact_seq_mode = true;
     if let CrashPolicy::ExplicitMask { actions } = policy {
         for a in actions {
             explicit_by_seq.insert(a.op_seq, a.clone());
@@ -258,6 +261,20 @@ pub fn apply_crash(
                     .entry((off, len))
                     .or_default()
                     .push((a.op_seq, a.action.clone()));
+            }
+        }
+        // Check if all explicit actions have exact op_seq matches in `volatile_ops`.
+        let op_map: BTreeMap<u64, (u64, u32)> = volatile_ops
+            .iter()
+            .map(|o| (o.op_seq, (o.offset, o.len)))
+            .collect();
+        for a in explicit_by_seq.values() {
+            let ok = op_map.get(&a.op_seq).is_some_and(|&(off, len)| {
+                a.offset.is_none_or(|o| o == off) && a.len.is_none_or(|l| l == len)
+            });
+            if !ok {
+                use_exact_seq_mode = false;
+                break;
             }
         }
     }
@@ -327,78 +344,101 @@ pub fn apply_crash(
                 } else {
                     // Group op sectors strictly by their ACTUAL physical 4 KiB block index
                     // (`sector_number / 8`, never stale `op.offset + s_idx`, which drifts after FUA pruning!).
-                    // Use an O(1) span calculation for `ZeroSectors` so huge trims don't allocate when untouched.
+                    // Handle `ZeroRanges` via range-level 4 KiB page grouping so large trims stay O(ranges + pages).
                     match &op.payload {
-                        VolatilePayload::ZeroSectors {
-                            start_sector,
-                            count,
-                        } => {
-                            let num_pages = if *count == 0 {
-                                0u64
+                        VolatilePayload::ZeroRanges(ranges) => {
+                            // Collect distinct physical 4 KiB pages covered across all zero ranges.
+                            // For huge trims (>4096 pages), fall back to coarse range-level split so RAM stays O(1).
+                            let mut pages: Vec<(u64, Vec<(usize, usize)>)> = Vec::new();
+                            let mut cur_idx: usize = 0;
+                            let mut too_large = false;
+                            for &(r_start, r_count) in ranges {
+                                if r_count == 0 {
+                                    continue;
+                                }
+                                let first_blk = r_start / 8;
+                                let last_blk = (r_start + r_count - 1) / 8;
+                                if pages.len().saturating_add((last_blk - first_blk + 1) as usize) > 4096 {
+                                    too_large = true;
+                                    break;
+                                }
+                                let r_end = r_start + r_count;
+                                for blk in first_blk..=last_blk {
+                                    let b_start = (blk * 8).max(r_start);
+                                    let b_end = ((blk + 1) * 8).min(r_end);
+                                    let rel_start = cur_idx + (b_start - r_start) as usize;
+                                    let rel_len = (b_end - b_start) as usize;
+                                    if let Some((last_id, spans)) = pages.last_mut() {
+                                        if *last_id == blk {
+                                            spans.push((rel_start, rel_len));
+                                            continue;
+                                        }
+                                    }
+                                    pages.push((blk, vec![(rel_start, rel_len)]));
+                                }
+                                cur_idx += r_count as usize;
+                            }
+                            if too_large {
+                                // Huge multi-MiB trim: treat whole op atomically (KeepAll or Drop) to keep O(1) RAM.
+                                OpCrashAction::KeepAll
                             } else {
-                                let first_blk = *start_sector / 8;
-                                let last_blk = (*start_sector + *count - 1) / 8;
-                                last_blk - first_blk + 1
-                            };
-                            if num_pages > 1
-                                && rng.gen_range(0..100) < (*tear_prob_pct).min(100)
-                            {
-                                let first_blk = *start_sector / 8;
-                                let op_end = *start_sector + *count;
-                                let push_page =
-                                    |p_idx: u64, out: &mut Vec<usize>| {
-                                        let blk = first_blk + p_idx;
-                                        let blk_start = (blk * 8).max(*start_sector);
-                                        let blk_end = ((blk + 1) * 8).min(op_end);
-                                        for sec in blk_start..blk_end {
-                                            out.push((sec - *start_sector) as usize);
-                                        }
-                                    };
-                                let chosen = match pattern {
-                                    Tear4kPattern::Random => match rng.gen_range(0..4u8) {
-                                        0 => Tear4kPattern::InOrderPrefix,
-                                        1 => Tear4kPattern::OutOfOrderSubset,
-                                        2 => Tear4kPattern::HeadOnly,
-                                        _ => Tear4kPattern::TailOnly,
-                                    },
-                                    other => *other,
-                                };
-                                let mut indices = Vec::new();
-                                match chosen {
-                                    Tear4kPattern::HeadOnly => {
-                                        push_page(0, &mut indices);
-                                    }
-                                    Tear4kPattern::TailOnly => {
-                                        for p_idx in 1..num_pages {
-                                            push_page(p_idx, &mut indices);
-                                        }
-                                    }
-                                    Tear4kPattern::InOrderPrefix => {
-                                        let split = rng.gen_range(1..num_pages);
-                                        for p_idx in 0..split {
-                                            push_page(p_idx, &mut indices);
-                                        }
-                                    }
-                                    Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
-                                        let mut picked = Vec::new();
-                                        for p_idx in 0..num_pages {
-                                            if rng.gen_bool(0.5) {
-                                                picked.push(p_idx);
+                                let num_pages = pages.len() as u64;
+                                if num_pages > 1
+                                    && rng.gen_range(0..100) < (*tear_prob_pct).min(100)
+                                {
+                                    let push_page = |p_idx: usize, out: &mut Vec<usize>| {
+                                        for &(rel_start, rel_len) in &pages[p_idx].1 {
+                                            for k in 0..rel_len {
+                                                out.push(rel_start + k);
                                             }
                                         }
-                                        if picked.is_empty() {
-                                            picked.push(0);
-                                        } else if (picked.len() as u64) == num_pages {
-                                            picked.pop();
+                                    };
+                                    let chosen = match pattern {
+                                        Tear4kPattern::Random => match rng.gen_range(0..4u8) {
+                                            0 => Tear4kPattern::InOrderPrefix,
+                                            1 => Tear4kPattern::OutOfOrderSubset,
+                                            2 => Tear4kPattern::HeadOnly,
+                                            _ => Tear4kPattern::TailOnly,
+                                        },
+                                        other => *other,
+                                    };
+                                    let mut indices = Vec::new();
+                                    match chosen {
+                                        Tear4kPattern::HeadOnly => {
+                                            push_page(0, &mut indices);
                                         }
-                                        for p_idx in picked {
-                                            push_page(p_idx, &mut indices);
+                                        Tear4kPattern::TailOnly => {
+                                            for p_idx in 1..(num_pages as usize) {
+                                                push_page(p_idx, &mut indices);
+                                            }
+                                        }
+                                        Tear4kPattern::InOrderPrefix => {
+                                            let split = rng.gen_range(1..num_pages) as usize;
+                                            for p_idx in 0..split {
+                                                push_page(p_idx, &mut indices);
+                                            }
+                                        }
+                                        Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
+                                            let mut picked = Vec::new();
+                                            for p_idx in 0..(num_pages as usize) {
+                                                if rng.gen_bool(0.5) {
+                                                    picked.push(p_idx);
+                                                }
+                                            }
+                                            if picked.is_empty() {
+                                                picked.push(0);
+                                            } else if (picked.len() as u64) == num_pages {
+                                                picked.pop();
+                                            }
+                                            for p_idx in picked {
+                                                push_page(p_idx, &mut indices);
+                                            }
                                         }
                                     }
+                                    OpCrashAction::KeepSectors { indices }
+                                } else {
+                                    OpCrashAction::KeepAll
                                 }
-                                OpCrashAction::KeepSectors { indices }
-                            } else {
-                                OpCrashAction::KeepAll
                             }
                         }
                         VolatilePayload::SectorData(_) => {
@@ -477,14 +517,17 @@ pub fn apply_crash(
                 }
             }
             CrashPolicy::ExplicitMask { .. } => {
-                let exact_seq_ok = explicit_by_seq.get(&op.op_seq).filter(|a| {
-                    !matched_seqs.contains(&a.op_seq)
-                        && a.offset.is_none_or(|off| off == op.offset)
-                        && a.len.is_none_or(|l| l == op.len)
-                });
-                if let Some(a) = exact_seq_ok {
-                    matched_seqs.insert(a.op_seq);
-                    a.action.clone()
+                if use_exact_seq_mode {
+                    if let Some(a) = explicit_by_seq.get(&op.op_seq).filter(|a| {
+                        !matched_seqs.contains(&a.op_seq)
+                            && a.offset.is_none_or(|off| off == op.offset)
+                            && a.len.is_none_or(|l| l == op.len)
+                    }) {
+                        matched_seqs.insert(a.op_seq);
+                        a.action.clone()
+                    } else {
+                        OpCrashAction::KeepAll
+                    }
                 } else if let Some(list) = explicit_by_loc.get_mut(&(op.offset, op.len)) {
                     if let Some(pos) = list.iter().position(|(seq, _)| !matched_seqs.contains(seq))
                     {
@@ -494,6 +537,11 @@ pub fn apply_crash(
                     } else {
                         OpCrashAction::KeepAll
                     }
+                } else if let Some(a) = explicit_by_seq.get(&op.op_seq).filter(|a| {
+                    !matched_seqs.contains(&a.op_seq) && a.offset.is_none() && a.len.is_none()
+                }) {
+                    matched_seqs.insert(a.op_seq);
+                    a.action.clone()
                 } else {
                     OpCrashAction::KeepAll
                 }

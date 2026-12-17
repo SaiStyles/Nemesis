@@ -62,7 +62,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         return Err(format!("odd hex length {}", b.len()));
     }
     let mut out = Vec::with_capacity(b.len() / 2);
-    for chunk in b.chunks_exact(2) {
+    for chunk in b.as_chunks::<2>().0 {
         let hi = nibble(chunk[0])?;
         let lo = nibble(chunk[1])?;
         out.push((hi << 4) | lo);
@@ -270,7 +270,7 @@ impl NemesisAdapter for LitestreamAdapter {
         } else {
             let mut cmd = Command::new("/mnt/tools/bin/litestream");
             cmd.args(["replicate", "-once", "-config"]).arg(&self.cfg_path);
-            if self.cfg.snapshot_every > 0 && seq % self.cfg.snapshot_every == 0 {
+            if self.cfg.snapshot_every > 0 && seq.is_multiple_of(self.cfg.snapshot_every) {
                 cmd.arg("-force-snapshot");
                 if self.cfg.enforce_retention {
                     cmd.arg("-enforce-retention");

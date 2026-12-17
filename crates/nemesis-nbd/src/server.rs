@@ -79,6 +79,9 @@ struct NbdSharedState {
     flushes_seen: u64,
     faults_injected: u64,
     sticky_fault_active: bool,
+    one_shot_write_fired: bool,
+    one_shot_flush_fired: bool,
+    fault_schedule: Option<NbdFaultSchedule>,
 }
 
 pub struct NbdServerHandle {
@@ -87,6 +90,7 @@ pub struct NbdServerHandle {
     state: Option<Arc<Mutex<NbdSharedState>>>,
     frozen_tx: watch::Sender<bool>,
     frozen_rx: watch::Receiver<bool>,
+    flushes_rx: watch::Receiver<u64>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -126,13 +130,18 @@ impl NbdServerHandle {
             flushes_seen: 0,
             faults_injected: 0,
             sticky_fault_active: false,
+            one_shot_write_fired: false,
+            one_shot_flush_fired: false,
+            fault_schedule: opts.fault_schedule.clone(),
         }));
         let (frozen_tx, frozen_rx) = watch::channel(false);
+        let (flushes_tx, flushes_rx) = watch::channel(0u64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let state_bg = Arc::clone(&state);
         let frozen_tx_bg = frozen_tx.clone();
         let mut frozen_rx_bg = frozen_rx.clone();
+        let flushes_tx_bg = flushes_tx.clone();
 
         let task = tokio::spawn(async move {
             loop {
@@ -159,6 +168,7 @@ impl NbdServerHandle {
                             Arc::clone(&state_bg),
                             frozen_tx_bg.clone(),
                             frozen_rx_bg.clone(),
+                            flushes_tx_bg.clone(),
                             shutdown_rx.clone(),
                             opts.clone(),
                         )
@@ -181,6 +191,7 @@ impl NbdServerHandle {
             state: Some(state),
             frozen_tx,
             frozen_rx,
+            flushes_rx,
             shutdown_tx,
             task: Some(task),
         })
@@ -197,11 +208,97 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    pub fn writes_seen(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().writes_seen)
+            .unwrap_or(0)
+    }
+
+    pub fn flushes_seen(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().flushes_seen)
+            .unwrap_or(0)
+    }
+
+    /// Dynamically arm, replace, or clear the live `EIO`/`ENOSPC` fault schedule on a running NBD server.
+    pub fn set_fault_schedule(&self, schedule: Option<NbdFaultSchedule>) -> Result<()> {
+        if let Some(fs) = &schedule {
+            if fs.fail_write_at == Some(0) {
+                bail!("fault_schedule.fail_write_at is 1-based and cannot be 0");
+            }
+            if fs.fail_flush_at == Some(0) {
+                bail!("fault_schedule.fail_flush_at is 1-based and cannot be 0");
+            }
+        }
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            guard.fault_schedule = schedule;
+            guard.sticky_fault_active = false;
+            guard.one_shot_write_fired = false;
+            guard.one_shot_flush_fired = false;
+        }
+        Ok(())
+    }
+
+    /// Atomically arm a fault schedule relative to the live `writes_seen`/`flushes_seen` counters
+    /// under a single mutex acquisition, eliminating TOCTOU missed-fault races.
+    pub fn set_relative_fault_schedule(&self, rel: NbdFaultSchedule) -> Result<()> {
+        if rel.fail_write_at == Some(0) {
+            bail!("relative fail_write_at is 1-based and cannot be 0");
+        }
+        if rel.fail_flush_at == Some(0) {
+            bail!("relative fail_flush_at is 1-based and cannot be 0");
+        }
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            let abs = NbdFaultSchedule {
+                fail_write_at: rel.fail_write_at.map(|w| guard.writes_seen.saturating_add(w)),
+                fail_flush_at: rel.fail_flush_at.map(|f| guard.flushes_seen.saturating_add(f)),
+                error: rel.error,
+                sticky: rel.sticky,
+            };
+            guard.fault_schedule = Some(abs);
+            guard.sticky_fault_active = false;
+            guard.one_shot_write_fired = false;
+            guard.one_shot_flush_fired = false;
+        }
+        Ok(())
+    }
+
+    /// Wait until at least `target` flushes have been observed (or until the server freezes/shuts down).
+    /// Returns `true` if `target` was reached, `false` if frozen/shut down first.
+    pub async fn wait_for_flush(&self, target: u64) -> bool {
+        let mut flushes = self.flushes_rx.clone();
+        let mut frozen = self.frozen_rx.clone();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        if *flushes.borrow() >= target {
+            return true;
+        }
+        if *frozen.borrow() || *shutdown.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            res = flushes.wait_for(|&c| c >= target) => res.is_ok(),
+            _ = frozen.wait_for(|&f| f) => false,
+            _ = shutdown.wait_for(|&s| s) => false,
+        }
+    }
+
     /// Execute a read-only closure against the live `BlockStore` without leaking the internal mutex.
     pub fn with_store<R>(&self, f: impl FnOnce(&BlockStore) -> R) -> R {
         let arc = self.state.as_ref().expect("NBD state already taken");
         let guard = arc.lock().unwrap();
         f(&guard.store)
+    }
+
+    /// Execute a mutable closure against the live `BlockStore` under the internal mutex.
+    pub fn with_store_mut<R>(&self, f: impl FnOnce(&mut BlockStore) -> R) -> R {
+        let arc = self.state.as_ref().expect("NBD state already taken");
+        let mut guard = arc.lock().unwrap();
+        f(&mut guard.store)
     }
 
     /// Atomically freeze the NBD server under the store mutex so no in-flight write/flush can mutate or reply NBD_OK.
@@ -370,23 +467,26 @@ fn export_name_matches(requested: &str, configured: &str) -> bool {
 /// Unified post-validation fault gate shared by WRITE, WRITE_ZEROES, TRIM, and FLUSH.
 fn maybe_inject_fault(
     guard: &mut NbdSharedState,
-    schedule: &Option<NbdFaultSchedule>,
     is_flush: bool,
     cmd_name: &str,
     offset: u64,
     length: u32,
 ) -> Option<u32> {
-    let fs = schedule.as_ref()?;
+    let fs = guard.fault_schedule.as_ref()?.clone();
     let triggered = guard.sticky_fault_active
         || if is_flush {
-            fs.fail_flush_at == Some(guard.flushes_seen)
+            !guard.one_shot_flush_fired && fs.fail_flush_at.is_some_and(|at| guard.flushes_seen >= at)
         } else {
-            fs.fail_write_at == Some(guard.writes_seen)
+            !guard.one_shot_write_fired && fs.fail_write_at.is_some_and(|at| guard.writes_seen >= at)
         };
     if triggered {
         guard.faults_injected += 1;
         if fs.sticky {
             guard.sticky_fault_active = true;
+        } else if is_flush {
+            guard.one_shot_flush_fired = true;
+        } else {
+            guard.one_shot_write_fired = true;
         }
         let code = fs.error.wire_code();
         guard
@@ -403,6 +503,7 @@ async fn handle_connection(
     state: Arc<Mutex<NbdSharedState>>,
     frozen_tx: watch::Sender<bool>,
     mut frozen_rx: watch::Receiver<bool>,
+    flushes_tx: watch::Sender<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
     opts: NbdServerOptions,
 ) -> Result<()> {
@@ -824,7 +925,6 @@ async fn handle_connection(
                         guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            &opts.fault_schedule,
                             false,
                             "write",
                             offset,
@@ -870,28 +970,28 @@ async fn handle_connection(
                     }
                     continue;
                 }
-                let flush_action = {
+                let (flush_action, committed_flushes) = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
                     guard.flushes_seen += 1;
-                    if opts.freeze_before_flush == Some(guard.flushes_seen) {
+                    let fc = guard.flushes_seen;
+                    if opts.freeze_before_flush == Some(fc) {
                         guard.frozen = true;
                         guard.frozen_by_barrier = true;
-                        Err(())
+                        (Err(()), None)
                     } else if let Some(err_code) = maybe_inject_fault(
                         &mut guard,
-                        &opts.fault_schedule,
                         true,
                         "flush",
                         0,
                         0,
                     ) {
-                        Ok(err_code)
+                        (Ok(err_code), None)
                     } else {
                         guard.store.flush();
-                        Ok(NBD_OK)
+                        (Ok(NBD_OK), Some(guard.store.metrics().flushes))
                     }
                 };
                 let reply_code = match flush_action {
@@ -914,6 +1014,10 @@ async fn handle_connection(
                 {
                     return Ok(());
                 }
+                // Broadcast committed flush count ONLY AFTER store.flush() and NBD_OK reply both succeeded.
+                if let Some(done_flushes) = committed_flushes {
+                    let _ = flushes_tx.send(done_flushes);
+                }
             }
             NBD_CMD_WRITE_ZEROES => {
                 let code = {
@@ -927,7 +1031,6 @@ async fn handle_connection(
                         guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            &opts.fault_schedule,
                             false,
                             "write_zeroes",
                             offset,
@@ -967,7 +1070,6 @@ async fn handle_connection(
                         guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            &opts.fault_schedule,
                             false,
                             "trim",
                             offset,

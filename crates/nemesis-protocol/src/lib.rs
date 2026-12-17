@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +114,33 @@ pub enum GuestRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
     },
+    /// Start a long-lived unmodified service binary (or sidecar) in its own process group.
+    ServiceStart {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready_tcp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready_http_path: Option<String>,
+        #[serde(default = "default_service_ready_timeout_ms")]
+        ready_timeout_ms: u64,
+    },
+    /// Stop all running managed services cleanly (SIGTERM -> SIGKILL pgroup).
+    ServiceStop,
+    /// Execute a concurrent client operation on a bounded worker slot (`0..8`) without blocking `ctl`.
+    /// `adapter = "@http"` invokes the built-in zero-dep HTTP/1.1 client; otherwise spawns `/mnt/tools/<adapter> client`.
+    ClientOp {
+        worker_id: u8,
+        adapter: String,
+        op_json: String,
+        #[serde(default = "default_client_op_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Query live ext4 health (`remounted_ro`, `ext4_errors_count`) on `/mnt/data` (and `/mnt/data2` if mounted).
+    Ext4Health,
     /// Push dirty OS page-cache file blocks to /dev/vda via sync_file_range (NO fsync/FLUSH).
     TriggerWriteback,
     Shutdown,
@@ -121,6 +148,14 @@ pub enum GuestRequest {
 
 fn default_wal_autocheckpoint() -> i64 {
     4
+}
+
+fn default_service_ready_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_client_op_timeout_ms() -> u64 {
+    4_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +276,27 @@ pub enum GuestResponse {
         ok: bool,
         exit_code: i32,
         output: String,
+    },
+    ServiceStarted {
+        ok: bool,
+        pid: u32,
+        info: String,
+    },
+    ServiceStopped {
+        ok: bool,
+        stopped: usize,
+    },
+    ClientOpResult {
+        ok: bool,
+        timed_out: bool,
+        result_json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Ext4HealthState {
+        ok: bool,
+        remounted_ro: bool,
+        ext4_errors_count: u64,
     },
     WritebackDone {
         ok: bool,

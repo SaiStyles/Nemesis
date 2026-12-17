@@ -91,10 +91,10 @@ pub async fn shrink_crash(
     }
 
     let expected_db_exists = trial.bootstrap_completed || trial.acked_op_count > 0;
-    let allow_preexisting_ext4_errors =
-        trial.report.nbd_summary.faults_injected > 0 || trial.report.crash.fault_schedule.is_some();
+    let allow_preexisting_ext4_errors = trial.report.nbd_summary.faults_injected > 0;
     let mut candidate_boots = 0usize;
-    let mut memo: HashMap<String, bool> = HashMap::new();
+    type ShrinkMemoEntry = Option<(OracleVerdict, BTreeMap<String, String>)>;
+    let mut memo: HashMap<String, ShrinkMemoEntry> = HashMap::new();
 
     // Keep track of the winning (policy, outcome, verdict, recovered) so we never waste a redundant final boot!
     let mut best_policy = trial.report.crash.policy.clone();
@@ -126,7 +126,14 @@ pub async fn shrink_crash(
         )
         .await?;
         let ok = preserves_violation_kinds(&verdict, &required_kinds);
-        memo.insert(out.post_crash_disk_sha256.clone(), ok);
+        memo.insert(
+            out.post_crash_disk_sha256.clone(),
+            if ok {
+                Some((verdict.clone(), recovered.clone()))
+            } else {
+                None
+            },
+        );
         if ok {
             let report = ShrinkReport {
                 initial_faulted_ops,
@@ -260,7 +267,7 @@ fn preserves_violation_kinds(verdict: &OracleVerdict, required: &[ViolationKind]
     let Some(sig) = &verdict.failure_signature else {
         return false;
     };
-    required.iter().all(|k| sig.violation_kinds.contains(k))
+    sig.violation_kinds == required
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -271,7 +278,7 @@ async fn try_candidate(
     required_kinds: &[ViolationKind],
     expected_db_exists: bool,
     allow_preexisting_ext4_errors: bool,
-    memo: &mut HashMap<String, bool>,
+    memo: &mut HashMap<String, Option<(OracleVerdict, BTreeMap<String, String>)>>,
     candidate_boots: &mut usize,
 ) -> Result<Option<(CrashPolicy, CrashOutcome, OracleVerdict, BTreeMap<String, String>)>> {
     let policy = CrashPolicy::ExplicitMask {
@@ -283,10 +290,10 @@ async fn try_candidate(
         &policy,
         trial.report.crash.seed,
     );
-    if let Some(&cached) = memo.get(&outcome.post_crash_disk_sha256) {
-        if !cached {
-            return Ok(None);
-        }
+    if let Some(cached) = memo.get(&outcome.post_crash_disk_sha256) {
+        return Ok(cached
+            .as_ref()
+            .map(|(v, r)| (policy, outcome, v.clone(), r.clone())));
     }
     *candidate_boots += 1;
     let (verdict, recovered, _boot_ms) = verify_snapshot_recovery_with_fault_mode(
@@ -302,7 +309,14 @@ async fn try_candidate(
     )
     .await?;
     let ok = preserves_violation_kinds(&verdict, required_kinds);
-    memo.insert(outcome.post_crash_disk_sha256.clone(), ok);
+    memo.insert(
+        outcome.post_crash_disk_sha256.clone(),
+        if ok {
+            Some((verdict.clone(), recovered.clone()))
+        } else {
+            None
+        },
+    );
     if ok {
         Ok(Some((policy, outcome, verdict, recovered)))
     } else {

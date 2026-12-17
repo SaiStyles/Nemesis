@@ -44,6 +44,7 @@ struct TursoConfig {
     create_index: bool,
     vacuum_every: u64,
     mvcc_checkpoint: bool,
+    retry_checkpoint_on_err: bool,
 }
 
 impl Default for TursoConfig {
@@ -59,6 +60,7 @@ impl Default for TursoConfig {
             create_index: false,
             vacuum_every: 0,
             mvcc_checkpoint: false,
+            retry_checkpoint_on_err: false,
         }
     }
 }
@@ -289,7 +291,21 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                         && seq % cfg.checkpoint_every == 0
                         && (!cfg.journal_mode.eq_ignore_ascii_case("mvcc") || cfg.mvcc_checkpoint)
                     {
-                        run_wal_checkpoint(&io, &conn, &cfg.checkpoint_mode)?;
+                        if let Err(first_err) =
+                            run_wal_checkpoint(&io, &conn, &cfg.checkpoint_mode)
+                        {
+                            if cfg.retry_checkpoint_on_err {
+                                run_wal_checkpoint(&io, &conn, &cfg.checkpoint_mode).map_err(
+                                    |retry_err| {
+                                        format!(
+                                            "checkpoint failed ({first_err}) and retry failed ({retry_err})"
+                                        )
+                                    },
+                                )?;
+                            } else {
+                                return Err(first_err);
+                            }
+                        }
                     }
                     if cfg.vacuum_every > 0 && seq % cfg.vacuum_every == 0 {
                         exec_stmt(&io, &conn, "VACUUM;")?;

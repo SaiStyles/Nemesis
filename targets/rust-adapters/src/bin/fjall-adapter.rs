@@ -119,12 +119,12 @@ impl NemesisAdapter for FjallAdapter {
                 .map_err(|e| format!("fjall persist seq={seq} failed: {e}"))?;
         }
 
-        if self.cfg.rotate_every > 0 && seq % self.cfg.rotate_every == 0 {
+        if self.cfg.rotate_every > 0 && seq.is_multiple_of(self.cfg.rotate_every) {
             self.ks
                 .rotate_memtable_and_wait()
                 .map_err(|e| format!("fjall rotate_memtable seq={seq} failed: {e}"))?;
         }
-        if self.cfg.compact_every > 0 && seq % self.cfg.compact_every == 0 {
+        if self.cfg.compact_every > 0 && seq.is_multiple_of(self.cfg.compact_every) {
             self.ks
                 .major_compact()
                 .map_err(|e| format!("fjall major_compact seq={seq} failed: {e}"))?;

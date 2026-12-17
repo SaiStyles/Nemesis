@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # 100% Rootless, Hermetic, Byte-Reproducible, SHA-256 Pinned Target Pack Builder for Nemesis
 # Builds read-only ext4 GenericPack images into `.nemesis-cache/packs/<name>.img`:
-#   valkey, tantivy, turso, fjall, redb, litestream, nats
+#   Core 7 (default): valkey, tantivy, turso, fjall, redb, litestream, nats
+#   Week-4 packs:     qdrant, pg18, etcd-cluster, nats-cluster, valkey-cluster
 # Usage:
-#   ./scripts/build-packs.sh                   # build all 7 packs
-#   ./scripts/build-packs.sh valkey tantivy    # build specific packs
+#   ./scripts/build-packs.sh                       # build core 7 packs
+#   ./scripts/build-packs.sh --all                 # build all 12 packs (+ base-ext4-256m.img)
+#   ./scripts/build-packs.sh turso qdrant etcd-cluster
 set -euo pipefail
 umask 022
 export TZ=UTC
@@ -17,12 +19,15 @@ PACK_OUT="$CACHE_DIR/packs"
 STAGE_ROOT="$CACHE_DIR/work-packs.$$"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
 REMAPPED_FLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$RUSTUP_HOME_DIR=/rustup --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$ROOT_DIR=/nemesis"
 
-VALKEY_URL="https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/valkey-9.2.2-r0.apk"
+ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64"
+
+VALKEY_URL="$ALPINE_MAIN/valkey-9.2.2-r0.apk"
 VALKEY_FILE="valkey-9.2.2-r0.apk"
 VALKEY_SHA256="659c7dc6faea29e77bc14dddd6768ada0d0f16a0193207eb4c2ec58f508dcb13"
 
@@ -34,10 +39,42 @@ NATS_URL="https://github.com/nats-io/nats-server/releases/download/v2.15.4/nats-
 NATS_FILE="nats-server-v2.15.4-linux-amd64.tar.gz"
 NATS_SHA256="f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85"
 
+QDRANT_URL="https://github.com/qdrant/qdrant/releases/download/v1.20.4/qdrant-v1.20.4-x86_64-unknown-linux-musl.tar.gz"
+QDRANT_FILE="qdrant-v1.20.4-x86_64-unknown-linux-musl.tar.gz"
+QDRANT_SHA256="fedecfafd69993441912f779323b8a016145c05ec00feafc13ca71984c09fe38"
+
+ETCD_URL="https://github.com/etcd-io/etcd/releases/download/v3.7.5/etcd-v3.7.5-linux-amd64.tar.gz"
+ETCD_FILE="etcd-v3.7.5-linux-amd64.tar.gz"
+ETCD_SHA256="c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4"
+
+# Pinned Alpine v3.25 PostgreSQL 18.7-r1 + liburing closure
+PG18_APKS=(
+  "postgresql18-18.7-r1.apk:0ddc4df5e54e190f929e9173b829f61ff210ae9382232bb72c46634af015c866"
+  "postgresql18-client-18.7-r1.apk:84a8ec7082f172687f88c4617333a2286009b1edb66380fe614c60de3ba9cdeb"
+  "libpq-19.0-r1.apk:43b7a2eb934d94cbdcbb1846c2dfa256bf717aef507394182b645dad3ae002fe"
+  "liburing-2.15-r0.apk:dddaf5f9138914c0e4208acc0032b94c98e90ab8afb399c2c2b28a5114a0b4b0"
+  "icu-libs-78.3-r0.apk:dc44561d30ae4a3b67c4b474f41479917a635b065729efe519a3027fafdd4fb0"
+  "icu-data-en-78.3-r0.apk:db3cbff862a15f1d4c8f6beb63d59cded3fe2c3c17e8533caaff8a94dd6c9ca8"
+  "libcrypto3-3.5.10-r0.apk:9c3030ec11ed1e93de79ed2075e2621d3f40595581df91fe75935d70b68a7b1a"
+  "libssl3-3.5.10-r0.apk:6a470f7a398d115425f2e0393408f5e13e6eba2eebb11091f488e51c91e5d5da"
+  "libldap-2.6.15-r0.apk:43e4c352b4e08e7db3a9f8d605c30afb7071f38ff11ec80936d1ec70f12dbf82"
+  "libsasl-2.1.28-r9.apk:8bc62819ad4a2e90d1bc966865798800eee1ee8ed23134af1bbf0772e67191c9"
+  "gdbm-1.26-r0.apk:de5d5cfcfd3cc5039e7e4f546cd681f8e00c47e8d824559634c44f279c5d31b4"
+  "libxml2-2.13.9-r5.apk:2d12b169bf6ad8f21c3c380feaffd2e9fdec76dbe1bb4afb392e832e0342a25c"
+  "xz-libs-5.8.5-r0.apk:b83186e63e847012ac95f2edd34e61ccf8a6e117079902d576df775846884d5b"
+  "lz4-libs-1.10.0-r1.apk:fa9a17f0881ea53b8023db58ecfead825a425422649e159dde078c4a0c34b37d"
+  "zstd-libs-1.6.0-r1.apk:caf4a298cda1f30b9c538dc51cd6871993f4595d2e05c95d611dab305a713b7b"
+  "zlib-1.4-r0.apk:c81f2e580754a6bebb9b3a17034082d35cfa275723d5a27c47e8bfdfab18aca7"
+  "libgcc-15.2.0-r9.apk:fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16"
+  "libstdc++-15.2.0-r9.apk:f4929ec367086be137ccf13149faae1675e3a6d5affaa9ed3bb21d8202c3f37f"
+  "readline-8.3.3-r1.apk:066658219a8e18f88abefff0dd71d44fabf30b65acb5ed28de03d56edc1d117a"
+  "libncursesw-6.6_p20261114-r0.apk:8b587a65d09ecbd5d83ad02bec88eaacf7c7420539bf4a8597b42c541216dceb"
+)
+
 mkdir -p "$DL_DIR" "$PACK_OUT"
 
 NEMESIS_BIN="${NEMESIS_BIN:-$ROOT_DIR/target/release/nemesis}"
-if [[ ! -x "$NEMESIS_BIN" ]]; then
+if [[ ! -x "$NEMESIS_BIN" ]] || [[ -n "$(find "$ROOT_DIR/crates" -name '*.rs' -newer "$NEMESIS_BIN" -print -quit 2>/dev/null)" ]]; then
   echo "Building release nemesis CLI..."
   cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" --release --bin nemesis
 fi
@@ -74,6 +111,8 @@ fetch_pinned() {
 
 if [[ "$#" -eq 0 ]]; then
   TARGETS=(valkey tantivy turso fjall redb litestream nats)
+elif [[ "$1" == "--all" ]]; then
+  TARGETS=(valkey tantivy turso fjall redb litestream nats qdrant pg18 etcd-cluster nats-cluster valkey-cluster)
 else
   TARGETS=("$@")
 fi
@@ -81,13 +120,15 @@ fi
 NEED_RUST_ADAPTERS=0
 NEED_TANTIVY=0
 NEED_TURSO=0
+NEED_DISK_256M=0
 for t in "${TARGETS[@]}"; do
   case "$t" in
-    valkey|fjall|redb|litestream|nats) NEED_RUST_ADAPTERS=1 ;;
+    valkey|fjall|redb|litestream|nats|qdrant|pg18|nats-cluster|valkey-cluster) NEED_RUST_ADAPTERS=1 ;;
+    etcd-cluster) NEED_RUST_ADAPTERS=1; NEED_DISK_256M=1 ;;
     tantivy) NEED_TANTIVY=1 ;;
     turso) NEED_TURSO=1 ;;
     *)
-      echo "ERROR: unknown pack target '$t' (supported: valkey tantivy turso fjall redb litestream nats)" >&2
+      echo "ERROR: unknown pack target '$t' (supported: valkey tantivy turso fjall redb litestream nats qdrant pg18 etcd-cluster nats-cluster valkey-cluster)" >&2
       exit 1
       ;;
   esac
@@ -115,6 +156,26 @@ fi
 RUST_ADAPTERS_BIN="$ROOT_DIR/targets/rust-adapters/target/x86_64-unknown-linux-musl/release"
 TANTIVY_BIN="$ROOT_DIR/targets/tantivy-adapter/target/x86_64-unknown-linux-musl/release/nemesis-tantivy-adapter"
 TURSO_BIN="$ROOT_DIR/targets/turso-adapter/target/x86_64-unknown-linux-musl/release/nemesis-turso-adapter"
+
+if [[ "$NEED_DISK_256M" -eq 1 ]]; then
+  DISK_256="$CACHE_DIR/base-ext4-256m.img"
+  if [[ ! -f "$DISK_256" ]]; then
+    echo "[disk] Building deterministic 256 MiB ext4 base disk ($DISK_256)..."
+    rm -f "$DISK_256.tmp"
+    truncate -s 256M "$DISK_256.tmp"
+    MKE2FS_CONFIG="$CACHE_DIR/host-tools/etc/mke2fs.conf" \
+    SOURCE_DATE_EPOCH=1765929600 E2FSPROGS_FAKE_TIME=1765929600 TZ=UTC LC_ALL=C \
+      "$CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" \
+      --library-path "$CACHE_DIR/host-tools/lib" \
+      "$CACHE_DIR/host-tools/sbin/mke2fs" \
+      -t ext4 -b 4096 \
+      -O has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
+      -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=11111111-2222-4333-8444-555555555556,root_owner=0:0 \
+      -U 11111111-2222-4333-8444-555555555557 \
+      -F -q "$DISK_256.tmp"
+    mv "$DISK_256.tmp" "$DISK_256"
+  fi
+fi
 
 pack_one() {
   local name="$1"
@@ -154,6 +215,66 @@ pack_one() {
       mv "$stage/nats-server-v2.15.4-linux-amd64/nats-server" "$stage/bin/nats-server"
       rm -rf "$stage/nats-server-v2.15.4-linux-amd64"
       ;;
+    qdrant)
+      fetch_pinned "$QDRANT_URL" "$QDRANT_FILE" "$QDRANT_SHA256"
+      cp "$RUST_ADAPTERS_BIN/qdrant-adapter" "$stage/bin/nemesis-adapter"
+      tar -xzf "$DL_DIR/$QDRANT_FILE" -C "$stage/bin" qdrant
+      ;;
+    pg18)
+      local raw="$STAGE_ROOT/pg18-raw"
+      rm -rf "$raw"
+      mkdir -p "$raw" "$stage/lib" "$stage/share"
+      for entry in "${PG18_APKS[@]}"; do
+        local apk="${entry%%:*}"
+        local sha="${entry#*:}"
+        fetch_pinned "$ALPINE_MAIN/$apk" "$apk" "$sha"
+        tar --warning=no-unknown-keyword -ixzf "$DL_DIR/$apk" -C "$raw"
+      done
+      cp "$RUST_ADAPTERS_BIN/pg18-adapter" "$stage/bin/nemesis-adapter"
+      for b in postgres initdb pg_ctl psql; do
+        local src
+        src="$(find "$raw/usr" -type f -name "$b" | sort | sed -n '1p')"
+        if [[ -z "$src" ]]; then
+          echo "ERROR: missing required PostgreSQL 18 binary '$b' in extracted APKs" >&2
+          exit 1
+        fi
+        cp "$src" "$stage/bin/$b"
+      done
+      for libdir in "$raw/usr/lib" "$raw/lib"; do
+        if [[ -d "$libdir" ]]; then
+          while IFS= read -r so; do
+            cp -af "$so" "$stage/lib/"
+          done < <(find "$libdir" -maxdepth 2 \( -name '*.so' -o -name '*.so.*' \) | sort)
+        fi
+      done
+      [[ -d "$raw/usr/lib/postgresql18" ]] && cp -a "$raw/usr/lib/postgresql18" "$stage/lib/"
+      [[ -d "$raw/usr/share/postgresql18" ]] && cp -a "$raw/usr/share/postgresql18" "$stage/share/"
+      [[ -d "$raw/usr/share/icu" ]] && cp -a "$raw/usr/share/icu" "$stage/share/"
+      rm -rf "$raw"
+      ;;
+    etcd-cluster)
+      fetch_pinned "$ETCD_URL" "$ETCD_FILE" "$ETCD_SHA256"
+      cp "$RUST_ADAPTERS_BIN/etcd-cluster-adapter" "$stage/bin/nemesis-adapter"
+      tar -xzf "$DL_DIR/$ETCD_FILE" -C "$stage" etcd-v3.7.5-linux-amd64/etcd
+      mv "$stage/etcd-v3.7.5-linux-amd64/etcd" "$stage/bin/etcd"
+      rm -rf "$stage/etcd-v3.7.5-linux-amd64"
+      ;;
+    nats-cluster)
+      fetch_pinned "$NATS_URL" "$NATS_FILE" "$NATS_SHA256"
+      cp "$RUST_ADAPTERS_BIN/nats-cluster-adapter" "$stage/bin/nemesis-adapter"
+      tar -xzf "$DL_DIR/$NATS_FILE" -C "$stage" nats-server-v2.15.4-linux-amd64/nats-server
+      mv "$stage/nats-server-v2.15.4-linux-amd64/nats-server" "$stage/bin/nats-server"
+      rm -rf "$stage/nats-server-v2.15.4-linux-amd64"
+      ;;
+    valkey-cluster)
+      fetch_pinned "$VALKEY_URL" "$VALKEY_FILE" "$VALKEY_SHA256"
+      cp "$RUST_ADAPTERS_BIN/valkey-cluster-adapter" "$stage/bin/nemesis-adapter"
+      tar --warning=no-unknown-keyword -ixzf "$DL_DIR/$VALKEY_FILE" -C "$stage" \
+        usr/bin/valkey-server usr/bin/valkey-check-aof
+      mv "$stage/usr/bin/valkey-server" "$stage/bin/valkey-server"
+      mv "$stage/usr/bin/valkey-check-aof" "$stage/bin/valkey-check-aof"
+      rm -rf "$stage/usr"
+      ;;
   esac
 
   chmod 0755 "$stage/bin"/*
@@ -169,6 +290,10 @@ rm -rf "$STAGE_ROOT"
 echo "=== Pack Build Complete ($PACK_OUT) ==="
 (
   cd "$PACK_OUT"
-  sha256sum ./*.img > manifest.sha256
+  if [[ -f "$CACHE_DIR/base-ext4-256m.img" ]]; then
+    sha256sum ./*.img ../base-ext4-256m.img > manifest.sha256
+  else
+    sha256sum ./*.img > manifest.sha256
+  fi
   cat manifest.sha256
 )

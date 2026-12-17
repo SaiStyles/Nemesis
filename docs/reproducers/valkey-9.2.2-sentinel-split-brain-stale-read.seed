@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "kind": "cluster_seed",
+  "nemesis_version": "0.1.0",
+  "topology": {
+    "server_nodes": [
+      1,
+      2,
+      3
+    ],
+    "client_node": 10,
+    "server_memory_mb": 192,
+    "client_memory_mb": 128
+  },
+  "target": {
+    "name": "valkey-9.2.2-sentinel-split",
+    "tools_img": ".nemesis-cache/packs/valkey-cluster.img",
+    "adapter": "bin/nemesis-adapter",
+    "server_config_json": "{\"appendfsync\":\"always\",\"sentinel\":true,\"min_replicas_to_write\":1,\"min_replicas_max_lag\":1,\"down_after_ms\":400,\"failover_timeout_ms\":800}",
+    "client_adapter": "bin/nemesis-adapter",
+    "cluster_settle_ms": 2500,
+    "run_pack_verify": true
+  },
+  "workload": {
+    "workload_seed": 555,
+    "num_clients": 3,
+    "total_ops": 110,
+    "key_space": 2,
+    "op_timeout_ms": 1500,
+    "write_pct": 50,
+    "cas_pct": 20
+  },
+  "fault_schedule": {
+    "net_seed": 555,
+    "faults": [
+      {
+        "trigger": {
+          "when": "after_ops_completed",
+          "ops": 10
+        },
+        "action": {
+          "action": "set_partition",
+          "blocked_links": [
+            [
+              1,
+              2
+            ],
+            [
+              2,
+              1
+            ],
+            [
+              1,
+              3
+            ],
+            [
+              3,
+              1
+            ]
+          ],
+          "replace": true
+        }
+      },
+      {
+        "trigger": {
+          "when": "after_prev_ms",
+          "ms": 3500
+        },
+        "action": {
+          "action": "heal_network"
+        }
+      }
+    ]
+  },
+  "accel": "kvm",
+  "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+  "tools_sha256": "144ebe774ed70323c9c2544f861eb2cb552e67914080f0cb166c9d6dd0ba410e",
+  "expected_failure": {
+    "violation_kinds": [
+      "linearizability_violation"
+    ],
+    "offending_key": "k01",
+    "witness_op_ids": [
+      96
+    ],
+    "digest_sha256": "b7e9f186c6b6ccf1c38e808fb1554824bf090c040f139beca9e6ed7261154628"
+  },
+  "summary": {
+    "ops_attempted": 112,
+    "ops_ok": 89,
+    "ops_indeterminate": 6,
+    "ops_err": 17,
+    "boot_wall_ms": 431,
+    "total_wall_ms": 6198,
+    "switch_stats": {
+      "frames_rx": 3607,
+      "frames_forwarded": 3470,
+      "frames_broadcast": 98,
+      "frames_dropped_partition": 105,
+      "frames_dropped_random": 0,
+      "frames_duplicated": 0,
+      "frames_delayed": 0,
+      "frames_dropped_disconnected": 0,
+      "frames_dropped_queue_full": 0
+    },
+    "node_crash_disk_sha_prefixes": {}
+  },
+  "recorded_history_file": "valkey-9.2.2-sentinel-split-brain-stale-read.history.jsonl"
+}

@@ -24,12 +24,22 @@ const OUTBOUND_QUEUE_CAP: usize = 512;
 const MAX_TRACE_EVENTS: usize = 100_000;
 /// Per-node cap on learned unicast MAC entries so a hostile guest cannot OOM the switch or evict peers.
 const MAX_MACS_PER_NODE: usize = 64;
+/// Upper bound on simulated per-frame delay so `Instant::now() + Duration` can never overflow.
+const MAX_DELAY_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct NetSwitchConfig {
     pub nodes: Vec<NodeId>,
     pub socket_dir: PathBuf,
     pub seed: u64,
+}
+
+/// Per-directed-link impairment overriding global `NetFaultMatrix` drop/dup/delay settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkImpairment {
+    pub drop_pct: u8,
+    pub duplicate_pct: u8,
+    pub delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +53,14 @@ pub struct NetFaultMatrix {
     pub duplicate_pct: u8,
     /// Optional bounded deterministic jitter delay (0 = immediate delivery).
     pub delay_ms: u64,
+    /// Optional directed-link overrides taking precedence over global drop/dup/delay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_overrides: BTreeMap<(NodeId, NodeId), LinkImpairment>,
+    /// One-shot TCP-payload triggers `(trigger_src, trigger_dst, block_src, block_dst)`:
+    /// allows TCP SYN/SYN-ACK handshake to complete, then atomically inserts `(block_src, block_dst)`
+    /// into `blocked_links` the moment a TCP segment with non-empty payload flows `trigger_src -> trigger_dst`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_payload_block_triggers: Vec<(NodeId, NodeId, NodeId, NodeId)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,12 +352,49 @@ impl NetSwitchHandle {
         st.faults.blocked_links.insert((b, a));
     }
 
+    pub fn add_blocked_links(&self, links: impl IntoIterator<Item = (NodeId, NodeId)>) {
+        let mut st = self.state.lock().unwrap();
+        st.faults.blocked_links.extend(links);
+    }
+
+    pub fn set_link_impairment(&self, src: NodeId, dst: NodeId, mut imp: LinkImpairment) {
+        imp.drop_pct = imp.drop_pct.min(100);
+        imp.duplicate_pct = imp.duplicate_pct.min(100);
+        imp.delay_ms = imp.delay_ms.min(MAX_DELAY_MS);
+        let mut st = self.state.lock().unwrap();
+        st.faults.link_overrides.insert((src, dst), imp);
+    }
+
+    pub fn clear_link_impairments(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.faults.link_overrides.clear();
+    }
+
+    /// Arm a one-shot TCP-payload-triggered unidirectional blackhole:
+    /// TCP SYN/SYN-ACK between `trigger_src` and `trigger_dst` succeeds cleanly, and as soon as
+    /// `trigger_src` sends a TCP segment carrying application payload (e.g. an HTTP POST request)
+    /// to `trigger_dst`, `block_src -> block_dst` is atomically blocked (dropping the HTTP response).
+    pub fn block_after_tcp_payload(
+        &self,
+        trigger_src: NodeId,
+        trigger_dst: NodeId,
+        block_src: NodeId,
+        block_dst: NodeId,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        st.faults
+            .tcp_payload_block_triggers
+            .push((trigger_src, trigger_dst, block_src, block_dst));
+    }
+
     pub fn heal_all(&self) {
         let mut st = self.state.lock().unwrap();
         st.faults.blocked_links.clear();
         st.faults.drop_pct = 0;
         st.faults.duplicate_pct = 0;
         st.faults.delay_ms = 0;
+        st.faults.link_overrides.clear();
+        st.faults.tcp_payload_block_triggers.clear();
     }
 
     pub fn set_drop_pct(&self, pct: u8) {
@@ -354,7 +409,7 @@ impl NetSwitchHandle {
 
     pub fn set_delay_ms(&self, ms: u64) {
         let mut st = self.state.lock().unwrap();
-        st.faults.delay_ms = ms;
+        st.faults.delay_ms = ms.min(MAX_DELAY_MS);
     }
 
     pub fn stats(&self) -> NetSwitchStats {
@@ -551,7 +606,9 @@ async fn run_node_listener(
             run_node_writer(writer, rx, writer_shutdown).await;
         }));
 
+        let mut frame_reader = QemuFrameReader::new();
         loop {
+            let mut accept_backoff = false;
             tokio::select! {
                 biased;
                 res = shutdown.wait_for(|&s| s) => {
@@ -568,6 +625,7 @@ async fn run_node_listener(
                         }
                         Err(e) => {
                             warn!("nemesis-net node {node_id} accept error during active conn: {e}");
+                            accept_backoff = true;
                         }
                     }
                 }
@@ -576,7 +634,7 @@ async fn run_node_listener(
                     debug!("nemesis-net node {node_id} writer exited");
                     break;
                 }
-                read_res = read_qemu_frame(&mut reader) => {
+                read_res = frame_reader.read_next(&mut reader) => {
                     match read_res {
                         Ok(Some(frame)) => {
                             route_frame(node_id, frame, &state);
@@ -592,6 +650,9 @@ async fn run_node_listener(
                     }
                 }
             }
+            if accept_backoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
 
         // Abort & await writer task cleanly before cleaning up sender/MAC table.
@@ -605,6 +666,89 @@ async fn run_node_listener(
             break;
         }
     }
+}
+
+/// Cancel-safe incremental reader for QEMU `-netdev stream` frames (4-byte BE length + Ethernet bytes).
+struct QemuFrameReader {
+    len_buf: [u8; 4],
+    len_pos: usize,
+    body: Vec<u8>,
+    body_pos: usize,
+    reading_body: bool,
+}
+
+impl QemuFrameReader {
+    fn new() -> Self {
+        Self {
+            len_buf: [0u8; 4],
+            len_pos: 0,
+            body: Vec::new(),
+            body_pos: 0,
+            reading_body: false,
+        }
+    }
+
+    async fn read_next<R: AsyncReadExt + Unpin>(&mut self, reader: &mut R) -> Result<Option<Vec<u8>>> {
+        if !self.reading_body {
+            while self.len_pos < 4 {
+                let n = reader.read(&mut self.len_buf[self.len_pos..]).await?;
+                if n == 0 {
+                    if self.len_pos == 0 {
+                        return Ok(None);
+                    }
+                    anyhow::bail!("unexpected EOF mid-frame length header");
+                }
+                self.len_pos += n;
+            }
+            let len = u32::from_be_bytes(self.len_buf) as usize;
+            self.len_pos = 0;
+            if len == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            anyhow::ensure!(
+                len <= MAX_FRAME_LEN,
+                "QEMU stream frame exceeds cap ({len} > {MAX_FRAME_LEN})"
+            );
+            self.body.resize(len, 0);
+            self.body_pos = 0;
+            self.reading_body = true;
+        }
+        while self.body_pos < self.body.len() {
+            let n = reader.read(&mut self.body[self.body_pos..]).await?;
+            if n == 0 {
+                anyhow::bail!("unexpected EOF mid-frame body");
+            }
+            self.body_pos += n;
+        }
+        self.reading_body = false;
+        self.body_pos = 0;
+        Ok(Some(std::mem::take(&mut self.body)))
+    }
+}
+
+/// Returns `true` if `frame` is an IPv4 TCP Ethernet frame carrying non-empty application payload
+/// (i.e., post-handshake data, NOT pure SYN/SYN-ACK/ACK/FIN control segments).
+fn is_ipv4_tcp_with_payload(frame: &[u8]) -> bool {
+    if frame.len() < 14 + 20 {
+        return false;
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+        return false;
+    }
+    let ip = &frame[14..];
+    if (ip[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = ((ip[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || ip.len() < ihl + 20 {
+        return false;
+    }
+    if ip[9] != 6 {
+        return false;
+    }
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let tcp_hdr_len = ((ip[ihl + 12] >> 4) as usize) * 4;
+    tcp_hdr_len >= 20 && total_len > ihl.saturating_add(tcp_hdr_len)
 }
 
 /// Read one QEMU `-netdev stream` frame: 4-byte big-endian length prefix + raw Ethernet bytes.
@@ -675,11 +819,30 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
             .collect()
     };
 
-    let drop_pct = st.faults.drop_pct;
-    let dup_pct = st.faults.duplicate_pct;
-    let delay_ms = st.faults.delay_ms;
+    let global_drop_pct = st.faults.drop_pct;
+    let global_dup_pct = st.faults.duplicate_pct;
+    let global_delay_ms = st.faults.delay_ms;
+
+    let has_tcp_payload =
+        !st.faults.tcp_payload_block_triggers.is_empty() && is_ipv4_tcp_with_payload(&frame);
 
     for (dst, was_flood) in targets {
+        if has_tcp_payload {
+            let mut newly_blocked = Vec::new();
+            st.faults
+                .tcp_payload_block_triggers
+                .retain(|&(t_src, t_dst, b_src, b_dst)| {
+                    if t_src == src && t_dst == dst {
+                        newly_blocked.push((b_src, b_dst));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            for link in newly_blocked {
+                st.faults.blocked_links.insert(link);
+            }
+        }
         if st.faults.blocked_links.contains(&(src, dst)) {
             st.stats.frames_dropped_partition += 1;
             st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropPartition);
@@ -689,6 +852,18 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
         let Some(sender) = st.senders.get(&dst).cloned() else {
             st.stats.frames_dropped_disconnected += 1;
             continue;
+        };
+        let (drop_pct, dup_pct, delay_ms) = match st.faults.link_overrides.get(&(src, dst)) {
+            Some(ov) => (
+                ov.drop_pct.min(100),
+                ov.duplicate_pct.min(100),
+                ov.delay_ms.min(MAX_DELAY_MS),
+            ),
+            None => (
+                global_drop_pct.min(100),
+                global_dup_pct.min(100),
+                global_delay_ms.min(MAX_DELAY_MS),
+            ),
         };
         if drop_pct > 0 && st.link_rng(src, dst).gen_range(0..100) < drop_pct {
             st.stats.frames_dropped_random += 1;
@@ -716,7 +891,7 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
         let out_seq = st.next_outbound_seq;
         st.next_outbound_seq += 1;
         let deliver_at = if delay > 0 {
-            Some(Instant::now() + Duration::from_millis(delay))
+            Instant::now().checked_add(Duration::from_millis(delay))
         } else {
             None
         };
@@ -750,7 +925,7 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
             let dup_seq = st.next_outbound_seq;
             st.next_outbound_seq += 1;
             let dup_at = if dup_delay > 0 {
-                Some(Instant::now() + Duration::from_millis(dup_delay))
+                Instant::now().checked_add(Duration::from_millis(dup_delay))
             } else {
                 None
             };

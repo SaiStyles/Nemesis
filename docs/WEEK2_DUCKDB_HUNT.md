@@ -17,12 +17,12 @@ During Week-2 validation of Nemesis's **NBD-Barrier CoW Branching (`nemesis swee
    - Also confirmed an authentic Linux `ext4` kernel behavior when fuzzing `mount()` itself (`recovery_flush = 1`): tearing the unjournaled 1024-byte primary ext4 superblock across sectors 2–3 triggers `EXT4-fs` `metadata_csum` `-EBADMSG`. Nemesis therefore separates `mount()` barriers (`<= rec_mount_end_epoch`) from database recovery barriers (`> rec_mount_end_epoch`) by default so database sweeps never false-flag ext4's unjournaled superblock.
 
 2. **Independent Automated Discovery of `duckdb/duckdb#27837` in Unmodified `DuckDB v2.0.1`:**
-   - **Upstream Status (Verified 2026-12-17):** This exact bug is tracked upstream as open issue **[duckdb/duckdb#27837](https://github.com/duckdb/duckdb/issues/27837)** (filed 2026-10-25, root-caused 2026-11-21) with open, approved fix PRs **#29393** (*"Never rewrite a metadata block the active header references"*) and **#29518** (*"Fix sigkill metadata reuse policy"*), still unmerged on `main` and unfixed in released `v2.0.1`. Nemesis discovered and localized it autonomously in **28.2 seconds** with zero prior knowledge of `#27837`.
+   - **Upstream Status:** At discovery, tracked upstream as open issue **[duckdb/duckdb#27837](https://github.com/duckdb/duckdb/issues/27837)** (filed 2026-10-25, root-caused 2026-11-21) with fix PRs **#29393** (*"Never rewrite a metadata block the active header references"*) and **#29518** (*"Fix sigkill metadata reuse policy"*). *Status update (`2026-12-17`): `#27837` was closed upstream on `2026-12-17`; the bug remains reproducible in released `DuckDB v2.0.1`.* Nemesis discovered and localized it autonomously in **28.2 seconds** (and **1.25 s / 1 boot** once Week-3 UCB1 `nemesis search` was added) with zero prior knowledge of `#27837`.
    - **Severity:** Critical — permanent, unrecoverable `Data Corruption Error` on a clean `ext4` filesystem under DuckDB's default durable `fsync_mode = STANDARD` (note: on Linux, DuckDB's `fsync_mode = FULL` falls through to the exact same `fdatasync(fd)` path in `src/common/local_file_system.cpp:829-850`; `F_FULLFSYNC` is macOS/iOS only).
-   - **1-Command Reproducer (`2.4 KB` seed + exact-disk sidecar):**
-     - Live end-to-end KVM replay (`~1.06 s`, `exact_digest_match=true`):
+   - **1-Command Reproducer (`2,097 B` UCB1 seed at `freeze_before_flush: 28`, `5` acked ops + exact-disk sidecar; initial linear sweep also hit `FLUSH #38`, `7` acked ops):**
+     - Live end-to-end KVM replay (`~1.07 s`, `exact_digest_match=true`):
        `./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed`
-     - Bit-exact disk replay (`~0.50 s`, `exact_digest_match=true`):
+     - Bit-exact disk replay (`~0.49 s`, `exact_digest_match=true`):
        `./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk`
 
 ---

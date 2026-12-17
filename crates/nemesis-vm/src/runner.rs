@@ -4,19 +4,74 @@ use nemesis_protocol::{
     ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 use tracing::debug;
 
 const MAX_UNIX_SOCK_LEN: usize = 104;
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DIAG_LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut raw = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("virtio-serial RPC line exceeded {max_bytes}B cap"),
+                ));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = buf.len();
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("virtio-serial RPC line exceeded {max_bytes}B cap without newline"),
+                ));
+            }
+            raw.extend_from_slice(buf);
+            reader.consume(take);
+        }
+    }
+    let n = raw.len();
+    let s = String::from_utf8(raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("non-UTF-8 virtio-serial RPC line: {e}"),
+        )
+    })?;
+    out.push_str(&s);
+    Ok(n)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,13 +248,22 @@ impl<'a> Drop for StreamPoisonGuard<'a> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientOpOutcome {
+    pub ok: bool,
+    pub timed_out: bool,
+    pub result_json: String,
+    pub error: Option<String>,
+}
+
 pub struct RunningVm {
-    child: Child,
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-    ctl_guard: SocketGuard,
+    child: Option<Child>,
+    reader: Option<BufReader<OwnedReadHalf>>,
+    writer: Option<OwnedWriteHalf>,
+    ctl_guard: Option<SocketGuard>,
     console_log: PathBuf,
     stderr_log: PathBuf,
+    accel: VmAccel,
     rpc_timeout: Duration,
     ready: ReadyInfo,
     boot_wall_ms: u64,
@@ -276,6 +340,20 @@ impl RunningVm {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) and getppid()/_exit() are async-signal-safe.
+        // Guarantees zero orphaned QEMU processes even if the host receives SIGKILL or OOM-kill.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
 
         let machine_arg = match cfg.accel {
             VmAccel::Kvm => {
@@ -488,7 +566,7 @@ impl RunningVm {
             tokio::select! {
                 biased;
                 _ = &mut cancel => None,
-                res = reader.read_line(&mut line) => Some(Ok(res)),
+                res = read_line_capped(&mut reader, &mut line, MAX_RPC_LINE_BYTES) => Some(Ok(res)),
                 status = child.wait() => Some(Err(status)),
             }
         })
@@ -601,12 +679,13 @@ impl RunningVm {
         }
 
         Ok(Some(Self {
-            child,
-            reader,
-            writer: write_half,
-            ctl_guard,
+            child: Some(child),
+            reader: Some(reader),
+            writer: Some(write_half),
+            ctl_guard: Some(ctl_guard),
             console_log: cfg.console_log,
             stderr_log: cfg.stderr_log,
+            accel: cfg.accel,
             rpc_timeout: cfg.rpc_timeout,
             ready,
             boot_wall_ms,
@@ -625,11 +704,11 @@ impl RunningVm {
     }
 
     pub fn read_console_log(&self) -> String {
-        std::fs::read_to_string(&self.console_log).unwrap_or_default()
+        read_file_tail(&self.console_log, MAX_DIAG_LOG_TAIL_BYTES)
     }
 
     pub fn read_stderr_log(&self) -> String {
-        std::fs::read_to_string(&self.stderr_log).unwrap_or_default()
+        read_file_tail(&self.stderr_log, MAX_DIAG_LOG_TAIL_BYTES)
     }
 
     pub async fn call(&mut self, req: GuestRequest) -> Result<GuestResponse> {
@@ -652,11 +731,19 @@ impl RunningVm {
         };
 
         let deadline = tokio::time::Instant::now() + self.rpc_timeout;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("VM control writer unavailable"))?;
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("VM control reader unavailable"))?;
         let resp = timeout_at(deadline, async {
-            self.writer.write_all(payload.as_bytes()).await?;
-            self.writer.flush().await?;
+            writer.write_all(payload.as_bytes()).await?;
+            writer.flush().await?;
             let mut line = String::new();
-            let n = self.reader.read_line(&mut line).await?;
+            let n = read_line_capped(reader, &mut line, MAX_RPC_LINE_BYTES).await?;
             if n == 0 {
                 bail!("virtio-serial EOF while awaiting response id={req_id}");
             }
@@ -946,14 +1033,195 @@ impl RunningVm {
         }
     }
 
+    pub async fn service_start(
+        &mut self,
+        program: &str,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        ready_tcp: Option<String>,
+        ready_http_path: Option<String>,
+        ready_timeout_ms: u64,
+    ) -> Result<(u32, String)> {
+        let resp = self
+            .call(GuestRequest::ServiceStart {
+                program: program.to_string(),
+                args,
+                env,
+                ready_tcp,
+                ready_http_path,
+                ready_timeout_ms,
+            })
+            .await?;
+        match resp {
+            GuestResponse::ServiceStarted {
+                ok: true,
+                pid,
+                info,
+            } => Ok((pid, info)),
+            GuestResponse::Error { error, .. } => bail!("service_start({program}) failed: {error}"),
+            other => bail!("unexpected service_start response: {other:?}"),
+        }
+    }
+
+    pub async fn service_stop(&mut self) -> Result<usize> {
+        let resp = self.call(GuestRequest::ServiceStop).await?;
+        match resp {
+            GuestResponse::ServiceStopped { ok: true, stopped } => Ok(stopped),
+            GuestResponse::Error { error, .. } => bail!("service_stop failed: {error}"),
+            other => bail!("unexpected service_stop response: {other:?}"),
+        }
+    }
+
+    pub async fn ext4_health(&mut self) -> Result<(bool, u64)> {
+        let resp = self.call(GuestRequest::Ext4Health).await?;
+        match resp {
+            GuestResponse::Ext4HealthState {
+                ok: true,
+                remounted_ro,
+                ext4_errors_count,
+            } => Ok((remounted_ro, ext4_errors_count)),
+            GuestResponse::Error { error, .. } => bail!("ext4_health failed: {error}"),
+            other => bail!("unexpected ext4_health response: {other:?}"),
+        }
+    }
+
+    pub async fn client_op(
+        &mut self,
+        worker_id: u8,
+        adapter: &str,
+        op_json: &str,
+        timeout_ms: u64,
+    ) -> Result<ClientOpOutcome> {
+        let resp = self
+            .call(GuestRequest::ClientOp {
+                worker_id,
+                adapter: adapter.to_string(),
+                op_json: op_json.to_string(),
+                timeout_ms,
+            })
+            .await?;
+        match resp {
+            GuestResponse::ClientOpResult {
+                ok,
+                timed_out,
+                result_json,
+                error,
+            } => Ok(ClientOpOutcome {
+                ok,
+                timed_out,
+                result_json,
+                error,
+            }),
+            GuestResponse::Error { error, .. } => bail!("client_op failed: {error}"),
+            other => bail!("unexpected client_op response: {other:?}"),
+        }
+    }
+
+    /// Convert this `RunningVm` into a concurrent `id`-multiplexed `MultiplexedVm`
+    /// supporting parallel `client_op()` calls over one `virtio-serial` channel with
+    /// zero stream poisoning on timeout or cancellation.
+    pub fn into_multiplexed(mut self) -> Result<MultiplexedVm> {
+        if self.stream_poisoned {
+            bail!("cannot multiplex a poisoned RunningVm stream");
+        }
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("VM child already moved"))?;
+        let mut reader = self
+            .reader
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("VM reader already moved"))?;
+        let writer = self
+            .writer
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("VM writer already moved"))?;
+        let ctl_guard = self
+            .ctl_guard
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("VM ctl_guard already moved"))?;
+        let console_log = self.console_log.clone();
+        let stderr_log = self.stderr_log.clone();
+        let accel = self.accel;
+        let ready = self.ready.clone();
+        let boot_wall_ms = self.boot_wall_ms;
+        let next_req_id = self.next_req_id;
+        // Disarm RunningVm::drop now that ownership moved to MultiplexedVm.
+        self.exited = true;
+
+        let pending = Arc::new(StdMutex::new(PendingState {
+            closed: false,
+            waiters: HashMap::new(),
+        }));
+        let pending_bg = Arc::clone(&pending);
+        let reader_task = tokio::spawn(async move {
+            struct ReaderCloseGuard {
+                pending: Arc<StdMutex<PendingState>>,
+            }
+            impl Drop for ReaderCloseGuard {
+                fn drop(&mut self) {
+                    let mut st = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    st.closed = true;
+                    st.waiters.clear();
+                }
+            }
+            let _close_guard = ReaderCloseGuard {
+                pending: Arc::clone(&pending_bg),
+            };
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match read_line_capped(&mut reader, &mut line, MAX_RPC_LINE_BYTES).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(rpc_resp) = serde_json::from_str::<RpcResponse>(trimmed) {
+                            let tx = pending_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .waiters
+                                .remove(&rpc_resp.id);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(rpc_resp.payload);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(MultiplexedVm {
+            child: AsyncMutex::new(Some(child)),
+            writer: AsyncMutex::new(writer),
+            write_poisoned: AtomicBool::new(false),
+            pending,
+            reader_task,
+            ctl_guard: StdMutex::new(Some(ctl_guard)),
+            console_log,
+            stderr_log,
+            accel,
+            ready,
+            boot_wall_ms,
+            next_req_id: AtomicU64::new(next_req_id),
+        })
+    }
+
     /// Simulated sudden AC power loss: immediate SIGKILL and wait to reap QEMU.
     /// Caller MUST freeze the NBD server first so zero trailing writes/flushes race.
     pub async fn kill_hard(mut self) -> Result<()> {
         if !self.exited {
-            kill_and_reap(&mut self.child).await;
+            if let Some(mut child) = self.child.take() {
+                kill_and_reap(&mut child).await;
+            }
             self.exited = true;
         }
-        self.ctl_guard.cleanup();
+        if let Some(mut g) = self.ctl_guard.take() {
+            g.cleanup();
+        }
         Ok(())
     }
 
@@ -963,14 +1231,22 @@ impl RunningVm {
             if !self.stream_poisoned {
                 let _ = self.call(GuestRequest::Shutdown).await;
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let _ = timeout_at(deadline, self.child.wait()).await;
-            if self.child.try_wait()?.is_none() {
-                kill_and_reap(&mut self.child).await;
+            if let Some(mut child) = self.child.take() {
+                let wait_secs = match self.accel {
+                    VmAccel::Kvm => 3,
+                    VmAccel::TcgIcount => 15,
+                };
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+                let _ = timeout_at(deadline, child.wait()).await;
+                if child.try_wait()?.is_none() {
+                    kill_and_reap(&mut child).await;
+                }
             }
             self.exited = true;
         }
-        self.ctl_guard.cleanup();
+        if let Some(mut g) = self.ctl_guard.take() {
+            g.cleanup();
+        }
         Ok(())
     }
 }
@@ -978,17 +1254,286 @@ impl RunningVm {
 impl Drop for RunningVm {
     fn drop(&mut self) {
         if !self.exited {
-            let _ = self.child.start_kill();
-            // Bounded reap loop prevents zombie QEMU children if RunningVm is dropped on an error path.
-            for _ in 0..25 {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if let Some(mut child) = self.child.take() {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
             }
             self.exited = true;
         }
-        self.ctl_guard.cleanup();
+        if let Some(mut g) = self.ctl_guard.take() {
+            g.cleanup();
+        }
+    }
+}
+
+struct PendingState {
+    closed: bool,
+    waiters: HashMap<u64, oneshot::Sender<GuestResponse>>,
+}
+
+enum RpcCallError {
+    TimedOut(anyhow::Error),
+    Transport(anyhow::Error),
+}
+
+/// Concurrent `id`-multiplexed `virtio-serial` wrapper around a booted microVM (e.g., Client VM `10`).
+/// Supports simultaneous overlapping `client_op()` calls across Tokio tasks without stream poisoning.
+pub struct MultiplexedVm {
+    child: AsyncMutex<Option<Child>>,
+    writer: AsyncMutex<OwnedWriteHalf>,
+    write_poisoned: AtomicBool,
+    pending: Arc<StdMutex<PendingState>>,
+    reader_task: JoinHandle<()>,
+    ctl_guard: StdMutex<Option<SocketGuard>>,
+    console_log: PathBuf,
+    stderr_log: PathBuf,
+    accel: VmAccel,
+    ready: ReadyInfo,
+    boot_wall_ms: u64,
+    next_req_id: AtomicU64,
+}
+
+impl MultiplexedVm {
+    pub fn ready_info(&self) -> &ReadyInfo {
+        &self.ready
+    }
+
+    pub fn boot_wall_ms(&self) -> u64 {
+        self.boot_wall_ms
+    }
+
+    pub fn read_console_log(&self) -> String {
+        read_file_tail(&self.console_log, MAX_DIAG_LOG_TAIL_BYTES)
+    }
+
+    pub fn read_stderr_log(&self) -> String {
+        read_file_tail(&self.stderr_log, MAX_DIAG_LOG_TAIL_BYTES)
+    }
+
+    pub async fn call(&self, req: GuestRequest, call_timeout: Duration) -> Result<GuestResponse> {
+        match self.call_typed(req, call_timeout).await {
+            Ok(r) => Ok(r),
+            Err(RpcCallError::TimedOut(e)) | Err(RpcCallError::Transport(e)) => Err(e),
+        }
+    }
+
+    async fn call_typed(
+        &self,
+        req: GuestRequest,
+        call_timeout: Duration,
+    ) -> std::result::Result<GuestResponse, RpcCallError> {
+        if self.write_poisoned.load(Ordering::Acquire) {
+            return Err(RpcCallError::Transport(anyhow::anyhow!(
+                "multiplexed virtio-serial write stream was poisoned by a cancelled/failed write"
+            )));
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let envelope = RpcRequest {
+            id: req_id,
+            payload: req,
+        };
+        let mut payload = serde_json::to_string(&envelope)
+            .map_err(|e| RpcCallError::Transport(e.into()))?;
+        payload.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Err(RpcCallError::Transport(anyhow::anyhow!(
+                    "virtio-serial control channel is closed before RPC id={req_id}"
+                )));
+            }
+            st.waiters.insert(req_id, tx);
+        }
+
+        struct PendingRemoveGuard<'a> {
+            pending: &'a StdMutex<PendingState>,
+            req_id: u64,
+        }
+        impl Drop for PendingRemoveGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                st.waiters.remove(&self.req_id);
+            }
+        }
+        let _remove_guard = PendingRemoveGuard {
+            pending: &self.pending,
+            req_id,
+        };
+
+        let deadline = tokio::time::Instant::now() + call_timeout;
+        {
+            let mut w = timeout_at(deadline, self.writer.lock())
+                .await
+                .map_err(|_| {
+                    RpcCallError::TimedOut(anyhow::anyhow!(
+                        "multiplexed RPC id={req_id} timed out waiting for writer lock"
+                    ))
+                })?;
+            if self.write_poisoned.load(Ordering::Acquire) {
+                return Err(RpcCallError::Transport(anyhow::anyhow!(
+                    "multiplexed virtio-serial write stream was poisoned before RPC id={req_id}"
+                )));
+            }
+            struct WritePoisonGuard<'a> {
+                flag: &'a AtomicBool,
+                completed: bool,
+            }
+            impl Drop for WritePoisonGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            let mut w_guard = WritePoisonGuard {
+                flag: &self.write_poisoned,
+                completed: false,
+            };
+            let write_res = timeout_at(deadline, async {
+                w.write_all(payload.as_bytes()).await?;
+                w.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {
+                    w_guard.completed = true;
+                }
+                Ok(Err(e)) => {
+                    return Err(RpcCallError::Transport(anyhow::anyhow!(
+                        "multiplexed RPC id={req_id} write failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RpcCallError::TimedOut(anyhow::anyhow!(
+                        "multiplexed RPC id={req_id} write timed out after {call_timeout:?}"
+                    )));
+                }
+            }
+        }
+
+        match timeout_at(deadline, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(RpcCallError::Transport(anyhow::anyhow!(
+                "virtio-serial closed while awaiting RPC id={req_id}"
+            ))),
+            Err(_) => Err(RpcCallError::TimedOut(anyhow::anyhow!(
+                "multiplexed RPC id={req_id} timed out after {call_timeout:?}"
+            ))),
+        }
+    }
+
+    pub async fn client_op(
+        &self,
+        worker_id: u8,
+        adapter: &str,
+        op_json: &str,
+        timeout_ms: u64,
+    ) -> Result<ClientOpOutcome> {
+        // Give host a generous 4s cushion beyond guest's own `timeout_ms` so guest reports `timed_out: true` cleanly.
+        let host_timeout = Duration::from_millis(timeout_ms.saturating_add(4_000));
+        match self
+            .call_typed(
+                GuestRequest::ClientOp {
+                    worker_id,
+                    adapter: adapter.to_string(),
+                    op_json: op_json.to_string(),
+                    timeout_ms,
+                },
+                host_timeout,
+            )
+            .await
+        {
+            Ok(GuestResponse::ClientOpResult {
+                ok,
+                timed_out,
+                result_json,
+                error,
+            }) => Ok(ClientOpOutcome {
+                ok,
+                timed_out,
+                result_json,
+                error,
+            }),
+            Ok(GuestResponse::Error { error, .. }) => bail!("client_op failed: {error}"),
+            Ok(other) => bail!("unexpected client_op response: {other:?}"),
+            Err(RpcCallError::TimedOut(e)) => Ok(ClientOpOutcome {
+                ok: false,
+                timed_out: true,
+                result_json: String::new(),
+                error: Some(format!("{e:#}")),
+            }),
+            Err(RpcCallError::Transport(e)) => {
+                Err(e.context("client VM virtio-serial transport failed during client_op"))
+            }
+        }
+    }
+
+    fn close_pending(&self) {
+        let mut st = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.waiters.clear();
+    }
+
+    pub async fn kill_hard(&self) -> Result<()> {
+        self.reader_task.abort();
+        self.close_pending();
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            kill_and_reap(&mut child).await;
+        }
+        if let Ok(mut g) = self.ctl_guard.lock() {
+            if let Some(mut sg) = g.take() {
+                sg.cleanup();
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown_graceful(&self) -> Result<()> {
+        let (rpc_secs, wait_secs) = match self.accel {
+            VmAccel::Kvm => (2, 3),
+            VmAccel::TcgIcount => (15, 15),
+        };
+        let _ = self
+            .call(GuestRequest::Shutdown, Duration::from_secs(rpc_secs))
+            .await;
+        self.reader_task.abort();
+        self.close_pending();
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+            let _ = timeout_at(deadline, child.wait()).await;
+            if child.try_wait()?.is_none() {
+                kill_and_reap(&mut child).await;
+            }
+        }
+        if let Ok(mut g) = self.ctl_guard.lock() {
+            if let Some(mut sg) = g.take() {
+                sg.cleanup();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MultiplexedVm {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.close_pending();
+        if let Ok(mut child_guard) = self.child.try_lock() {
+            if let Some(mut child) = child_guard.take() {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+        }
+        if let Ok(mut g) = self.ctl_guard.lock() {
+            if let Some(mut sg) = g.take() {
+                sg.cleanup();
+            }
+        }
     }
 }
 
@@ -997,9 +1542,23 @@ async fn kill_and_reap(child: &mut Child) {
     let _ = child.wait().await;
 }
 
+fn read_file_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let take = len.min(max_bytes);
+    if len > take {
+        let _ = f.seek(SeekFrom::Start(len - take));
+    }
+    let mut buf = Vec::with_capacity(take as usize);
+    let _ = f.take(take).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn read_vm_diag(console_log: &Path, stderr_log: &Path) -> String {
-    let console = std::fs::read_to_string(console_log).unwrap_or_default();
-    let stderr = std::fs::read_to_string(stderr_log).unwrap_or_default();
+    let console = read_file_tail(console_log, MAX_DIAG_LOG_TAIL_BYTES);
+    let stderr = read_file_tail(stderr_log, MAX_DIAG_LOG_TAIL_BYTES);
     format!(
         "qemu stderr:\n{}\nguest console:\n{}",
         stderr.trim(),
