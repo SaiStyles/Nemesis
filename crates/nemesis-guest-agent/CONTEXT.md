@@ -1,12 +1,13 @@
 # nemesis-guest-agent — Context Contract (ICM)
 
 ## Purpose
-Minimal static `x86_64-unknown-linux-musl` daemon running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over line-delimited JSON (`NDJSON`) on the `nemesis.ctl` `virtio-serial` port.
+Minimal static `x86_64-unknown-linux-musl` daemon running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over framed `nemesis-protocol` NDJSON on the `nemesis.ctl` `virtio-serial` port.
 
 ## Owned Interfaces
-- **Protocol v1 (`nemesis.ctl`):** Emits `ready` greeting on boot (`protocol_version`, `write_cache`, `mount_ok`, `sqlite_version`), handles `ping`, `kv_put` (`naive_no_fsync` | `no_dir_fsync` | `full_fsync`), `kv_read_all`, `sqlite_open`, `sqlite_put`, `sqlite_verify`, `exec`, `fsck`, `shutdown`.
-- **SQLite Realism:** Keeps a single persistent `/usr/bin/sqlite3` child process open across transactions so `-wal` and `mmap(MAP_SHARED)` `-shm` remain live until host `SIGKILL`. Recovery verification spawns a fresh `/usr/bin/sqlite3` process to exercise full WAL recovery and `PRAGMA integrity_check`.
+- Implements `nemesis-protocol` v2 (`RpcRequest`/`RpcResponse` with `id` framing, `ReadyInfo` with `remounted_ro` & `ext4_errors_count`).
+- **Dual-fence `PersistentSqlite`:** Single-threaded `libc::poll(2)` draining stdout + stderr with in-band dual-stream fences (`.output stderr`/`stdout`), hex-encoded `CAST(X'...' AS TEXT)` writes, validated `PRAGMA journal_mode`/`synchronous`, checked `wal_checkpoint` `busy == 0`, and reaping `Drop`.
+- **Corruption-as-data recovery:** `KvState` reports non-UTF-8/EIO `.val` files cleanly as `CorruptFileEntry` (never crashing the harness); `SqliteVerify` runs a single `sqlite3` invocation with lossless `hex(CAST(... AS BLOB))` row decoding and `symlink_metadata` file inspection.
 
 ## Hard Rules
-- Pure Rust (`std` + `serde`/`serde_json` only) so `x86_64-unknown-linux-musl` builds statically with zero C cross-compilers.
-- Never mask upstream SQLite behavior with extra manual `fsync`s.
+- Pure Rust (`std` + `libc` + `serde`/`serde_json` + `nemesis-protocol`) for zero-dependency musl builds.
+- Never mask upstream SQLite durability with extra manual `fsync`s during workloads.

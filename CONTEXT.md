@@ -7,17 +7,19 @@ Open-core (Apache-2.0) local-first, 100% rootless deterministic crash-consistenc
 1. **Zero `sudo`, zero Docker, zero host kernel patches, zero host `/dev/nbd0`.**
 2. **Never use SUD, `zpoline`, `LD_PRELOAD`, or hardware PMU (`rr`/`Hermit`) engines** (live-disproven against `vDSO` and `mmap(MAP_SHARED)`).
 3. **Faithful Linux/NVMe storage barrier semantics:**
+   - All block I/O is strictly 512B sector-aligned (no sub-sector live-RMW byte smuggling).
    - `NBD_CMD_FLUSH` commits all prior completed volatile writes to durable storage.
-   - `NBD_CMD_FLAG_FUA` commits *only* that write's sectors (and prevents older non-FUA writes from clobbering newer FUA sectors).
-   - Unflushed volatile writes may be dropped, reordered, or torn at 512B sector granularity on sudden `SIGKILL` power-cut.
-4. **Machine-readable, versioned external artifacts** (`bug.seed` JSON v1, `trace.jsonl` v1, `RunReport` JSON v1) so future commercial orchestrators/UIs wrap `nemesis` CLI cleanly without refactoring core crates.
+   - `NBD_CMD_FLAG_FUA` commits *only* that write's sectors and prunes shadowed earlier volatile sectors.
+   - Rebooted post-crash disks normalize durable sector `seq = 0` so new boot writes cleanly supersede crashed blocks.
+4. **Machine-readable, versioned external artifacts** (`bug.seed` JSON v1 `<5 KB`, chronological `trace.jsonl` v1, `RunReport` JSON v1) and byte-reproducible guest images (`SOURCE_DATE_EPOCH` + pinned Alpine `mke2fs 1.47.4`).
 
 ## Active Workspace Map
-- `scripts/build-guest.sh` — Reproducible, SHA-256 pinned rootless Alpine v3.25.1 (`linux-virt 7.3.9` + `sqlite 3.54.1` + `e2fsprogs`) `microvm` initramfs & deterministic 32 MiB ext4 base disk builder.
-- `crates/nemesis-nbd` — Async Rust Unix-socket NBD server, CoW block store, volatile write-cache & crash-amnesia engine, block-event tracer.
-- `crates/nemesis-vm` — QEMU 10.2.1 `microvm` (+ `q35` / `TCG -icount` fallback) launcher, `virtio-serial` JSON protocol client, hard `SIGKILL` power-cut & recovery booter.
-- `crates/nemesis-guest-agent` — Static `x86_64-unknown-linux-musl` PID-1 workload agent (Target A: KV durability calibration; Target B: unmodified `/usr/bin/sqlite3` WAL + `PRAGMA integrity_check`).
-- `crates/nemesis-oracle` — Versioned `bug.seed` / `trace.jsonl` / `RunReport` schemas, Durability + Integrity oracles, and causal volatile-write delta-shrinker.
-- `crates/nemesis-cli` — User-facing `nemesis` CLI (`run`, `campaign`, `replay`, `shrink`, `inspect`).
+- `scripts/build-guest.sh` — Hermetic, byte-reproducible, SHA-256 pinned Alpine v3.25.1 (`linux-virt 7.3.9` + `sqlite 3.54.1` + `e2fsprogs 1.47.4`) `microvm` initramfs & 32 MiB ext4 base disk builder.
+- `crates/nemesis-protocol` — Single-source framed `nemesis.ctl` v2 NDJSON wire protocol shared by host and guest.
+- `crates/nemesis-nbd` — Spec-validated async Unix-socket NBD server, CoW 512B block store, crash-amnesia engine, `PreFlushBarrier` CoW recorder.
+- `crates/nemesis-vm` — Supervised QEMU 10.2.1 `microvm` (`KVM` + deterministic `TCG -icount shift=2`) launcher, `virtio-serial` client, `SIGKILL` power-cut & recovery booter.
+- `crates/nemesis-guest-agent` — Static `x86_64-unknown-linux-musl` PID-1 daemon (`poll(2)` dual-fence SQLite driver, corruption-as-data KV & SQLite verifiers, ext4 health telemetry).
+- `crates/nemesis-oracle` — Versioned v1 schemas, panic-free Durability & Integrity oracles, flush-calibrated campaigns, violation-preserving memoized `ddmin` shrinker.
+- `crates/nemesis-cli` — User-facing `nemesis` CLI (`run`, `campaign`, `replay`, `inspect`).
 - `_shared/change-impact.md` — Cross-crate schema & wire-protocol impact table.
 - `docs/PHASE0_AUDIT.md` — Live-verified Phase-0 architecture, boot, and bug-yield audit receipts.

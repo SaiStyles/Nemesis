@@ -1,7 +1,11 @@
-use crate::protocol::{GuestRequest, GuestResponse, KvSyncMode, ReadyInfo, SqliteVerifyResult};
 use anyhow::{bail, Context, Result};
+use nemesis_protocol::{
+    GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo, RpcRequest, RpcResponse,
+    SqliteVerifyResult, PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -9,15 +13,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 use tracing::debug;
+
+const MAX_UNIX_SOCK_LEN: usize = 104;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VmAccel {
-    /// Fast hardware-accelerated KVM microvm (~325ms boot).
+    /// Fast hardware-accelerated KVM microvm (~300ms boot).
     Kvm,
-    /// Deterministic single-vCPU TCG with fixed icount shift=2 (works without /dev/kvm).
+    /// Deterministic single-vCPU TCG with fixed icount shift=2 & pinned VM RTC (no /dev/kvm required).
     TcgIcount,
 }
 
@@ -62,6 +68,7 @@ pub struct VmConfig {
     pub nbd_socket: PathBuf,
     pub ctl_socket: PathBuf,
     pub console_log: PathBuf,
+    pub stderr_log: PathBuf,
     pub accel: VmAccel,
     pub memory_mb: u32,
     pub boot_timeout: Duration,
@@ -86,6 +93,7 @@ impl VmConfig {
             nbd_socket,
             ctl_socket: work_dir.join("ctl.sock"),
             console_log: work_dir.join("console.log"),
+            stderr_log: work_dir.join("qemu.stderr.log"),
             accel,
             memory_mb: 256,
             boot_timeout,
@@ -95,21 +103,86 @@ impl VmConfig {
     }
 }
 
+/// RAII Unix socket cleanup guard so ctl.sock is never leaked on any boot error path.
+struct SocketGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl SocketGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn cleanup(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn validate_sock_path(label: &str, path: &Path) -> Result<String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > MAX_UNIX_SOCK_LEN {
+        bail!(
+            "{label} Unix socket path exceeds {MAX_UNIX_SOCK_LEN}B SUN_LEN limit ({} bytes): {}",
+            bytes.len(),
+            path.display()
+        );
+    }
+    let s = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{label} path is not valid UTF-8: {}", path.display()))?;
+    Ok(s.to_string())
+}
+
+fn escape_qemu_opt(val: &str) -> String {
+    val.replace(',', ",,")
+}
+
+/// Drop guard that marks a `RunningVm`'s control stream poisoned if a `call()` future is cancelled
+/// mid-flight (e.g., via `timeout` or `tokio::select!`), preventing shifted RPC responses.
+struct StreamPoisonGuard<'a> {
+    poisoned: &'a mut bool,
+    completed: bool,
+}
+
+impl<'a> Drop for StreamPoisonGuard<'a> {
+    fn drop(&mut self) {
+        if !self.completed {
+            *self.poisoned = true;
+        }
+    }
+}
+
 pub struct RunningVm {
     child: Child,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
-    ctl_socket: PathBuf,
+    ctl_guard: SocketGuard,
     console_log: PathBuf,
+    stderr_log: PathBuf,
     rpc_timeout: Duration,
     ready: ReadyInfo,
     boot_wall_ms: u64,
+    next_req_id: u64,
+    stream_poisoned: bool,
     exited: bool,
 }
 
 impl RunningVm {
     pub async fn boot(cfg: VmConfig) -> Result<Self> {
         cfg.assets.validate()?;
+        let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
+        let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
+
         if let Some(parent) = cfg.ctl_socket.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -119,17 +192,30 @@ impl RunningVm {
         if let Some(parent) = cfg.console_log.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if let Some(parent) = cfg.stderr_log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
 
         let listener = UnixListener::bind(&cfg.ctl_socket).with_context(|| {
-            format!("failed to bind virtio-serial socket {}", cfg.ctl_socket.display())
+            format!(
+                "failed to bind virtio-serial socket {}",
+                cfg.ctl_socket.display()
+            )
+        })?;
+        let ctl_guard = SocketGuard::new(cfg.ctl_socket.clone());
+
+        let stderr_file = File::create(&cfg.stderr_log).with_context(|| {
+            format!("failed creating QEMU stderr log {}", cfg.stderr_log.display())
         })?;
 
         let start = Instant::now();
+        let boot_deadline = tokio::time::Instant::now() + cfg.boot_timeout;
+
         let mut cmd = Command::new(&cfg.qemu_bin);
         cmd.kill_on_drop(true);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(stderr_file));
 
         let machine_arg = match cfg.accel {
             VmAccel::Kvm => {
@@ -148,56 +234,96 @@ impl RunningVm {
             VmAccel::TcgIcount => {
                 cmd.arg("-accel").arg("tcg,thread=single");
                 cmd.arg("-icount").arg("shift=2,align=off,sleep=off");
-                cmd.arg("-cpu").arg("max");
+                cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
+                cmd.arg("-cpu").arg("max,rdrand=off");
             }
         }
 
-        let blockdev_arg = format!(
-            "driver=nbd,node-name=disk0,server.type=unix,server.path={},export=main,cache.direct=off,cache.no-flush=off",
-            cfg.nbd_socket.display()
-        );
-        let chardev_arg = format!(
-            "socket,id=ctl0,path={},server=off",
-            cfg.ctl_socket.display()
-        );
-        let serial_arg = format!("file:{}", cfg.console_log.display());
+        // JSON -blockdev avoids QemuOpts comma ambiguity entirely.
+        let blockdev_json = serde_json::json!({
+            "driver": "nbd",
+            "node-name": "disk0",
+            "server": {
+                "type": "unix",
+                "path": nbd_str,
+            },
+            "export": "main",
+            "cache": {
+                "direct": false,
+                "no-flush": false,
+            }
+        })
+        .to_string();
 
-        cmd.arg("-m").arg(format!("{}M", cfg.memory_mb))
-            .arg("-smp").arg("1")
-            .arg("-display").arg("none")
-            .arg("-monitor").arg("none")
+        let chardev_arg = format!("socket,id=ctl0,path={},server=off", escape_qemu_opt(&ctl_str));
+        let serial_arg = format!(
+            "file:{}",
+            cfg.console_log
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 console_log path"))?
+        );
+
+        cmd.arg("-m")
+            .arg(format!("{}M", cfg.memory_mb))
+            .arg("-smp")
+            .arg("1")
+            .arg("-display")
+            .arg("none")
+            .arg("-monitor")
+            .arg("none")
             .arg("-nodefaults")
             .arg("-no-reboot")
-            .arg("-kernel").arg(&cfg.assets.kernel)
-            .arg("-initrd").arg(&cfg.assets.initramfs)
-            .arg("-append").arg("console=ttyS0 quiet nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1")
-            .arg("-serial").arg(&serial_arg)
-            .arg("-blockdev").arg(&blockdev_arg)
-            .arg("-device").arg("virtio-blk-device,drive=disk0,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096")
-            .arg("-chardev").arg(&chardev_arg)
-            .arg("-device").arg("virtio-serial-device")
-            .arg("-device").arg("virtserialport,chardev=ctl0,name=nemesis.ctl");
+            .arg("-kernel")
+            .arg(&cfg.assets.kernel)
+            .arg("-initrd")
+            .arg(&cfg.assets.initramfs)
+            .arg("-append")
+            .arg("console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1")
+            .arg("-serial")
+            .arg(&serial_arg)
+            .arg("-blockdev")
+            .arg(&blockdev_json)
+            .arg("-device")
+            .arg("virtio-blk-device,drive=disk0,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096")
+            .arg("-chardev")
+            .arg(&chardev_arg)
+            .arg("-device")
+            .arg("virtio-serial-device")
+            .arg("-device")
+            .arg("virtserialport,chardev=ctl0,name=nemesis.ctl");
 
         debug!("spawning QEMU: {:?}", cmd.as_std());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", cfg.qemu_bin.display()))?;
 
-        // Accept virtio-serial connection from QEMU
-        let accept_res = timeout(cfg.boot_timeout, listener.accept()).await;
-        let (stream, _) = match accept_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
+        // Race ctl.sock accept() against child.wait() under a SINGLE shared boot deadline
+        let accept_stream = timeout_at(boot_deadline, async {
+            tokio::select! {
+                res = listener.accept() => Ok(res),
+                status = child.wait() => Err(status),
+            }
+        })
+        .await;
+
+        let stream = match accept_stream {
+            Ok(Ok(Ok((s, _)))) => s,
+            Ok(Ok(Err(e))) => {
+                kill_and_reap(&mut child).await;
                 bail!("ctl.sock accept failed: {e}");
             }
-            Err(_) => {
-                let _ = child.kill().await;
-                let console = std::fs::read_to_string(&cfg.console_log).unwrap_or_default();
+            Ok(Err(status_res)) => {
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
                 bail!(
-                    "timed out waiting for QEMU virtio-serial connection after {:?}\nconsole:\n{}",
-                    cfg.boot_timeout,
-                    console
+                    "QEMU exited early before virtio-serial connect ({status_res:?})\n{diag}"
+                );
+            }
+            Err(_) => {
+                kill_and_reap(&mut child).await;
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                bail!(
+                    "timed out waiting for QEMU virtio-serial connection after {:?}\n{diag}",
+                    cfg.boot_timeout
                 );
             }
         };
@@ -205,79 +331,97 @@ impl RunningVm {
         let (read_half, write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        // Read guest-agent Ready greeting line
+        // Race Ready greeting read against child.wait() under the SAME boot deadline
         let mut line = String::new();
-        let read_res = timeout(cfg.boot_timeout, reader.read_line(&mut line)).await;
-        match read_res {
-            Ok(Ok(0)) => {
-                let _ = child.kill().await;
-                let console = std::fs::read_to_string(&cfg.console_log).unwrap_or_default();
-                bail!("guest closed virtio-serial before Ready greeting\nconsole:\n{console}");
+        let ready_read = timeout_at(boot_deadline, async {
+            tokio::select! {
+                res = reader.read_line(&mut line) => Ok(res),
+                status = child.wait() => Err(status),
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
+        })
+        .await;
+
+        match ready_read {
+            Ok(Ok(Ok(0))) => {
+                kill_and_reap(&mut child).await;
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                bail!("guest closed virtio-serial before Ready greeting\n{diag}");
+            }
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(e))) => {
+                kill_and_reap(&mut child).await;
                 bail!("failed reading Ready greeting: {e}");
             }
+            Ok(Err(status_res)) => {
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                bail!("QEMU exited before Ready greeting ({status_res:?})\n{diag}");
+            }
             Err(_) => {
-                let _ = child.kill().await;
-                let console = std::fs::read_to_string(&cfg.console_log).unwrap_or_default();
+                kill_and_reap(&mut child).await;
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
                 bail!(
-                    "timed out waiting for guest Ready greeting after {:?}\nconsole:\n{}",
-                    cfg.boot_timeout,
-                    console
+                    "timed out waiting for guest Ready greeting after {:?}\n{diag}",
+                    cfg.boot_timeout
                 );
             }
         }
 
         let boot_wall_ms = start.elapsed().as_millis() as u64;
-        let resp: GuestResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("invalid guest Ready JSON: {line:?}"))?;
+        let rpc_resp: RpcResponse = match serde_json::from_str(line.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                kill_and_reap(&mut child).await;
+                bail!("invalid guest Ready JSON ({e}): {line:?}");
+            }
+        };
 
-        let ready = match resp {
-            GuestResponse::Ready {
-                protocol_version,
-                write_cache,
-                mount_ok,
-                mount_err,
-                sqlite_version,
-                uptime_ms,
-            } => ReadyInfo {
-                protocol_version,
-                write_cache,
-                mount_ok,
-                mount_err,
-                sqlite_version,
-                uptime_ms,
-            },
+        let ready = match rpc_resp.payload {
+            GuestResponse::Ready(info) => info,
             other => {
-                let _ = child.kill().await;
+                kill_and_reap(&mut child).await;
                 bail!("expected Ready greeting, got {other:?}");
             }
         };
 
+        if ready.protocol_version != PROTOCOL_VERSION {
+            kill_and_reap(&mut child).await;
+            bail!(
+                "guest protocol_version mismatch: guest sent {}, host expects {} — rebuild guest via `./scripts/build-guest.sh`",
+                ready.protocol_version,
+                PROTOCOL_VERSION
+            );
+        }
+
         if ready.write_cache != "write back" {
-            let _ = child.kill().await;
+            kill_and_reap(&mut child).await;
             bail!(
                 "SAFETY INVARIANT VIOLATED: guest /dev/vda write_cache is {:?}, expected \"write back\" (guest would skip FLUSH barriers!)",
                 ready.write_cache
             );
         }
 
-        if cfg.require_mount_ok && !ready.mount_ok {
-            let _ = child.kill().await;
-            bail!("guest failed to mount /dev/vda: {:?}", ready.mount_err);
+        if cfg.require_mount_ok && (!ready.mount_ok || ready.remounted_ro) {
+            kill_and_reap(&mut child).await;
+            bail!(
+                "guest failed clean rw mount of /dev/vda: mount_ok={} remounted_ro={} err={:?}",
+                ready.mount_ok,
+                ready.remounted_ro,
+                ready.mount_err
+            );
         }
 
         Ok(Self {
             child,
             reader,
             writer: write_half,
-            ctl_socket: cfg.ctl_socket,
+            ctl_guard,
             console_log: cfg.console_log,
+            stderr_log: cfg.stderr_log,
             rpc_timeout: cfg.rpc_timeout,
             ready,
             boot_wall_ms,
+            next_req_id: 1,
+            stream_poisoned: false,
             exited: false,
         })
     }
@@ -294,28 +438,58 @@ impl RunningVm {
         std::fs::read_to_string(&self.console_log).unwrap_or_default()
     }
 
-    pub async fn call(&mut self, req: &GuestRequest) -> Result<GuestResponse> {
-        let mut payload = serde_json::to_string(req)?;
+    pub fn read_stderr_log(&self) -> String {
+        std::fs::read_to_string(&self.stderr_log).unwrap_or_default()
+    }
+
+    pub async fn call(&mut self, req: GuestRequest) -> Result<GuestResponse> {
+        if self.stream_poisoned {
+            bail!("virtio-serial control stream was poisoned by a prior cancelled/timed-out RPC");
+        }
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+
+        let envelope = RpcRequest {
+            id: req_id,
+            payload: req,
+        };
+        let mut payload = serde_json::to_string(&envelope)?;
         payload.push('\n');
-        timeout(self.rpc_timeout, async {
+
+        let mut guard = StreamPoisonGuard {
+            poisoned: &mut self.stream_poisoned,
+            completed: false,
+        };
+
+        let deadline = tokio::time::Instant::now() + self.rpc_timeout;
+        let resp = timeout_at(deadline, async {
             self.writer.write_all(payload.as_bytes()).await?;
             self.writer.flush().await?;
             let mut line = String::new();
             let n = self.reader.read_line(&mut line).await?;
             if n == 0 {
-                bail!("virtio-serial EOF while awaiting response to {req:?}");
+                bail!("virtio-serial EOF while awaiting response id={req_id}");
             }
-            let resp: GuestResponse = serde_json::from_str(line.trim())
+            let rpc_resp: RpcResponse = serde_json::from_str(line.trim())
                 .with_context(|| format!("invalid guest JSON reply: {line:?}"))?;
-            Ok(resp)
+            if rpc_resp.id != req_id {
+                bail!(
+                    "virtio-serial RPC id mismatch: expected {req_id}, got {}",
+                    rpc_resp.id
+                );
+            }
+            Ok(rpc_resp.payload)
         })
         .await
-        .with_context(|| format!("RPC timed out after {:?} for {req:?}", self.rpc_timeout))?
+        .with_context(|| format!("RPC id={req_id} timed out after {:?}", self.rpc_timeout))??;
+
+        guard.completed = true;
+        Ok(resp)
     }
 
     pub async fn kv_put(&mut self, mode: KvSyncMode, key: &str, value: &str) -> Result<()> {
         let resp = self
-            .call(&GuestRequest::KvPut {
+            .call(GuestRequest::KvPut {
                 mode,
                 key: key.to_string(),
                 value: value.to_string(),
@@ -328,10 +502,10 @@ impl RunningVm {
         }
     }
 
-    pub async fn kv_read_all(&mut self) -> Result<BTreeMap<String, String>> {
-        let resp = self.call(&GuestRequest::KvReadAll).await?;
+    pub async fn kv_read_all(&mut self) -> Result<KvVerifyResult> {
+        let resp = self.call(GuestRequest::KvReadAll).await?;
         match resp {
-            GuestResponse::KvState { ok: true, entries } => Ok(entries),
+            GuestResponse::KvState(state) => Ok(state),
             GuestResponse::Error { error, .. } => bail!("kv_read_all failed: {error}"),
             other => bail!("unexpected kv_read_all response: {other:?}"),
         }
@@ -346,7 +520,7 @@ impl RunningVm {
         bootstrap_durable: bool,
     ) -> Result<()> {
         let resp = self
-            .call(&GuestRequest::SqliteOpen {
+            .call(GuestRequest::SqliteOpen {
                 db: db.to_string(),
                 journal_mode: journal_mode.to_string(),
                 synchronous: synchronous.to_string(),
@@ -355,7 +529,20 @@ impl RunningVm {
             })
             .await?;
         match resp {
-            GuestResponse::SqliteOpened { ok: true, .. } => Ok(()),
+            GuestResponse::SqliteOpened {
+                ok: true,
+                journal_mode: actual_jm,
+                synchronous: actual_sync,
+            } => {
+                if !actual_jm.eq_ignore_ascii_case(journal_mode)
+                    || !actual_sync.eq_ignore_ascii_case(synchronous)
+                {
+                    bail!(
+                        "sqlite_open mode mismatch: requested ({journal_mode}, {synchronous}), got ({actual_jm}, {actual_sync})"
+                    );
+                }
+                Ok(())
+            }
             GuestResponse::Error { error, .. } => bail!("sqlite_open failed: {error}"),
             other => bail!("unexpected sqlite_open response: {other:?}"),
         }
@@ -369,7 +556,7 @@ impl RunningVm {
         checkpoint: bool,
     ) -> Result<()> {
         let resp = self
-            .call(&GuestRequest::SqlitePut {
+            .call(GuestRequest::SqlitePut {
                 seq,
                 key: key.to_string(),
                 value: value.to_string(),
@@ -385,31 +572,37 @@ impl RunningVm {
 
     pub async fn sqlite_verify(&mut self, db: &str) -> Result<SqliteVerifyResult> {
         let resp = self
-            .call(&GuestRequest::SqliteVerify { db: db.to_string() })
+            .call(GuestRequest::SqliteVerify { db: db.to_string() })
             .await?;
         match resp {
-            GuestResponse::SqliteState {
-                db_exists,
-                integrity_ok,
-                integrity_output,
-                entries,
-                error,
-                ..
-            } => Ok(SqliteVerifyResult {
-                db_exists,
-                integrity_ok,
-                integrity_output,
-                entries,
-                error,
-            }),
+            GuestResponse::SqliteState(state) => Ok(state),
             GuestResponse::Error { error, .. } => bail!("sqlite_verify failed: {error}"),
             other => bail!("unexpected sqlite_verify response: {other:?}"),
         }
     }
 
+    pub async fn exec(&mut self, program: &str, args: Vec<String>) -> Result<(i32, String, String)> {
+        let resp = self
+            .call(GuestRequest::Exec {
+                program: program.to_string(),
+                args,
+            })
+            .await?;
+        match resp {
+            GuestResponse::ExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } => Ok((exit_code, stdout, stderr)),
+            GuestResponse::Error { error, .. } => bail!("exec failed: {error}"),
+            other => bail!("unexpected exec response: {other:?}"),
+        }
+    }
+
     pub async fn fsck(&mut self) -> Result<(i32, String)> {
         let resp = self
-            .call(&GuestRequest::Fsck {
+            .call(GuestRequest::Fsck {
                 device: "/dev/vda".to_string(),
             })
             .await?;
@@ -422,13 +615,14 @@ impl RunningVm {
         }
     }
 
-    pub async fn trigger_writeback(&mut self) -> Result<usize> {
-        let resp = self.call(&GuestRequest::TriggerWriteback).await?;
+    pub async fn trigger_writeback(&mut self) -> Result<(usize, Vec<String>)> {
+        let resp = self.call(GuestRequest::TriggerWriteback).await?;
         match resp {
             GuestResponse::WritebackDone {
-                ok: true,
                 files_flushed,
-            } => Ok(files_flushed),
+                errors,
+                ..
+            } => Ok((files_flushed, errors)),
             GuestResponse::Error { error, .. } => bail!("trigger_writeback failed: {error}"),
             other => bail!("unexpected trigger_writeback response: {other:?}"),
         }
@@ -438,26 +632,27 @@ impl RunningVm {
     /// Caller MUST freeze the NBD server first so zero trailing writes/flushes race.
     pub async fn kill_hard(mut self) -> Result<()> {
         if !self.exited {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            kill_and_reap(&mut self.child).await;
             self.exited = true;
         }
-        let _ = std::fs::remove_file(&self.ctl_socket);
+        self.ctl_guard.cleanup();
         Ok(())
     }
 
     /// Clean guest shutdown (used after recovery verification).
     pub async fn shutdown_graceful(mut self) -> Result<()> {
         if !self.exited {
-            let _ = self.call(&GuestRequest::Shutdown).await;
-            let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
+            if !self.stream_poisoned {
+                let _ = self.call(GuestRequest::Shutdown).await;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let _ = timeout_at(deadline, self.child.wait()).await;
             if self.child.try_wait()?.is_none() {
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
+                kill_and_reap(&mut self.child).await;
             }
             self.exited = true;
         }
-        let _ = std::fs::remove_file(&self.ctl_socket);
+        self.ctl_guard.cleanup();
         Ok(())
     }
 }
@@ -466,7 +661,30 @@ impl Drop for RunningVm {
     fn drop(&mut self) {
         if !self.exited {
             let _ = self.child.start_kill();
+            // Bounded reap loop prevents zombie QEMU children if RunningVm is dropped on an error path.
+            for _ in 0..25 {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.exited = true;
         }
-        let _ = std::fs::remove_file(&self.ctl_socket);
+        self.ctl_guard.cleanup();
     }
+}
+
+async fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+fn read_vm_diag(console_log: &Path, stderr_log: &Path) -> String {
+    let console = std::fs::read_to_string(console_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(stderr_log).unwrap_or_default();
+    format!(
+        "qemu stderr:\n{}\nguest console:\n{}",
+        stderr.trim(),
+        console.trim()
+    )
 }

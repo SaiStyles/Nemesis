@@ -1,144 +1,26 @@
-use serde::{Deserialize, Serialize};
+use nemesis_protocol::{
+    CorruptFileEntry, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo,
+    RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
-use std::time::Instant;
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum GuestRequest {
-    Ping,
-    KvPut {
-        mode: KvSyncMode,
-        key: String,
-        value: String,
-    },
-    KvReadAll,
-    SqliteOpen {
-        db: String,
-        journal_mode: String,
-        synchronous: String,
-        #[serde(default = "default_wal_autocheckpoint")]
-        wal_autocheckpoint: i64,
-        /// If true, first create and checkpoint the DB durably under synchronous=FULL
-        /// (modeling an existing production DB) before switching to `synchronous`.
-        #[serde(default)]
-        bootstrap_durable: bool,
-    },
-    SqlitePut {
-        seq: u64,
-        key: String,
-        value: String,
-        #[serde(default)]
-        checkpoint: bool,
-    },
-    SqliteVerify {
-        db: String,
-    },
-    Exec {
-        program: String,
-        #[serde(default)]
-        args: Vec<String>,
-    },
-    Fsck {
-        #[serde(default = "default_block_dev")]
-        device: String,
-    },
-    /// Push dirty OS page-cache file blocks to the block device WITHOUT calling fsync/FLUSH
-    /// (simulates Linux kernel background bdi-writeback populating the disk's volatile cache).
-    TriggerWriteback,
-    Shutdown,
-}
-
-fn default_wal_autocheckpoint() -> i64 {
-    4
-}
-
-fn default_block_dev() -> String {
-    "/dev/vda".to_string()
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(clippy::enum_variant_names)]
-enum KvSyncMode {
-    NaiveNoFsync,
-    NoDirFsync,
-    FullFsync,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum GuestResponse {
-    Ready {
-        protocol_version: u32,
-        write_cache: String,
-        mount_ok: bool,
-        mount_err: Option<String>,
-        sqlite_version: Option<String>,
-        uptime_ms: u64,
-    },
-    Pong {
-        ok: bool,
-    },
-    Ack {
-        ok: bool,
-        key: Option<String>,
-        seq: Option<u64>,
-    },
-    KvState {
-        ok: bool,
-        entries: BTreeMap<String, String>,
-    },
-    SqliteOpened {
-        ok: bool,
-        journal_mode: String,
-        synchronous: String,
-    },
-    SqliteState {
-        ok: bool,
-        db_exists: bool,
-        integrity_ok: bool,
-        integrity_output: String,
-        entries: BTreeMap<String, String>,
-        error: Option<String>,
-    },
-    ExecResult {
-        ok: bool,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    FsckResult {
-        ok: bool,
-        exit_code: i32,
-        output: String,
-    },
-    WritebackDone {
-        ok: bool,
-        files_flushed: usize,
-    },
-    Bye {
-        ok: bool,
-    },
-    Error {
-        ok: bool,
-        error: String,
-    },
-}
+use std::time::{Duration, Instant};
 
 struct PersistentSqlite {
     child: Child,
-    stdin: ChildStdin,
-    stdout_lines: BufReader<std::process::ChildStdout>,
-    stderr_buf: Arc<Mutex<String>>,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    stdout_buf: Vec<u8>,
+    stderr_buf: Vec<u8>,
     ack_counter: u64,
+    exited: bool,
 }
 
 impl PersistentSqlite {
@@ -148,49 +30,12 @@ impl PersistentSqlite {
         synchronous: &str,
         wal_autocheckpoint: i64,
         bootstrap_durable: bool,
-    ) -> Result<(Self, String), String> {
+    ) -> Result<(Self, String, String), String> {
+        let jm_expected = validate_journal_mode(journal_mode)?;
+        let sync_expected = validate_synchronous_mode(synchronous)?;
+
         if bootstrap_durable {
-            let mut seed_inserts = String::new();
-            let pad = "B".repeat(1500);
-            for i in 1..=16 {
-                seed_inserts.push_str(&format!(
-                    "INSERT OR REPLACE INTO kv(k, v) VALUES('k{i:04}', 'boot_{i:04}_{pad}');\n"
-                ));
-            }
-            let boot_sql = format!(
-                "PRAGMA busy_timeout = 5000;\n\
-                 PRAGMA journal_mode = {};\n\
-                 PRAGMA synchronous = FULL;\n\
-                 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
-                 BEGIN IMMEDIATE;\n\
-                 {seed_inserts}\
-                 COMMIT;\n\
-                 PRAGMA wal_checkpoint(TRUNCATE);\n",
-                sanitize_ident(journal_mode),
-            );
-            let out = Command::new("/usr/bin/sqlite3")
-                .arg("-batch")
-                .arg("-noheader")
-                .arg(db_path)
-                .arg(&boot_sql)
-                .output()
-                .map_err(|e| format!("bootstrap sqlite3 failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "bootstrap sqlite3 exited {:?}: {}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            // Ensure the pre-existing production DB & directory state are 100% durable before workload opens it.
-            if let Ok(f) = File::open(db_path) {
-                let _ = f.sync_all();
-            }
-            if let Some(parent) = db_path.parent() {
-                if let Ok(d) = File::open(parent) {
-                    let _ = d.sync_all();
-                }
-            }
+            Self::run_bootstrap(db_path, &jm_expected)?;
         }
 
         let mut child = Command::new("/usr/bin/sqlite3")
@@ -216,119 +61,393 @@ impl PersistentSqlite {
             .take()
             .ok_or_else(|| "missing sqlite3 stderr".to_string())?;
 
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_clone = Arc::clone(&stderr_buf);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut guard) = stderr_clone.lock() {
-                    guard.push_str(&line);
-                }
-                line.clear();
-            }
-        });
+        set_nonblocking(stdout.as_raw_fd())?;
+        set_nonblocking(stderr.as_raw_fd())?;
 
         let mut sess = Self {
             child,
-            stdin,
-            stdout_lines: BufReader::new(stdout),
-            stderr_buf,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
+            stdout_buf: Vec::new(),
+            stderr_buf: Vec::new(),
             ack_counter: 0,
+            exited: false,
         };
 
-        let sync_san = sanitize_ident(synchronous);
         let init_sql = format!(
             ".bail on\n\
              PRAGMA busy_timeout = 5000;\n\
-             PRAGMA journal_mode = {};\n\
-             PRAGMA synchronous = {};\n\
-             PRAGMA wal_autocheckpoint = {};\n\
-             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n",
-            sanitize_ident(journal_mode),
-            sync_san,
-            wal_autocheckpoint
+             PRAGMA journal_mode = {jm_expected};\n\
+             PRAGMA synchronous = {sync_expected};\n\
+             PRAGMA wal_autocheckpoint = {wal_autocheckpoint};\n\
+             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
+             SELECT '__JM__=' || (SELECT * FROM pragma_journal_mode);\n\
+             SELECT '__SYNC__=' || (SELECT * FROM pragma_synchronous);\n"
         );
         let output = sess.exec_and_wait(&init_sql)?;
-        let actual_mode = output
+
+        let actual_jm = output
             .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or(journal_mode)
-            .trim()
-            .to_string();
-        Ok((sess, actual_mode))
+            .find_map(|l| l.trim().strip_prefix("__JM__="))
+            .map(|s| s.to_ascii_lowercase())
+            .ok_or_else(|| format!("failed to verify PRAGMA journal_mode in output: {output:?}"))?;
+        let actual_sync_num = output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("__SYNC__="))
+            .map(|s| s.trim().to_string())
+            .ok_or_else(|| format!("failed to verify PRAGMA synchronous in output: {output:?}"))?;
+
+        let expected_sync_num = match sync_expected.as_str() {
+            "OFF" => "0",
+            "NORMAL" => "1",
+            "FULL" => "2",
+            "EXTRA" => "3",
+            _ => unreachable!(),
+        };
+        if actual_jm != jm_expected.to_ascii_lowercase() {
+            return Err(format!(
+                "SQLite journal_mode mismatch: requested {jm_expected}, got {actual_jm}"
+            ));
+        }
+        if actual_sync_num != expected_sync_num {
+            return Err(format!(
+                "SQLite synchronous mismatch: requested {sync_expected} ({expected_sync_num}), got {actual_sync_num}"
+            ));
+        }
+
+        Ok((sess, actual_jm, sync_expected))
     }
 
+    fn run_bootstrap(db_path: &Path, journal_mode: &str) -> Result<(), String> {
+        let mut seed_inserts = String::new();
+        let pad = "B".repeat(1500);
+        for i in 1..=16 {
+            seed_inserts.push_str(&format!(
+                "INSERT OR REPLACE INTO kv(k, v) VALUES('k{i:04}', 'boot_{i:04}_{pad}');\n"
+            ));
+        }
+        let boot_sql = format!(
+            ".bail on\n\
+             PRAGMA busy_timeout = 5000;\n\
+             PRAGMA journal_mode = {journal_mode};\n\
+             PRAGMA synchronous = FULL;\n\
+             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);\n\
+             BEGIN IMMEDIATE;\n\
+             {seed_inserts}\
+             COMMIT;\n\
+             PRAGMA wal_checkpoint(TRUNCATE);\n"
+        );
+        let mut child = Command::new("/usr/bin/sqlite3")
+            .arg("-batch")
+            .arg("-noheader")
+            .arg(db_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("bootstrap sqlite3 spawn failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(boot_sql.as_bytes())
+                .map_err(|e| format!("bootstrap sqlite3 stdin write failed: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("bootstrap sqlite3 wait failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "bootstrap sqlite3 exited {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        // Check wal_checkpoint(TRUNCATE) busy flag (last non-empty line: "busy|log|checkpointed")
+        let stdout_s = String::from_utf8_lossy(&out.stdout);
+        if let Some(last) = stdout_s.lines().rev().find(|l| !l.trim().is_empty()) {
+            if let Some(busy) = last.trim().split('|').next() {
+                if busy != "0" {
+                    return Err(format!("bootstrap wal_checkpoint reported busy: {last:?}"));
+                }
+            }
+        }
+        // Guarantee pre-existing production DB & directory are 100% durable before workload opens it.
+        File::open(db_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("bootstrap fsync db failed: {e}"))?;
+        if let Some(parent) = db_path.parent() {
+            File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("bootstrap fsync parent dir failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Execute SQL and drain BOTH stdout and stderr via single-threaded `poll(2)` + dual-stream fences.
+    /// Eliminates the detached-thread stderr race completely.
     fn exec_and_wait(&mut self, sql: &str) -> Result<String, String> {
         self.ack_counter += 1;
-        let sentinel = format!("__NEMESIS_ACK_{}__", self.ack_counter);
-        let full_sql = format!("{sql}\nSELECT '{sentinel}';\n");
+        let err_fence = format!("__NEMESIS_ERR_{}__", self.ack_counter);
+        let out_fence = format!("__NEMESIS_OUT_{}__", self.ack_counter);
+        let full_sql = format!(
+            "{sql}\n\
+             .output stderr\n\
+             SELECT '{err_fence}';\n\
+             .output stdout\n\
+             SELECT '{out_fence}';\n"
+        );
 
-        self.stdin
-            .write_all(full_sql.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("sqlite3 write failed: {e} (stderr: {})", self.take_stderr()))?;
+        {
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "sqlite3 stdin already closed".to_string())?;
+            stdin
+                .write_all(full_sql.as_bytes())
+                .and_then(|()| stdin.flush())
+                .map_err(|e| format!("sqlite3 write failed: {e}"))?;
+        }
 
-        let mut collected = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self
-                .stdout_lines
-                .read_line(&mut line)
-                .map_err(|e| format!("sqlite3 read failed: {e}"))?;
-            if n == 0 {
-                let status = self.child.try_wait().ok().flatten();
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        let mut stdout_eof = false;
+        let mut stderr_eof = false;
+        let mut out_lines = Vec::new();
+        let mut err_lines = Vec::new();
+
+        let out_fd = self.stdout.as_raw_fd();
+        let err_fd = self.stderr.as_raw_fd();
+
+        while !(stdout_done && stderr_done) {
+            // Drain any complete lines already buffered before polling
+            while let Some(line) = take_line(&mut self.stdout_buf) {
+                if line == out_fence {
+                    stdout_done = true;
+                    break;
+                }
+                out_lines.push(line);
+            }
+            while let Some(line) = take_line(&mut self.stderr_buf) {
+                if line == err_fence {
+                    stderr_done = true;
+                    break;
+                }
+                err_lines.push(line);
+            }
+            if stdout_done && stderr_done {
+                break;
+            }
+            if stdout_eof && stderr_eof {
+                let status = self.child.wait().ok();
+                self.exited = true;
+                let leftover_err = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
+                if !leftover_err.is_empty() {
+                    err_lines.push(leftover_err);
+                }
                 return Err(format!(
                     "sqlite3 exited unexpectedly ({status:?}): {}",
-                    self.take_stderr()
+                    err_lines.join(" | ")
                 ));
             }
-            if line.trim() == sentinel {
-                let err = self.take_stderr();
-                if !err.trim().is_empty() {
-                    return Err(format!("sqlite3 stderr: {}", err.trim()));
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: if stdout_eof || stdout_done { -1 } else { out_fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if stderr_eof || stderr_done { -1 } else { err_fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5000) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
                 }
-                return Ok(collected);
+                return Err(format!("poll on sqlite3 pipes failed: {err}"));
             }
-            collected.push_str(&line);
+            if rc == 0 {
+                return Err(format!(
+                    "timed out waiting for sqlite3 fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
+                    err_lines.join(" | ")
+                ));
+            }
+
+            if fds[0].revents != 0 {
+                match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
+                    Ok(true) => {}
+                    Ok(false) => stdout_eof = true,
+                    Err(e) => return Err(format!("sqlite3 stdout read failed: {e}")),
+                }
+            }
+            if fds[1].revents != 0 {
+                match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
+                    Ok(true) => {}
+                    Ok(false) => stderr_eof = true,
+                    Err(e) => return Err(format!("sqlite3 stderr read failed: {e}")),
+                }
+            }
         }
+
+        if !err_lines.is_empty() {
+            return Err(format!("sqlite3 stderr: {}", err_lines.join(" | ")));
+        }
+        Ok(out_lines.join("\n"))
     }
 
-    fn take_stderr(&self) -> String {
-        if let Ok(mut guard) = self.stderr_buf.lock() {
-            let s = guard.clone();
-            guard.clear();
-            s
-        } else {
-            String::new()
+    fn close_graceful(&mut self) {
+        if self.exited {
+            return;
         }
-    }
-
-    fn close(mut self) {
-        let _ = self.stdin.write_all(b".quit\n");
-        let _ = self.stdin.flush();
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b".quit\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        // Bounded wait so shutdown can never deadlock on a stuck child
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.exited = true;
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
+        self.exited = true;
     }
 }
 
-fn sanitize_ident(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
+impl Drop for PersistentSqlite {
+    fn drop(&mut self) {
+        self.close_graceful();
+    }
 }
 
-fn escape_sql_str(raw: &str) -> String {
-    raw.replace('\'', "''")
+fn set_nonblocking(fd: i32) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!("fcntl F_GETFL failed: {}", io::Error::last_os_error()));
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(format!("fcntl F_SETFL failed: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn read_nonblocking(src: &mut impl Read, dst: &mut Vec<u8>) -> io::Result<bool> {
+    let mut tmp = [0u8; 4096];
+    let mut got_eof = false;
+    loop {
+        match src.read(&mut tmp) {
+            Ok(0) => {
+                got_eof = true;
+                break;
+            }
+            Ok(n) => dst.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(!got_eof)
+}
+
+fn take_line(buf: &mut Vec<u8>) -> Option<String> {
+    let pos = buf.iter().position(|&b| b == b'\n')?;
+    let mut line: Vec<u8> = buf.drain(..=pos).collect();
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+fn validate_journal_mode(raw: &str) -> Result<String, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "WAL" | "DELETE" | "TRUNCATE" | "PERSIST" | "MEMORY" | "OFF" => Ok(up),
+        _ => Err(format!("unsupported SQLite journal_mode: {raw:?}")),
+    }
+}
+
+fn validate_synchronous_mode(raw: &str) -> Result<String, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "OFF" | "NORMAL" | "FULL" | "EXTRA" => Ok(up),
+        _ => Err(format!("unsupported SQLite synchronous mode: {raw:?}")),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!("odd-length hex string ({} bytes)", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = from_hex_nibble(pair[0])?;
+        let lo = from_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn from_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex byte: 0x{b:02x}")),
+    }
 }
 
 fn read_write_cache() -> String {
     fs::read_to_string("/sys/block/vda/queue/write_cache")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|e| format!("unreadable: {e}"))
+}
+
+fn read_ext4_health(mount_point: &Path) -> (bool, u64) {
+    let mp = mount_point.to_string_lossy();
+    let remounted_ro = fs::read_to_string("/proc/mounts")
+        .map(|content| {
+            content.lines().any(|line| {
+                let mut cols = line.split_whitespace();
+                let _dev = cols.next();
+                let target = cols.next();
+                let _fstype = cols.next();
+                let opts = cols.next();
+                target == Some(mp.as_ref())
+                    && opts.is_some_and(|o| o.split(',').any(|tok| tok == "ro"))
+            })
+        })
+        .unwrap_or(false);
+
+    let errors_count = fs::read_to_string("/sys/fs/ext4/vda/errors_count")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    (remounted_ro, errors_count)
 }
 
 fn read_sqlite_version() -> Option<String> {
@@ -346,10 +465,13 @@ fn read_sqlite_version() -> Option<String> {
 fn validate_safe_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || name.contains("..")
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        || name.contains("..")
     {
         return Err(format!("invalid identifier/filename: {name:?}"));
     }
@@ -359,16 +481,21 @@ fn validate_safe_name(name: &str) -> Result<(), String> {
 fn handle_kv_put(data_dir: &Path, mode: KvSyncMode, key: &str, value: &str) -> Result<(), String> {
     validate_safe_name(key)?;
     let kv_dir = data_dir.join("kv");
-    if !kv_dir.exists() {
-        fs::create_dir_all(&kv_dir).map_err(|e| format!("create_dir_all kv failed: {e}"))?;
-        if matches!(mode, KvSyncMode::FullFsync) {
-            File::open(data_dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| format!("fsync data_dir failed: {e}"))?;
-            File::open(&kv_dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| format!("fsync kv_dir failed: {e}"))?;
+    match fs::symlink_metadata(&kv_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("kv path exists but is not a directory".to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(&kv_dir).map_err(|e| format!("create_dir_all kv failed: {e}"))?;
+            if matches!(mode, KvSyncMode::FullFsync) {
+                File::open(data_dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| format!("fsync data_dir failed: {e}"))?;
+                File::open(&kv_dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| format!("fsync kv_dir failed: {e}"))?;
+            }
         }
+        Err(e) => return Err(format!("stat kv_dir failed: {e}")),
     }
 
     let final_path = kv_dir.join(format!("{key}.val"));
@@ -377,24 +504,24 @@ fn handle_kv_put(data_dir: &Path, mode: KvSyncMode, key: &str, value: &str) -> R
             let mut f = File::create(&final_path).map_err(|e| format!("create failed: {e}"))?;
             f.write_all(value.as_bytes())
                 .map_err(|e| format!("write failed: {e}"))?;
-            // Intentionally no fsync!
         }
         KvSyncMode::NoDirFsync => {
             let tmp_path = kv_dir.join(format!("{key}.tmp"));
             {
-                let mut f = File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
+                let mut f =
+                    File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
                 f.write_all(value.as_bytes())
                     .map_err(|e| format!("write tmp failed: {e}"))?;
                 f.sync_all()
                     .map_err(|e| format!("fsync tmp failed: {e}"))?;
             }
             fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename failed: {e}"))?;
-            // Intentionally omit fsync(kv_dir)!
         }
         KvSyncMode::FullFsync => {
             let tmp_path = kv_dir.join(format!("{key}.tmp"));
             {
-                let mut f = File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
+                let mut f =
+                    File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
                 f.write_all(value.as_bytes())
                     .map_err(|e| format!("write tmp failed: {e}"))?;
                 f.sync_all()
@@ -409,137 +536,374 @@ fn handle_kv_put(data_dir: &Path, mode: KvSyncMode, key: &str, value: &str) -> R
     Ok(())
 }
 
-fn handle_kv_read_all(data_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Corruption-as-data recovery scanner for KV store: non-UTF-8 / EIO / non-regular `.val` files
+/// are reported cleanly in `corrupt_files` instead of crashing the RPC channel.
+fn handle_kv_read_all(data_dir: &Path) -> KvVerifyResult {
+    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir);
     let kv_dir = data_dir.join("kv");
     let mut entries = BTreeMap::new();
-    if !kv_dir.exists() {
-        return Ok(entries);
-    }
-    let dir_iter = fs::read_dir(&kv_dir).map_err(|e| format!("read_dir kv failed: {e}"))?;
-    for entry in dir_iter {
-        let entry = entry.map_err(|e| format!("dir entry err: {e}"))?;
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if let Some(key) = name.strip_suffix(".val") {
-                let val = fs::read_to_string(&path)
-                    .map_err(|e| format!("read {} failed: {e}", path.display()))?;
-                entries.insert(key.to_string(), val);
+    let mut corrupt_files = Vec::new();
+    let mut dir_exists = false;
+    let mut error = None;
+
+    match fs::symlink_metadata(&kv_dir) {
+        Ok(meta) if meta.is_dir() => {
+            dir_exists = true;
+            match fs::read_dir(&kv_dir) {
+                Ok(dir_iter) => {
+                    for item in dir_iter {
+                        match item {
+                            Ok(entry) => {
+                                let os_name = entry.file_name();
+                                let Some(name) = os_name.to_str() else {
+                                    corrupt_files.push(CorruptFileEntry {
+                                        name: os_name.to_string_lossy().into_owned(),
+                                        reason: "non-UTF-8 filename in kv dir".to_string(),
+                                    });
+                                    continue;
+                                };
+                                let Some(key) = name.strip_suffix(".val") else {
+                                    continue;
+                                };
+                                let path = entry.path();
+                                match entry.file_type() {
+                                    Ok(ft) if ft.is_file() => match fs::read(&path) {
+                                        Ok(bytes) => match String::from_utf8(bytes) {
+                                            Ok(val) => {
+                                                entries.insert(key.to_string(), val);
+                                            }
+                                            Err(e) => {
+                                                corrupt_files.push(CorruptFileEntry {
+                                                    name: name.to_string(),
+                                                    reason: format!("invalid UTF-8 bytes ({e})"),
+                                                });
+                                            }
+                                        },
+                                        Err(e) => {
+                                            corrupt_files.push(CorruptFileEntry {
+                                                name: name.to_string(),
+                                                reason: format!("read error: {e}"),
+                                            });
+                                        }
+                                    },
+                                    Ok(_) => {
+                                        corrupt_files.push(CorruptFileEntry {
+                                            name: name.to_string(),
+                                            reason: "expected regular file for .val".to_string(),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        corrupt_files.push(CorruptFileEntry {
+                                            name: name.to_string(),
+                                            reason: format!("file_type error: {e}"),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                error = Some(format!("read_dir entry failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    error = Some(format!("read_dir kv failed: {e}"));
+                }
             }
         }
+        Ok(_) => {
+            error = Some("kv path exists but is not a directory".to_string());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            dir_exists = false;
+        }
+        Err(e) => {
+            error = Some(format!("stat kv dir failed: {e}"));
+        }
     }
-    Ok(entries)
+
+    let integrity_ok =
+        error.is_none() && corrupt_files.is_empty() && !remounted_ro && ext4_errors_count == 0;
+
+    KvVerifyResult {
+        dir_exists,
+        integrity_ok,
+        corrupt_files,
+        entries,
+        remounted_ro,
+        ext4_errors_count,
+        error,
+    }
 }
 
+/// Single-invocation SQLite recovery + `PRAGMA integrity_check` + lossless hex row scan.
 fn handle_sqlite_verify(data_dir: &Path, db: &str) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
+    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir);
     let db_path = data_dir.join(db);
-    if !db_path.exists() {
-        return GuestResponse::SqliteState {
-            ok: true,
-            db_exists: false,
-            integrity_ok: true,
-            integrity_output: "db_missing".to_string(),
-            entries: BTreeMap::new(),
-            error: None,
-        };
-    }
+    let wal_path = data_dir.join(format!("{db}-wal"));
+    let shm_path = data_dir.join(format!("{db}-shm"));
 
-    // 1. Run PRAGMA integrity_check in a fresh upstream sqlite3 process (triggers real WAL recovery)
-    let ic = Command::new("/usr/bin/sqlite3")
-        .arg("-batch")
-        .arg("-noheader")
-        .arg(&db_path)
-        .arg("PRAGMA integrity_check;")
-        .output();
+    let wal_exists = fs::symlink_metadata(&wal_path).is_ok();
+    let shm_exists = fs::symlink_metadata(&shm_path).is_ok();
 
-    let (integrity_ok, integrity_output, ic_err) = match ic {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let combined = if stderr.is_empty() {
-                stdout.clone()
-            } else if stdout.is_empty() {
-                stderr.clone()
+    let db_meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let integrity_ok = !remounted_ro && ext4_errors_count == 0 && !wal_exists;
+            let err = if wal_exists {
+                Some("orphaned -wal file present while main database file is missing".to_string())
             } else {
-                format!("{stdout}\n{stderr}")
+                None
             };
-            let ok = out.status.success() && stdout == "ok" && stderr.is_empty();
-            let err = if ok { None } else { Some(combined.clone()) };
-            (ok, combined, err)
+            return GuestResponse::SqliteState(SqliteVerifyResult {
+                db_exists: false,
+                db_size_bytes: 0,
+                wal_exists,
+                shm_exists,
+                integrity_ok,
+                integrity_output: if wal_exists {
+                    "orphaned_wal_db_missing".to_string()
+                } else {
+                    "db_missing".to_string()
+                },
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: err,
+            });
         }
-        Err(e) => (
-            false,
-            format!("spawn sqlite3 failed: {e}"),
-            Some(format!("spawn sqlite3 failed: {e}")),
-        ),
+        Err(e) => {
+            return GuestResponse::SqliteState(SqliteVerifyResult {
+                db_exists: false,
+                db_size_bytes: 0,
+                wal_exists,
+                shm_exists,
+                integrity_ok: false,
+                integrity_output: format!("stat db failed: {e}"),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(format!("stat db failed: {e}")),
+            });
+        }
     };
 
-    // 2. Read all rows from kv table
-    let sel = Command::new("/usr/bin/sqlite3")
+    let db_size_bytes = db_meta.len();
+
+    // Single sqlite3 invocation prevents inter-step WAL auto-checkpointing/unlinking and uses
+    // lossless hex(CAST(... AS BLOB)) so newlines/tabs/NULs/corrupt bytes never break framing.
+    let verify_sql = "\
+        .bail on\n\
+        PRAGMA busy_timeout = 5000;\n\
+        SELECT '__IC_START__';\n\
+        PRAGMA integrity_check;\n\
+        SELECT '__IC_END__';\n\
+        SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM kv ORDER BY k;\n";
+
+    let spawn_res = Command::new("/usr/bin/sqlite3")
         .arg("-batch")
         .arg("-noheader")
-        .arg("-separator")
-        .arg("\t")
         .arg(&db_path)
-        .arg("SELECT k, v FROM kv ORDER BY k;")
-        .output();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
 
-    let mut entries = BTreeMap::new();
-    let mut query_err = ic_err;
-
-    match sel {
-        Ok(out) => {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                for line in stdout.lines() {
-                    if let Some((k, v)) = line.split_once('\t') {
-                        entries.insert(k.to_string(), v.to_string());
-                    }
-                }
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let msg = if stderr.is_empty() { stdout } else { stderr };
-                // "no such table: kv" is expected if DB creation itself wasn't durable
-                if !msg.contains("no such table: kv") && query_err.is_none() {
-                    query_err = Some(msg);
+    let out = match spawn_res {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(verify_sql.as_bytes());
+            }
+            match child.wait_with_output() {
+                Ok(o) => o,
+                Err(e) => {
+                    return GuestResponse::SqliteState(SqliteVerifyResult {
+                        db_exists: true,
+                        db_size_bytes,
+                        wal_exists,
+                        shm_exists,
+                        integrity_ok: false,
+                        integrity_output: format!("sqlite3 wait failed: {e}"),
+                        entries: BTreeMap::new(),
+                        remounted_ro,
+                        ext4_errors_count,
+                        error: Some(format!("sqlite3 wait failed: {e}")),
+                    });
                 }
             }
         }
         Err(e) => {
-            if query_err.is_none() {
-                query_err = Some(format!("select spawn failed: {e}"));
+            return GuestResponse::SqliteState(SqliteVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                shm_exists,
+                integrity_ok: false,
+                integrity_output: format!("spawn sqlite3 failed: {e}"),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(format!("spawn sqlite3 failed: {e}")),
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let mut in_ic = false;
+    let mut saw_ic_end = false;
+    let mut ic_lines = Vec::new();
+    let mut entries = BTreeMap::new();
+    let mut parse_err: Option<String> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "__IC_START__" {
+            in_ic = true;
+            continue;
+        }
+        if line == "__IC_END__" {
+            in_ic = false;
+            saw_ic_end = true;
+            continue;
+        }
+        if in_ic {
+            ic_lines.push(line.to_string());
+        } else if saw_ic_end && !line.is_empty() {
+            if let Some((kh, vh)) = line.split_once('|') {
+                match (hex_decode(kh), hex_decode(vh)) {
+                    (Ok(kb), Ok(vb)) => match (String::from_utf8(kb), String::from_utf8(vb)) {
+                        (Ok(k), Ok(v)) => {
+                            entries.insert(k, v);
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            parse_err = Some(format!("corrupt non-UTF-8 row bytes in kv: {e}"));
+                        }
+                    },
+                    (Err(e), _) | (_, Err(e)) => {
+                        parse_err = Some(format!("hex decode failed on kv row: {e}"));
+                    }
+                }
+            } else {
+                parse_err = Some(format!("unexpected row format from sqlite3: {line:?}"));
             }
         }
     }
 
-    GuestResponse::SqliteState {
-        ok: true,
+    let ic_text = ic_lines.join("\n").trim().to_string();
+    let no_such_table = stderr.contains("no such table: kv");
+    let query_failed = !out.status.success() && !no_such_table;
+    let unexpected_stderr = !stderr.is_empty() && !no_such_table;
+
+    let (post_ro, post_ext4_err) = read_ext4_health(data_dir);
+    let final_ro = remounted_ro || post_ro;
+    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+
+    let ic_passed = saw_ic_end && ic_text == "ok";
+    let integrity_ok =
+        ic_passed && !query_failed && !unexpected_stderr && parse_err.is_none() && !final_ro && final_ext4_err == 0;
+
+    let mut diag_parts = Vec::new();
+    if !ic_text.is_empty() && ic_text != "ok" {
+        diag_parts.push(ic_text.clone());
+    }
+    if unexpected_stderr || query_failed {
+        diag_parts.push(stderr.clone());
+    }
+    if let Some(pe) = parse_err {
+        diag_parts.push(pe);
+    }
+    if final_ro {
+        diag_parts.push("ext4 remounted read-only".to_string());
+    }
+    if final_ext4_err > 0 {
+        diag_parts.push(format!("ext4 errors_count={final_ext4_err}"));
+    }
+
+    let error = if integrity_ok {
+        None
+    } else if diag_parts.is_empty() {
+        Some("sqlite integrity_check did not return ok".to_string())
+    } else {
+        Some(diag_parts.join("; "))
+    };
+
+    let integrity_output = if integrity_ok {
+        "ok".to_string()
+    } else {
+        error.clone().unwrap_or(ic_text)
+    };
+
+    GuestResponse::SqliteState(SqliteVerifyResult {
         db_exists: true,
+        db_size_bytes,
+        wal_exists,
+        shm_exists,
         integrity_ok,
         integrity_output,
         entries,
-        error: query_err,
-    }
+        remounted_ro: final_ro,
+        ext4_errors_count: final_ext4_err,
+        error,
+    })
 }
 
-fn trigger_writeback_dir(dir: &Path) -> usize {
+fn trigger_writeback_dir(dir: &Path, errors: &mut Vec<String>) -> usize {
     let mut count = 0usize;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+    let dir_iter = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) => {
+            errors.push(format!("read_dir {} failed: {e}", dir.display()));
+            return 0;
+        }
     };
-    for entry in entries.flatten() {
+    for entry_res in dir_iter {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("dir entry error in {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        if entry.file_name() == "lost+found" {
+            continue;
+        }
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("file_type error for {:?}: {e}", entry.file_name()));
+                continue;
+            }
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            count += trigger_writeback_dir(&path);
-        } else if path.is_file() {
-            if let Ok(f) = File::open(&path) {
-                let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-                let rc = unsafe { libc::sync_file_range(f.as_raw_fd(), 0, 0, flags) };
-                if rc == 0 {
-                    count += 1;
+        if ft.is_dir() {
+            count += trigger_writeback_dir(&path, errors);
+        } else if ft.is_file() {
+            match File::open(&path) {
+                Ok(f) => {
+                    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                    let rc = unsafe { libc::sync_file_range(f.as_raw_fd(), 0, 0, flags) };
+                    if rc == 0 {
+                        count += 1;
+                    } else {
+                        errors.push(format!(
+                            "sync_file_range {} failed: {}",
+                            path.display(),
+                            io::Error::last_os_error()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("open {} failed: {e}", path.display()));
                 }
             }
         }
@@ -547,11 +911,21 @@ fn trigger_writeback_dir(dir: &Path) -> usize {
     count
 }
 
-fn write_response(writer: &mut File, resp: &GuestResponse) -> io::Result<()> {
+fn write_response_with_retry(writer: &mut File, resp: &RpcResponse, retry_epipe: bool) -> io::Result<()> {
     let mut line = serde_json::to_string(resp).map_err(io::Error::other)?;
     line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    writer.flush()
+    let bytes = line.as_bytes();
+    let attempts = if retry_epipe { 40 } else { 1 };
+    for attempt in 0..attempts {
+        match writer.write_all(bytes).and_then(|()| writer.flush()) {
+            Ok(()) => return Ok(()),
+            Err(e) if retry_epipe && e.kind() == ErrorKind::BrokenPipe && attempt + 1 < attempts => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 fn parse_args() -> (PathBuf, PathBuf, bool, Option<String>) {
@@ -602,22 +976,35 @@ fn main() {
         std::process::exit(1);
     });
 
-    let ready = GuestResponse::Ready {
-        protocol_version: 1,
-        write_cache: read_write_cache(),
-        mount_ok,
-        mount_err,
-        sqlite_version: read_sqlite_version(),
-        uptime_ms: start.elapsed().as_millis() as u64,
+    let (remounted_ro, ext4_errors_count) = if mount_ok {
+        read_ext4_health(&data_dir)
+    } else {
+        (false, 0)
     };
-    if let Err(e) = write_response(&mut ctl_write, &ready) {
+
+    let ready = RpcResponse {
+        id: 0,
+        payload: GuestResponse::Ready(ReadyInfo {
+            protocol_version: PROTOCOL_VERSION,
+            write_cache: read_write_cache(),
+            mount_ok,
+            mount_err,
+            remounted_ro,
+            ext4_errors_count,
+            sqlite_version: read_sqlite_version(),
+            uptime_ms: start.elapsed().as_millis() as u64,
+        }),
+    };
+    if let Err(e) = write_response_with_retry(&mut ctl_write, &ready, true) {
         eprintln!("nemesis-guest-agent: failed to send ready: {e}");
         std::process::exit(1);
     }
 
     let mut reader = BufReader::new(ctl_read);
     let mut sqlite_sess: Option<PersistentSqlite> = None;
+    let mut mounted = mount_ok;
     let mut line = String::new();
+    let mut clean_shutdown = false;
 
     loop {
         line.clear();
@@ -634,37 +1021,54 @@ fn main() {
             continue;
         }
 
-        let req: GuestRequest = match serde_json::from_str(trimmed) {
+        let rpc: RpcRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
-                let _ = write_response(
+                let _ = write_response_with_retry(
                     &mut ctl_write,
-                    &GuestResponse::Error {
-                        ok: false,
-                        error: format!("invalid request JSON: {e}"),
+                    &RpcResponse {
+                        id: 0,
+                        payload: GuestResponse::Error {
+                            ok: false,
+                            error: format!("invalid request JSON: {e}"),
+                        },
                     },
+                    false,
                 );
                 continue;
             }
         };
 
-        let mut should_shutdown = false;
-        let resp = match req {
+        let req_id = rpc.id;
+        let payload = match rpc.payload {
             GuestRequest::Ping => GuestResponse::Pong { ok: true },
             GuestRequest::KvPut { mode, key, value } => {
-                match handle_kv_put(&data_dir, mode, &key, &value) {
-                    Ok(()) => GuestResponse::Ack {
-                        ok: true,
-                        key: Some(key),
-                        seq: None,
-                    },
-                    Err(error) => GuestResponse::Error { ok: false, error },
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    match handle_kv_put(&data_dir, mode, &key, &value) {
+                        Ok(()) => GuestResponse::Ack {
+                            ok: true,
+                            key: Some(key),
+                            seq: None,
+                        },
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                    }
                 }
             }
-            GuestRequest::KvReadAll => match handle_kv_read_all(&data_dir) {
-                Ok(entries) => GuestResponse::KvState { ok: true, entries },
-                Err(error) => GuestResponse::Error { ok: false, error },
-            },
+            GuestRequest::KvReadAll => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    GuestResponse::KvState(handle_kv_read_all(&data_dir))
+                }
+            }
             GuestRequest::SqliteOpen {
                 db,
                 journal_mode,
@@ -672,29 +1076,36 @@ fn main() {
                 wal_autocheckpoint,
                 bootstrap_durable,
             } => {
-                if let Some(old) = sqlite_sess.take() {
-                    old.close();
-                }
-                match validate_safe_name(&db) {
-                    Err(error) => GuestResponse::Error { ok: false, error },
-                    Ok(()) => {
-                        let db_path = data_dir.join(&db);
-                        match PersistentSqlite::open(
-                            &db_path,
-                            &journal_mode,
-                            &synchronous,
-                            wal_autocheckpoint,
-                            bootstrap_durable,
-                        ) {
-                            Ok((sess, actual_mode)) => {
-                                sqlite_sess = Some(sess);
-                                GuestResponse::SqliteOpened {
-                                    ok: true,
-                                    journal_mode: actual_mode,
-                                    synchronous,
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    if let Some(mut old) = sqlite_sess.take() {
+                        old.close_graceful();
+                    }
+                    match validate_safe_name(&db) {
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                        Ok(()) => {
+                            let db_path = data_dir.join(&db);
+                            match PersistentSqlite::open(
+                                &db_path,
+                                &journal_mode,
+                                &synchronous,
+                                wal_autocheckpoint,
+                                bootstrap_durable,
+                            ) {
+                                Ok((sess, actual_jm, actual_sync)) => {
+                                    sqlite_sess = Some(sess);
+                                    GuestResponse::SqliteOpened {
+                                        ok: true,
+                                        journal_mode: actual_jm,
+                                        synchronous: actual_sync,
+                                    }
                                 }
+                                Err(error) => GuestResponse::Error { ok: false, error },
                             }
-                            Err(error) => GuestResponse::Error { ok: false, error },
                         }
                     }
                 }
@@ -706,21 +1117,59 @@ fn main() {
                 checkpoint,
             } => {
                 if let Some(sess) = sqlite_sess.as_mut() {
-                    let k_esc = escape_sql_str(&key);
-                    let v_esc = escape_sql_str(&value);
+                    // Hex-encode key and value so NUL bytes, quotes, and newlines can NEVER break SQL framing.
+                    let k_hex = hex_encode(key.as_bytes());
+                    let v_hex = hex_encode(value.as_bytes());
                     let mut sql = format!(
-                        "BEGIN IMMEDIATE;\nINSERT INTO kv(k, v) VALUES('{k_esc}', '{v_esc}') ON CONFLICT(k) DO UPDATE SET v = excluded.v;\nCOMMIT;"
+                        "BEGIN IMMEDIATE;\n\
+                         INSERT INTO kv(k, v) VALUES(CAST(X'{k_hex}' AS TEXT), CAST(X'{v_hex}' AS TEXT)) \
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v;\n\
+                         COMMIT;"
                     );
                     if checkpoint {
                         sql.push_str("\nPRAGMA wal_checkpoint(TRUNCATE);");
                     }
                     match sess.exec_and_wait(&sql) {
-                        Ok(_) => GuestResponse::Ack {
-                            ok: true,
-                            key: Some(key),
-                            seq: Some(seq),
-                        },
-                        Err(error) => GuestResponse::Error { ok: false, error },
+                        Ok(out) => {
+                            if checkpoint {
+                                if let Some(last) =
+                                    out.lines().rev().find(|l| !l.trim().is_empty())
+                                {
+                                    if last.trim().split('|').next() != Some("0") {
+                                        GuestResponse::Error {
+                                            ok: false,
+                                            error: format!(
+                                                "wal_checkpoint(TRUNCATE) reported busy: {last:?}"
+                                            ),
+                                        }
+                                    } else {
+                                        GuestResponse::Ack {
+                                            ok: true,
+                                            key: Some(key),
+                                            seq: Some(seq),
+                                        }
+                                    }
+                                } else {
+                                    GuestResponse::Ack {
+                                        ok: true,
+                                        key: Some(key),
+                                        seq: Some(seq),
+                                    }
+                                }
+                            } else {
+                                GuestResponse::Ack {
+                                    ok: true,
+                                    key: Some(key),
+                                    seq: Some(seq),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if sess.exited {
+                                sqlite_sess = None;
+                            }
+                            GuestResponse::Error { ok: false, error }
+                        }
                     }
                 } else {
                     GuestResponse::Error {
@@ -729,7 +1178,16 @@ fn main() {
                     }
                 }
             }
-            GuestRequest::SqliteVerify { db } => handle_sqlite_verify(&data_dir, &db),
+            GuestRequest::SqliteVerify { db } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    handle_sqlite_verify(&data_dir, &db)
+                }
+            }
             GuestRequest::Exec { program, args } => {
                 match Command::new(&program).args(&args).output() {
                     Ok(out) => GuestResponse::ExecResult {
@@ -745,52 +1203,103 @@ fn main() {
                 }
             }
             GuestRequest::Fsck { device } => {
-                if let Some(old) = sqlite_sess.take() {
-                    old.close();
-                }
-                let _ = Command::new("/bin/umount").arg(&data_dir).status();
-                match Command::new("/sbin/e2fsck")
-                    .args(["-f", "-n", &device])
-                    .output()
-                {
-                    Ok(out) => {
-                        let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-                        combined.push_str(&String::from_utf8_lossy(&out.stderr));
-                        GuestResponse::FsckResult {
-                            ok: out.status.success(),
-                            exit_code: out.status.code().unwrap_or(-1),
-                            output: combined,
+                if !device.starts_with("/dev/") || device.contains("..") {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: format!("invalid block device path for fsck: {device:?}"),
+                    }
+                } else {
+                    if let Some(mut old) = sqlite_sess.take() {
+                        old.close_graceful();
+                    }
+                    let umount_ok = if mounted {
+                        match Command::new("/bin/umount").arg(&data_dir).status() {
+                            Ok(st) if st.success() => {
+                                mounted = false;
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if !umount_ok {
+                        GuestResponse::Error {
+                            ok: false,
+                            error: "umount /mnt/data failed; refusing to run e2fsck on mounted fs"
+                                .to_string(),
+                        }
+                    } else {
+                        match Command::new("/sbin/e2fsck")
+                            .args(["-f", "-n", "--", &device])
+                            .output()
+                        {
+                            Ok(out) => {
+                                let mut combined =
+                                    String::from_utf8_lossy(&out.stdout).to_string();
+                                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                                GuestResponse::FsckResult {
+                                    ok: out.status.success(),
+                                    exit_code: out.status.code().unwrap_or(-1),
+                                    output: combined,
+                                }
+                            }
+                            Err(e) => GuestResponse::Error {
+                                ok: false,
+                                error: format!("e2fsck spawn failed: {e}"),
+                            },
                         }
                     }
-                    Err(e) => GuestResponse::Error {
-                        ok: false,
-                        error: format!("e2fsck spawn failed: {e}"),
-                    },
                 }
             }
             GuestRequest::TriggerWriteback => {
-                let files_flushed = trigger_writeback_dir(&data_dir);
-                GuestResponse::WritebackDone {
-                    ok: true,
-                    files_flushed,
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    let mut errors = Vec::new();
+                    let files_flushed = trigger_writeback_dir(&data_dir, &mut errors);
+                    GuestResponse::WritebackDone {
+                        ok: errors.is_empty(),
+                        files_flushed,
+                        errors,
+                    }
                 }
             }
             GuestRequest::Shutdown => {
-                if let Some(old) = sqlite_sess.take() {
-                    old.close();
+                if let Some(mut old) = sqlite_sess.take() {
+                    old.close_graceful();
                 }
-                let _ = Command::new("/bin/umount").arg(&data_dir).status();
-                should_shutdown = true;
+                if mounted {
+                    let _ = Command::new("/bin/umount").arg(&data_dir).status();
+                    mounted = false;
+                }
+                clean_shutdown = true;
                 GuestResponse::Bye { ok: true }
             }
         };
 
-        if let Err(e) = write_response(&mut ctl_write, &resp) {
+        let resp = RpcResponse {
+            id: req_id,
+            payload,
+        };
+        if let Err(e) = write_response_with_retry(&mut ctl_write, &resp, false) {
             eprintln!("nemesis-guest-agent: write error: {e}");
             break;
         }
-        if should_shutdown {
+        if clean_shutdown {
+            // Brief grace pause so host reads Bye before /init executes triple-fault reboot -f
+            thread::sleep(Duration::from_millis(15));
             break;
         }
+    }
+
+    if clean_shutdown {
+        std::process::exit(0);
+    } else {
+        // Non-zero exit tells /init NOT to umount /mnt/data (preserving dirty state on unexpected failure)
+        std::process::exit(1);
     }
 }

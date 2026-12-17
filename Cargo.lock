@@ -318,6 +318,7 @@ name = "nemesis-guest-agent"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nemesis-protocol",
  "serde",
  "serde_json",
 ]
@@ -354,10 +355,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemesis-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "nemesis-vm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nemesis-protocol",
  "serde",
  "serde_json",
  "tokio",

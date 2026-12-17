@@ -10,5 +10,5 @@ pub use crash::{
 pub use server::{NbdServerHandle, NbdServerOptions};
 pub use store::{
     BaseDisk, BlockStore, DurableSector, DurableSnapshot, NbdEventKind, NbdTraceEvent,
-    StoreMetrics, VolatileOp, VolatileOpKind, SECTOR_SIZE,
+    PreFlushBarrier, StoreMetrics, VolatileOp, VolatileOpKind, VolatilePayload, SECTOR_SIZE,
 };

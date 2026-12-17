@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/nemesis-protocol",
     "crates/nemesis-nbd",
     "crates/nemesis-vm",
     "crates/nemesis-guest-agent",

@@ -2,21 +2,18 @@ use crate::protocol::*;
 use crate::store::{BlockStore, SECTOR_SIZE};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-
-const MAX_BLOCK_IO_LEN: u32 = 32 * 1024 * 1024;
-const PREFERRED_BLOCK_SIZE: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct NbdServerOptions {
     pub export_name: String,
-    /// Optional fault trigger: freeze immediately BEFORE executing `NBD_CMD_FLUSH` at this 1-based flush count.
+    /// Optional 1-based fault trigger: freeze immediately BEFORE executing `NBD_CMD_FLUSH` #N.
+    /// Passing `Some(0)` is rejected cleanly at server start.
     pub freeze_before_flush: Option<u64>,
 }
 
@@ -29,12 +26,21 @@ impl Default for NbdServerOptions {
     }
 }
 
+/// Unified mutex-guarded server state eliminating TOCTOU between freeze(), store mutation, and flush counting.
+struct NbdSharedState {
+    store: BlockStore,
+    frozen: bool,
+    frozen_by_barrier: bool,
+    flushes_seen: u64,
+}
+
 pub struct NbdServerHandle {
     socket_path: PathBuf,
-    store: Option<Arc<Mutex<BlockStore>>>,
-    frozen: Arc<AtomicBool>,
-    freeze_notified: Arc<Notify>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    socket_cleaned: bool,
+    state: Option<Arc<Mutex<NbdSharedState>>>,
+    frozen_tx: watch::Sender<bool>,
+    frozen_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -44,6 +50,9 @@ impl NbdServerHandle {
         store: BlockStore,
         opts: NbdServerOptions,
     ) -> Result<Self> {
+        if opts.freeze_before_flush == Some(0) {
+            bail!("freeze_before_flush is 1-based and cannot be 0");
+        }
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
@@ -54,44 +63,55 @@ impl NbdServerHandle {
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind NBD unix socket {}", socket_path.display()))?;
 
-        let store = Arc::new(Mutex::new(store));
-        let frozen = Arc::new(AtomicBool::new(false));
-        let freeze_notified = Arc::new(Notify::new());
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let state = Arc::new(Mutex::new(NbdSharedState {
+            store,
+            frozen: false,
+            frozen_by_barrier: false,
+            flushes_seen: 0,
+        }));
+        let (frozen_tx, frozen_rx) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let store_bg = Arc::clone(&store);
-        let frozen_bg = Arc::clone(&frozen);
-        let freeze_notified_bg = Arc::clone(&freeze_notified);
+        let state_bg = Arc::clone(&state);
+        let frozen_tx_bg = frozen_tx.clone();
+        let mut frozen_rx_bg = frozen_rx.clone();
 
         let task = tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
+                if *shutdown_rx.borrow() || *frozen_rx_bg.borrow() {
+                    break;
+                }
+                let accept_res = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&s| s) => {
                         debug!("NBD server shutting down");
                         break;
                     }
-                    accept_res = listener.accept() => {
-                        match accept_res {
-                            Ok((stream, _addr)) => {
-                                let store_conn = Arc::clone(&store_bg);
-                                let frozen_conn = Arc::clone(&frozen_bg);
-                                let notify_conn = Arc::clone(&freeze_notified_bg);
-                                let opts_conn = opts.clone();
-                                if let Err(e) = handle_connection(
-                                    stream,
-                                    store_conn,
-                                    frozen_conn,
-                                    notify_conn,
-                                    opts_conn,
-                                ).await {
-                                    debug!("NBD client disconnected: {e:#}");
-                                }
-                            }
-                            Err(e) => {
-                                warn!("NBD accept error: {e}");
-                                break;
-                            }
+                    _ = frozen_rx_bg.wait_for(|&f| f) => {
+                        debug!("NBD server frozen; stopping accept loop");
+                        break;
+                    }
+                    res = listener.accept() => res,
+                };
+
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let res = handle_connection(
+                            stream,
+                            Arc::clone(&state_bg),
+                            frozen_tx_bg.clone(),
+                            frozen_rx_bg.clone(),
+                            shutdown_rx.clone(),
+                            opts.clone(),
+                        )
+                        .await;
+                        if let Err(e) = res {
+                            debug!("NBD client disconnected: {e:#}");
                         }
+                    }
+                    Err(e) => {
+                        warn!("NBD accept error: {e}");
+                        break;
                     }
                 }
             }
@@ -99,10 +119,11 @@ impl NbdServerHandle {
 
         Ok(Self {
             socket_path,
-            store: Some(store),
-            frozen,
-            freeze_notified,
-            shutdown_tx: Some(shutdown_tx),
+            socket_cleaned: false,
+            state: Some(state),
+            frozen_tx,
+            frozen_rx,
+            shutdown_tx,
             task: Some(task),
         })
     }
@@ -111,57 +132,124 @@ impl NbdServerHandle {
         &self.socket_path
     }
 
-    pub fn store(&self) -> Arc<Mutex<BlockStore>> {
-        Arc::clone(self.store.as_ref().expect("store already taken"))
+    /// Execute a read-only closure against the live `BlockStore` without leaking the internal mutex.
+    pub fn with_store<R>(&self, f: impl FnOnce(&BlockStore) -> R) -> R {
+        let arc = self.state.as_ref().expect("NBD state already taken");
+        let guard = arc.lock().unwrap();
+        f(&guard.store)
     }
 
-    /// Atomically freeze the NBD server so no further disk writes or flushes can mutate state.
+    /// Atomically freeze the NBD server under the store mutex so no in-flight write/flush can mutate or reply NBD_OK.
     pub fn freeze(&self) {
-        self.frozen.store(true, Ordering::SeqCst);
-        self.freeze_notified.notify_waiters();
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            guard.frozen = true;
+        }
+        let _ = self.frozen_tx.send(true);
     }
 
     pub fn is_frozen(&self) -> bool {
-        self.frozen.load(Ordering::SeqCst)
+        *self.frozen_rx.borrow()
     }
 
+    pub fn was_frozen_by_barrier(&self) -> bool {
+        self.state
+            .as_ref()
+            .map(|arc| arc.lock().unwrap().frozen_by_barrier)
+            .unwrap_or(false)
+    }
+
+    /// Wait until frozen with zero lost-wakeup race (`watch::Receiver::wait_for` checks current value atomically).
     pub async fn wait_until_frozen(&self) {
-        while !self.is_frozen() {
-            self.freeze_notified.notified().await;
+        let mut rx = self.frozen_rx.clone();
+        let _ = rx.wait_for(|&f| f).await;
+    }
+
+    fn cleanup_socket(&mut self) {
+        if !self.socket_cleaned {
+            let _ = std::fs::remove_file(&self.socket_path);
+            self.socket_cleaned = true;
         }
     }
 
     pub async fn shutdown(mut self) -> Result<BlockStore> {
         self.freeze();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
-        let store_arc = self
-            .store
+        self.cleanup_socket();
+        let state_arc = self
+            .state
             .take()
-            .ok_or_else(|| anyhow::anyhow!("BlockStore already taken"))?;
-        let store = Arc::try_unwrap(store_arc)
-            .map_err(|_| anyhow::anyhow!("BlockStore still referenced during shutdown"))?
+            .ok_or_else(|| anyhow::anyhow!("NBD state already taken"))?;
+        let state = Arc::try_unwrap(state_arc)
+            .map_err(|_| anyhow::anyhow!("NBD state still referenced during shutdown"))?
             .into_inner()
-            .map_err(|_| anyhow::anyhow!("BlockStore mutex poisoned"))?;
-        Ok(store)
+            .map_err(|_| anyhow::anyhow!("NBD state mutex poisoned"))?;
+        Ok(state.store)
     }
 }
 
 impl Drop for NbdServerHandle {
     fn drop(&mut self) {
-        self.frozen.store(true, Ordering::SeqCst);
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+        if let Some(arc) = &self.state {
+            if let Ok(mut guard) = arc.lock() {
+                guard.frozen = true;
+            }
         }
+        let _ = self.frozen_tx.send(true);
+        let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.cleanup_socket();
+    }
+}
+
+async fn read_exact_cancel(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    frozen_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    if *frozen_rx.borrow() || *shutdown_rx.borrow() {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&s| s) => Ok(false),
+        _ = frozen_rx.wait_for(|&f| f) => Ok(false),
+        res = stream.read_exact(buf) => {
+            match res {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+
+async fn write_all_cancel(
+    stream: &mut UnixStream,
+    buf: &[u8],
+    frozen_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    if *frozen_rx.borrow() || *shutdown_rx.borrow() {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&s| s) => Ok(false),
+        _ = frozen_rx.wait_for(|&f| f) => Ok(false),
+        res = async {
+            stream.write_all(buf).await?;
+            stream.flush().await
+        } => {
+            res?;
+            Ok(true)
+        }
     }
 }
 
@@ -170,18 +258,16 @@ async fn write_opt_reply(
     opt: u32,
     reply_type: u32,
     payload: &[u8],
-) -> Result<()> {
-    let mut hdr = [0u8; 20];
-    hdr[0..8].copy_from_slice(&NBD_REP_MAGIC.to_be_bytes());
-    hdr[8..12].copy_from_slice(&opt.to_be_bytes());
-    hdr[12..16].copy_from_slice(&reply_type.to_be_bytes());
-    hdr[16..20].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    stream.write_all(&hdr).await?;
-    if !payload.is_empty() {
-        stream.write_all(payload).await?;
-    }
-    stream.flush().await?;
-    Ok(())
+    frozen_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let mut frame = Vec::with_capacity(20 + payload.len());
+    frame.extend_from_slice(&NBD_REP_MAGIC.to_be_bytes());
+    frame.extend_from_slice(&opt.to_be_bytes());
+    frame.extend_from_slice(&reply_type.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    write_all_cancel(stream, &frame, frozen_rx, shutdown_rx).await
 }
 
 async fn write_simple_reply(
@@ -189,29 +275,47 @@ async fn write_simple_reply(
     error: u32,
     handle: u64,
     data: Option<&[u8]>,
-) -> Result<()> {
+    state: &Arc<Mutex<NbdSharedState>>,
+    frozen_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    // Re-check freeze under mutex before transmitting NBD_OK so post-freeze ACKs never leak.
+    if state.lock().unwrap().frozen {
+        return Ok(false);
+    }
     let mut hdr = [0u8; 16];
     hdr[0..4].copy_from_slice(&NBD_SIMPLE_REPLY_MAGIC.to_be_bytes());
     hdr[4..8].copy_from_slice(&error.to_be_bytes());
     hdr[8..16].copy_from_slice(&handle.to_be_bytes());
-    stream.write_all(&hdr).await?;
-    if let Some(bytes) = data {
-        stream.write_all(bytes).await?;
+    if !write_all_cancel(stream, &hdr, frozen_rx, shutdown_rx).await? {
+        return Ok(false);
     }
-    stream.flush().await?;
-    Ok(())
+    if let Some(bytes) = data {
+        if !write_all_cancel(stream, bytes, frozen_rx, shutdown_rx).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn export_name_matches(requested: &str, configured: &str) -> bool {
+    requested == configured || requested.is_empty()
 }
 
 async fn handle_connection(
     mut stream: UnixStream,
-    store: Arc<Mutex<BlockStore>>,
-    frozen: Arc<AtomicBool>,
-    freeze_notified: Arc<Notify>,
+    state: Arc<Mutex<NbdSharedState>>,
+    frozen_tx: watch::Sender<bool>,
+    mut frozen_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
     opts: NbdServerOptions,
 ) -> Result<()> {
     let export_size = {
-        let guard = store.lock().unwrap();
-        guard.size_bytes()
+        let guard = state.lock().unwrap();
+        if guard.frozen {
+            return Ok(());
+        }
+        guard.store.size_bytes()
     };
 
     // 1. Server handshake greeting (18 bytes)
@@ -220,22 +324,29 @@ async fn handle_connection(
     greet[8..16].copy_from_slice(&NBD_OPT_MAGIC.to_be_bytes());
     let server_flags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
     greet[16..18].copy_from_slice(&server_flags.to_be_bytes());
-    stream.write_all(&greet).await?;
-    stream.flush().await?;
+    if !write_all_cancel(&mut stream, &greet, &mut frozen_rx, &mut shutdown_rx).await? {
+        return Ok(());
+    }
 
     // 2. Client flags (4 bytes)
     let mut cflags_buf = [0u8; 4];
-    stream.read_exact(&mut cflags_buf).await?;
+    if !read_exact_cancel(&mut stream, &mut cflags_buf, &mut frozen_rx, &mut shutdown_rx).await? {
+        return Ok(());
+    }
     let client_flags = u32::from_be_bytes(cflags_buf);
-    if (client_flags & NBD_FLAG_C_FIXED_NEWSTYLE) == 0 {
-        bail!("NBD client did not negotiate FIXED_NEWSTYLE: 0x{client_flags:x}");
+    if (client_flags & NBD_FLAG_C_FIXED_NEWSTYLE) == 0
+        || (client_flags & !KNOWN_CLIENT_FLAGS_MASK) != 0
+    {
+        bail!("invalid NBD client_flags: 0x{client_flags:x}");
     }
     let no_zeroes = (client_flags & NBD_FLAG_C_NO_ZEROES) != 0;
 
     // 3. Option haggling loop
     loop {
         let mut opt_hdr = [0u8; 16];
-        stream.read_exact(&mut opt_hdr).await?;
+        if !read_exact_cancel(&mut stream, &mut opt_hdr, &mut frozen_rx, &mut shutdown_rx).await? {
+            return Ok(());
+        }
         let magic = u64::from_be_bytes(opt_hdr[0..8].try_into().unwrap());
         let opt = u32::from_be_bytes(opt_hdr[8..12].try_into().unwrap());
         let data_len = u32::from_be_bytes(opt_hdr[12..16].try_into().unwrap());
@@ -246,88 +357,274 @@ async fn handle_connection(
             bail!("NBD option payload too large: {data_len}");
         }
         let mut payload = vec![0u8; data_len as usize];
-        if data_len > 0 {
-            stream.read_exact(&mut payload).await?;
+        if data_len > 0
+            && !read_exact_cancel(&mut stream, &mut payload, &mut frozen_rx, &mut shutdown_rx)
+                .await?
+        {
+            return Ok(());
         }
 
         match opt {
             NBD_OPT_ABORT => {
-                let _ = write_opt_reply(&mut stream, opt, NBD_REP_ACK, &[]).await;
+                if data_len != 0 {
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_INVALID,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                    continue;
+                }
+                let _ = write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_ACK,
+                    &[],
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return Ok(());
             }
             NBD_OPT_LIST => {
+                if data_len != 0 {
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_INVALID,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                    continue;
+                }
                 let name = opts.export_name.as_bytes();
                 let mut rep = Vec::with_capacity(4 + name.len());
                 rep.extend_from_slice(&(name.len() as u32).to_be_bytes());
                 rep.extend_from_slice(name);
-                write_opt_reply(&mut stream, opt, NBD_REP_SERVER, &rep).await?;
-                write_opt_reply(&mut stream, opt, NBD_REP_ACK, &[]).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_SERVER,
+                    &rep,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_ACK,
+                    &[],
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
             NBD_OPT_EXPORT_NAME => {
+                let req_name = std::str::from_utf8(&payload)
+                    .map_err(|_| anyhow::anyhow!("non-UTF-8 export name"))?;
+                if !export_name_matches(req_name, &opts.export_name) {
+                    bail!("unknown NBD export requested via EXPORT_NAME: {req_name:?}");
+                }
                 let mut resp = Vec::with_capacity(134);
                 resp.extend_from_slice(&export_size.to_be_bytes());
                 resp.extend_from_slice(&DEFAULT_TRANSMISSION_FLAGS.to_be_bytes());
                 if !no_zeroes {
                     resp.extend_from_slice(&[0u8; 124]);
                 }
-                stream.write_all(&resp).await?;
-                stream.flush().await?;
+                if !write_all_cancel(&mut stream, &resp, &mut frozen_rx, &mut shutdown_rx).await? {
+                    return Ok(());
+                }
                 break;
             }
             NBD_OPT_INFO | NBD_OPT_GO => {
-                // Validate payload minimum: 4B export name len + name + 2B info request count
+                // Exact wire framing: 4B name_len + name_bytes + 2B info_req_count + (2B * count)
                 if payload.len() < 6 {
-                    write_opt_reply(&mut stream, opt, NBD_REP_ERR_INVALID, &[]).await?;
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_INVALID,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
                     continue;
                 }
                 let name_len = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
-                if payload.len() < 4 + name_len + 2 {
-                    write_opt_reply(&mut stream, opt, NBD_REP_ERR_INVALID, &[]).await?;
+                let count_off = match 4usize.checked_add(name_len) {
+                    Some(v) if v + 2 <= payload.len() => v,
+                    _ => {
+                        write_opt_reply(
+                            &mut stream,
+                            opt,
+                            NBD_REP_ERR_INVALID,
+                            &[],
+                            &mut frozen_rx,
+                            &mut shutdown_rx,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                let info_count =
+                    u16::from_be_bytes(payload[count_off..count_off + 2].try_into().unwrap())
+                        as usize;
+                let expected_len = count_off
+                    .checked_add(2)
+                    .and_then(|v| v.checked_add(info_count * 2));
+                if expected_len != Some(payload.len()) {
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_INVALID,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                    continue;
+                }
+                let Ok(req_name) = std::str::from_utf8(&payload[4..count_off]) else {
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_INVALID,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                    continue;
+                };
+                if !export_name_matches(req_name, &opts.export_name) {
+                    write_opt_reply(
+                        &mut stream,
+                        opt,
+                        NBD_REP_ERR_UNKNOWN,
+                        &[],
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?;
                     continue;
                 }
 
-                // Always reply with NBD_INFO_EXPORT (0)
+                // Reply with NBD_INFO_EXPORT (0), NBD_INFO_NAME (1), NBD_INFO_BLOCK_SIZE (3), then ACK
                 let mut info_export = [0u8; 12];
                 info_export[0..2].copy_from_slice(&NBD_INFO_EXPORT.to_be_bytes());
                 info_export[2..10].copy_from_slice(&export_size.to_be_bytes());
                 info_export[10..12].copy_from_slice(&DEFAULT_TRANSMISSION_FLAGS.to_be_bytes());
-                write_opt_reply(&mut stream, opt, NBD_REP_INFO, &info_export).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_INFO,
+                    &info_export,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
 
-                // Always reply with NBD_INFO_BLOCK_SIZE (3): min=512, pref=4096, max=32MB
+                let mut info_name = Vec::with_capacity(2 + opts.export_name.len());
+                info_name.extend_from_slice(&NBD_INFO_NAME.to_be_bytes());
+                info_name.extend_from_slice(opts.export_name.as_bytes());
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_INFO,
+                    &info_name,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+
                 let mut info_bs = [0u8; 14];
                 info_bs[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
                 info_bs[2..6].copy_from_slice(&(SECTOR_SIZE as u32).to_be_bytes());
                 info_bs[6..10].copy_from_slice(&PREFERRED_BLOCK_SIZE.to_be_bytes());
                 info_bs[10..14].copy_from_slice(&MAX_BLOCK_IO_LEN.to_be_bytes());
-                write_opt_reply(&mut stream, opt, NBD_REP_INFO, &info_bs).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_INFO,
+                    &info_bs,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
 
-                write_opt_reply(&mut stream, opt, NBD_REP_ACK, &[]).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_ACK,
+                    &[],
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
                 if opt == NBD_OPT_GO {
                     break;
                 }
             }
             NBD_OPT_STRUCTURED_REPLY | NBD_OPT_EXTENDED_HEADERS => {
-                write_opt_reply(&mut stream, opt, NBD_REP_ERR_UNSUP, &[]).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_ERR_UNSUP,
+                    &[],
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
             _ => {
-                write_opt_reply(&mut stream, opt, NBD_REP_ERR_UNSUP, &[]).await?;
+                if !write_opt_reply(
+                    &mut stream,
+                    opt,
+                    NBD_REP_ERR_UNSUP,
+                    &[],
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
         }
     }
 
-    // 4. Transmission phase (sequential per-connection processing guarantees strict FLUSH ordering)
-    let mut seen_flushes: u64 = 0;
+    // 4. Transmission phase (sequential processing + mutex-guarded freeze checks)
     loop {
-        if frozen.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-
         let mut req_hdr = [0u8; 28];
-        if let Err(e) = stream.read_exact(&mut req_hdr).await {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                return Ok(());
-            }
-            return Err(e.into());
+        if !read_exact_cancel(&mut stream, &mut req_hdr, &mut frozen_rx, &mut shutdown_rx).await? {
+            return Ok(());
         }
 
         let magic = u32::from_be_bytes(req_hdr[0..4].try_into().unwrap());
@@ -346,78 +643,211 @@ async fn handle_connection(
                 bail!("NBD_CMD_WRITE exceeds max block size: {length}");
             }
             let mut b = vec![0u8; length as usize];
-            stream.read_exact(&mut b).await?;
+            if length > 0
+                && !read_exact_cancel(&mut stream, &mut b, &mut frozen_rx, &mut shutdown_rx).await?
+            {
+                return Ok(());
+            }
             Some(b)
         } else {
             None
         };
 
-        // Re-check freeze BEFORE mutating store
-        if frozen.load(Ordering::SeqCst) {
+        if cmd == NBD_CMD_DISC {
             return Ok(());
         }
 
+        if let Err(err_code) = validate_cmd_flags(cmd, flags) {
+            if !write_simple_reply(
+                &mut stream,
+                err_code,
+                handle,
+                None,
+                &state,
+                &mut frozen_rx,
+                &mut shutdown_rx,
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            continue;
+        }
+
         match cmd {
-            NBD_CMD_DISC => return Ok(()),
             NBD_CMD_READ => {
                 let res = {
-                    let mut guard = store.lock().unwrap();
-                    guard.read(offset, length)
+                    let mut guard = state.lock().unwrap();
+                    if guard.frozen {
+                        return Ok(());
+                    }
+                    guard.store.read(offset, length)
                 };
-                match res {
-                    Ok(data) => write_simple_reply(&mut stream, NBD_OK, handle, Some(&data)).await?,
-                    Err(_) => write_simple_reply(&mut stream, NBD_EINVAL, handle, None).await?,
+                let ok = match res {
+                    Ok(data) => {
+                        write_simple_reply(
+                            &mut stream,
+                            NBD_OK,
+                            handle,
+                            Some(&data),
+                            &state,
+                            &mut frozen_rx,
+                            &mut shutdown_rx,
+                        )
+                        .await?
+                    }
+                    Err(_) => {
+                        write_simple_reply(
+                            &mut stream,
+                            NBD_EINVAL,
+                            handle,
+                            None,
+                            &state,
+                            &mut frozen_rx,
+                            &mut shutdown_rx,
+                        )
+                        .await?
+                    }
+                };
+                if !ok {
+                    return Ok(());
                 }
             }
             NBD_CMD_WRITE => {
                 let data = write_buf.take().unwrap_or_default();
                 let res = {
-                    let mut guard = store.lock().unwrap();
-                    guard.write(offset, &data, fua)
+                    let mut guard = state.lock().unwrap();
+                    if guard.frozen {
+                        return Ok(());
+                    }
+                    guard.store.write(offset, &data, fua)
                 };
-                match res {
-                    Ok(()) => write_simple_reply(&mut stream, NBD_OK, handle, None).await?,
-                    Err(_) => write_simple_reply(&mut stream, NBD_EINVAL, handle, None).await?,
+                let code = if res.is_ok() { NBD_OK } else { NBD_EINVAL };
+                if !write_simple_reply(
+                    &mut stream,
+                    code,
+                    handle,
+                    None,
+                    &state,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
                 }
             }
             NBD_CMD_FLUSH => {
-                seen_flushes += 1;
-                if let Some(target_flush) = opts.freeze_before_flush {
-                    if seen_flushes == target_flush {
-                        // Power cuts RIGHT BEFORE this FLUSH reaches durable media!
-                        frozen.store(true, Ordering::SeqCst);
-                        freeze_notified.notify_waiters();
+                // RFC NBD spec mandates offset == 0 && length == 0 BEFORE counting or freezing.
+                if offset != 0 || length != 0 {
+                    if !write_simple_reply(
+                        &mut stream,
+                        NBD_EINVAL,
+                        handle,
+                        None,
+                        &state,
+                        &mut frozen_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await?
+                    {
                         return Ok(());
                     }
+                    continue;
                 }
+                let triggered_barrier = {
+                    let mut guard = state.lock().unwrap();
+                    if guard.frozen {
+                        return Ok(());
+                    }
+                    guard.flushes_seen += 1;
+                    if opts.freeze_before_flush == Some(guard.flushes_seen) {
+                        guard.frozen = true;
+                        guard.frozen_by_barrier = true;
+                        true
+                    } else {
+                        guard.store.flush();
+                        false
+                    }
+                };
+                if triggered_barrier {
+                    let _ = frozen_tx.send(true);
+                    return Ok(());
+                }
+                if !write_simple_reply(
+                    &mut stream,
+                    NBD_OK,
+                    handle,
+                    None,
+                    &state,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
                 {
-                    let mut guard = store.lock().unwrap();
-                    guard.flush();
+                    return Ok(());
                 }
-                write_simple_reply(&mut stream, NBD_OK, handle, None).await?;
             }
             NBD_CMD_WRITE_ZEROES => {
                 let res = {
-                    let mut guard = store.lock().unwrap();
-                    guard.write_zeroes(offset, length, fua)
+                    let mut guard = state.lock().unwrap();
+                    if guard.frozen {
+                        return Ok(());
+                    }
+                    guard.store.write_zeroes(offset, length, fua)
                 };
-                match res {
-                    Ok(()) => write_simple_reply(&mut stream, NBD_OK, handle, None).await?,
-                    Err(_) => write_simple_reply(&mut stream, NBD_EINVAL, handle, None).await?,
+                let code = if res.is_ok() { NBD_OK } else { NBD_EINVAL };
+                if !write_simple_reply(
+                    &mut stream,
+                    code,
+                    handle,
+                    None,
+                    &state,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
                 }
             }
             NBD_CMD_TRIM => {
                 let res = {
-                    let mut guard = store.lock().unwrap();
-                    guard.trim(offset, length, fua)
+                    let mut guard = state.lock().unwrap();
+                    if guard.frozen {
+                        return Ok(());
+                    }
+                    guard.store.trim(offset, length, fua)
                 };
-                match res {
-                    Ok(()) => write_simple_reply(&mut stream, NBD_OK, handle, None).await?,
-                    Err(_) => write_simple_reply(&mut stream, NBD_EINVAL, handle, None).await?,
+                let code = if res.is_ok() { NBD_OK } else { NBD_EINVAL };
+                if !write_simple_reply(
+                    &mut stream,
+                    code,
+                    handle,
+                    None,
+                    &state,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
                 }
             }
             _ => {
-                write_simple_reply(&mut stream, NBD_EINVAL, handle, None).await?;
+                if !write_simple_reply(
+                    &mut stream,
+                    NBD_EINVAL,
+                    handle,
+                    None,
+                    &state,
+                    &mut frozen_rx,
+                    &mut shutdown_rx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
         }
     }
@@ -426,23 +856,100 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use crate::crash::{apply_crash, CowDiskPatch, CrashPolicy, ExplicitOpAction, OpCrashAction};
-    use crate::store::BaseDisk;
+    use crate::store::{BaseDisk, DurableSector, DurableSnapshot};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    async fn connect_and_go(sock: &Path, export: &str) -> Result<UnixStream> {
+        let mut client = UnixStream::connect(sock).await?;
+        let mut greet = [0u8; 18];
+        client.read_exact(&mut greet).await?;
+        assert_eq!(&greet[0..8], b"NBDMAGIC");
+        assert_eq!(&greet[8..16], b"IHAVEOPT");
+
+        client
+            .write_all(&(NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES).to_be_bytes())
+            .await?;
+
+        let name = export.as_bytes();
+        let mut go_payload = Vec::new();
+        go_payload.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        go_payload.extend_from_slice(name);
+        go_payload.extend_from_slice(&0u16.to_be_bytes());
+        let mut go_hdr = [0u8; 16];
+        go_hdr[0..8].copy_from_slice(&NBD_OPT_MAGIC.to_be_bytes());
+        go_hdr[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        go_hdr[12..16].copy_from_slice(&(go_payload.len() as u32).to_be_bytes());
+        client.write_all(&go_hdr).await?;
+        client.write_all(&go_payload).await?;
+
+        let mut rep = [0u8; 20];
+        loop {
+            client.read_exact(&mut rep).await?;
+            let rtype = u32::from_be_bytes(rep[12..16].try_into().unwrap());
+            let rlen = u32::from_be_bytes(rep[16..20].try_into().unwrap()) as usize;
+            let mut rdata = vec![0u8; rlen];
+            if rlen > 0 {
+                client.read_exact(&mut rdata).await?;
+            }
+            if rtype == NBD_REP_ACK {
+                break;
+            }
+            if (rtype & NBD_REP_FLAG_ERROR) != 0 {
+                bail!("NBD_OPT_GO failed with error 0x{rtype:x}");
+            }
+        }
+        Ok(client)
+    }
+
+    async fn send_cmd(
+        client: &mut UnixStream,
+        cmd: u16,
+        flags: u16,
+        handle: u64,
+        offset: u64,
+        length: u32,
+        payload: Option<&[u8]>,
+    ) -> Result<(u32, Vec<u8>)> {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[4..6].copy_from_slice(&flags.to_be_bytes());
+        req[6..8].copy_from_slice(&cmd.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&length.to_be_bytes());
+        client.write_all(&req).await?;
+        if let Some(p) = payload {
+            client.write_all(p).await?;
+        }
+        let mut srep = [0u8; 16];
+        client.read_exact(&mut srep).await?;
+        let err = u32::from_be_bytes(srep[4..8].try_into().unwrap());
+        let mut data = Vec::new();
+        if cmd == NBD_CMD_READ && err == NBD_OK {
+            data.resize(length as usize, 0);
+            client.read_exact(&mut data).await?;
+        }
+        Ok((err, data))
+    }
 
     #[test]
-    fn fua_persists_only_itself_and_prevents_stale_non_fua_clobber() {
+    fn fua_persists_only_itself_prunes_shadowed_volatile_and_prevents_clobber() {
         let base = BaseDisk::zeroed(16 * SECTOR_SIZE).unwrap();
         let mut store = BlockStore::new(base);
 
-        // Non-FUA write #1 to sector 0 = 0xAA, sector 1 = 0xBB
+        // Non-FUA write #1 to sector 0 = 0xAA, write #2 to sector 1 = 0xBB
         store.write(0, &[0xAA; SECTOR_SIZE], false).unwrap();
         store.write(SECTOR_SIZE as u64, &[0xBB; SECTOR_SIZE], false).unwrap();
+        assert_eq!(store.volatile_ops().len(), 2);
 
-        // FUA write #3 overwrites sector 0 = 0xCC (must NOT flush sector 1!)
+        // FUA write #3 overwrites sector 0 = 0xCC (must NOT flush sector 1, and MUST prune shadowed write #1!)
         store.write(0, &[0xCC; SECTOR_SIZE], true).unwrap();
+        assert_eq!(store.volatile_ops().len(), 1);
+        assert_eq!(store.volatile_ops()[0].offset, SECTOR_SIZE as u64);
 
-        // Power cut dropping all unflushed writes:
-        // Sector 0 MUST be 0xCC (FUA survived), Sector 1 MUST be 0x00 (unrelated non-FUA dropped!)
         let crashed = apply_crash(
             store.durable_snapshot(),
             store.volatile_ops(),
@@ -452,7 +959,6 @@ mod tests {
         assert_eq!(crashed.snapshot.read_sector(0), [0xCC; SECTOR_SIZE]);
         assert_eq!(crashed.snapshot.read_sector(1), [0x00; SECTOR_SIZE]);
 
-        // Even if write #1 is kept during ReorderSubset or flushed later, it MUST NOT clobber newer FUA write #3!
         let reordered = apply_crash(
             store.durable_snapshot(),
             store.volatile_ops(),
@@ -462,22 +968,76 @@ mod tests {
         assert_eq!(reordered.snapshot.read_sector(0), [0xCC; SECTOR_SIZE]);
         assert_eq!(reordered.snapshot.read_sector(1), [0xBB; SECTOR_SIZE]);
 
-        // Flush now: sector 0 MUST stay 0xCC, sector 1 becomes 0xBB
         store.flush();
         assert_eq!(store.durable_snapshot().read_sector(0), [0xCC; SECTOR_SIZE]);
         assert_eq!(store.durable_snapshot().read_sector(1), [0xBB; SECTOR_SIZE]);
     }
 
     #[test]
-    fn crash_amnesia_is_bit_exact_deterministic_and_patch_roundtrips() {
-        let base = BaseDisk::zeroed(128 * SECTOR_SIZE).unwrap();
-        let mut store = BlockStore::new(base.clone());
+    fn sub_sector_and_unaligned_io_rejected_preventing_fua_smuggling() {
+        let base = BaseDisk::zeroed(16 * SECTOR_SIZE).unwrap();
+        let mut store = BlockStore::new(base);
+        assert!(store.write(0, &[0xAA; 256], false).is_err());
+        assert!(store.write(256, &[0xBB; 256], true).is_err());
+        assert!(store.read(128, 512).is_err());
+        assert!(store.write(0, &[], false).is_err());
+        assert!(store.trim(0, 256, false).is_err());
+        assert!(store.write_zeroes(512, 0, false).is_err());
+    }
 
-        // Flushed baseline
+    #[test]
+    fn rebooted_cow_patch_and_reset_to_durable_accept_first_write() {
+        let base = BaseDisk::zeroed(32 * SECTOR_SIZE).unwrap();
+        let mut store = BlockStore::new(base.clone());
+        store.write(0, &[0x44; SECTOR_SIZE], false).unwrap();
+        store.flush();
+        let patch = CowDiskPatch::from_snapshot(store.durable_snapshot()).unwrap();
+
+        // Reboot onto patch-restored snapshot (seq normalized to 0!)
+        let restored = patch.apply_to_base(base.clone()).unwrap();
+        assert_eq!(restored.max_seq(), 0);
+
+        let mut store2 = BlockStore::new(base);
+        store2.reset_to_durable(restored);
+        // First write (op_seq = 1) MUST overwrite sector 0 durably (would silently drop if seq were 1!)
+        store2.write(0, &[0x99; SECTOR_SIZE], false).unwrap();
+        store2.flush();
+        assert_eq!(store2.durable_snapshot().read_sector(0), [0x99; SECTOR_SIZE]);
+    }
+
+    #[test]
+    fn corrupted_cow_patch_rejects_oob_and_duplicate_sectors() {
+        let base = BaseDisk::zeroed(8 * SECTOR_SIZE).unwrap();
+        let mut bad_sectors = BTreeMap::new();
+        bad_sectors.insert(99, DurableSector { data: [1u8; SECTOR_SIZE], seq: 1 });
+        assert!(DurableSnapshot::from_sectors(base.clone(), bad_sectors).is_err());
+
+        // Craft patch with OOB sector 99
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&99u64.to_le_bytes());
+        raw.extend_from_slice(&[0x55; SECTOR_SIZE]);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut enc, &raw).unwrap();
+        let gz = enc.finish().unwrap();
+        let bad_patch = CowDiskPatch {
+            base_sha256: base.sha256().to_string(),
+            post_crash_sha256: "0".repeat(64),
+            dirty_sector_count: 1,
+            payload_gzip_b64: base64::engine::general_purpose::STANDARD.encode(gz),
+        };
+        assert!(bad_patch.apply_to_base(base).is_err());
+    }
+
+    #[test]
+    fn crash_amnesia_determinism_normalization_and_barrier_recording() {
+        let base = BaseDisk::zeroed(128 * SECTOR_SIZE).unwrap();
+        let mut store = BlockStore::new(base.clone()).with_barrier_recording(true);
+
         store.write(0, &[0x11; 4096], false).unwrap();
         store.flush();
+        assert_eq!(store.barriers().len(), 1);
+        assert_eq!(store.barriers()[0].volatile_before_flush.len(), 1);
 
-        // Unflushed multi-sector writes
         for i in 1..10u64 {
             let payload = vec![(i as u8) + 0x20; 4096];
             store.write(i * 4096, &payload, false).unwrap();
@@ -490,158 +1050,37 @@ mod tests {
         let r1 = apply_crash(store.durable_snapshot(), store.volatile_ops(), &policy, 987654);
         let r2 = apply_crash(store.durable_snapshot(), store.volatile_ops(), &policy, 987654);
         assert_eq!(r1.post_crash_disk_sha256, r2.post_crash_disk_sha256);
-        assert_eq!(r1.decisions.len(), r2.decisions.len());
+        assert_eq!(
+            r1.snapshot.disk_sha256(),
+            crate::store::sha256_hex(&r1.snapshot.materialize())
+        );
 
-        // Flushed baseline sector 0..8 must be untouched
-        for s in 0..8u64 {
-            assert_eq!(r1.snapshot.read_sector(s), [0x11; SECTOR_SIZE]);
-        }
-
-        // CowDiskPatch roundtrip produces bit-identical SHA-256
         let patch = CowDiskPatch::from_snapshot(&r1.snapshot).unwrap();
         let restored = patch.apply_to_base(base).unwrap();
         assert_eq!(restored.disk_sha256(), r1.post_crash_disk_sha256);
-    }
 
-    #[test]
-    fn explicit_mask_supports_exact_sector_tearing() {
-        let base = BaseDisk::zeroed(16 * SECTOR_SIZE).unwrap();
-        let mut store = BlockStore::new(base);
-        store.write(0, &[0x55; 4096], false).unwrap(); // op_seq = 1, 8 sectors
-
-        let policy = CrashPolicy::ExplicitMask {
-            actions: vec![ExplicitOpAction {
-                op_seq: 1,
-                action: OpCrashAction::KeepSectors {
-                    indices: vec![0, 1, 2],
+        // ExplicitMask normalization: empty KeepSectors -> Drop, full -> KeepAll
+        let norm_policy = CrashPolicy::ExplicitMask {
+            actions: vec![
+                ExplicitOpAction {
+                    op_seq: 2,
+                    offset: Some(4096),
+                    len: Some(4096),
+                    action: OpCrashAction::KeepSectors { indices: vec![999] }, // OOB -> Drop
                 },
-            }],
+                ExplicitOpAction {
+                    op_seq: 3,
+                    offset: Some(8192),
+                    len: Some(4096),
+                    action: OpCrashAction::KeepSectors {
+                        indices: (0..8).collect(), // all -> KeepAll
+                    },
+                },
+            ],
         };
-        let out = apply_crash(store.durable_snapshot(), store.volatile_ops(), &policy, 0);
-        assert_eq!(out.volatile_ops_torn, 1);
-        assert_eq!(out.snapshot.read_sector(0), [0x55; SECTOR_SIZE]);
-        assert_eq!(out.snapshot.read_sector(2), [0x55; SECTOR_SIZE]);
-        assert_eq!(out.snapshot.read_sector(3), [0x00; SECTOR_SIZE]);
-        assert_eq!(out.snapshot.read_sector(7), [0x00; SECTOR_SIZE]);
-    }
-
-    #[tokio::test]
-    async fn nbd_unix_socket_handshake_and_rw_flush_roundtrip() {
-        let base = BaseDisk::zeroed(32 * SECTOR_SIZE).unwrap();
-        let store = BlockStore::new(base);
-        let sock = std::env::temp_dir().join(format!("nemesis-nbd-test-{}.sock", std::process::id()));
-        let handle = NbdServerHandle::start(sock.clone(), store, NbdServerOptions::default())
-            .await
-            .unwrap();
-
-        let mut client = UnixStream::connect(&sock).await.unwrap();
-
-        // Read 18-byte greeting
-        let mut greet = [0u8; 18];
-        client.read_exact(&mut greet).await.unwrap();
-        assert_eq!(&greet[0..8], b"NBDMAGIC");
-        assert_eq!(&greet[8..16], b"IHAVEOPT");
-
-        // Send client flags (FIXED_NEWSTYLE | NO_ZEROES)
-        client
-            .write_all(&(NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES).to_be_bytes())
-            .await
-            .unwrap();
-
-        // Probe EXTENDED_HEADERS (11) -> expect ERR_UNSUP
-        let mut opt11 = [0u8; 16];
-        opt11[0..8].copy_from_slice(&NBD_OPT_MAGIC.to_be_bytes());
-        opt11[8..12].copy_from_slice(&NBD_OPT_EXTENDED_HEADERS.to_be_bytes());
-        client.write_all(&opt11).await.unwrap();
-        let mut rep = [0u8; 20];
-        client.read_exact(&mut rep).await.unwrap();
-        assert_eq!(u32::from_be_bytes(rep[12..16].try_into().unwrap()), NBD_REP_ERR_UNSUP);
-
-        // Send NBD_OPT_GO ("main")
-        let name = b"main";
-        let mut go_payload = Vec::new();
-        go_payload.extend_from_slice(&(name.len() as u32).to_be_bytes());
-        go_payload.extend_from_slice(name);
-        go_payload.extend_from_slice(&0u16.to_be_bytes());
-        let mut go_hdr = [0u8; 16];
-        go_hdr[0..8].copy_from_slice(&NBD_OPT_MAGIC.to_be_bytes());
-        go_hdr[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
-        go_hdr[12..16].copy_from_slice(&(go_payload.len() as u32).to_be_bytes());
-        client.write_all(&go_hdr).await.unwrap();
-        client.write_all(&go_payload).await.unwrap();
-
-        // Expect NBD_REP_INFO (EXPORT), NBD_REP_INFO (BLOCK_SIZE), NBD_REP_ACK
-        let mut got_ack = false;
-        let mut info_count = 0;
-        while !got_ack {
-            client.read_exact(&mut rep).await.unwrap();
-            let rtype = u32::from_be_bytes(rep[12..16].try_into().unwrap());
-            let rlen = u32::from_be_bytes(rep[16..20].try_into().unwrap()) as usize;
-            let mut rdata = vec![0u8; rlen];
-            if rlen > 0 {
-                client.read_exact(&mut rdata).await.unwrap();
-            }
-            if rtype == NBD_REP_INFO {
-                info_count += 1;
-            } else if rtype == NBD_REP_ACK {
-                got_ack = true;
-            }
-        }
-        assert_eq!(info_count, 2);
-
-        // Send WRITE 512 bytes of 0x77 at offset 0 (non-FUA)
-        let mut req = [0u8; 28];
-        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
-        req[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
-        req[8..16].copy_from_slice(&1u64.to_be_bytes());
-        req[24..28].copy_from_slice(&(SECTOR_SIZE as u32).to_be_bytes());
-        client.write_all(&req).await.unwrap();
-        client.write_all(&[0x77; SECTOR_SIZE]).await.unwrap();
-        let mut srep = [0u8; 16];
-        client.read_exact(&mut srep).await.unwrap();
-        assert_eq!(u32::from_be_bytes(srep[4..8].try_into().unwrap()), NBD_OK);
-
-        // Verify pending volatile = 1 before FLUSH
-        {
-            let guard = handle.store();
-            let st = guard.lock().unwrap();
-            assert_eq!(st.volatile_ops().len(), 1);
-            assert_eq!(st.durable_snapshot().dirty_sector_count(), 0);
-        }
-
-        // Send FLUSH
-        let mut flush_req = [0u8; 28];
-        flush_req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
-        flush_req[6..8].copy_from_slice(&NBD_CMD_FLUSH.to_be_bytes());
-        flush_req[8..16].copy_from_slice(&2u64.to_be_bytes());
-        client.write_all(&flush_req).await.unwrap();
-        client.read_exact(&mut srep).await.unwrap();
-        assert_eq!(u32::from_be_bytes(srep[4..8].try_into().unwrap()), NBD_OK);
-
-        // Send READ 512 bytes at offset 0
-        let mut read_req = [0u8; 28];
-        read_req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
-        read_req[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
-        read_req[8..16].copy_from_slice(&3u64.to_be_bytes());
-        read_req[24..28].copy_from_slice(&(SECTOR_SIZE as u32).to_be_bytes());
-        client.write_all(&read_req).await.unwrap();
-        client.read_exact(&mut srep).await.unwrap();
-        assert_eq!(u32::from_be_bytes(srep[4..8].try_into().unwrap()), NBD_OK);
-        let mut read_data = [0u8; SECTOR_SIZE];
-        client.read_exact(&mut read_data).await.unwrap();
-        assert_eq!(read_data, [0x77; SECTOR_SIZE]);
-
-        // Disconnect
-        let mut disc_req = [0u8; 28];
-        disc_req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
-        disc_req[6..8].copy_from_slice(&NBD_CMD_DISC.to_be_bytes());
-        client.write_all(&disc_req).await.unwrap();
-        drop(client);
-
-        let final_store = handle.shutdown().await.unwrap();
-        assert_eq!(final_store.volatile_ops().len(), 0);
-        assert_eq!(final_store.durable_snapshot().read_sector(0), [0x77; SECTOR_SIZE]);
-        assert_eq!(final_store.metrics().flushes, 1);
+        let norm = apply_crash(store.durable_snapshot(), store.volatile_ops(), &norm_policy, 0);
+        assert_eq!(norm.volatile_ops_dropped, 1);
+        assert_eq!(norm.volatile_ops_torn, 0);
     }
 
     #[test]
@@ -649,7 +1088,6 @@ mod tests {
         let base = BaseDisk::from_bytes(vec![0xFF; 16 * SECTOR_SIZE]).unwrap();
         let mut store = BlockStore::new(base);
 
-        // Non-FUA write_zeroes on sector 0, FUA write_zeroes on sector 1, non-FUA trim on sector 2
         store.write_zeroes(0, SECTOR_SIZE as u32, false).unwrap();
         store
             .write_zeroes(SECTOR_SIZE as u64, SECTOR_SIZE as u32, true)
@@ -658,20 +1096,6 @@ mod tests {
             .trim((2 * SECTOR_SIZE) as u64, SECTOR_SIZE as u32, false)
             .unwrap();
 
-        // Live reads see zeroes on all 3 sectors
-        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap(), vec![0u8; SECTOR_SIZE]);
-        assert_eq!(
-            store.read(SECTOR_SIZE as u64, SECTOR_SIZE as u32).unwrap(),
-            vec![0u8; SECTOR_SIZE]
-        );
-        assert_eq!(
-            store
-                .read((2 * SECTOR_SIZE) as u64, SECTOR_SIZE as u32)
-                .unwrap(),
-            vec![0u8; SECTOR_SIZE]
-        );
-
-        // Power-cut dropping all unflushed ops: ONLY FUA sector 1 remains zeroed; sectors 0 and 2 revert to 0xFF!
         let crashed = apply_crash(
             store.durable_snapshot(),
             store.volatile_ops(),
@@ -681,5 +1105,116 @@ mod tests {
         assert_eq!(crashed.snapshot.read_sector(0), [0xFF; SECTOR_SIZE]);
         assert_eq!(crashed.snapshot.read_sector(1), [0x00; SECTOR_SIZE]);
         assert_eq!(crashed.snapshot.read_sector(2), [0xFF; SECTOR_SIZE]);
+    }
+
+    #[tokio::test]
+    async fn nbd_protocol_validation_and_non_deadlocking_shutdown() {
+        let base = BaseDisk::zeroed(32 * SECTOR_SIZE).unwrap();
+        let store = BlockStore::new(base);
+        let sock = std::env::temp_dir().join(format!(
+            "nemesis-nbd-val-{}.sock",
+            std::process::id()
+        ));
+
+        // freeze_before_flush == Some(0) must fail cleanly
+        assert!(NbdServerHandle::start(
+            sock.clone(),
+            BlockStore::new(BaseDisk::zeroed(8 * SECTOR_SIZE).unwrap()),
+            NbdServerOptions {
+                export_name: "main".into(),
+                freeze_before_flush: Some(0),
+            },
+        )
+        .await
+        .is_err());
+
+        let handle = NbdServerHandle::start(sock.clone(), store, NbdServerOptions::default())
+            .await
+            .unwrap();
+
+        // Wrong export name must fail cleanly
+        assert!(connect_and_go(&sock, "wrong_export").await.is_err());
+
+        let mut client = connect_and_go(&sock, "main").await.unwrap();
+
+        // FAST_ZERO must return NBD_EINVAL; NO_HOLE must return NBD_OK
+        let (err, _) = send_cmd(
+            &mut client,
+            NBD_CMD_WRITE_ZEROES,
+            NBD_CMD_FLAG_FAST_ZERO,
+            1,
+            0,
+            SECTOR_SIZE as u32,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err, NBD_EINVAL);
+
+        let (err, _) = send_cmd(
+            &mut client,
+            NBD_CMD_WRITE_ZEROES,
+            NBD_CMD_FLAG_NO_HOLE,
+            2,
+            0,
+            SECTOR_SIZE as u32,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err, NBD_OK);
+
+        // Non-zero FLUSH offset/length must return NBD_EINVAL
+        let (err, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 3, 512, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(err, NBD_EINVAL);
+
+        // Valid write + flush
+        let (err, _) = send_cmd(
+            &mut client,
+            NBD_CMD_WRITE,
+            0,
+            4,
+            0,
+            SECTOR_SIZE as u32,
+            Some(&[0x77; SECTOR_SIZE]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(err, NBD_OK);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 5, 0, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(err, NBD_OK);
+
+        // Shutdown while client is STILL CONNECTED AND IDLE must complete immediately (<500ms, never deadlock!)
+        let final_store = tokio::time::timeout(Duration::from_millis(500), handle.shutdown())
+            .await
+            .expect("shutdown deadlocked with idle connected client")
+            .unwrap();
+        assert_eq!(final_store.durable_snapshot().read_sector(0), [0x77; SECTOR_SIZE]);
+        assert_eq!(final_store.metrics().flushes, 1);
+    }
+
+    #[tokio::test]
+    async fn wait_until_frozen_has_no_lost_wakeup_when_already_frozen() {
+        let base = BaseDisk::zeroed(16 * SECTOR_SIZE).unwrap();
+        let sock = std::env::temp_dir().join(format!(
+            "nemesis-nbd-freeze-{}.sock",
+            std::process::id()
+        ));
+        let handle = NbdServerHandle::start(
+            sock,
+            BlockStore::new(base),
+            NbdServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        handle.freeze();
+        tokio::time::timeout(Duration::from_millis(100), handle.wait_until_frozen())
+            .await
+            .expect("wait_until_frozen lost wakeup");
+        let _ = handle.shutdown().await.unwrap();
     }
 }

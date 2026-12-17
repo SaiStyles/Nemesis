@@ -1,14 +1,14 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use nemesis_nbd::{BaseDisk, CrashPolicy, NbdEventKind};
-use nemesis_oracle::schema::CrashSpec;
 use nemesis_oracle::{
-    replay_seed, run_campaign, run_trial, shrink_crash, BugSeed, CampaignConfig, ReplayMode,
-    TargetSpec, TraceRecord, WorkloadSpec,
+    replay_seed, run_campaign, run_trial, shrink_crash, BugSeed, CampaignConfig, CrashSpec,
+    ReplayMode, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +38,7 @@ enum TargetArg {
 #[derive(Clone, Copy, ValueEnum)]
 enum PolicyArg {
     DropAll,
+    KeepAll,
     Reorder,
     Torn,
     Prefix,
@@ -93,10 +94,10 @@ enum Commands {
         #[arg(long)]
         bootstrap_durable: bool,
 
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         keep_prob: u8,
 
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         tear_prob: u8,
 
         #[arg(long, value_enum, default_value = "kvm")]
@@ -113,11 +114,11 @@ enum Commands {
         #[arg(long)]
         out_seed: Option<PathBuf>,
 
-        /// Save NDJSON event timeline to trace.jsonl
+        /// Save chronological NDJSON event timeline to trace.jsonl
         #[arg(long)]
         trace: Option<PathBuf>,
 
-        /// Automatically run causal delta-shrinker on caught failures before saving bug.seed
+        /// Automatically run violation-preserving causal delta-shrinker before saving outputs
         #[arg(long)]
         shrink: bool,
 
@@ -126,7 +127,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Run a multi-seed randomized crash campaign across all 4 crash-amnesia policies
+    /// Run a flush-calibrated multi-seed randomized crash campaign across all 4 crash-amnesia policies
     Campaign {
         #[arg(long, value_enum)]
         target: TargetArg,
@@ -152,7 +153,7 @@ enum Commands {
         #[arg(long)]
         bootstrap_durable: bool,
 
-        /// Number of crash-amnesia CoW branches per live QEMU run (1 = 100% independent live power-cuts)
+        /// Number of crash-amnesia CoW branches per live QEMU run when volatile_ops is non-empty
         #[arg(long, default_value_t = 1)]
         cow_branches: usize,
 
@@ -176,7 +177,7 @@ enum Commands {
     Replay {
         seed_file: PathBuf,
 
-        /// Replay bit-identical crashed disk directly from CoW patch sidecar (<1.5s, 100% deterministic)
+        /// Replay bit-identical crashed disk directly from CoW patch sidecar (<1s, 100% deterministic)
         #[arg(long)]
         exact_disk: bool,
 
@@ -184,7 +185,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect a bug.seed and optional trace.jsonl NBD barrier timeline
+    /// Inspect a bug.seed and optional chronological trace.jsonl NBD barrier timeline
     Inspect {
         seed_file: PathBuf,
 
@@ -236,6 +237,7 @@ fn build_target(
 fn build_policy(arg: PolicyArg, keep_prob: u8, tear_prob: u8) -> CrashPolicy {
     match arg {
         PolicyArg::DropAll => CrashPolicy::DropAllUnflushed,
+        PolicyArg::KeepAll => CrashPolicy::KeepAllUnflushed,
         PolicyArg::Reorder => CrashPolicy::ReorderSubset {
             keep_prob_pct: keep_prob,
         },
@@ -249,21 +251,59 @@ fn build_policy(arg: PolicyArg, keep_prob: u8, tear_prob: u8) -> CrashPolicy {
     }
 }
 
+fn validate_common_args(
+    ops: u64,
+    crash_after: Option<u64>,
+    value_bytes: usize,
+    freeze_before_flush: Option<u64>,
+) -> Result<()> {
+    if ops == 0 {
+        bail!("--ops must be >= 1");
+    }
+    if let Some(ca) = crash_after {
+        if ca == 0 || ca > ops {
+            bail!("--crash-after ({ca}) must be within 1..={ops}");
+        }
+    }
+    if value_bytes < 8 {
+        bail!("--value-bytes ({value_bytes}) must be >= 8");
+    }
+    if freeze_before_flush == Some(0) {
+        bail!("--freeze-before-flush is 1-based and must be >= 1");
+    }
+    Ok(())
+}
+
 fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     let raw = fs::read_to_string(seed_file)?;
     let seed: BugSeed = serde_json::from_str(&raw)?;
+    if seed.schema_version != SCHEMA_VERSION {
+        bail!(
+            "unsupported bug.seed schema_version {} (expected {})",
+            seed.schema_version,
+            SCHEMA_VERSION
+        );
+    }
     let size_bytes = raw.len();
 
-    println!("=== Nemesis Bug Seed ({size_bytes} bytes) ===");
-    println!("Target:           {}", seed.target.short_name());
+    println!("=== Nemesis Bug Seed ({size_bytes} bytes, schema v{}) ===", seed.schema_version);
+    println!("Target:           {:?}", seed.target);
     println!(
-        "Workload:         seed={} ops={} crash_after={} value_bytes={}",
+        "Workload:         seed={} ops={} crash_after={} value_bytes={} writeback={}",
         seed.workload.workload_seed,
         seed.workload.total_ops,
         seed.workload.crash_after_op,
-        seed.workload.value_bytes
+        seed.workload.value_bytes,
+        seed.workload.trigger_writeback
     );
-    println!("Crash Seed:       {}", seed.crash.seed);
+    println!(
+        "Acknowledged:     total={} (workload_ops={}, bootstrap_completed={})",
+        seed.acknowledged_count, seed.acked_op_count, seed.bootstrap_completed
+    );
+    println!(
+        "Crash:            seed={} accel={:?} freeze_before_flush={:?}",
+        seed.crash.seed, seed.crash.accel, seed.crash.freeze_before_flush
+    );
     println!("Crash Policy:     {:?}", seed.crash.policy);
     println!(
         "Violations:       {:?} (missing={} mismatched={} integrity_ok={} mount_ok={})",
@@ -284,6 +324,7 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         seed.nbd_summary.volatile_ops_dropped,
         seed.nbd_summary.volatile_ops_torn
     );
+    println!("Base Disk SHA:    {}", seed.nbd_summary.base_disk_sha256);
     println!("Post-Crash SHA:   {}", seed.nbd_summary.post_crash_disk_sha256);
     if let Some(cow) = &seed.exact_disk_patch_file {
         println!("Exact Disk Patch: {cow}");
@@ -299,10 +340,10 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     }
 
     if let Some(tf) = trace_file {
-        println!("\n=== NBD Barrier Timeline ({}) ===", tf.display());
+        println!("\n=== Chronological NBD Barrier Timeline ({}) ===", tf.display());
         let content = fs::read_to_string(tf)?;
         let mut flush_count = 0u64;
-        let mut writes_since_flush = 0u64;
+        let mut ops_since_flush = 0u64;
         let mut bytes_since_flush = 0u64;
         for line in content.lines() {
             if line.trim().is_empty() {
@@ -310,6 +351,15 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             }
             let rec: TraceRecord = serde_json::from_str(line)?;
             match rec {
+                TraceRecord::TargetReady {
+                    bootstrap_completed,
+                    nbd_flush_epoch,
+                    ..
+                } => {
+                    println!(
+                        "  [READY   ] bootstrap_completed={bootstrap_completed} flush_epoch={nbd_flush_epoch}"
+                    );
+                }
                 TraceRecord::WorkloadAck {
                     op_index,
                     key,
@@ -321,13 +371,31 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         "  [ACK #{op_index:<3}] key={key} flush_epoch={nbd_flush_epoch} pending_volatile={nbd_pending_volatile}"
                     );
                 }
+                TraceRecord::Writeback {
+                    files_flushed,
+                    nbd_pending_volatile,
+                    ..
+                } => {
+                    println!(
+                        "  [WRBACK  ] files={files_flushed} pending_volatile={nbd_pending_volatile}"
+                    );
+                }
                 TraceRecord::NbdEvent { event } => match event.kind {
                     NbdEventKind::Write { len, fua, .. } => {
-                        writes_since_flush += 1;
+                        ops_since_flush += 1;
                         bytes_since_flush += len as u64;
                         if fua {
-                            println!("  [NBD FUA ] len={len}");
+                            println!("  [NBD FUA ] write len={len}");
                         }
+                    }
+                    NbdEventKind::WriteZeroes { len, fua, .. } => {
+                        ops_since_flush += 1;
+                        bytes_since_flush += len as u64;
+                        println!("  [NBD ZERO] len={len} fua={fua}");
+                    }
+                    NbdEventKind::Trim { len, fua, .. } => {
+                        ops_since_flush += 1;
+                        println!("  [NBD TRIM] len={len} fua={fua}");
                     }
                     NbdEventKind::Flush {
                         flush_epoch,
@@ -336,40 +404,51 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     } => {
                         flush_count += 1;
                         println!(
-                            "  [FLUSH #{flush_epoch:<2}] committed_ops={committed_ops} sectors={committed_sectors} (since_prev: {writes_since_flush} writes, {bytes_since_flush} B)"
+                            "  [FLUSH #{flush_epoch:<2}] committed_ops={committed_ops} sectors={committed_sectors} (since_prev: {ops_since_flush} ops, {bytes_since_flush} B)"
                         );
-                        writes_since_flush = 0;
+                        ops_since_flush = 0;
                         bytes_since_flush = 0;
                     }
-                    _ => {}
+                    NbdEventKind::Read { .. } => {}
                 },
                 TraceRecord::PowerCut {
+                    acked_ops,
+                    frozen_by_barrier,
                     volatile_ops_total,
                     volatile_ops_dropped,
                     volatile_ops_torn,
                     ..
                 } => {
+                    if ops_since_flush > 0 {
+                        println!(
+                            "  [UNFLUSH ] trailing_ops={ops_since_flush} trailing_bytes={bytes_since_flush} B"
+                        );
+                    }
                     println!(
-                        "  [POWERCUT] unflushed_ops={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn} (total_flushes={flush_count})"
+                        "  [POWERCUT] acked_ops={acked_ops} barrier_cut={frozen_by_barrier} unflushed={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn} total_flushes={flush_count}"
                     );
                 }
-                _ => {}
+                TraceRecord::OracleResult {
+                    passed,
+                    acknowledged_count,
+                    recovered_count,
+                    missing_keys,
+                    integrity_output,
+                    ..
+                } => {
+                    println!(
+                        "  [ORACLE  ] passed={passed} ack={acknowledged_count} recovered={recovered_count} missing={} integrity={integrity_output:?}",
+                        missing_keys.len()
+                    );
+                }
+                TraceRecord::Header { .. } => {}
             }
         }
     }
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
-
-    let cli = Cli::parse();
+async fn run_cli(cli: Cli) -> Result<ExitCode> {
     let assets = GuestAssets::from_cache_dir(&cli.cache_dir);
 
     match cli.command {
@@ -394,6 +473,7 @@ async fn main() -> Result<()> {
             shrink,
             json,
         } => {
+            validate_common_args(ops, crash_after, value_bytes, freeze_before_flush)?;
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
             let target_spec =
@@ -412,41 +492,35 @@ async fn main() -> Result<()> {
                 freeze_before_flush,
             };
 
-            let trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
+            let mut trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
+
+            // Apply --shrink atomically BEFORE writing trace.jsonl, bug.seed, or printing stdout/JSON!
+            if !trial.report.passed && shrink {
+                let shrunk = shrink_crash(&assets, &trial).await?;
+                if !json {
+                    println!(
+                        "SHRUNK: {} faulted volatile ops -> {} minimal causal ops in {}ms ({} recovery boots, policy={:?})",
+                        shrunk.report.initial_faulted_ops,
+                        shrunk.report.shrunk_faulted_ops,
+                        shrunk.report.wall_ms,
+                        shrunk.report.candidate_boots,
+                        shrunk.policy
+                    );
+                }
+                trial = trial.apply_shrunk(
+                    shrunk.policy,
+                    shrunk.crash_outcome,
+                    shrunk.verdict,
+                    shrunk.recovered,
+                    shrunk.report,
+                )?;
+            }
 
             if let Some(trace_path) = &trace {
                 trial.write_trace_jsonl(trace_path)?;
             }
-
             if !trial.report.passed {
-                if shrink {
-                    let (shrink_rep, mut shrunk_seed, shrunk_patch) =
-                        shrink_crash(&assets, &trial).await?;
-                    if let Some(sp) = &out_seed {
-                        if let Some(parent) = sp.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let cow_name = format!(
-                            "{}.cow.json",
-                            sp.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("bug.seed")
-                        );
-                        let cow_path = sp.with_file_name(&cow_name);
-                        fs::write(&cow_path, serde_json::to_vec(&shrunk_patch)?)?;
-                        shrunk_seed.exact_disk_patch_file = Some(cow_name);
-                        fs::write(sp, serde_json::to_string_pretty(&shrunk_seed)?)?;
-                    }
-                    if !json {
-                        println!(
-                            "SHRUNK: {} faulted volatile ops -> {} minimal causal ops in {}ms ({} recovery boots)",
-                            shrink_rep.initial_faulted_ops,
-                            shrink_rep.shrunk_faulted_ops,
-                            shrink_rep.wall_ms,
-                            shrink_rep.candidate_boots
-                        );
-                    }
-                } else if let Some(sp) = &out_seed {
+                if let Some(sp) = &out_seed {
                     trial.write_bug_seed(sp, true)?;
                 }
             }
@@ -459,7 +533,7 @@ async fn main() -> Result<()> {
                 println!(
                     "[{status}] target={} ack={}/{} recovered={} flushes={} volatile={} (dropped={} torn={}) wall={}ms (boot1={}ms boot2={}ms)",
                     r.target.short_name(),
-                    r.acknowledged_count,
+                    r.acked_op_count,
                     r.workload.total_ops,
                     r.recovered_count,
                     r.nbd_metrics.flushes,
@@ -486,9 +560,11 @@ async fn main() -> Result<()> {
                 }
             }
 
-            if !trial.report.passed {
-                std::process::exit(2);
-            }
+            Ok(if trial.report.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
         }
 
         Commands::Campaign {
@@ -507,6 +583,13 @@ async fn main() -> Result<()> {
             out_dir,
             json,
         } => {
+            if seeds == 0 {
+                bail!("--seeds must be >= 1");
+            }
+            if cow_branches == 0 {
+                bail!("--cow-branches must be >= 1");
+            }
+            validate_common_args(ops, None, value_bytes, None)?;
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
             let target_spec =
@@ -528,17 +611,16 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
+                println!("=== Campaign Complete: {} ===", summary.target.short_name());
                 println!(
-                    "=== Campaign Complete: {} ===",
-                    summary.target.short_name()
-                );
-                println!(
-                    "Seeds: {}/{} PASSED, {} FAILED (live_cuts={}, pre_flush_cuts={}, flushes={}, volatile_tortured={}, dropped={}, torn={}, wall={:.2}s)",
+                    "Seeds: {}/{} PASSED, {} FAILED (live_cuts={}, pre_flush_cuts={}, zero_ack={}, acked_ops={}, flushes={}, volatile_tortured={}, dropped={}, torn={}, wall={:.2}s)",
                     summary.passed_seeds,
                     summary.total_seeds_tested,
                     summary.failed_seeds,
                     summary.live_power_cuts,
                     summary.pre_flush_barrier_cuts,
+                    summary.zero_ack_trials,
+                    summary.total_acknowledged_ops,
                     summary.total_flushes_observed,
                     summary.total_volatile_ops_tortured,
                     summary.total_volatile_ops_dropped,
@@ -551,9 +633,11 @@ async fn main() -> Result<()> {
                 }
             }
 
-            if summary.failed_seeds > 0 {
-                std::process::exit(2);
-            }
+            Ok(if summary.failed_seeds == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
         }
 
         Commands::Replay {
@@ -572,35 +656,63 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("replay failed for {}", seed_file.display()))?;
 
+            let strict_ok = if exact_disk {
+                res.reproduced_failure && res.exact_violation_kinds_match && res.exact_digest_match
+            } else {
+                res.reproduced_failure && res.exact_violation_kinds_match
+            };
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
-                let tag = if res.reproduced_failure {
+                let tag = if strict_ok {
                     "REPRODUCED"
                 } else {
-                    "NOT REPRODUCED"
+                    "REPLAY MISMATCH"
                 };
                 println!(
                     "[{tag}] mode={} wall={}ms kinds_match={} exact_digest_match={}",
-                    res.mode,
-                    res.wall_ms,
-                    res.exact_violation_kinds_match,
-                    res.exact_digest_match
+                    res.mode, res.wall_ms, res.exact_violation_kinds_match, res.exact_digest_match
                 );
                 for v in &res.verdict.violations {
                     println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                 }
             }
 
-            if !res.reproduced_failure {
-                bail!("replay did not reproduce the recorded failure");
+            if !strict_ok {
+                bail!(
+                    "replay did not strictly match recorded failure (reproduced={}, kinds_match={}, digest_match={})",
+                    res.reproduced_failure,
+                    res.exact_violation_kinds_match,
+                    res.exact_digest_match
+                );
             }
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Inspect { seed_file, trace } => {
             inspect_seed(&seed_file, trace.as_deref())?;
+            Ok(ExitCode::SUCCESS)
         }
     }
+}
 
-    Ok(())
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match run_cli(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

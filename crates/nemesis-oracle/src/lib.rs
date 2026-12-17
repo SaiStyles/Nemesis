@@ -9,7 +9,7 @@ pub use engine::{
 };
 pub use oracle::{evaluate_oracles, OracleVerdict, ValueMismatch, Violation, ViolationKind};
 pub use schema::{
-    BugSeed, FailureSignature, NbdSummary, RunReport, TargetSpec, TraceRecord, WorkloadSpec,
-    SCHEMA_VERSION,
+    BugSeed, CrashSpec, FailureSignature, NbdSummary, RunReport, TargetSpec, TraceRecord,
+    WorkloadSpec, SCHEMA_VERSION,
 };
 pub use shrink::{shrink_crash, ShrinkReport};

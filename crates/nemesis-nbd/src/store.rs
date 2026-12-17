@@ -1,3 +1,4 @@
+use crate::protocol::MAX_BLOCK_IO_LEN;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const SECTOR_SIZE: usize = 512;
+const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
 
 /// Immutable base disk image shared across CoW snapshots.
 #[derive(Debug, Clone)]
@@ -55,6 +57,11 @@ impl BaseDisk {
 
     #[inline]
     pub fn read_sector(&self, sector: u64) -> [u8; SECTOR_SIZE] {
+        assert!(
+            sector < self.num_sectors(),
+            "sector {sector} out of bounds (num_sectors={})",
+            self.num_sectors()
+        );
         let start = (sector as usize) * SECTOR_SIZE;
         let mut buf = [0u8; SECTOR_SIZE];
         buf.copy_from_slice(&self.bytes[start..start + SECTOR_SIZE]);
@@ -89,8 +96,15 @@ impl DurableSnapshot {
         }
     }
 
-    pub fn from_sectors(base: BaseDisk, sectors: BTreeMap<u64, DurableSector>) -> Self {
-        Self { base, sectors }
+    /// Construct a validated snapshot, rejecting any out-of-bounds sector index.
+    pub fn from_sectors(base: BaseDisk, sectors: BTreeMap<u64, DurableSector>) -> Result<Self> {
+        let limit = base.num_sectors();
+        if let Some(&max_sec) = sectors.keys().next_back() {
+            if max_sec >= limit {
+                bail!("sector index {max_sec} out of bounds for base disk ({limit} sectors)");
+            }
+        }
+        Ok(Self { base, sectors })
     }
 
     pub fn base(&self) -> &BaseDisk {
@@ -105,6 +119,24 @@ impl DurableSnapshot {
         self.sectors.len()
     }
 
+    pub fn max_seq(&self) -> u64 {
+        self.sectors.values().map(|s| s.seq).max().unwrap_or(0)
+    }
+
+    /// Reset all durable sector sequences to `0` when starting a fresh VM boot epoch
+    /// (ensures any write with `op_seq >= 1` in the rebooted VM cleanly supersedes crashed state).
+    pub fn normalize_for_reboot(&self) -> Self {
+        let sectors = self
+            .sectors
+            .iter()
+            .map(|(&k, v)| (k, DurableSector { data: v.data, seq: 0 }))
+            .collect();
+        Self {
+            base: self.base.clone(),
+            sectors,
+        }
+    }
+
     #[inline]
     pub fn read_sector(&self, sector: u64) -> [u8; SECTOR_SIZE] {
         if let Some(s) = self.sectors.get(&sector) {
@@ -114,15 +146,24 @@ impl DurableSnapshot {
         }
     }
 
-    /// Persist a sector if and only if `seq` is strictly newer than any existing durable write to that sector.
+    /// Persist a sector if and only if `seq` is strictly newer than any existing durable write.
+    /// Returns `true` if the durable sector was actually updated.
     #[inline]
-    pub fn apply_sector_if_newer(&mut self, sector: u64, data: [u8; SECTOR_SIZE], seq: u64) {
+    pub fn apply_sector_if_newer(&mut self, sector: u64, data: [u8; SECTOR_SIZE], seq: u64) -> bool {
+        assert!(
+            sector < self.base.num_sectors(),
+            "sector {sector} out of bounds (num_sectors={})",
+            self.base.num_sectors()
+        );
         let should_write = self
             .sectors
             .get(&sector)
             .is_none_or(|existing| seq > existing.seq);
         if should_write {
             self.sectors.insert(sector, DurableSector { data, seq });
+            true
+        } else {
+            false
         }
     }
 
@@ -133,6 +174,9 @@ impl DurableSnapshot {
         let base_bytes = self.base.as_bytes();
         let mut cursor = 0u64;
         for (&sector, dur) in &self.sectors {
+            if sector >= total {
+                break;
+            }
             if sector > cursor {
                 let start = (cursor as usize) * SECTOR_SIZE;
                 let end = (sector as usize) * SECTOR_SIZE;
@@ -148,12 +192,15 @@ impl DurableSnapshot {
         hex_encode(&hasher.finalize())
     }
 
-    /// Materialize the full raw disk bytes (useful for debugging / external inspection).
+    /// Materialize the full raw disk bytes.
     pub fn materialize(&self) -> Vec<u8> {
         let mut out = self.base.as_bytes().to_vec();
+        let total = self.base.num_sectors();
         for (&sector, dur) in &self.sectors {
-            let start = (sector as usize) * SECTOR_SIZE;
-            out[start..start + SECTOR_SIZE].copy_from_slice(&dur.data);
+            if sector < total {
+                let start = (sector as usize) * SECTOR_SIZE;
+                out[start..start + SECTOR_SIZE].copy_from_slice(&dur.data);
+            }
         }
         out
     }
@@ -167,8 +214,15 @@ pub enum VolatileOpKind {
     Trim,
 }
 
-/// An unflushed block operation sitting in the simulated volatile disk write-back cache.
-/// Stored as pre-split 512B sector writes so torn-write and FUA-precedence semantics are exact.
+/// Payload representation for an unflushed 512B-aligned block operation.
+/// `ZeroSectors` represents arbitrarily large TRIM/WRITE_ZEROES in O(1) RAM without allocating huge buffers.
+#[derive(Debug, Clone)]
+pub enum VolatilePayload {
+    SectorData(Vec<(u64, [u8; SECTOR_SIZE])>),
+    ZeroSectors { start_sector: u64, count: u64 },
+}
+
+/// An unflushed 512B-aligned block operation sitting in the simulated volatile disk write-back cache.
 #[derive(Debug, Clone)]
 pub struct VolatileOp {
     pub op_seq: u64,
@@ -176,7 +230,105 @@ pub struct VolatileOp {
     pub kind: VolatileOpKind,
     pub offset: u64,
     pub len: u32,
-    pub sector_writes: Vec<(u64, [u8; SECTOR_SIZE])>,
+    pub payload: VolatilePayload,
+}
+
+impl VolatileOp {
+    pub fn sector_count(&self) -> usize {
+        match &self.payload {
+            VolatilePayload::SectorData(v) => v.len(),
+            VolatilePayload::ZeroSectors { count, .. } => *count as usize,
+        }
+    }
+
+    pub fn sector_at(&self, idx: usize) -> Option<(u64, [u8; SECTOR_SIZE])> {
+        match &self.payload {
+            VolatilePayload::SectorData(v) => v.get(idx).copied(),
+            VolatilePayload::ZeroSectors {
+                start_sector,
+                count,
+            } => {
+                if (idx as u64) < *count {
+                    Some((start_sector + idx as u64, ZERO_SECTOR))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn for_each_sector(&self, mut f: impl FnMut(u64, [u8; SECTOR_SIZE])) {
+        match &self.payload {
+            VolatilePayload::SectorData(v) => {
+                for &(sec, buf) in v {
+                    f(sec, buf);
+                }
+            }
+            VolatilePayload::ZeroSectors {
+                start_sector,
+                count,
+            } => {
+                for i in 0..*count {
+                    f(start_sector + i, ZERO_SECTOR);
+                }
+            }
+        }
+    }
+
+    /// Prune any sector in `[fua_start, fua_end)` that has been superseded by a newer FUA write.
+    /// Returns `true` if this volatile op still has at least one unshadowed sector.
+    fn prune_range(&mut self, fua_start: u64, fua_end: u64) -> bool {
+        match &mut self.payload {
+            VolatilePayload::SectorData(v) => {
+                v.retain(|(sec, _)| *sec < fua_start || *sec >= fua_end);
+                !v.is_empty()
+            }
+            VolatilePayload::ZeroSectors {
+                start_sector,
+                count,
+            } => {
+                let s = *start_sector;
+                let e = s + *count;
+                if fua_end <= s || fua_start >= e {
+                    return true;
+                }
+                if fua_start <= s && fua_end >= e {
+                    *count = 0;
+                    return false;
+                }
+                if fua_start <= s {
+                    *start_sector = fua_end;
+                    *count = e - fua_end;
+                    return *count > 0;
+                }
+                if fua_end >= e {
+                    *count = fua_start - s;
+                    return *count > 0;
+                }
+                // Middle split: materialize remaining sectors only when needed (rare for huge trims)
+                if *count <= 8192 {
+                    let mut kept = Vec::with_capacity((*count - (fua_end - fua_start)) as usize);
+                    for sec in s..fua_start {
+                        kept.push((sec, ZERO_SECTOR));
+                    }
+                    for sec in fua_end..e {
+                        kept.push((sec, ZERO_SECTOR));
+                    }
+                    self.payload = VolatilePayload::SectorData(kept);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Captured right before an `NBD_CMD_FLUSH` drains volatile writes into durable storage.
+/// Powers Week-2 NBD-Barrier CoW Branching across every flush epoch in a single workload trace.
+#[derive(Debug, Clone)]
+pub struct PreFlushBarrier {
+    pub flush_epoch_after: u64,
+    pub durable_before_flush: DurableSnapshot,
+    pub volatile_before_flush: Vec<VolatileOp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +390,8 @@ pub struct StoreMetrics {
     pub durable_dirty_sectors: usize,
 }
 
-/// Faithful Linux/NVMe virtual block store with volatile write-back cache + CoW durable layer.
+/// Faithful Linux/NVMe virtual block store with strict 512B sector boundary enforcement,
+/// volatile write-back cache, CoW durable layer, and optional pre-flush barrier recording.
 #[derive(Debug)]
 pub struct BlockStore {
     durable: DurableSnapshot,
@@ -249,6 +402,8 @@ pub struct BlockStore {
     trace_seq: u64,
     trace: Vec<NbdTraceEvent>,
     record_reads_in_trace: bool,
+    record_barriers: bool,
+    barriers: Vec<PreFlushBarrier>,
     metrics: StoreMetrics,
 }
 
@@ -262,12 +417,7 @@ impl BlockStore {
         for (&sec, dur) in durable.sectors() {
             live.insert(sec, dur.data);
         }
-        let max_seq = durable
-            .sectors()
-            .values()
-            .map(|s| s.seq)
-            .max()
-            .unwrap_or(0);
+        let max_seq = durable.max_seq();
         let durable_dirty = durable.dirty_sector_count();
         Self {
             durable,
@@ -278,11 +428,18 @@ impl BlockStore {
             trace_seq: 0,
             trace: Vec::new(),
             record_reads_in_trace: false,
+            record_barriers: false,
+            barriers: Vec::new(),
             metrics: StoreMetrics {
                 durable_dirty_sectors: durable_dirty,
                 ..Default::default()
             },
         }
+    }
+
+    pub fn with_barrier_recording(mut self, enabled: bool) -> Self {
+        self.record_barriers = enabled;
+        self
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -297,12 +454,20 @@ impl BlockStore {
         &self.volatile
     }
 
+    pub fn barriers(&self) -> &[PreFlushBarrier] {
+        &self.barriers
+    }
+
     pub fn flush_epoch(&self) -> u64 {
         self.flush_epoch
     }
 
     pub fn op_seq(&self) -> u64 {
         self.op_seq
+    }
+
+    pub fn trace_seq(&self) -> u64 {
+        self.trace_seq
     }
 
     pub fn trace(&self) -> &[NbdTraceEvent] {
@@ -324,7 +489,21 @@ impl BlockStore {
         });
     }
 
-    fn validate_range(&self, offset: u64, len: u32) -> Result<()> {
+    /// Enforce strict 512B sector alignment, non-zero length, bounds, and optional payload cap.
+    fn validate_sector_range(&self, offset: u64, len: u32, max_len: Option<u32>) -> Result<(u64, u64)> {
+        if len == 0 {
+            bail!("zero-length block I/O is invalid");
+        }
+        if let Some(cap) = max_len {
+            if len > cap {
+                bail!("block I/O length {len} exceeds maximum {cap}");
+            }
+        }
+        if !offset.is_multiple_of(SECTOR_SIZE as u64) || !(len as usize).is_multiple_of(SECTOR_SIZE) {
+            bail!(
+                "unaligned block I/O rejected (must be {SECTOR_SIZE}B aligned): offset={offset} len={len}"
+            );
+        }
         let end = offset
             .checked_add(len as u64)
             .ok_or_else(|| anyhow::anyhow!("range overflow"))?;
@@ -334,7 +513,7 @@ impl BlockStore {
                 self.size_bytes()
             );
         }
-        Ok(())
+        Ok((offset / SECTOR_SIZE as u64, (len as u64) / SECTOR_SIZE as u64))
     }
 
     #[inline]
@@ -347,24 +526,12 @@ impl BlockStore {
     }
 
     pub fn read(&mut self, offset: u64, len: u32) -> Result<Vec<u8>> {
-        self.validate_range(offset, len)?;
+        let (start_sec, count) = self.validate_sector_range(offset, len, Some(MAX_BLOCK_IO_LEN))?;
         let mut out = vec![0u8; len as usize];
-        if len == 0 {
-            return Ok(out);
-        }
-
-        let mut remaining = len as usize;
-        let mut cur_off = offset;
-        let mut out_pos = 0usize;
-        while remaining > 0 {
-            let sec = cur_off / (SECTOR_SIZE as u64);
-            let sec_off = (cur_off % (SECTOR_SIZE as u64)) as usize;
-            let take = remaining.min(SECTOR_SIZE - sec_off);
-            let buf = self.read_live_sector(sec);
-            out[out_pos..out_pos + take].copy_from_slice(&buf[sec_off..sec_off + take]);
-            cur_off += take as u64;
-            out_pos += take;
-            remaining -= take;
+        for i in 0..count {
+            let buf = self.read_live_sector(start_sec + i);
+            let pos = (i as usize) * SECTOR_SIZE;
+            out[pos..pos + SECTOR_SIZE].copy_from_slice(&buf);
         }
 
         self.metrics.reads += 1;
@@ -375,53 +542,31 @@ impl BlockStore {
         Ok(out)
     }
 
-    fn decompose_write(&self, offset: u64, data: &[u8]) -> Vec<(u64, [u8; SECTOR_SIZE])> {
-        let mut sector_writes = Vec::new();
-        let mut remaining = data.len();
-        let mut cur_off = offset;
-        let mut in_pos = 0usize;
-        while remaining > 0 {
-            let sec = cur_off / (SECTOR_SIZE as u64);
-            let sec_off = (cur_off % (SECTOR_SIZE as u64)) as usize;
-            let take = remaining.min(SECTOR_SIZE - sec_off);
-            let mut buf = if sec_off == 0 && take == SECTOR_SIZE {
-                [0u8; SECTOR_SIZE]
-            } else {
-                self.read_live_sector(sec)
-            };
-            buf[sec_off..sec_off + take].copy_from_slice(&data[in_pos..in_pos + take]);
-            sector_writes.push((sec, buf));
-            cur_off += take as u64;
-            in_pos += take;
-            remaining -= take;
-        }
-        sector_writes
-    }
-
     pub fn write(&mut self, offset: u64, data: &[u8], fua: bool) -> Result<()> {
         let len: u32 = data
             .len()
             .try_into()
             .map_err(|_| anyhow::anyhow!("write too large"))?;
-        self.validate_range(offset, len)?;
-        if len == 0 {
-            return Ok(());
-        }
+        let (start_sec, count) = self.validate_sector_range(offset, len, Some(MAX_BLOCK_IO_LEN))?;
 
         self.op_seq += 1;
         let seq = self.op_seq;
-        let sector_writes = self.decompose_write(offset, data);
-        let sector_count = sector_writes.len();
+        let mut sector_writes = Vec::with_capacity(count as usize);
 
-        for &(sec, buf) in &sector_writes {
+        for (i, &buf) in data.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
+            let sec = start_sec + i as u64;
             self.live.insert(sec, buf);
             if fua {
-                // FUA persists ONLY this write's sectors without committing unrelated volatile ops.
                 self.durable.apply_sector_if_newer(sec, buf, seq);
+            } else {
+                sector_writes.push((sec, buf));
             }
         }
 
         if fua {
+            // Prune any older volatile entries shadowed by this FUA write so no zombie ops remain.
+            let end_sec = start_sec + count;
+            self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.metrics.fua_writes += 1;
         } else {
             self.volatile.push(VolatileOp {
@@ -430,7 +575,7 @@ impl BlockStore {
                 kind: VolatileOpKind::Write,
                 offset,
                 len,
-                sector_writes,
+                payload: VolatilePayload::SectorData(sector_writes),
             });
         }
 
@@ -442,7 +587,7 @@ impl BlockStore {
             offset,
             len,
             fua,
-            sector_count,
+            sector_count: count as usize,
         });
         Ok(())
     }
@@ -462,25 +607,22 @@ impl BlockStore {
         fua: bool,
         kind: VolatileOpKind,
     ) -> Result<()> {
-        self.validate_range(offset, len)?;
-        if len == 0 {
-            return Ok(());
-        }
+        let (start_sec, count) = self.validate_sector_range(offset, len, None)?;
 
         self.op_seq += 1;
         let seq = self.op_seq;
-        let zeros = vec![0u8; len as usize];
-        let sector_writes = self.decompose_write(offset, &zeros);
-        let sector_count = sector_writes.len();
 
-        for &(sec, buf) in &sector_writes {
-            self.live.insert(sec, buf);
+        for i in 0..count {
+            let sec = start_sec + i;
+            self.live.insert(sec, ZERO_SECTOR);
             if fua {
-                self.durable.apply_sector_if_newer(sec, buf, seq);
+                self.durable.apply_sector_if_newer(sec, ZERO_SECTOR, seq);
             }
         }
 
         if fua {
+            let end_sec = start_sec + count;
+            self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.metrics.fua_writes += 1;
         } else {
             self.volatile.push(VolatileOp {
@@ -489,7 +631,10 @@ impl BlockStore {
                 kind,
                 offset,
                 len,
-                sector_writes,
+                payload: VolatilePayload::ZeroSectors {
+                    start_sector: start_sec,
+                    count,
+                },
             });
         }
 
@@ -502,7 +647,7 @@ impl BlockStore {
                     offset,
                     len,
                     fua,
-                    sector_count,
+                    sector_count: count as usize,
                 });
             }
             VolatileOpKind::Trim => {
@@ -513,7 +658,7 @@ impl BlockStore {
                     offset,
                     len,
                     fua,
-                    sector_count,
+                    sector_count: count as usize,
                 });
             }
             VolatileOpKind::Write => unreachable!(),
@@ -525,14 +670,24 @@ impl BlockStore {
     /// Respects monotonic `op_seq` so an earlier non-FUA write can never overwrite a newer FUA write.
     pub fn flush(&mut self) {
         self.flush_epoch += 1;
+        if self.record_barriers && !self.volatile.is_empty() {
+            self.barriers.push(PreFlushBarrier {
+                flush_epoch_after: self.flush_epoch,
+                durable_before_flush: self.durable.clone(),
+                volatile_before_flush: self.volatile.clone(),
+            });
+        }
+
         let committed_ops = self.volatile.len();
         let mut committed_sectors = 0usize;
 
         for op in self.volatile.drain(..) {
-            for (sec, buf) in op.sector_writes {
-                self.durable.apply_sector_if_newer(sec, buf, op.op_seq);
-                committed_sectors += 1;
-            }
+            let seq = op.op_seq;
+            op.for_each_sector(|sec, buf| {
+                if self.durable.apply_sector_if_newer(sec, buf, seq) {
+                    committed_sectors += 1;
+                }
+            });
         }
 
         self.metrics.flushes += 1;
@@ -543,13 +698,16 @@ impl BlockStore {
         });
     }
 
-    /// Replace state with a post-crash durable snapshot (used when rebooting a VM onto crashed media).
+    /// Replace state with a post-crash durable snapshot (reconciling `op_seq` and resetting epoch cleanly).
     pub fn reset_to_durable(&mut self, crashed: DurableSnapshot) {
         self.live.clear();
         for (&sec, dur) in crashed.sectors() {
             self.live.insert(sec, dur.data);
         }
         self.volatile.clear();
+        self.op_seq = crashed.max_seq();
+        self.flush_epoch = 0;
+        self.metrics.durable_dirty_sectors = crashed.dirty_sector_count();
         self.durable = crashed;
     }
 }

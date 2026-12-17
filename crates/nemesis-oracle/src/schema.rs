@@ -112,12 +112,22 @@ pub struct BugSeed {
     pub target: TargetSpec,
     pub workload: WorkloadSpec,
     pub crash: CrashSpec,
+    /// Number of workload write ops acknowledged before power cut (distinct from bootstrap rows).
+    #[serde(default)]
+    pub acked_op_count: u64,
+    /// Optional 1-based workload op index that was dispatched and interrupted mid-flight by power cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_op: Option<u64>,
+    /// Whether `bootstrap_durable` completed durably before power cut.
+    #[serde(default)]
+    pub bootstrap_completed: bool,
+    /// Total expected durable key count (workload acks union durable bootstrap rows).
     pub acknowledged_count: usize,
     pub expected_failure: FailureSignature,
     pub nbd_summary: NbdSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_disk_patch_file: Option<String>,
-    /// Optional shrunk/highlighted subset of crash decisions for immediate human inspection.
+    /// Compact preview of non-KeepAll crash decisions (omitted when CrashPolicy::ExplicitMask already carries them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlighted_decisions: Vec<CrashDecision>,
 }
@@ -131,19 +141,23 @@ pub struct RunReport {
     pub workload: WorkloadSpec,
     pub crash: CrashSpec,
     pub passed: bool,
+    pub frozen_by_barrier: bool,
     pub boot1_ms: u64,
     pub boot2_ms: u64,
     pub total_wall_ms: u64,
     pub guest_write_cache: String,
     pub guest_sqlite_version: Option<String>,
+    pub acked_op_count: u64,
     pub acknowledged_count: usize,
     pub recovered_count: usize,
     pub nbd_metrics: StoreMetrics,
     pub nbd_summary: NbdSummary,
     pub verdict: OracleVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrink: Option<crate::shrink::ShrinkReport>,
 }
 
-/// Versioned NDJSON record for `trace.jsonl` (timeline of workload acks, NBD ops, flush barriers, and crash).
+/// Versioned chronological NDJSON record for `trace.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum TraceRecord {
@@ -154,19 +168,33 @@ pub enum TraceRecord {
         crash: CrashSpec,
         base_disk_sha256: String,
     },
+    TargetReady {
+        bootstrap_completed: bool,
+        nbd_trace_seq: u64,
+        nbd_flush_epoch: u64,
+    },
     WorkloadAck {
         op_index: u64,
         key: String,
         value_len: usize,
+        nbd_trace_seq: u64,
         nbd_op_seq: u64,
         nbd_flush_epoch: u64,
+        nbd_pending_volatile: usize,
+    },
+    Writeback {
+        files_flushed: usize,
+        errors: Vec<String>,
+        nbd_trace_seq: u64,
         nbd_pending_volatile: usize,
     },
     NbdEvent {
         event: NbdTraceEvent,
     },
     PowerCut {
-        crash_after_op: u64,
+        acked_ops: u64,
+        frozen_by_barrier: bool,
+        policy: CrashPolicy,
         pre_crash_durable_sha256: String,
         post_crash_disk_sha256: String,
         volatile_ops_total: usize,

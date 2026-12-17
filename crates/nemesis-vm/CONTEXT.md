@@ -1,13 +1,13 @@
 # nemesis-vm — Context Contract (ICM)
 
 ## Purpose
-Layer 2 single-node QEMU 10.2.1 `microvm` launcher (`KVM` fast mode + `TCG -icount shift=2` fallback), `virtio-serial` (`nemesis.ctl`) NDJSON client, hard `SIGKILL` power-cut, and reboot/recovery lifecycle manager.
+Layer 2 single-node QEMU 10.2.1 `microvm` launcher (`KVM` fast mode + deterministic `TCG -icount shift=2` fallback), framed `nemesis-protocol` v2 `virtio-serial` client, hard `SIGKILL` power-cut, and recovery booter.
 
 ## Owned Interfaces
-- `protocol.rs` — Host-side mirror of `nemesis.ctl` v1 request/response JSON structs (`GuestRequest`, `GuestResponse`, `ReadyInfo`, `KvSyncMode`, `SqliteVerifyResult`).
-- `runner.rs` — `VmAccel` (`Kvm`, `TcgIcount`), `GuestAssets`, `VmConfig`, `RunningVm` (accepts `ctl.sock`, validates `write_cache == "write back"`, runs RPCs with timeouts, `kill_hard()` via `SIGKILL`, `shutdown_graceful()`, and guaranteed `kill_on_drop` cleanup).
+- Re-exports `nemesis-protocol` v2 types (`GuestRequest`, `GuestResponse`, `ReadyInfo`, `KvSyncMode`, `KvVerifyResult`, `SqliteVerifyResult`, `PROTOCOL_VERSION`).
+- `runner.rs` — `VmAccel`, `GuestAssets`, `VmConfig`, `RunningVm` (redirects QEMU stderr to `qemu.stderr.log`, single shared boot deadline raced against `child.wait()`, RAII `SocketGuard`, reaping `Drop`, cancellation-safe `stream_poisoned` guard on `call()`, strict `PROTOCOL_VERSION` & `write_cache == "write back"` assertions).
 
 ## Hard Invariants
-- QEMU `microvm` MUST keep `rtc=on`, `rerror=report,werror=report`, `write-cache=on,config-wce=on`, `cache.direct=off,cache.no-flush=off`, and `nokaslr reboot=t`.
-- `power_cut` ALWAYS freezes NBD *before* `SIGKILL`ing QEMU and reaping the child process.
-- Zero leaked QEMU processes or Unix sockets on drop/error/timeout.
+- QEMU `microvm` keeps `rtc=on`, `rerror=report,werror=report`, `write-cache=on,config-wce=on`, `cache.direct=off,cache.no-flush=off`, `nokaslr reboot=t`, `loglevel=6`.
+- `TcgIcount` pins `-rtc base=2026-01-01T00:00:00,clock=vm` and `-cpu max,rdrand=off`.
+- Zero zombie QEMU processes, zero stderr pipe deadlocks, zero leaked `ctl.sock` files.

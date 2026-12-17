@@ -6,10 +6,10 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rand::Rng;
-use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 /// Deterministic crash-amnesia fault policy applied to the volatile write buffer upon power cut.
@@ -18,6 +18,8 @@ use std::io::{Read, Write};
 pub enum CrashPolicy {
     /// Strictest clean write-cache loss: drop 100% of unflushed volatile ops.
     DropAllUnflushed,
+    /// Keep 100% of unflushed disk-cache ops (isolates pure guest OS RAM page-cache loss on SIGKILL).
+    KeepAllUnflushed,
     /// NVMe/SSD volatile write-cache reordering: independently persist each unflushed op with `keep_prob_pct`%.
     ReorderSubset { keep_prob_pct: u8 },
     /// Reordering + 512B torn writes on multi-sector (e.g., 4 KiB) unflushed ops.
@@ -28,14 +30,17 @@ pub enum CrashPolicy {
     /// Keep only the first `keep_fraction_pct`% of volatile ops in chronological order, drop the rest.
     PrefixCut { keep_fraction_pct: u8 },
     /// Exact per-op crash decision mask (emitted by causal delta-shrinker for minimal reproducers).
-    ExplicitMask {
-        actions: Vec<ExplicitOpAction>,
-    },
+    ExplicitMask { actions: Vec<ExplicitOpAction> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplicitOpAction {
     pub op_seq: u64,
+    /// Optional byte offset/length for resilient matching if global `op_seq` shifts on live replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u32>,
     pub action: OpCrashAction,
 }
 
@@ -44,7 +49,7 @@ pub struct ExplicitOpAction {
 pub enum OpCrashAction {
     Drop,
     KeepAll,
-    /// Keep only these 0-based indices into `VolatileOp::sector_writes` (models 512B torn write).
+    /// Keep only these 0-based indices into the op's 512B sectors (models 512B torn write).
     KeepSectors { indices: Vec<usize> },
 }
 
@@ -58,7 +63,7 @@ pub struct CrashDecision {
     pub action: OpCrashAction,
 }
 
-/// Compact gzip+base64 CoW patch against `BaseDisk` enabling bit-exact `<1.5s` `--exact-disk` replay.
+/// Compact gzip+base64 CoW patch against `BaseDisk` enabling bit-exact `<1s` `--exact-disk` replay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CowDiskPatch {
     pub base_sha256: String,
@@ -86,6 +91,7 @@ impl CowDiskPatch {
         })
     }
 
+    /// Reconstruct a reboot-ready `DurableSnapshot` (with sector `seq = 0` so new boot writes always win).
     pub fn apply_to_base(&self, base: BaseDisk) -> Result<DurableSnapshot> {
         if base.sha256() != self.base_sha256 {
             bail!(
@@ -94,20 +100,37 @@ impl CowDiskPatch {
                 base.sha256()
             );
         }
+        let num_sectors = base.num_sectors();
+        if (self.dirty_sector_count as u64) > num_sectors {
+            bail!(
+                "CowDiskPatch dirty_sector_count ({}) exceeds base disk sector count ({})",
+                self.dirty_sector_count,
+                num_sectors
+            );
+        }
+
+        let entry_len = 8usize + SECTOR_SIZE;
+        let expected_len = self
+            .dirty_sector_count
+            .checked_mul(entry_len)
+            .ok_or_else(|| anyhow::anyhow!("CowDiskPatch payload size overflow"))?;
+
         let compressed = BASE64
             .decode(&self.payload_gzip_b64)
             .context("invalid base64 in CowDiskPatch")?;
-        let mut decoder = GzDecoder::new(&compressed[..]);
-        let mut raw = Vec::new();
+
+        // Bounded decompression prevents zip bombs from OOMing the host.
+        let decoder = GzDecoder::new(&compressed[..]);
+        let mut raw = Vec::with_capacity(expected_len.min(16 * 1024 * 1024));
         decoder
+            .take((expected_len as u64).saturating_add(1))
             .read_to_end(&mut raw)
             .context("invalid gzip in CowDiskPatch")?;
 
-        let entry_len = 8 + SECTOR_SIZE;
-        if raw.len() != self.dirty_sector_count * entry_len {
+        if raw.len() != expected_len {
             bail!(
                 "corrupted CowDiskPatch payload length: expected {}, got {}",
-                self.dirty_sector_count * entry_len,
+                expected_len,
                 raw.len()
             );
         }
@@ -115,12 +138,23 @@ impl CowDiskPatch {
         let mut sectors = BTreeMap::new();
         for chunk in raw.chunks_exact(entry_len) {
             let sec = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            if sec >= num_sectors {
+                bail!(
+                    "CowDiskPatch contains out-of-bounds sector {sec} (disk has {num_sectors} sectors)"
+                );
+            }
             let mut data = [0u8; SECTOR_SIZE];
             data.copy_from_slice(&chunk[8..entry_len]);
-            sectors.insert(sec, DurableSector { data, seq: 1 });
+            // Stamp seq = 0 so this rebooted post-crash disk is a clean new boot epoch.
+            if sectors
+                .insert(sec, DurableSector { data, seq: 0 })
+                .is_some()
+            {
+                bail!("CowDiskPatch contains duplicate sector index {sec}");
+            }
         }
 
-        let snap = DurableSnapshot::from_sectors(base, sectors);
+        let snap = DurableSnapshot::from_sectors(base, sectors)?;
         let actual_sha = snap.disk_sha256();
         if actual_sha != self.post_crash_sha256 {
             bail!(
@@ -142,11 +176,34 @@ pub struct CrashOutcome {
     pub volatile_ops_kept: usize,
     pub volatile_ops_dropped: usize,
     pub volatile_ops_torn: usize,
+    pub unmatched_explicit_ops: usize,
     pub decisions: Vec<CrashDecision>,
 }
 
+fn normalize_action(action: OpCrashAction, total_sectors: usize) -> OpCrashAction {
+    match action {
+        OpCrashAction::Drop => OpCrashAction::Drop,
+        OpCrashAction::KeepAll => OpCrashAction::KeepAll,
+        OpCrashAction::KeepSectors { indices } => {
+            let valid: BTreeSet<usize> = indices
+                .into_iter()
+                .filter(|&i| i < total_sectors)
+                .collect();
+            if valid.is_empty() {
+                OpCrashAction::Drop
+            } else if valid.len() >= total_sectors {
+                OpCrashAction::KeepAll
+            } else {
+                OpCrashAction::KeepSectors {
+                    indices: valid.into_iter().collect(),
+                }
+            }
+        }
+    }
+}
+
 /// Pure, deterministic crash-amnesia simulator.
-/// Never mutates the caller's pre-crash `DurableSnapshot`, enabling cheap millisecond CoW branching.
+/// Never mutates the caller's pre-crash `DurableSnapshot`, enabling millisecond CoW branching.
 pub fn apply_crash(
     pre_crash_durable: &DurableSnapshot,
     volatile_ops: &[VolatileOp],
@@ -162,13 +219,22 @@ pub fn apply_crash(
     let mut dropped = 0usize;
     let mut torn = 0usize;
 
-    let explicit_map: BTreeMap<u64, OpCrashAction> = match policy {
-        CrashPolicy::ExplicitMask { actions } => actions
-            .iter()
-            .map(|a| (a.op_seq, a.action.clone()))
-            .collect(),
-        _ => BTreeMap::new(),
-    };
+    // For ExplicitMask, prefer exact op_seq match and fall back to (offset, len) match
+    // so live KVM replays remain resilient even if global op_seq shifts by ±1.
+    let mut explicit_by_seq: BTreeMap<u64, OpCrashAction> = BTreeMap::new();
+    let mut explicit_by_loc: BTreeMap<(u64, u32), Vec<(u64, OpCrashAction)>> = BTreeMap::new();
+    let mut matched_seqs: BTreeSet<u64> = BTreeSet::new();
+    if let CrashPolicy::ExplicitMask { actions } = policy {
+        for a in actions {
+            explicit_by_seq.insert(a.op_seq, a.action.clone());
+            if let (Some(off), Some(len)) = (a.offset, a.len) {
+                explicit_by_loc
+                    .entry((off, len))
+                    .or_default()
+                    .push((a.op_seq, a.action.clone()));
+            }
+        }
+    }
 
     let prefix_keep_count = match policy {
         CrashPolicy::PrefixCut { keep_fraction_pct } => {
@@ -179,9 +245,10 @@ pub fn apply_crash(
     };
 
     for (idx, op) in volatile_ops.iter().enumerate() {
-        let total_sectors = op.sector_writes.len();
-        let action = match policy {
+        let total_sectors = op.sector_count();
+        let raw_action = match policy {
             CrashPolicy::DropAllUnflushed => OpCrashAction::Drop,
+            CrashPolicy::KeepAllUnflushed => OpCrashAction::KeepAll,
             CrashPolicy::ReorderSubset { keep_prob_pct } => {
                 let roll: u8 = rng.gen_range(0..100);
                 if roll < (*keep_prob_pct).min(100) {
@@ -198,9 +265,8 @@ pub fn apply_crash(
                 if keep_roll >= (*keep_prob_pct).min(100) {
                     OpCrashAction::Drop
                 } else if total_sectors > 1 && rng.gen_range(0..100) < (*tear_prob_pct).min(100) {
-                    // Deterministic 512B sector tear across multi-sector write (prefix, suffix, or subset)
                     let pattern: u8 = rng.gen_range(0..3);
-                    let split = rng.gen_range(1..total_sectors);
+                    let split = rng.gen_range(1..(total_sectors as u64)) as usize;
                     let indices: Vec<usize> = match pattern {
                         0 => (0..split).collect(),
                         1 => (split..total_sectors).collect(),
@@ -231,11 +297,26 @@ pub fn apply_crash(
                     OpCrashAction::Drop
                 }
             }
-            CrashPolicy::ExplicitMask { .. } => explicit_map
-                .get(&op.op_seq)
-                .cloned()
-                .unwrap_or(OpCrashAction::KeepAll),
+            CrashPolicy::ExplicitMask { .. } => {
+                if let Some(act) = explicit_by_seq.get(&op.op_seq) {
+                    matched_seqs.insert(op.op_seq);
+                    act.clone()
+                } else if let Some(list) = explicit_by_loc.get_mut(&(op.offset, op.len)) {
+                    if let Some(pos) = list.iter().position(|(seq, _)| !matched_seqs.contains(seq))
+                    {
+                        let (seq, act) = list.remove(pos);
+                        matched_seqs.insert(seq);
+                        act
+                    } else {
+                        OpCrashAction::KeepAll
+                    }
+                } else {
+                    OpCrashAction::KeepAll
+                }
+            }
         };
+
+        let action = normalize_action(raw_action, total_sectors);
 
         match &action {
             OpCrashAction::Drop => {
@@ -243,14 +324,15 @@ pub fn apply_crash(
             }
             OpCrashAction::KeepAll => {
                 kept += 1;
-                for &(sec, buf) in &op.sector_writes {
-                    crashed.apply_sector_if_newer(sec, buf, op.op_seq);
-                }
+                let seq = op.op_seq;
+                op.for_each_sector(|sec, buf| {
+                    crashed.apply_sector_if_newer(sec, buf, seq);
+                });
             }
             OpCrashAction::KeepSectors { indices } => {
                 torn += 1;
                 for &i in indices {
-                    if let Some(&(sec, buf)) = op.sector_writes.get(i) {
+                    if let Some((sec, buf)) = op.sector_at(i) {
                         crashed.apply_sector_if_newer(sec, buf, op.op_seq);
                     }
                 }
@@ -267,6 +349,7 @@ pub fn apply_crash(
         });
     }
 
+    let unmatched_explicit_ops = explicit_by_seq.len().saturating_sub(matched_seqs.len());
     let post_sha = crashed.disk_sha256();
     CrashOutcome {
         snapshot: crashed,
@@ -276,6 +359,7 @@ pub fn apply_crash(
         volatile_ops_kept: kept,
         volatile_ops_dropped: dropped,
         volatile_ops_torn: torn,
+        unmatched_explicit_ops,
         decisions,
     }
 }

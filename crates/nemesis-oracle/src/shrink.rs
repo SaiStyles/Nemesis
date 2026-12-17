@@ -1,11 +1,10 @@
 use crate::engine::{verify_snapshot_recovery, TrialArtifacts};
-use crate::schema::{BugSeed, CrashSpec, NbdSummary, SCHEMA_VERSION};
+use crate::oracle::{OracleVerdict, ViolationKind};
 use anyhow::{bail, Result};
-use nemesis_nbd::{
-    apply_crash, CowDiskPatch, CrashDecision, CrashPolicy, ExplicitOpAction, OpCrashAction,
-};
+use nemesis_nbd::{apply_crash, CrashOutcome, CrashPolicy, ExplicitOpAction, OpCrashAction};
 use nemesis_vm::GuestAssets;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,24 +12,43 @@ pub struct ShrinkReport {
     pub initial_faulted_ops: usize,
     pub shrunk_faulted_ops: usize,
     pub candidate_boots: usize,
+    pub preserved_violation_kinds: Vec<ViolationKind>,
     pub wall_ms: u64,
-    pub minimal_actions: Vec<ExplicitOpAction>,
+    pub minimal_policy: CrashPolicy,
     pub post_crash_disk_sha256: String,
 }
 
-/// Causal Delta-Minimizer (`ddmin`) over the volatile write buffer of a failing trial.
+pub struct ShrinkOutcome {
+    pub report: ShrinkReport,
+    pub policy: CrashPolicy,
+    pub crash_outcome: CrashOutcome,
+    pub verdict: OracleVerdict,
+    pub recovered: BTreeMap<String, String>,
+}
+
+/// Violation-Preserving, Memoized Causal Delta-Minimizer (`ddmin`) over the volatile write buffer.
 ///
-/// Starting from all volatile ops that were `Drop`ped or `KeepSectors` (torn) in the original crash,
-/// iteratively attempts to promote faulted ops back to `KeepAll` (testing each candidate disk
-/// directly via 325ms KVM recovery boot) until we find a 1-minimal set of dropped/torn volatile
-/// writes that STILL violates the target's invariant!
+/// Hard soundness guarantees:
+/// 1. Preserves ALL `ViolationKind`s from the original failure (never shrinks `IntegrityCorruption`
+///    down into a weaker `LostAcknowledgedWrite`).
+/// 2. If `initial_faulted_ops == 0`, skips all redundant VM boots and preserves the original `CrashPolicy`.
+/// 3. If 0 disk-cache faults still reproduce ALL original violation kinds, emits explicit
+///    `CrashPolicy::KeepAllUnflushed` (never inverting `DropAllUnflushed` via empty `ExplicitMask`).
+/// 4. Resiliently annotates each `ExplicitOpAction` with `(op_seq, offset, len)`.
 pub async fn shrink_crash(
     assets: &GuestAssets,
     trial: &TrialArtifacts,
-) -> Result<(ShrinkReport, BugSeed, CowDiskPatch)> {
+) -> Result<ShrinkOutcome> {
     if trial.report.passed {
         bail!("cannot shrink a passing trial");
     }
+    let orig_sig = trial
+        .report
+        .verdict
+        .failure_signature
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("failing trial missing failure_signature"))?;
+    let required_kinds = orig_sig.violation_kinds.clone();
 
     let start = Instant::now();
     let faulted: Vec<ExplicitOpAction> = trial
@@ -40,38 +58,116 @@ pub async fn shrink_crash(
         .filter(|d| !matches!(d.action, OpCrashAction::KeepAll))
         .map(|d| ExplicitOpAction {
             op_seq: d.op_seq,
+            offset: Some(d.offset),
+            len: Some(d.len),
             action: d.action.clone(),
         })
         .collect();
 
     let initial_faulted_ops = faulted.len();
-    let mut current = faulted;
-    let mut candidate_boots = 0usize;
 
-    // 0. First check if 0 disk-cache faults (keeping ALL volatile writes, losing only guest OS RAM page cache)
-    // already reproduces the failure — separates pure missing-fsync bugs from NVMe cache reorder/tear bugs!
-    if !current.is_empty() {
+    // Fast path: 0 faulted volatile ops -> preserve original policy with 0 wasted recovery boots!
+    if initial_faulted_ops == 0 {
+        let policy = trial.report.crash.policy.clone();
+        let report = ShrinkReport {
+            initial_faulted_ops: 0,
+            shrunk_faulted_ops: 0,
+            candidate_boots: 0,
+            preserved_violation_kinds: required_kinds,
+            wall_ms: start.elapsed().as_millis() as u64,
+            minimal_policy: policy.clone(),
+            post_crash_disk_sha256: trial.crash_outcome.post_crash_disk_sha256.clone(),
+        };
+        return Ok(ShrinkOutcome {
+            report,
+            policy,
+            crash_outcome: trial.crash_outcome.clone(),
+            verdict: trial.report.verdict.clone(),
+            recovered: BTreeMap::new(),
+        });
+    }
+
+    let expected_db_exists = trial.bootstrap_completed || trial.acked_op_count > 0;
+    let mut candidate_boots = 0usize;
+    let mut memo: HashMap<String, bool> = HashMap::new();
+
+    // Keep track of the winning (policy, outcome, verdict, recovered) so we never waste a redundant final boot!
+    let mut best_policy = trial.report.crash.policy.clone();
+    let mut best_outcome = trial.crash_outcome.clone();
+    let mut best_verdict = trial.report.verdict.clone();
+    let mut best_recovered = BTreeMap::new();
+
+    // Step 0: Check whether keeping ALL volatile disk-cache ops (`KeepAllUnflushed`) still reproduces
+    // ALL original violation kinds (isolating pure OS RAM page-cache loss bugs!).
+    {
+        let keep_all = CrashPolicy::KeepAllUnflushed;
+        let out = apply_crash(
+            &trial.pre_crash_durable,
+            &trial.volatile_ops,
+            &keep_all,
+            trial.report.crash.seed,
+        );
         candidate_boots += 1;
-        if still_fails(assets, trial, &[]).await? {
-            current.clear();
+        let (verdict, recovered, _) = verify_snapshot_recovery(
+            assets,
+            &trial.report.target,
+            trial.report.crash.accel,
+            out.snapshot.clone(),
+            &trial.acknowledged,
+            trial.in_flight.as_ref(),
+            expected_db_exists,
+        )
+        .await?;
+        let ok = preserves_violation_kinds(&verdict, &required_kinds);
+        memo.insert(out.post_crash_disk_sha256.clone(), ok);
+        if ok {
+            let report = ShrinkReport {
+                initial_faulted_ops,
+                shrunk_faulted_ops: 0,
+                candidate_boots,
+                preserved_violation_kinds: required_kinds,
+                wall_ms: start.elapsed().as_millis() as u64,
+                minimal_policy: keep_all.clone(),
+                post_crash_disk_sha256: out.post_crash_disk_sha256.clone(),
+            };
+            return Ok(ShrinkOutcome {
+                report,
+                policy: keep_all,
+                crash_outcome: out,
+                verdict,
+                recovered,
+            });
         }
     }
 
-    // Classic Zeller ddmin over faulted volatile operations
+    // Step 1: Classic Zeller ddmin over faulted volatile ops with SHA-256 memoization & kind preservation
+    let mut current = faulted;
     let mut n = 2usize;
     while current.len() >= 2 {
         let subset_size = current.len().div_ceil(n);
         let mut reduced = false;
 
-        // 1. Try keeping ONLY a single chunk faulted (aggressively shrinks from N -> N/2 -> ...)
         let mut i = 0;
         while i < current.len() {
             let end = (i + subset_size).min(current.len());
             let candidate = current[i..end].to_vec();
             if candidate.len() < current.len() {
-                candidate_boots += 1;
-                if still_fails(assets, trial, &candidate).await? {
+                if let Some((pol, out, verd, rec)) = try_candidate(
+                    assets,
+                    trial,
+                    &candidate,
+                    &required_kinds,
+                    expected_db_exists,
+                    &mut memo,
+                    &mut candidate_boots,
+                )
+                .await?
+                {
                     current = candidate;
+                    best_policy = pol;
+                    best_outcome = out;
+                    best_verdict = verd;
+                    best_recovered = rec;
                     n = 2;
                     reduced = true;
                     break;
@@ -83,7 +179,6 @@ pub async fn shrink_crash(
             continue;
         }
 
-        // 2. Try dropping a chunk of faults (promoting that chunk back to KeepAll)
         if n > 2 {
             let mut i = 0;
             while i < current.len() {
@@ -92,9 +187,22 @@ pub async fn shrink_crash(
                 complement.extend_from_slice(&current[..i]);
                 complement.extend_from_slice(&current[end..]);
                 if !complement.is_empty() && complement.len() < current.len() {
-                    candidate_boots += 1;
-                    if still_fails(assets, trial, &complement).await? {
+                    if let Some((pol, out, verd, rec)) = try_candidate(
+                        assets,
+                        trial,
+                        &complement,
+                        &required_kinds,
+                        expected_db_exists,
+                        &mut memo,
+                        &mut candidate_boots,
+                    )
+                    .await?
+                    {
                         current = complement;
+                        best_policy = pol;
+                        best_outcome = out;
+                        best_verdict = verd;
+                        best_recovered = rec;
                         n = (n - 1).max(2);
                         reduced = true;
                         break;
@@ -113,87 +221,49 @@ pub async fn shrink_crash(
         n = (n * 2).min(current.len());
     }
 
-    // Re-evaluate final minimal mask to construct the shrunk BugSeed + CowDiskPatch
-    let policy = CrashPolicy::ExplicitMask {
-        actions: current.clone(),
-    };
-    let final_outcome = apply_crash(
-        &trial.pre_crash_durable,
-        &trial.volatile_ops,
-        &policy,
-        trial.report.crash.seed,
-    );
-    candidate_boots += 1;
-    let (verdict, _rec, _boot_ms) = verify_snapshot_recovery(
-        assets,
-        &trial.report.target,
-        trial.report.crash.accel,
-        final_outcome.snapshot.clone(),
-        &trial.acknowledged,
-    )
-    .await?;
+    // If ddmin could not shrink at all, emit ExplicitMask over `current` cleanly
+    if current.len() == initial_faulted_ops {
+        best_policy = CrashPolicy::ExplicitMask {
+            actions: current.clone(),
+        };
+    }
 
-    let sig = verdict
-        .failure_signature
-        .ok_or_else(|| anyhow::anyhow!("shrunk mask unexpectedly passed verification"))?;
-
-    let highlighted: Vec<CrashDecision> = final_outcome
-        .decisions
-        .iter()
-        .filter(|d| !matches!(d.action, OpCrashAction::KeepAll))
-        .cloned()
-        .collect();
-
-    let nbd_summary = NbdSummary {
-        base_disk_sha256: trial.pre_crash_durable.base().sha256().to_string(),
-        pre_crash_durable_sha256: final_outcome.pre_crash_durable_sha256.clone(),
-        post_crash_disk_sha256: final_outcome.post_crash_disk_sha256.clone(),
-        writes: trial.report.nbd_metrics.writes,
-        fua_writes: trial.report.nbd_metrics.fua_writes,
-        flushes: trial.report.nbd_metrics.flushes,
-        volatile_ops_total: final_outcome.volatile_ops_total,
-        volatile_ops_kept: final_outcome.volatile_ops_kept,
-        volatile_ops_dropped: final_outcome.volatile_ops_dropped,
-        volatile_ops_torn: final_outcome.volatile_ops_torn,
-        dirty_sectors_post_crash: final_outcome.snapshot.dirty_sector_count(),
-    };
-
-    let shrunk_seed = BugSeed {
-        schema_version: SCHEMA_VERSION,
-        nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
-        target: trial.report.target.clone(),
-        workload: trial.report.workload.clone(),
-        crash: CrashSpec {
-            seed: trial.report.crash.seed,
-            policy,
-            accel: trial.report.crash.accel,
-            freeze_before_flush: trial.report.crash.freeze_before_flush,
-        },
-        acknowledged_count: trial.acknowledged.len(),
-        expected_failure: sig,
-        nbd_summary,
-        exact_disk_patch_file: None,
-        highlighted_decisions: highlighted,
-    };
-
-    let patch = CowDiskPatch::from_snapshot(&final_outcome.snapshot)?;
     let report = ShrinkReport {
         initial_faulted_ops,
         shrunk_faulted_ops: current.len(),
         candidate_boots,
+        preserved_violation_kinds: required_kinds,
         wall_ms: start.elapsed().as_millis() as u64,
-        minimal_actions: current,
-        post_crash_disk_sha256: final_outcome.post_crash_disk_sha256,
+        minimal_policy: best_policy.clone(),
+        post_crash_disk_sha256: best_outcome.post_crash_disk_sha256.clone(),
     };
 
-    Ok((report, shrunk_seed, patch))
+    Ok(ShrinkOutcome {
+        report,
+        policy: best_policy,
+        crash_outcome: best_outcome,
+        verdict: best_verdict,
+        recovered: best_recovered,
+    })
 }
 
-async fn still_fails(
+fn preserves_violation_kinds(verdict: &OracleVerdict, required: &[ViolationKind]) -> bool {
+    let Some(sig) = &verdict.failure_signature else {
+        return false;
+    };
+    required.iter().all(|k| sig.violation_kinds.contains(k))
+}
+
+#[allow(clippy::type_complexity)]
+async fn try_candidate(
     assets: &GuestAssets,
     trial: &TrialArtifacts,
     actions: &[ExplicitOpAction],
-) -> Result<bool> {
+    required_kinds: &[ViolationKind],
+    expected_db_exists: bool,
+    memo: &mut HashMap<String, bool>,
+    candidate_boots: &mut usize,
+) -> Result<Option<(CrashPolicy, CrashOutcome, OracleVerdict, BTreeMap<String, String>)>> {
     let policy = CrashPolicy::ExplicitMask {
         actions: actions.to_vec(),
     };
@@ -203,13 +273,27 @@ async fn still_fails(
         &policy,
         trial.report.crash.seed,
     );
-    let (verdict, _rec, _boot_ms) = verify_snapshot_recovery(
+    if let Some(&cached) = memo.get(&outcome.post_crash_disk_sha256) {
+        if !cached {
+            return Ok(None);
+        }
+    }
+    *candidate_boots += 1;
+    let (verdict, recovered, _boot_ms) = verify_snapshot_recovery(
         assets,
         &trial.report.target,
         trial.report.crash.accel,
-        outcome.snapshot,
+        outcome.snapshot.clone(),
         &trial.acknowledged,
+        trial.in_flight.as_ref(),
+        expected_db_exists,
     )
     .await?;
-    Ok(!verdict.passed)
+    let ok = preserves_violation_kinds(&verdict, required_kinds);
+    memo.insert(outcome.post_crash_disk_sha256.clone(), ok);
+    if ok {
+        Ok(Some((policy, outcome, verdict, recovered)))
+    } else {
+        Ok(None)
+    }
 }
