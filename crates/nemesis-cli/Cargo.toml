@@ -14,7 +14,10 @@ clap = { workspace = true }
 nemesis-nbd = { path = "../nemesis-nbd" }
 nemesis-oracle = { path = "../nemesis-oracle" }
 nemesis-vm = { path = "../nemesis-vm" }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

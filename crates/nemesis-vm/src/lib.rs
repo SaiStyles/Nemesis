@@ -2,6 +2,6 @@ pub mod runner;
 
 pub use nemesis_protocol::{
     CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
-    ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
-pub use runner::{GuestAssets, RunningVm, VmAccel, VmConfig};
+pub use runner::{GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};

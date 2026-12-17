@@ -1,7 +1,8 @@
 use nemesis_protocol::{
     CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
-    ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -1363,37 +1364,410 @@ fn write_response_with_retry(
     unreachable!()
 }
 
-fn parse_args() -> (PathBuf, PathBuf, String, bool, bool, Option<String>) {
-    let mut ctl = PathBuf::from("/dev/vport0p1");
-    let mut data = PathBuf::from("/mnt/data");
-    let mut block_name = "vda".to_string();
-    let mut tools_mounted = false;
-    let mut mount_ok = true;
-    let mut mount_err = None;
+fn validate_adapter_rel_path(adapter: &str) -> Result<PathBuf, String> {
+    if adapter.is_empty()
+        || adapter.len() > 200
+        || adapter.starts_with('/')
+        || adapter.contains("..")
+        || !adapter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        return Err(format!("invalid GenericPack adapter path: {adapter:?}"));
+    }
+    Ok(PathBuf::from("/mnt/tools").join(adapter))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdapterOpenResp {
+    ok: bool,
+    #[serde(default)]
+    info: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdapterStepResp {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdapterVerifyResp {
+    integrity_ok: bool,
+    #[serde(default)]
+    integrity_output: String,
+    #[serde(default)]
+    entries: BTreeMap<String, String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Persistent NDJSON stdio adapter process for `GenericPack` targets (`/mnt/tools/<adapter> open ...`).
+struct PersistentPackAdapter {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    stdout_buf: Vec<u8>,
+    stderr_buf: Vec<u8>,
+    exited: bool,
+}
+
+impl PersistentPackAdapter {
+    fn open(adapter: &str, data_dir: &Path, config_json: &str) -> Result<(Self, String), String> {
+        let bin = validate_adapter_rel_path(adapter)?;
+        let mut child = Command::new(&bin)
+            .args(["open", "--data"])
+            .arg(data_dir)
+            .args(["--config", config_json])
+            .env("NEMESIS_DATA", data_dir)
+            .env("NEMESIS_DATA2", "/mnt/data2")
+            .env("NEMESIS_TOOLS", "/mnt/tools")
+            .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn adapter {}: {e}", bin.display()))?;
+
+        let stdin = child.stdin.take().ok_or("missing adapter stdin")?;
+        let stdout = child.stdout.take().ok_or("missing adapter stdout")?;
+        let stderr = child.stderr.take().ok_or("missing adapter stderr")?;
+        set_nonblocking(stdout.as_raw_fd())?;
+        set_nonblocking(stderr.as_raw_fd())?;
+
+        let mut sess = Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
+            stdout_buf: Vec::new(),
+            stderr_buf: Vec::new(),
+            exited: false,
+        };
+        let line = sess.read_line_with_timeout(Duration::from_secs(8))?;
+        let parsed: AdapterOpenResp = serde_json::from_str(&line).map_err(|e| {
+            sess.close_graceful();
+            format!("invalid adapter open JSON ({e}): {line:?}")
+        })?;
+        if !parsed.ok {
+            sess.close_graceful();
+            return Err(parsed
+                .error
+                .unwrap_or_else(|| "adapter open returned ok=false".to_string()));
+        }
+        Ok((sess, parsed.info))
+    }
+
+    fn step(
+        &mut self,
+        seq: u64,
+        key: &str,
+        value: &str,
+        delete_key: Option<&str>,
+    ) -> Result<(), String> {
+        let req = serde_json::json!({
+            "cmd": "put",
+            "seq": seq,
+            "key": key,
+            "value": value,
+            "delete_key": delete_key,
+        });
+        let mut wire = serde_json::to_string(&req).map_err(|e| format!("json encode failed: {e}"))?;
+        wire.push('\n');
+        {
+            let stdin = self.stdin.as_mut().ok_or("adapter stdin already closed")?;
+            if let Err(e) = stdin.write_all(wire.as_bytes()).and_then(|()| stdin.flush()) {
+                self.close_graceful();
+                return Err(format!("adapter stdin write failed: {e}"));
+            }
+        }
+        let line = self.read_line_with_timeout(Duration::from_secs(8))?;
+        let parsed: AdapterStepResp = serde_json::from_str(&line).map_err(|e| {
+            self.close_graceful();
+            format!("invalid adapter step JSON ({e}): {line:?}")
+        })?;
+        if !parsed.ok {
+            self.close_graceful();
+            return Err(parsed
+                .error
+                .unwrap_or_else(|| format!("adapter step #{seq} returned ok=false")));
+        }
+        Ok(())
+    }
+
+    fn read_line_with_timeout(&mut self, timeout: Duration) -> Result<String, String> {
+        let out_fd = self.stdout.as_raw_fd();
+        let err_fd = self.stderr.as_raw_fd();
+        let mut stdout_eof = false;
+        let mut stderr_eof = false;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if let Some(line) = take_line(&mut self.stdout_buf) {
+                if !line.trim().is_empty() {
+                    return Ok(line);
+                }
+            }
+            if stdout_eof {
+                let status = self.child.wait().ok();
+                self.exited = true;
+                let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
+                return Err(format!(
+                    "adapter exited unexpectedly ({status:?}): {err_txt}"
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.close_graceful();
+                let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
+                return Err(format!("adapter timed out waiting for JSON response (stderr={err_txt:?})"));
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, 8_000) as libc::c_int;
+            let mut fds = [
+                libc::pollfd {
+                    fd: out_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if stderr_eof { -1 } else { err_fd },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                self.close_graceful();
+                return Err(format!("adapter poll failed: {e}"));
+            }
+            if rc == 0 {
+                self.close_graceful();
+                let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
+                return Err(format!("adapter timed out (stderr={err_txt:?})"));
+            }
+            if fds[0].revents != 0 {
+                match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
+                    Ok(true) => {}
+                    Ok(false) => stdout_eof = true,
+                    Err(e) => {
+                        self.close_graceful();
+                        return Err(format!("adapter stdout read failed: {e}"));
+                    }
+                }
+            }
+            if fds[1].revents != 0 {
+                match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
+                    Ok(true) => {}
+                    Ok(false) => stderr_eof = true,
+                    Err(_) => stderr_eof = true,
+                }
+            }
+        }
+    }
+
+    fn close_graceful(&mut self) {
+        if self.exited {
+            return;
+        }
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"{\"cmd\":\"close\"}\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.exited = true;
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.exited = true;
+    }
+}
+
+impl Drop for PersistentPackAdapter {
+    fn drop(&mut self) {
+        self.close_graceful();
+    }
+}
+
+fn handle_pack_verify(
+    data_dir: &Path,
+    adapter: &str,
+    config_json: &str,
+    block_name: &str,
+    block_name2: Option<&str>,
+) -> GuestResponse {
+    let bin = match validate_adapter_rel_path(adapter) {
+        Ok(p) => p,
+        Err(error) => return GuestResponse::Error { ok: false, error },
+    };
+    let (mut remounted_ro, mut ext4_errors_count) = read_ext4_health(data_dir, block_name);
+    if let Some(b2) = block_name2 {
+        let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+        remounted_ro |= ro2;
+        ext4_errors_count = ext4_errors_count.max(err2);
+    }
+
+    let out = match Command::new(&bin)
+        .args(["verify", "--data"])
+        .arg(data_dir)
+        .args(["--config", config_json])
+        .env("NEMESIS_DATA", data_dir)
+        .env("NEMESIS_DATA2", "/mnt/data2")
+        .env("NEMESIS_TOOLS", "/mnt/tools")
+        .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return GuestResponse::Error {
+                ok: false,
+                error: format!("spawn adapter {} verify failed: {e}", bin.display()),
+            };
+        }
+    };
+
+    let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+    remounted_ro |= post_ro;
+    ext4_errors_count = ext4_errors_count.max(post_err);
+    if let Some(b2) = block_name2 {
+        let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+        remounted_ro |= ro2;
+        ext4_errors_count = ext4_errors_count.max(err2);
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let last_line = stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+
+    match serde_json::from_str::<AdapterVerifyResp>(last_line) {
+        Ok(parsed) => {
+            let mut diag = Vec::new();
+            if !parsed.integrity_ok {
+                diag.push(
+                    parsed
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| parsed.integrity_output.clone()),
+                );
+            }
+            if !out.status.success() && parsed.integrity_ok {
+                diag.push(format!("adapter exited {:?}: {stderr}", out.status));
+            }
+            if remounted_ro {
+                diag.push("ext4 remounted read-only".to_string());
+            }
+            if ext4_errors_count > 0 {
+                diag.push(format!("ext4 errors_count={ext4_errors_count}"));
+            }
+            let ok = parsed.integrity_ok && out.status.success() && !remounted_ro && ext4_errors_count == 0;
+            let out_msg = if ok {
+                if parsed.integrity_output.is_empty() {
+                    "ok".to_string()
+                } else {
+                    parsed.integrity_output
+                }
+            } else {
+                diag.join("; ")
+            };
+            GuestResponse::PackState(PackVerifyResult {
+                integrity_ok: ok,
+                integrity_output: out_msg.clone(),
+                entries: parsed.entries,
+                remounted_ro,
+                ext4_errors_count,
+                error: if ok { None } else { Some(out_msg) },
+            })
+        }
+        Err(e) => {
+            let msg = format!(
+                "adapter verify failed (exit={:?}, parse_err={e}): stdout={stdout:?} stderr={stderr:?}",
+                out.status
+            );
+            GuestResponse::PackState(PackVerifyResult {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(msg),
+            })
+        }
+    }
+}
+
+struct AgentArgs {
+    ctl: PathBuf,
+    data: PathBuf,
+    block_name: String,
+    block_name2: Option<String>,
+    tools_mounted: bool,
+    data2_mounted: bool,
+    node_id: Option<u8>,
+    mount_ok: bool,
+    mount_err: Option<String>,
+}
+
+fn parse_args() -> AgentArgs {
+    let mut out = AgentArgs {
+        ctl: PathBuf::from("/dev/vport0p1"),
+        data: PathBuf::from("/mnt/data"),
+        block_name: "vda".to_string(),
+        block_name2: None,
+        tools_mounted: false,
+        data2_mounted: false,
+        node_id: None,
+        mount_ok: true,
+        mount_err: None,
+    };
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--ctl" if i + 1 < args.len() => {
-                ctl = PathBuf::from(&args[i + 1]);
+                out.ctl = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--data" if i + 1 < args.len() => {
-                data = PathBuf::from(&args[i + 1]);
+                out.data = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--block-name" if i + 1 < args.len() => {
-                block_name = args[i + 1].clone();
+                out.block_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--block-name2" if i + 1 < args.len() => {
+                out.block_name2 = Some(args[i + 1].clone());
                 i += 2;
             }
             "--tools-mounted" => {
-                tools_mounted = true;
+                out.tools_mounted = true;
                 i += 1;
             }
+            "--data2-mounted" => {
+                out.data2_mounted = true;
+                i += 1;
+            }
+            "--node-id" if i + 1 < args.len() => {
+                out.node_id = args[i + 1].parse::<u8>().ok();
+                i += 2;
+            }
             "--mount-failed" if i + 1 < args.len() => {
-                mount_ok = false;
-                mount_err = Some(args[i + 1].clone());
+                out.mount_ok = false;
+                out.mount_err = Some(args[i + 1].clone());
                 i += 2;
             }
             _ => {
@@ -1401,12 +1775,21 @@ fn parse_args() -> (PathBuf, PathBuf, String, bool, bool, Option<String>) {
             }
         }
     }
-    (ctl, data, block_name, tools_mounted, mount_ok, mount_err)
+    out
 }
 
 fn main() {
     let start = Instant::now();
-    let (ctl_path, data_dir, block_name, tools_mounted, mount_ok, mount_err) = parse_args();
+    let cfg = parse_args();
+    let ctl_path = cfg.ctl;
+    let data_dir = cfg.data;
+    let block_name = cfg.block_name;
+    let block_name2 = cfg.block_name2;
+    let tools_mounted = cfg.tools_mounted;
+    let data2_mounted = cfg.data2_mounted;
+    let node_id = cfg.node_id;
+    let mount_ok = cfg.mount_ok;
+    let mount_err = cfg.mount_err;
 
     let ctl_read = OpenOptions::new()
         .read(true)
@@ -1437,6 +1820,8 @@ fn main() {
             remounted_ro,
             ext4_errors_count,
             tools_mounted,
+            data2_mounted,
+            node_id,
             sqlite_version: read_cmd_version(SQLITE_BIN),
             duckdb_version: read_cmd_version(DUCKDB_BIN),
             uptime_ms: start.elapsed().as_millis() as u64,
@@ -1450,6 +1835,7 @@ fn main() {
     let mut reader = BufReader::new(ctl_read);
     let mut sqlite_sess: Option<PersistentSqlCli> = None;
     let mut duckdb_sess: Option<PersistentSqlCli> = None;
+    let mut pack_sess: Option<PersistentPackAdapter> = None;
     let mut mounted = mount_ok;
     let mut line = String::new();
     let mut clean_shutdown = false;
@@ -1650,6 +2036,9 @@ fn main() {
                     if let Some(mut old) = duckdb_sess.take() {
                         old.close_graceful();
                     }
+                    if let Some(mut old) = pack_sess.take() {
+                        old.close_graceful();
+                    }
                     match validate_safe_name(&db) {
                         Err(error) => GuestResponse::Error { ok: false, error },
                         Ok(()) => {
@@ -1738,6 +2127,74 @@ fn main() {
                     )
                 }
             }
+            GuestRequest::PackOpen {
+                adapter,
+                config_json,
+            } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    if let Some(mut old) = pack_sess.take() {
+                        old.close_graceful();
+                    }
+                    match PersistentPackAdapter::open(&adapter, &data_dir, &config_json) {
+                        Ok((sess, info)) => {
+                            pack_sess = Some(sess);
+                            GuestResponse::PackOpened { ok: true, info }
+                        }
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                    }
+                }
+            }
+            GuestRequest::PackStep {
+                seq,
+                key,
+                value,
+                delete_key,
+            } => {
+                if let Some(sess) = pack_sess.as_mut() {
+                    match sess.step(seq, &key, &value, delete_key.as_deref()) {
+                        Ok(()) => GuestResponse::Ack {
+                            ok: true,
+                            key: Some(key),
+                            seq: Some(seq),
+                        },
+                        Err(error) => {
+                            if sess.exited {
+                                pack_sess = None;
+                            }
+                            GuestResponse::Error { ok: false, error }
+                        }
+                    }
+                } else {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "GenericPack adapter session not open".to_string(),
+                    }
+                }
+            }
+            GuestRequest::PackVerify {
+                adapter,
+                config_json,
+            } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    handle_pack_verify(
+                        &data_dir,
+                        &adapter,
+                        &config_json,
+                        &block_name,
+                        block_name2.as_deref(),
+                    )
+                }
+            }
             GuestRequest::Exec { program, args } => {
                 match Command::new(&program).args(&args).output() {
                     Ok(out) => GuestResponse::ExecResult {
@@ -1764,6 +2221,9 @@ fn main() {
                         old.close_graceful();
                     }
                     if let Some(mut old) = duckdb_sess.take() {
+                        old.close_graceful();
+                    }
+                    if let Some(mut old) = pack_sess.take() {
                         old.close_graceful();
                     }
                     let umount_ok = if mounted {
@@ -1827,6 +2287,9 @@ fn main() {
                     old.close_graceful();
                 }
                 if let Some(mut old) = duckdb_sess.take() {
+                    old.close_graceful();
+                }
+                if let Some(mut old) = pack_sess.take() {
                     old.close_graceful();
                 }
                 if mounted {

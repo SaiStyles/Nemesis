@@ -1,0 +1,9 @@
+[package]
+name = "nemesis-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nemesis-nbd = { path = "../nemesis-nbd" }
+serde = { workspace = true }

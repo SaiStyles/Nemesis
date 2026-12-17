@@ -5,9 +5,9 @@ pub mod store;
 
 pub use crash::{
     apply_crash, CowDiskPatch, CrashDecision, CrashOutcome, CrashPolicy, ExplicitOpAction,
-    OpCrashAction,
+    OpCrashAction, Tear4kPattern,
 };
-pub use server::{NbdServerHandle, NbdServerOptions};
+pub use server::{NbdErrKind, NbdFaultSchedule, NbdServerHandle, NbdServerOptions};
 pub use store::{
     BaseDisk, BlockStore, DurableSector, DurableSnapshot, NbdEventKind, NbdTraceEvent,
     PreFlushBarrier, StoreMetrics, VolatileOp, VolatileOpKind, VolatilePayload, SECTOR_SIZE,

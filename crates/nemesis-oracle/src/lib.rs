@@ -4,8 +4,9 @@ pub mod schema;
 pub mod shrink;
 
 pub use engine::{
-    replay_seed, run_barrier_sweep, run_campaign, run_trial, CampaignConfig, CampaignSummary,
-    ReplayMode, ReplayResult, SweepConfig, TrialArtifacts,
+    replay_seed, run_barrier_sweep, run_campaign, run_guided_search, run_trial, CampaignConfig,
+    CampaignSummary, GuidedSearchConfig, GuidedSearchReport, ReplayMode, ReplayResult, SweepConfig,
+    TrialArtifacts,
 };
 pub use oracle::{
     evaluate_oracles, evaluate_oracles_full, InFlightTx, OracleVerdict, ValueMismatch, Violation,

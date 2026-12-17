@@ -150,7 +150,7 @@ for mod in "${MODULES[@]}"; do
   chmod 0644 "$MOD_DST/$base"
 done
 
-mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/mnt/tools" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
+mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/mnt/data2" "$WORK_DIR/mnt/tools" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
 cp "$AGENT_BIN" "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
 chmod 0755 "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
 
@@ -175,15 +175,57 @@ for m in virtio_blk crc16 mbcache jbd2 ext4; do
   fi
 done
 
-# Discover data disk (serial=nemesis-data) and optional read-only tools disk (serial=nemesis-tools)
-# dynamically via /sys/block/vd*/serial so virtio-mmio slot order can NEVER swap vda/vdb!
+# Discover data disk (serial=nemesis-data), optional 2nd data disk (serial=nemesis-data2),
+# and optional read-only tools disk (serial=nemesis-tools) dynamically via /sys/block/vd*/serial
+# so virtio-mmio slot order can NEVER swap vda/vdb/vdc!
+CMDLINE=" $(cat /proc/cmdline 2>/dev/null || true) "
 EXPECT_TOOLS=0
-case " $(cat /proc/cmdline 2>/dev/null || true) " in
+EXPECT_DATA2=0
+NODE_ID=""
+case "$CMDLINE" in
   *" nemesis.expect_tools=1 "*) EXPECT_TOOLS=1 ;;
 esac
+case "$CMDLINE" in
+  *" nemesis.expect_data2=1 "*) EXPECT_DATA2=1 ;;
+esac
+for tok in $CMDLINE; do
+  case "$tok" in
+    nemesis.node_id=*) NODE_ID="${tok#nemesis.node_id=}" ;;
+  esac
+done
+
+# Always bring up loopback for local daemons (e.g., Valkey/HTTP adapters)
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+
+# Conditional virtio-net setup ONLY when nemesis.node_id=<N> is set (zero overhead on single-node runs!)
+NODE_FLAG=""
+if [ -n "$NODE_ID" ]; then
+  for nm in failover net_failover virtio_net; do
+    if ! insmod "/lib/modules/nemesis/$nm.ko"; then
+      echo "NEMESIS_INIT_FATAL: insmod $nm.ko failed"
+      reboot -f
+      exit 1
+    fi
+  done
+  ni=0
+  while [ ! -d /sys/class/net/eth0 ] && [ "$ni" -lt 1000 ]; do
+    usleep 5000 2>/dev/null || sleep 1
+    ni=$((ni + 1))
+  done
+  if [ ! -d /sys/class/net/eth0 ]; then
+    echo "NEMESIS_INIT_FATAL: virtio-net eth0 did not appear within 5s"
+    reboot -f
+    exit 1
+  fi
+  ip addr add "10.77.0.${NODE_ID}/24" dev eth0 2>/dev/null || ifconfig eth0 "10.77.0.${NODE_ID}" netmask 255.255.255.0 up
+  ip link set eth0 up 2>/dev/null || true
+  NODE_FLAG="--node-id $NODE_ID"
+fi
 
 DATA_DEV=""
 DATA_NAME=""
+DATA2_DEV=""
+DATA2_NAME=""
 TOOLS_DEV=""
 i=0
 while [ "$i" -lt 1000 ]; do
@@ -194,11 +236,16 @@ while [ "$i" -lt 1000 ]; do
     if [ "$ser" = "nemesis-data" ] && [ -b "/dev/$bname" ]; then
       DATA_DEV="/dev/$bname"
       DATA_NAME="$bname"
+    elif [ "$ser" = "nemesis-data2" ] && [ -b "/dev/$bname" ]; then
+      DATA2_DEV="/dev/$bname"
+      DATA2_NAME="$bname"
     elif [ "$ser" = "nemesis-tools" ] && [ -b "/dev/$bname" ]; then
       TOOLS_DEV="/dev/$bname"
     fi
   done
-  if [ -n "$DATA_DEV" ] && { [ "$EXPECT_TOOLS" -eq 0 ] || [ -n "$TOOLS_DEV" ]; }; then
+  if [ -n "$DATA_DEV" ] \
+    && { [ "$EXPECT_TOOLS" -eq 0 ] || [ -n "$TOOLS_DEV" ]; } \
+    && { [ "$EXPECT_DATA2" -eq 0 ] || [ -n "$DATA2_DEV" ]; }; then
     break
   fi
   usleep 5000 2>/dev/null || sleep 1
@@ -214,6 +261,11 @@ if [ "$EXPECT_TOOLS" -eq 1 ] && [ -z "$TOOLS_DEV" ]; then
   reboot -f
   exit 1
 fi
+if [ "$EXPECT_DATA2" -eq 1 ] && [ -z "$DATA2_DEV" ]; then
+  echo "NEMESIS_INIT_FATAL: expected 2nd data disk serial=nemesis-data2 did not appear within 5s"
+  reboot -f
+  exit 1
+fi
 
 TOOLS_FLAG=""
 if [ -n "$TOOLS_DEV" ]; then
@@ -223,6 +275,13 @@ if [ -n "$TOOLS_DEV" ]; then
     exit 1
   fi
   TOOLS_FLAG="--tools-mounted"
+fi
+
+DATA2_FLAG=""
+if [ -n "$DATA2_DEV" ]; then
+  if mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA2_DEV" /mnt/data2 2>/dev/null; then
+    DATA2_FLAG="--data2-mounted --block-name2 $DATA2_NAME"
+  fi
 fi
 
 # Discover virtio-serial port named "nemesis.ctl" dynamically (may be vport1p1!)
@@ -254,14 +313,15 @@ MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA_DE
 MOUNT_RC=$?
 
 if [ "$MOUNT_RC" -eq 0 ]; then
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG $DATA2_FLAG $NODE_FLAG
   AGENT_RC=$?
 else
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG --mount-failed "$MOUNT_ERR"
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG $DATA2_FLAG $NODE_FLAG --mount-failed "$MOUNT_ERR"
   AGENT_RC=$?
 fi
 
 if [ "$AGENT_RC" -eq 0 ]; then
+  umount /mnt/data2 2>/dev/null || true
   umount /mnt/data 2>/dev/null || true
 fi
 reboot -f
@@ -318,6 +378,16 @@ run_pinned_mke2fs \
   -F -q "$TOOLS_TMP"
 mv "$TOOLS_TMP" "$TOOLS_IMG"
 rm -rf "$DUCK_STAGE"
+
+# Stage pinned Alpine mke2fs 1.47.4 + musl loader into .nemesis-cache/host-tools for `nemesis pack`
+HOST_TOOLS="$CACHE_DIR/host-tools"
+rm -rf "$HOST_TOOLS"
+mkdir -p "$HOST_TOOLS/lib" "$HOST_TOOLS/sbin" "$HOST_TOOLS/etc"
+cp -a "$WORK_DIR/lib/ld-musl-x86_64.so.1" "$HOST_TOOLS/lib/"
+cp -a "$WORK_DIR/lib"/lib*.so* "$HOST_TOOLS/lib/" 2>/dev/null || true
+cp -a "$WORK_DIR/usr/lib"/lib*.so* "$HOST_TOOLS/lib/" 2>/dev/null || true
+cp -a "$WORK_DIR/sbin/mke2fs" "$HOST_TOOLS/sbin/"
+cp -a "$WORK_DIR/etc/mke2fs.conf" "$HOST_TOOLS/etc/"
 
 echo "[6/6] Normalizing timestamps/ownership and packing reproducible initramfs.cpio..."
 find "$WORK_DIR" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +

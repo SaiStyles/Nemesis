@@ -1,6 +1,7 @@
 use crate::protocol::*;
 use crate::store::{BlockStore, SECTOR_SIZE};
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,12 +10,48 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NbdErrKind {
+    #[default]
+    Eio,
+    Enospc,
+}
+
+impl NbdErrKind {
+    pub fn wire_code(self) -> u32 {
+        match self {
+            NbdErrKind::Eio => NBD_EIO,
+            NbdErrKind::Enospc => NBD_ENOSPC,
+        }
+    }
+}
+
+/// Optional live NBD I/O error injection schedule (models disk `EIO` / `ENOSPC` / `fsyncgate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NbdFaultSchedule {
+    /// Fail 1-based `NBD_CMD_WRITE` #N without applying it to the block store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_write_at: Option<u64>,
+    /// Fail 1-based `NBD_CMD_FLUSH` #N without committing volatile writes to durable storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_flush_at: Option<u64>,
+    /// NBD wire error code to return (`Eio` = 5 or `Enospc` = 28).
+    #[serde(default)]
+    pub error: NbdErrKind,
+    /// If true, once triggered, all subsequent writes/flushes also fail (dead/full disk).
+    #[serde(default)]
+    pub sticky: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct NbdServerOptions {
     pub export_name: String,
     /// Optional 1-based fault trigger: freeze immediately BEFORE executing `NBD_CMD_FLUSH` #N.
     /// Passing `Some(0)` is rejected cleanly at server start.
     pub freeze_before_flush: Option<u64>,
+    /// Optional live `EIO` / `ENOSPC` injection on specific 1-based writes or flushes.
+    pub fault_schedule: Option<NbdFaultSchedule>,
 }
 
 impl Default for NbdServerOptions {
@@ -22,6 +59,7 @@ impl Default for NbdServerOptions {
         Self {
             export_name: "main".to_string(),
             freeze_before_flush: None,
+            fault_schedule: None,
         }
     }
 }
@@ -31,7 +69,10 @@ struct NbdSharedState {
     store: BlockStore,
     frozen: bool,
     frozen_by_barrier: bool,
+    writes_seen: u64,
     flushes_seen: u64,
+    faults_injected: u64,
+    sticky_fault_active: bool,
 }
 
 pub struct NbdServerHandle {
@@ -53,6 +94,14 @@ impl NbdServerHandle {
         if opts.freeze_before_flush == Some(0) {
             bail!("freeze_before_flush is 1-based and cannot be 0");
         }
+        if let Some(fs) = &opts.fault_schedule {
+            if fs.fail_write_at == Some(0) {
+                bail!("fault_schedule.fail_write_at is 1-based and cannot be 0");
+            }
+            if fs.fail_flush_at == Some(0) {
+                bail!("fault_schedule.fail_flush_at is 1-based and cannot be 0");
+            }
+        }
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
@@ -67,7 +116,10 @@ impl NbdServerHandle {
             store,
             frozen: false,
             frozen_by_barrier: false,
+            writes_seen: 0,
             flushes_seen: 0,
+            faults_injected: 0,
+            sticky_fault_active: false,
         }));
         let (frozen_tx, frozen_rx) = watch::channel(false);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -130,6 +182,13 @@ impl NbdServerHandle {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn faults_injected(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().faults_injected)
+            .unwrap_or(0)
     }
 
     /// Execute a read-only closure against the live `BlockStore` without leaking the internal mutex.
@@ -715,14 +774,32 @@ async fn handle_connection(
             }
             NBD_CMD_WRITE => {
                 let data = write_buf.take().unwrap_or_default();
-                let res = {
+                let code = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
-                    guard.store.write(offset, &data, fua)
+                    guard.writes_seen += 1;
+                    let inject_err = opts.fault_schedule.as_ref().and_then(|fs| {
+                        if guard.sticky_fault_active || fs.fail_write_at == Some(guard.writes_seen)
+                        {
+                            guard.faults_injected += 1;
+                            if fs.sticky {
+                                guard.sticky_fault_active = true;
+                            }
+                            Some(fs.error.wire_code())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(err_code) = inject_err {
+                        err_code
+                    } else if guard.store.write(offset, &data, fua).is_ok() {
+                        NBD_OK
+                    } else {
+                        NBD_EINVAL
+                    }
                 };
-                let code = if res.is_ok() { NBD_OK } else { NBD_EINVAL };
                 if !write_simple_reply(
                     &mut stream,
                     code,
@@ -755,7 +832,7 @@ async fn handle_connection(
                     }
                     continue;
                 }
-                let triggered_barrier = {
+                let flush_action = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
@@ -764,19 +841,36 @@ async fn handle_connection(
                     if opts.freeze_before_flush == Some(guard.flushes_seen) {
                         guard.frozen = true;
                         guard.frozen_by_barrier = true;
-                        true
+                        Err(())
+                    } else if let Some(err_code) = opts.fault_schedule.as_ref().and_then(|fs| {
+                        if guard.sticky_fault_active
+                            || fs.fail_flush_at == Some(guard.flushes_seen)
+                        {
+                            guard.faults_injected += 1;
+                            if fs.sticky {
+                                guard.sticky_fault_active = true;
+                            }
+                            Some(fs.error.wire_code())
+                        } else {
+                            None
+                        }
+                    }) {
+                        Ok(err_code)
                     } else {
                         guard.store.flush();
-                        false
+                        Ok(NBD_OK)
                     }
                 };
-                if triggered_barrier {
-                    let _ = frozen_tx.send(true);
-                    return Ok(());
-                }
+                let reply_code = match flush_action {
+                    Err(()) => {
+                        let _ = frozen_tx.send(true);
+                        return Ok(());
+                    }
+                    Ok(code) => code,
+                };
                 if !write_simple_reply(
                     &mut stream,
-                    NBD_OK,
+                    reply_code,
                     handle,
                     None,
                     &state,
@@ -1123,6 +1217,7 @@ mod tests {
             NbdServerOptions {
                 export_name: "main".into(),
                 freeze_before_flush: Some(0),
+                fault_schedule: None,
             },
         )
         .await
@@ -1216,5 +1311,120 @@ mod tests {
             .await
             .expect("wait_until_frozen lost wakeup");
         let _ = handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn torn_write_4k_never_tears_within_a_4k_page() {
+        use crate::crash::{apply_crash, CrashPolicy, OpCrashAction, Tear4kPattern};
+
+        // 64 KiB disk: 16 x 4 KiB pages
+        let base = BaseDisk::zeroed(16 * 4096).unwrap();
+        let mut store = BlockStore::new(base);
+        // Op 1: single 4 KiB page (offset 4096, len 4096) -> MUST NEVER be torn!
+        store.write(4096, &vec![0x11; 4096], false).unwrap();
+        // Op 2: multi-page 16 KiB write (offset 16384, len 16384 = 4 pages = 32 sectors) -> torn ONLY on 4K boundaries!
+        store.write(16384, &vec![0x22; 16384], false).unwrap();
+
+        for pattern in [
+            Tear4kPattern::HeadOnly,
+            Tear4kPattern::TailOnly,
+            Tear4kPattern::InOrderPrefix,
+            Tear4kPattern::OutOfOrderSubset,
+            Tear4kPattern::Random,
+        ] {
+            let pol = CrashPolicy::TornWrite4K {
+                keep_prob_pct: 100,
+                tear_prob_pct: 100,
+                pattern,
+            };
+            let out = apply_crash(store.durable_snapshot(), store.volatile_ops(), &pol, 42);
+            // Op 1 (single 4K page) MUST be KeepAll (never torn!)
+            assert_eq!(out.decisions[0].action, OpCrashAction::KeepAll);
+            // Op 2 (4 x 4K pages) MUST be torn STRICTLY along 8-sector (4 KiB) groups!
+            match &out.decisions[1].action {
+                OpCrashAction::KeepSectors { indices } => {
+                    assert!(indices.len() % 8 == 0, "pattern {pattern:?} tore mid-4K page: {indices:?}");
+                    for page in 0..4 {
+                        let page_present = (0..8).filter(|s| indices.contains(&(page * 8 + s))).count();
+                        assert!(
+                            page_present == 0 || page_present == 8,
+                            "pattern {pattern:?} split 4K page {page}: kept {page_present}/8 sectors"
+                        );
+                    }
+                    if pattern == Tear4kPattern::HeadOnly {
+                        assert_eq!(indices, &(0..8).collect::<Vec<_>>());
+                    } else if pattern == Tear4kPattern::TailOnly {
+                        assert_eq!(indices, &(8..32).collect::<Vec<_>>());
+                    }
+                }
+                other => panic!("expected 4K tear for multi-page op with 100% tear prob, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nbd_fault_schedule_injects_eio_and_enospc_without_mutating_store() {
+        let base = BaseDisk::zeroed(16 * SECTOR_SIZE).unwrap();
+        let sock = std::env::temp_dir().join(format!(
+            "nemesis-nbd-faults-{}.sock",
+            std::process::id()
+        ));
+        let opts = NbdServerOptions {
+            export_name: "main".to_string(),
+            freeze_before_flush: None,
+            fault_schedule: Some(NbdFaultSchedule {
+                fail_write_at: Some(2),
+                fail_flush_at: Some(1),
+                error: NbdErrKind::Enospc,
+                sticky: false,
+            }),
+        };
+        let handle = NbdServerHandle::start(sock.clone(), BlockStore::new(base), opts)
+            .await
+            .unwrap();
+
+        let mut client = connect_and_go(&sock, "main").await.unwrap();
+
+        // Write #1 succeeds
+        let (e1, _) = send_cmd(
+            &mut client,
+            NBD_CMD_WRITE,
+            0,
+            1,
+            0,
+            SECTOR_SIZE as u32,
+            Some(&[0xAA; SECTOR_SIZE]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(e1, NBD_OK);
+
+        // Write #2 fails with ENOSPC and does NOT mutate sector 1
+        let (e2, _) = send_cmd(
+            &mut client,
+            NBD_CMD_WRITE,
+            0,
+            2,
+            SECTOR_SIZE as u64,
+            SECTOR_SIZE as u32,
+            Some(&[0xBB; SECTOR_SIZE]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(e2, NBD_ENOSPC);
+
+        // Flush #1 fails with ENOSPC and does NOT flush write #1 into durable!
+        let (ef1, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 3, 0, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(ef1, NBD_ENOSPC);
+        assert_eq!(handle.faults_injected(), 2);
+
+        let final_store = handle.shutdown().await.unwrap();
+        // Durable snapshot must still be zeroed because Flush #1 failed!
+        assert_eq!(final_store.durable_snapshot().read_sector(0), [0x00; SECTOR_SIZE]);
+        assert_eq!(final_store.durable_snapshot().read_sector(1), [0x00; SECTOR_SIZE]);
+        // Only write #1 is in volatile buffer (write #2 was rejected!)
+        assert_eq!(final_store.volatile_ops().len(), 1);
     }
 }

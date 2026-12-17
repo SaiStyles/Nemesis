@@ -1,5 +1,5 @@
 use crate::oracle::{OracleVerdict, ViolationKind};
-use nemesis_nbd::{CrashDecision, CrashPolicy, NbdTraceEvent, StoreMetrics};
+use nemesis_nbd::{CrashDecision, CrashPolicy, NbdFaultSchedule, NbdTraceEvent, StoreMetrics};
 use nemesis_vm::{KvSyncMode, VmAccel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -47,6 +47,29 @@ pub enum TargetSpec {
         #[serde(default)]
         verify_checkpoint: bool,
     },
+    /// Pluggable read-only tools-disk target (`nemesis pack` + NDJSON stdio adapter at `/mnt/tools/<adapter>`).
+    GenericPack {
+        name: String,
+        tools_img: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools_sha256: Option<String>,
+        #[serde(default = "default_pack_adapter")]
+        adapter: String,
+        #[serde(default)]
+        config_json: String,
+        #[serde(default)]
+        mix_deletes: bool,
+        #[serde(default = "default_pack_memory_mb")]
+        memory_mb: u32,
+    },
+}
+
+fn default_pack_adapter() -> String {
+    "bin/nemesis-adapter".to_string()
+}
+
+fn default_pack_memory_mb() -> u32 {
+    384
 }
 
 fn default_sqlite_db() -> String {
@@ -71,6 +94,7 @@ impl TargetSpec {
             TargetSpec::DuckdbWal { fsync_mode, .. } => {
                 format!("duckdb-wal-{}", fsync_mode.to_lowercase())
             }
+            TargetSpec::GenericPack { name, .. } => format!("pack-{name}"),
         }
     }
 
@@ -146,6 +170,8 @@ pub struct CrashSpec {
     pub accel: VmAccel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_before_flush: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_schedule: Option<NbdFaultSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_crash: Option<NestedCrashSpec>,
 }

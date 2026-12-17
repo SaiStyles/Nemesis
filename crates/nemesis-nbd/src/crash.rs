@@ -12,6 +12,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
+/// Tear pattern for strictly 4 KiB-page-atomic partial writes (`CrashPolicy::TornWrite4K`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tear4kPattern {
+    /// Strictly in-order 4 KiB prefix cut (pages `0..k` persisted, `k..P` dropped).
+    InOrderPrefix,
+    /// Out-of-order subset of whole 4 KiB pages persisted before power loss.
+    OutOfOrderSubset,
+    /// Only the first 4 KiB page (often carrying a block header/checksum) persisted.
+    HeadOnly,
+    /// Pages `1..P` persisted, first 4 KiB page dropped (classic out-of-order writeback).
+    TailOnly,
+    /// Deterministic PRNG chooses among all 4 page-atomic tear patterns.
+    #[default]
+    Random,
+}
+
 /// Deterministic crash-amnesia fault policy applied to the volatile write buffer upon power cut.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -26,6 +43,15 @@ pub enum CrashPolicy {
     TornWrite {
         keep_prob_pct: u8,
         tear_prob_pct: u8,
+    },
+    /// Strictly 4 KiB-page-atomic partial writes (zero 512B sector tearing!):
+    /// Ops spanning <= 1 physical 4 KiB block are NEVER torn; multi-page ops (> 4 KiB)
+    /// are torn ONLY on physical 4096-byte page boundaries (100% realistic on 4Kn NVMe & EBS).
+    TornWrite4K {
+        keep_prob_pct: u8,
+        tear_prob_pct: u8,
+        #[serde(default)]
+        pattern: Tear4kPattern,
     },
     /// Keep only the first `keep_fraction_pct`% of volatile ops in chronological order, drop the rest.
     PrefixCut { keep_fraction_pct: u8 },
@@ -288,6 +314,77 @@ pub fn apply_crash(
                     OpCrashAction::KeepSectors { indices }
                 } else {
                     OpCrashAction::KeepAll
+                }
+            }
+            CrashPolicy::TornWrite4K {
+                keep_prob_pct,
+                tear_prob_pct,
+                pattern,
+            } => {
+                let keep_roll: u8 = rng.gen_range(0..100);
+                if keep_roll >= (*keep_prob_pct).min(100) {
+                    OpCrashAction::Drop
+                } else {
+                    // Group op sectors strictly by their physical 4 KiB block index (8 x 512B sectors)
+                    let start_sec = op.offset / (SECTOR_SIZE as u64);
+                    let mut groups: Vec<Vec<usize>> = Vec::new();
+                    let mut cur_blk: Option<u64> = None;
+                    for s_idx in 0..total_sectors {
+                        let phys_blk = (start_sec + s_idx as u64) / 8;
+                        if cur_blk != Some(phys_blk) {
+                            groups.push(Vec::with_capacity(8));
+                            cur_blk = Some(phys_blk);
+                        }
+                        groups.last_mut().unwrap().push(s_idx);
+                    }
+                    let num_pages = groups.len();
+                    if num_pages > 1 && rng.gen_range(0..100) < (*tear_prob_pct).min(100) {
+                        let chosen = match pattern {
+                            Tear4kPattern::Random => match rng.gen_range(0..4) {
+                                0 => Tear4kPattern::InOrderPrefix,
+                                1 => Tear4kPattern::OutOfOrderSubset,
+                                2 => Tear4kPattern::HeadOnly,
+                                _ => Tear4kPattern::TailOnly,
+                            },
+                            other => *other,
+                        };
+                        let mut indices = Vec::new();
+                        match chosen {
+                            Tear4kPattern::HeadOnly => {
+                                indices.extend_from_slice(&groups[0]);
+                            }
+                            Tear4kPattern::TailOnly => {
+                                for g in &groups[1..] {
+                                    indices.extend_from_slice(g);
+                                }
+                            }
+                            Tear4kPattern::InOrderPrefix => {
+                                let split = rng.gen_range(1..num_pages);
+                                for g in &groups[..split] {
+                                    indices.extend_from_slice(g);
+                                }
+                            }
+                            Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
+                                let mut picked = Vec::new();
+                                for p_idx in 0..num_pages {
+                                    if rng.gen_bool(0.5) {
+                                        picked.push(p_idx);
+                                    }
+                                }
+                                if picked.is_empty() {
+                                    picked.push(0);
+                                } else if picked.len() == num_pages {
+                                    picked.pop();
+                                }
+                                for p_idx in picked {
+                                    indices.extend_from_slice(&groups[p_idx]);
+                                }
+                            }
+                        }
+                        OpCrashAction::KeepSectors { indices }
+                    } else {
+                        OpCrashAction::KeepAll
+                    }
                 }
             }
             CrashPolicy::PrefixCut { .. } => {

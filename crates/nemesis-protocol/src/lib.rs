@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +84,26 @@ pub enum GuestRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fsync_mode: Option<String>,
     },
+    /// Open a persistent user/OSS target adapter inside `/mnt/tools/<adapter>`.
+    PackOpen {
+        adapter: String,
+        #[serde(default)]
+        config_json: String,
+    },
+    /// Execute a single deterministic KV/transaction step on the open `GenericPack` adapter.
+    PackStep {
+        seq: u64,
+        key: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delete_key: Option<String>,
+    },
+    /// Run a fresh one-shot recovery + integrity verifier inside `/mnt/tools/<adapter> verify`.
+    PackVerify {
+        adapter: String,
+        #[serde(default)]
+        config_json: String,
+    },
     Exec {
         program: String,
         #[serde(default)]
@@ -113,6 +133,10 @@ pub struct ReadyInfo {
     pub ext4_errors_count: u64,
     #[serde(default)]
     pub tools_mounted: bool,
+    #[serde(default)]
+    pub data2_mounted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u8>,
     pub sqlite_version: Option<String>,
     #[serde(default)]
     pub duckdb_version: Option<String>,
@@ -165,6 +189,16 @@ pub struct DuckdbVerifyResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackVerifyResult {
+    pub integrity_ok: bool,
+    pub integrity_output: String,
+    pub entries: BTreeMap<String, String>,
+    pub remounted_ro: bool,
+    pub ext4_errors_count: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GuestResponse {
     Ready(ReadyInfo),
@@ -188,6 +222,11 @@ pub enum GuestResponse {
         fsync_mode: String,
     },
     DuckdbState(DuckdbVerifyResult),
+    PackOpened {
+        ok: bool,
+        info: String,
+    },
+    PackState(PackVerifyResult),
     ExecResult {
         ok: bool,
         exit_code: i32,

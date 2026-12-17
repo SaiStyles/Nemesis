@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
-    DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, ReadyInfo,
-    RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, PackVerifyResult,
+    ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -74,18 +74,31 @@ impl GuestAssets {
     }
 }
 
+/// Optional virtual Ethernet port attached to the rootless `nemesis-net` L2 Unix-socket switch.
+#[derive(Debug, Clone)]
+pub struct VmNetConfig {
+    pub socket: PathBuf,
+    pub mac: [u8; 6],
+    /// 1-based node ID (`1..=254`), configured inside guest as `10.77.0.<node_id>/24`.
+    pub node_id: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub qemu_bin: PathBuf,
     pub assets: GuestAssets,
     pub nbd_socket: PathBuf,
+    /// Optional 2nd NBD data disk (`serial=nemesis-data2`, mounted at `/mnt/data2`, e.g., Litestream replica).
+    pub extra_nbd_socket: Option<PathBuf>,
     pub ctl_socket: PathBuf,
     pub console_log: PathBuf,
     pub stderr_log: PathBuf,
     pub accel: VmAccel,
     pub memory_mb: u32,
-    /// Optional read-only ext4 disk attached as `/dev/vdb` -> `/mnt/tools` (e.g., DuckDB v2.0.1).
+    /// Optional read-only ext4 tools disk attached with `serial=nemesis-tools` -> `/mnt/tools`.
     pub tools_disk: Option<PathBuf>,
+    /// Optional virtual NIC connected to a `nemesis-net` userspace L2 switch.
+    pub net: Option<VmNetConfig>,
     pub boot_timeout: Duration,
     pub rpc_timeout: Duration,
     /// If true, fail boot immediately when guest mount fails (false during post-crash recovery checks!).
@@ -106,12 +119,14 @@ impl VmConfig {
             qemu_bin: PathBuf::from("qemu-system-x86_64"),
             assets,
             nbd_socket,
+            extra_nbd_socket: None,
             ctl_socket: work_dir.join("ctl.sock"),
             console_log: work_dir.join("console.log"),
             stderr_log: work_dir.join("qemu.stderr.log"),
             accel,
             memory_mb: 256,
             tools_disk: None,
+            net: None,
             boot_timeout,
             rpc_timeout,
             require_mount_ok: true,
@@ -306,6 +321,12 @@ impl RunningVm {
         if cfg.tools_disk.is_some() {
             append_cmdline.push_str(" nemesis.expect_tools=1");
         }
+        if cfg.extra_nbd_socket.is_some() {
+            append_cmdline.push_str(" nemesis.expect_data2=1");
+        }
+        if let Some(net) = &cfg.net {
+            append_cmdline.push_str(&format!(" nemesis.node_id={}", net.node_id));
+        }
 
         cmd.arg("-m")
             .arg(format!("{}M", cfg.memory_mb))
@@ -349,6 +370,48 @@ impl RunningVm {
                 .arg(&tools_blockdev)
                 .arg("-device")
                 .arg("virtio-blk-device,drive=tools0,serial=nemesis-tools");
+        }
+
+        if let Some(extra_sock) = &cfg.extra_nbd_socket {
+            let extra_str = validate_sock_path("extra_nbd_socket", extra_sock)?;
+            let extra_blockdev = serde_json::json!({
+                "driver": "nbd",
+                "node-name": "disk1",
+                "server": {
+                    "type": "unix",
+                    "path": extra_str,
+                },
+                "export": "main",
+                "cache": {
+                    "direct": false,
+                    "no-flush": false,
+                }
+            })
+            .to_string();
+            cmd.arg("-blockdev")
+                .arg(&extra_blockdev)
+                .arg("-device")
+                .arg("virtio-blk-device,drive=disk1,serial=nemesis-data2,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
+        }
+
+        if let Some(net) = &cfg.net {
+            let net_sock = validate_sock_path("net_socket", &net.socket)?;
+            let mac_str = format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                net.mac[0], net.mac[1], net.mac[2], net.mac[3], net.mac[4], net.mac[5]
+            );
+            let netdev_arg = format!(
+                "stream,id=net0,server=off,addr.type=unix,addr.path={}",
+                escape_qemu_opt(&net_sock)
+            );
+            // Disable virtio-net hardware offloads so the userspace L2 switch receives clean <=1518B Ethernet frames.
+            let dev_arg = format!(
+                "virtio-net-device,netdev=net0,mac={mac_str},csum=off,gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off"
+            );
+            cmd.arg("-netdev")
+                .arg(&netdev_arg)
+                .arg("-device")
+                .arg(&dev_arg);
         }
 
         cmd.arg("-chardev")
@@ -737,6 +800,60 @@ impl RunningVm {
             GuestResponse::DuckdbState(state) => Ok(state),
             GuestResponse::Error { error, .. } => bail!("duckdb_verify failed: {error}"),
             other => bail!("unexpected duckdb_verify response: {other:?}"),
+        }
+    }
+
+    pub async fn pack_open(&mut self, adapter: &str, config_json: &str) -> Result<String> {
+        let resp = self
+            .call(GuestRequest::PackOpen {
+                adapter: adapter.to_string(),
+                config_json: config_json.to_string(),
+            })
+            .await?;
+        match resp {
+            GuestResponse::PackOpened { ok: true, info } => Ok(info),
+            GuestResponse::Error { error, .. } => bail!("pack_open failed: {error}"),
+            other => bail!("unexpected pack_open response: {other:?}"),
+        }
+    }
+
+    pub async fn pack_step(
+        &mut self,
+        seq: u64,
+        key: &str,
+        value: &str,
+        delete_key: Option<String>,
+    ) -> Result<()> {
+        let resp = self
+            .call(GuestRequest::PackStep {
+                seq,
+                key: key.to_string(),
+                value: value.to_string(),
+                delete_key,
+            })
+            .await?;
+        match resp {
+            GuestResponse::Ack { ok: true, .. } => Ok(()),
+            GuestResponse::Error { error, .. } => bail!("pack_step failed: {error}"),
+            other => bail!("unexpected pack_step response: {other:?}"),
+        }
+    }
+
+    pub async fn pack_verify(
+        &mut self,
+        adapter: &str,
+        config_json: &str,
+    ) -> Result<PackVerifyResult> {
+        let resp = self
+            .call(GuestRequest::PackVerify {
+                adapter: adapter.to_string(),
+                config_json: config_json.to_string(),
+            })
+            .await?;
+        match resp {
+            GuestResponse::PackState(state) => Ok(state),
+            GuestResponse::Error { error, .. } => bail!("pack_verify failed: {error}"),
+            other => bail!("unexpected pack_verify response: {other:?}"),
         }
     }
 

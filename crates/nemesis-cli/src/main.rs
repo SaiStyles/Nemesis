@@ -1,10 +1,14 @@
+mod pack;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use nemesis_nbd::{BaseDisk, CrashPolicy, NbdEventKind};
+use nemesis_nbd::{
+    BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultSchedule, Tear4kPattern,
+};
 use nemesis_oracle::{
-    replay_seed, run_barrier_sweep, run_campaign, run_trial, shrink_crash, BugSeed, CampaignConfig,
-    CrashSpec, NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord, WorkloadSpec,
-    SCHEMA_VERSION,
+    replay_seed, run_barrier_sweep, run_campaign, run_guided_search, run_trial, shrink_crash,
+    BugSeed, CampaignConfig, CrashSpec, GuidedSearchConfig, NestedCrashSpec, ReplayMode,
+    SweepConfig, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::fs;
@@ -37,6 +41,7 @@ enum TargetArg {
     DuckdbWalStandard,
     DuckdbWalFull,
     DuckdbWalNone,
+    Pack,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -45,22 +50,82 @@ enum PolicyArg {
     KeepAll,
     Reorder,
     Torn,
+    Torn4k,
     Prefix,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Tear4kPatternArg {
+    Random,
+    InOrderPrefix,
+    OutOfOrderSubset,
+    HeadOnly,
+    TailOnly,
+}
+
+impl From<Tear4kPatternArg> for Tear4kPattern {
+    fn from(p: Tear4kPatternArg) -> Self {
+        match p {
+            Tear4kPatternArg::Random => Tear4kPattern::Random,
+            Tear4kPatternArg::InOrderPrefix => Tear4kPattern::InOrderPrefix,
+            Tear4kPatternArg::OutOfOrderSubset => Tear4kPattern::OutOfOrderSubset,
+            Tear4kPatternArg::HeadOnly => Tear4kPattern::HeadOnly,
+            Tear4kPatternArg::TailOnly => Tear4kPattern::TailOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IoErrArg {
+    Eio,
+    Enospc,
+}
+
+impl From<IoErrArg> for NbdErrKind {
+    fn from(e: IoErrArg) -> Self {
+        match e {
+            IoErrArg::Eio => NbdErrKind::Eio,
+            IoErrArg::Enospc => NbdErrKind::Enospc,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum AccelArg {
+    Auto,
     Kvm,
     Tcg,
+}
+
+fn detect_kvm_available() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
 }
 
 impl From<AccelArg> for VmAccel {
     fn from(a: AccelArg) -> Self {
         match a {
+            AccelArg::Auto => {
+                if detect_kvm_available() {
+                    VmAccel::Kvm
+                } else {
+                    VmAccel::TcgIcount
+                }
+            }
             AccelArg::Kvm => VmAccel::Kvm,
             AccelArg::Tcg => VmAccel::TcgIcount,
         }
     }
+}
+
+fn default_parallel_jobs() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).clamp(1, 6)
 }
 
 #[derive(Subcommand)]
@@ -106,17 +171,57 @@ enum Commands {
         #[arg(long)]
         verify_checkpoint: bool,
 
+        /// Path to packed read-only ext4 tools image (required when `--target pack`)
+        #[arg(long)]
+        tools_img: Option<PathBuf>,
+
+        /// Human label for `--target pack`
+        #[arg(long, default_value = "custom")]
+        pack_name: String,
+
+        /// Relative adapter binary path inside `/mnt/tools/` (for `--target pack`)
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        adapter: String,
+
+        /// Optional JSON config passed to adapter `--config` (for `--target pack`)
+        #[arg(long, default_value = "")]
+        pack_config: String,
+
+        /// Guest RAM in MiB for `--target pack`
+        #[arg(long, default_value_t = 384)]
+        memory_mb: u32,
+
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         keep_prob: u8,
 
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         tear_prob: u8,
 
-        #[arg(long, value_enum, default_value = "kvm")]
+        /// Tear pattern when `--policy torn-4k` is selected
+        #[arg(long, value_enum, default_value = "random")]
+        tear4k_pattern: Tear4kPatternArg,
+
+        #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
         #[arg(long)]
         freeze_before_flush: Option<u64>,
+
+        /// Inject a live block I/O error (`--io-error`) on 1-based NBD_CMD_WRITE #N
+        #[arg(long)]
+        fail_write_at: Option<u64>,
+
+        /// Inject a live block I/O error (`--io-error`) on 1-based NBD_CMD_FLUSH #N
+        #[arg(long)]
+        fail_flush_at: Option<u64>,
+
+        /// Error code for live `--fail-write-at` / `--fail-flush-at` injection
+        #[arg(long, value_enum, default_value = "eio")]
+        io_error: IoErrArg,
+
+        /// Keep failing all subsequent writes/flushes once live I/O error triggers
+        #[arg(long)]
+        io_error_sticky: bool,
 
         /// Inject a nested second power-cut (SIGKILL #2) during crash recovery
         #[arg(long)]
@@ -192,6 +297,21 @@ enum Commands {
         #[arg(long)]
         verify_checkpoint: bool,
 
+        #[arg(long)]
+        tools_img: Option<PathBuf>,
+
+        #[arg(long, default_value = "custom")]
+        pack_name: String,
+
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        adapter: String,
+
+        #[arg(long, default_value = "")]
+        pack_config: String,
+
+        #[arg(long, default_value_t = 384)]
+        memory_mb: u32,
+
         /// Number of crash-amnesia CoW branches per live QEMU run when volatile_ops is non-empty
         #[arg(long, default_value_t = 1)]
         cow_branches: usize,
@@ -244,6 +364,21 @@ enum Commands {
         #[arg(long)]
         verify_checkpoint: bool,
 
+        #[arg(long)]
+        tools_img: Option<PathBuf>,
+
+        #[arg(long, default_value = "custom")]
+        pack_name: String,
+
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        adapter: String,
+
+        #[arg(long, default_value = "")]
+        pack_config: String,
+
+        #[arg(long, default_value_t = 384)]
+        memory_mb: u32,
+
         /// Number of crash-amnesia policies branched per captured NBD_CMD_FLUSH barrier
         #[arg(long, default_value_t = 3)]
         branches_per_barrier: usize,
@@ -264,7 +399,86 @@ enum Commands {
         #[arg(long)]
         nested_checkpoint: bool,
 
-        #[arg(long, value_enum, default_value = "kvm")]
+        /// Restrict torn-write policies strictly to 4 KiB-page-atomic `TornWrite4K` (zero 512B sector tearing)
+        #[arg(long)]
+        torn_4k: bool,
+
+        /// Parallel KVM recovery VM worker pool size (defaults to min(nproc/2, 6))
+        #[arg(long)]
+        jobs: Option<usize>,
+
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        #[arg(long)]
+        stop_on_fail: bool,
+
+        #[arg(long)]
+        no_writeback: bool,
+
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// UCB1 Guided Fault Optimizer (`nemesis-search`) prioritizing high-risk barriers (>4 KiB in-place overwrites)
+    Search {
+        #[arg(long, value_enum)]
+        target: TargetArg,
+
+        #[arg(long, default_value_t = 12)]
+        ops: u64,
+
+        #[arg(long, default_value_t = 1024)]
+        value_bytes: usize,
+
+        #[arg(long, default_value_t = 1)]
+        workload_seed: u64,
+
+        #[arg(long, default_value_t = 3000)]
+        base_seed: u64,
+
+        #[arg(long, default_value_t = 4)]
+        wal_autocheckpoint: i64,
+
+        #[arg(long, default_value_t = 0)]
+        checkpoint_every: u64,
+
+        #[arg(long)]
+        bootstrap_durable: bool,
+
+        #[arg(long)]
+        mix_deletes: bool,
+
+        #[arg(long)]
+        verify_checkpoint: bool,
+
+        #[arg(long)]
+        tools_img: Option<PathBuf>,
+
+        #[arg(long, default_value = "custom")]
+        pack_name: String,
+
+        #[arg(long, default_value = "bin/nemesis-adapter")]
+        adapter: String,
+
+        #[arg(long, default_value = "")]
+        pack_config: String,
+
+        #[arg(long, default_value_t = 384)]
+        memory_mb: u32,
+
+        /// Maximum recovery boots evaluated by UCB1 scheduler
+        #[arg(long, default_value_t = 40)]
+        budget: usize,
+
+        /// Restrict torn-write arms strictly to 4 KiB-page-atomic `TornWrite4K`
+        #[arg(long)]
+        torn_4k: bool,
+
+        #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
         #[arg(long)]
@@ -299,6 +513,43 @@ enum Commands {
         #[arg(long)]
         trace: Option<PathBuf>,
     },
+
+    /// Pack any Linux binary + adapter directory into a rootless, byte-reproducible read-only ext4 tools.img
+    Pack {
+        src_dir: PathBuf,
+
+        #[arg(long)]
+        out: PathBuf,
+
+        #[arg(long)]
+        size_mb: Option<u64>,
+    },
+
+    /// Run a zero-config CI/PR verification gate from `nemesis.toml` (auto-detects KVM vs TCG)
+    Gate {
+        #[arg(default_value = "nemesis.toml")]
+        config_file: PathBuf,
+
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        #[arg(long)]
+        jobs: Option<usize>,
+
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+struct PackArgs {
+    tools_img: Option<PathBuf>,
+    name: String,
+    adapter: String,
+    config_json: String,
+    memory_mb: u32,
 }
 
 fn build_target(
@@ -308,8 +559,9 @@ fn build_target(
     bootstrap_durable: bool,
     mix_deletes: bool,
     verify_checkpoint: bool,
-) -> TargetSpec {
-    match arg {
+    pack_args: PackArgs,
+) -> Result<TargetSpec> {
+    Ok(match arg {
         TargetArg::KvNaive => TargetSpec::Kv {
             mode: KvSyncMode::NaiveNoFsync,
         },
@@ -367,10 +619,30 @@ fn build_target(
             mix_deletes,
             verify_checkpoint,
         },
-    }
+        TargetArg::Pack => {
+            let img = pack_args.tools_img.ok_or_else(|| {
+                anyhow::anyhow!("--tools-img <path> is required when --target pack")
+            })?;
+            let sha = pack::sha256_file(&img)?;
+            TargetSpec::GenericPack {
+                name: pack_args.name,
+                tools_img: img.to_string_lossy().into_owned(),
+                tools_sha256: Some(sha),
+                adapter: pack_args.adapter,
+                config_json: pack_args.config_json,
+                mix_deletes,
+                memory_mb: pack_args.memory_mb,
+            }
+        }
+    })
 }
 
-fn build_policy(arg: PolicyArg, keep_prob: u8, tear_prob: u8) -> CrashPolicy {
+fn build_policy(
+    arg: PolicyArg,
+    keep_prob: u8,
+    tear_prob: u8,
+    tear4k_pattern: Tear4kPatternArg,
+) -> CrashPolicy {
     match arg {
         PolicyArg::DropAll => CrashPolicy::DropAllUnflushed,
         PolicyArg::KeepAll => CrashPolicy::KeepAllUnflushed,
@@ -380,6 +652,11 @@ fn build_policy(arg: PolicyArg, keep_prob: u8, tear_prob: u8) -> CrashPolicy {
         PolicyArg::Torn => CrashPolicy::TornWrite {
             keep_prob_pct: keep_prob,
             tear_prob_pct: tear_prob,
+        },
+        PolicyArg::Torn4k => CrashPolicy::TornWrite4K {
+            keep_prob_pct: keep_prob,
+            tear_prob_pct: tear_prob,
+            pattern: tear4k_pattern.into(),
         },
         PolicyArg::Prefix => CrashPolicy::PrefixCut {
             keep_fraction_pct: keep_prob,
@@ -619,10 +896,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             bootstrap_durable,
             mix_deletes,
             verify_checkpoint,
+            tools_img,
+            pack_name,
+            adapter,
+            pack_config,
+            memory_mb,
             keep_prob,
             tear_prob,
+            tear4k_pattern,
             accel,
             freeze_before_flush,
+            fail_write_at,
+            fail_flush_at,
+            io_error,
+            io_error_sticky,
             nested_crash,
             nested_flush,
             nested_policy,
@@ -648,7 +935,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 bootstrap_durable,
                 mix_deletes,
                 verify_checkpoint,
-            );
+                PackArgs {
+                    tools_img,
+                    name: pack_name,
+                    adapter,
+                    config_json: pack_config,
+                    memory_mb,
+                },
+            )?;
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
@@ -665,18 +959,32 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let nested_spec = if nested_crash {
                 Some(NestedCrashSpec {
                     recovery_flush: nested_flush,
-                    policy: build_policy(nested_policy, keep_prob, tear_prob),
+                    policy: build_policy(nested_policy, keep_prob, tear_prob, tear4k_pattern),
                     seed: nested_seed,
                     run_recovery_checkpoint: nested_checkpoint,
                 })
             } else {
                 None
             };
+            let fault_schedule = if fail_write_at.is_some() || fail_flush_at.is_some() {
+                if fail_write_at == Some(0) || fail_flush_at == Some(0) {
+                    bail!("--fail-write-at / --fail-flush-at are 1-based and must be >= 1");
+                }
+                Some(NbdFaultSchedule {
+                    fail_write_at,
+                    fail_flush_at,
+                    error: io_error.into(),
+                    sticky: io_error_sticky,
+                })
+            } else {
+                None
+            };
             let crash = CrashSpec {
                 seed,
-                policy: build_policy(policy, keep_prob, tear_prob),
+                policy: build_policy(policy, keep_prob, tear_prob, tear4k_pattern),
                 accel: accel.into(),
                 freeze_before_flush,
+                fault_schedule,
                 nested_crash: nested_spec,
             };
 
@@ -780,6 +1088,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             bootstrap_durable,
             mix_deletes,
             verify_checkpoint,
+            tools_img,
+            pack_name,
+            adapter,
+            pack_config,
+            memory_mb,
             cow_branches,
             accel,
             stop_on_fail,
@@ -801,7 +1114,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 bootstrap_durable,
                 mix_deletes,
                 verify_checkpoint,
-            );
+                PackArgs {
+                    tools_img,
+                    name: pack_name,
+                    adapter,
+                    config_json: pack_config,
+                    memory_mb,
+                },
+            )?;
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
@@ -865,11 +1185,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             bootstrap_durable,
             mix_deletes,
             verify_checkpoint,
+            tools_img,
+            pack_name,
+            adapter,
+            pack_config,
+            memory_mb,
             branches_per_barrier,
             include_init_barriers,
             nested_crash,
             max_nested_barriers,
             nested_checkpoint,
+            torn_4k,
+            jobs,
             accel,
             stop_on_fail,
             no_writeback,
@@ -890,7 +1217,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 bootstrap_durable,
                 mix_deletes,
                 verify_checkpoint,
-            );
+                PackArgs {
+                    tools_img,
+                    name: pack_name,
+                    adapter,
+                    config_json: pack_config,
+                    memory_mb,
+                },
+            )?;
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
@@ -904,9 +1238,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 value_bytes,
                 trigger_writeback: !no_writeback,
             };
+            let resolved_accel: VmAccel = accel.into();
+            let resolved_jobs = jobs.unwrap_or_else(|| {
+                if resolved_accel == VmAccel::Kvm {
+                    default_parallel_jobs()
+                } else {
+                    2
+                }
+            });
+            if resolved_jobs == 0 {
+                bail!("--jobs must be >= 1");
+            }
             let cfg = SweepConfig {
                 target: target_spec,
-                accel: accel.into(),
+                accel: resolved_accel,
                 workload,
                 base_seed,
                 branches_per_barrier,
@@ -914,6 +1259,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 nested_crash,
                 max_nested_barriers_per_cut: max_nested_barriers,
                 nested_recovery_checkpoint: nested_checkpoint,
+                torn_4k_only: torn_4k,
+                jobs: resolved_jobs,
                 stop_on_first_failure: stop_on_fail,
                 output_dir: out_dir,
             };
@@ -948,6 +1295,101 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             Ok(if summary.failed_states == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
+        Commands::Search {
+            target,
+            ops,
+            value_bytes,
+            workload_seed,
+            base_seed,
+            wal_autocheckpoint,
+            checkpoint_every,
+            bootstrap_durable,
+            mix_deletes,
+            verify_checkpoint,
+            tools_img,
+            pack_name,
+            adapter,
+            pack_config,
+            memory_mb,
+            budget,
+            torn_4k,
+            accel,
+            stop_on_fail,
+            no_writeback,
+            out_dir,
+            json,
+        } => {
+            if budget == 0 {
+                bail!("--budget must be >= 1");
+            }
+            validate_common_args(ops, None, value_bytes, None)?;
+            let target_spec = build_target(
+                target,
+                wal_autocheckpoint,
+                checkpoint_every,
+                bootstrap_durable,
+                mix_deletes,
+                verify_checkpoint,
+                PackArgs {
+                    tools_img,
+                    name: pack_name,
+                    adapter,
+                    config_json: pack_config,
+                    memory_mb,
+                },
+            )?;
+            if target_spec.is_duckdb() {
+                assets.validate_duckdb()?;
+            } else {
+                assets.validate()?;
+            }
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let cfg = GuidedSearchConfig {
+                target: target_spec,
+                accel: accel.into(),
+                workload: WorkloadSpec {
+                    workload_seed,
+                    total_ops: ops,
+                    crash_after_op: ops,
+                    value_bytes,
+                    trigger_writeback: !no_writeback,
+                },
+                base_seed,
+                budget,
+                torn_4k_only: torn_4k,
+                stop_on_first_failure: stop_on_fail,
+                output_dir: out_dir,
+            };
+            let (report, _fail) = run_guided_search(&assets, &base_disk, cfg).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "=== UCB1 Guided Search Complete: {} ===",
+                    report.target.short_name()
+                );
+                println!(
+                    "Evaluated: {}/{} PASSED, {} FAILED | barriers={} (in_place_multi_4k={}) | boots_to_first_bug={:?} | novelties={} | wall={:.2}s",
+                    report.passed_states,
+                    report.candidates_evaluated,
+                    report.failed_states,
+                    report.barriers_analyzed,
+                    report.inplace_multipage_barriers,
+                    report.boots_to_first_bug,
+                    report.search_summary.unique_novelties,
+                    (report.total_wall_ms as f64) / 1000.0
+                );
+                if let Some(sp) = &report.first_bug_seed_path {
+                    println!("First bug seed saved: {sp}");
+                }
+            }
+            Ok(if report.failed_states == 0 {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
@@ -1007,6 +1449,168 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Inspect { seed_file, trace } => {
             inspect_seed(&seed_file, trace.as_deref())?;
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Pack {
+            src_dir,
+            out,
+            size_mb,
+        } => {
+            let (out_path, sha, mb) =
+                pack::build_tools_pack(&cli.cache_dir, &src_dir, &out, size_mb)?;
+            println!(
+                "[PACKED] {} ({} MiB, sha256={})",
+                out_path.display(),
+                mb,
+                sha
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Gate {
+            config_file,
+            accel,
+            jobs,
+            out_dir,
+            json,
+        } => {
+            assets.validate()?;
+            let raw = fs::read_to_string(&config_file)
+                .with_context(|| format!("failed reading {}", config_file.display()))?;
+            let cfg_toml: pack::NemesisToml = toml::from_str(&raw)
+                .with_context(|| format!("invalid TOML in {}", config_file.display()))?;
+            let cfg_dir = config_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+
+            let resolved_accel: VmAccel = accel.into();
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+
+            // 1. Replay any checked-in regression seeds first (works on BOTH KVM and free TCG CI!)
+            for reg_rel in &cfg_toml.regressions {
+                let reg_path = cfg_dir.join(reg_rel);
+                let res = replay_seed(&assets, &base_disk, &reg_path, ReplayMode::ExactDisk)
+                    .await
+                    .with_context(|| format!("regression seed failed: {}", reg_path.display()))?;
+                if !res.reproduced_failure || !res.exact_violation_kinds_match {
+                    bail!(
+                        "regression seed {} did not match expected failure",
+                        reg_path.display()
+                    );
+                }
+            }
+
+            // 2. Pack target directory reproducibly into out_dir/tools.img (or temp path)
+            let work_out = out_dir.unwrap_or_else(|| cfg_dir.join("nemesis-gate-out"));
+            fs::create_dir_all(&work_out)?;
+            let pack_src = cfg_dir.join(&cfg_toml.target.pack_dir);
+            let tools_out = work_out.join(format!("{}.tools.img", cfg_toml.target.name));
+            let (tools_path, tools_sha, _) = pack::build_tools_pack(
+                &cli.cache_dir,
+                &pack_src,
+                &tools_out,
+                cfg_toml.target.size_mb,
+            )?;
+
+            let target_spec = TargetSpec::GenericPack {
+                name: cfg_toml.target.name.clone(),
+                tools_img: tools_path.to_string_lossy().into_owned(),
+                tools_sha256: Some(tools_sha),
+                adapter: cfg_toml.target.adapter.clone(),
+                config_json: cfg_toml.target.config_json.clone(),
+                mix_deletes: cfg_toml.target.mix_deletes,
+                memory_mb: cfg_toml.target.memory_mb,
+            };
+
+            // 3. Auto-size sweep vs smoke trial based on KVM vs TCG runner capability
+            if resolved_accel == VmAccel::Kvm {
+                let resolved_jobs = jobs.unwrap_or_else(default_parallel_jobs);
+                let sweep_cfg = SweepConfig {
+                    target: target_spec,
+                    accel: VmAccel::Kvm,
+                    workload: WorkloadSpec {
+                        workload_seed: cfg_toml.workload.workload_seed,
+                        total_ops: cfg_toml.workload.ops,
+                        crash_after_op: cfg_toml.workload.ops,
+                        value_bytes: cfg_toml.workload.value_bytes,
+                        trigger_writeback: cfg_toml.workload.trigger_writeback,
+                    },
+                    base_seed: cfg_toml.sweep.base_seed,
+                    branches_per_barrier: cfg_toml.sweep.branches_per_barrier,
+                    include_init_barriers: false,
+                    nested_crash: cfg_toml.sweep.nested_crash,
+                    max_nested_barriers_per_cut: cfg_toml.sweep.max_nested_barriers,
+                    nested_recovery_checkpoint: false,
+                    torn_4k_only: cfg_toml.sweep.torn_4k,
+                    jobs: resolved_jobs,
+                    stop_on_first_failure: true,
+                    output_dir: Some(work_out.clone()),
+                };
+                let (summary, _fail) = run_barrier_sweep(&assets, &base_disk, sweep_cfg).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "[GATE KVM] target={} states={}/{} FAILED={} barriers={} nested={} wall={:.2}s",
+                        summary.target.short_name(),
+                        summary.passed_states,
+                        summary.passed_states + summary.failed_states,
+                        summary.failed_states,
+                        summary.barriers_tested,
+                        summary.nested_crashes_tested,
+                        (summary.total_wall_ms as f64) / 1000.0
+                    );
+                    if let Some(sp) = &summary.first_bug_seed_path {
+                        println!("  Bug seed saved: {sp}");
+                    }
+                }
+                Ok(if summary.failed_states == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                })
+            } else {
+                // Free CI (no /dev/kvm): run deterministic TCG crash smoke trial + save seed on failure
+                let wl = WorkloadSpec {
+                    workload_seed: cfg_toml.workload.workload_seed,
+                    total_ops: cfg_toml.workload.ops.min(6),
+                    crash_after_op: cfg_toml.workload.ops.min(6),
+                    value_bytes: cfg_toml.workload.value_bytes,
+                    trigger_writeback: cfg_toml.workload.trigger_writeback,
+                };
+                let crash = CrashSpec {
+                    seed: cfg_toml.sweep.base_seed,
+                    policy: CrashPolicy::DropAllUnflushed,
+                    accel: VmAccel::TcgIcount,
+                    freeze_before_flush: None,
+                    fault_schedule: None,
+                    nested_crash: None,
+                };
+                let trial = run_trial(&assets, &base_disk, target_spec, wl, crash).await?;
+                if !trial.report.passed {
+                    trial.write_bug_seed(&work_out.join("bug.seed"), true)?;
+                    trial.write_trace_jsonl(&work_out.join("trace.jsonl"))?;
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&trial.report)?);
+                } else {
+                    let st = if trial.report.passed { "PASS" } else { "BUG CAUGHT" };
+                    println!(
+                        "[GATE TCG {st}] target={} ack={}/{} recovered={} wall={}ms",
+                        trial.report.target.short_name(),
+                        trial.report.acked_op_count,
+                        trial.report.workload.total_ops,
+                        trial.report.recovered_count,
+                        trial.report.total_wall_ms
+                    );
+                }
+                Ok(if trial.report.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                })
+            }
         }
     }
 }
