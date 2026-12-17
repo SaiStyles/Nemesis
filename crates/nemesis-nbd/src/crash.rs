@@ -219,14 +219,14 @@ pub fn apply_crash(
     let mut dropped = 0usize;
     let mut torn = 0usize;
 
-    // For ExplicitMask, prefer exact op_seq match and fall back to (offset, len) match
-    // so live KVM replays remain resilient even if global op_seq shifts by ±1.
-    let mut explicit_by_seq: BTreeMap<u64, OpCrashAction> = BTreeMap::new();
+    // For ExplicitMask, prefer exact op_seq match ONLY when optional (offset, len) also agree,
+    // falling back to (offset, len) match so live KVM ±1 op_seq shifts never consume the wrong op!
+    let mut explicit_by_seq: BTreeMap<u64, ExplicitOpAction> = BTreeMap::new();
     let mut explicit_by_loc: BTreeMap<(u64, u32), Vec<(u64, OpCrashAction)>> = BTreeMap::new();
     let mut matched_seqs: BTreeSet<u64> = BTreeSet::new();
     if let CrashPolicy::ExplicitMask { actions } = policy {
         for a in actions {
-            explicit_by_seq.insert(a.op_seq, a.action.clone());
+            explicit_by_seq.insert(a.op_seq, a.clone());
             if let (Some(off), Some(len)) = (a.offset, a.len) {
                 explicit_by_loc
                     .entry((off, len))
@@ -298,9 +298,14 @@ pub fn apply_crash(
                 }
             }
             CrashPolicy::ExplicitMask { .. } => {
-                if let Some(act) = explicit_by_seq.get(&op.op_seq) {
-                    matched_seqs.insert(op.op_seq);
-                    act.clone()
+                let exact_seq_ok = explicit_by_seq.get(&op.op_seq).filter(|a| {
+                    !matched_seqs.contains(&a.op_seq)
+                        && a.offset.is_none_or(|off| off == op.offset)
+                        && a.len.is_none_or(|l| l == op.len)
+                });
+                if let Some(a) = exact_seq_ok {
+                    matched_seqs.insert(a.op_seq);
+                    a.action.clone()
                 } else if let Some(list) = explicit_by_loc.get_mut(&(op.offset, op.len)) {
                     if let Some(pos) = list.iter().position(|(seq, _)| !matched_seqs.contains(seq))
                     {

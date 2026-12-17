@@ -8,15 +8,15 @@
 - **NBD-Barrier CoW Branching (`nemesis sweep`) + Recursive Nested Recovery Crashes (`--nested-crash`):** records one workload run, branches crash-amnesia snapshots right before *every* `NBD_CMD_FLUSH` barrier in 0 ms via CoW, and recursively injects Crash #2 during WAL replay / recovery checkpointing.
 - Automatically shrinks failing volatile-write crashes down to the minimal causal write mask (`<5 KB` `bug.seed`) with **1-command `<2s` live replay (`nemesis replay bug.seed`)** and **`<500ms` bit-exact replay (`--exact-disk`)**.
 
-## Real Upstream Bug Found (Week 2)
+## Real Upstream Bug Independently Discovered (Week 2)
 
-- **Official `DuckDB v2.0.1 (Cyanoptera)` — Permanent Database Corruption During `CHECKPOINT` Under Both `fsync_mode=STANDARD` (default) and `fsync_mode=FULL`:**
-  - In-place 256 KiB metadata block rewrite (`Block ID 0`, offset `12,288`) while active `DatabaseHeader` slots still reference `Block ID 0`; any partial write even at strict **4 KiB-page atomicity** (0 512B tearing, in-order or out-of-order) permanently bricks the database (`Data Corruption Error: computed checksum ... does not match stored checksum ... in block at location 12288`).
+- **Official `DuckDB v2.0.1 (Cyanoptera)` — Independent Automated Discovery of [`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837) (unfixed in `v2.0.1`, fix PRs `#29393`/`#29518` open):**
+  - Caught autonomously in `28.2 s` under default durable `fsync_mode=STANDARD`: in-place 256 KiB metadata block rewrite (`Block ID 0`, offset `12,288`) while active `DatabaseHeader` slots still reference `Block ID 0`; any partial write even at strict **4 KiB-page atomicity** (0 512B tearing, in-order or out-of-order) permanently bricks the database (`Data Corruption Error: computed checksum ... does not match stored checksum ... in block at location 12288`).
   - Full forensic report: [docs/WEEK2_DUCKDB_HUNT.md](docs/WEEK2_DUCKDB_HUNT.md)
-  - Reproduce in **~1.1 seconds** from a **2.0 KB** seed:
+  - Reproduce in **~1.1 s** live (or **~0.5 s** `--exact-disk`) from a **2.4 KB** seed:
     ```bash
     ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed
-    ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-full.seed
+    ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
     ```
 
 ## Quickstart (Linux x86_64 with `/dev/kvm` or TCG)

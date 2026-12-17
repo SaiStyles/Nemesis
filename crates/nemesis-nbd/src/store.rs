@@ -329,6 +329,8 @@ pub struct PreFlushBarrier {
     pub flush_epoch_after: u64,
     pub durable_before_flush: DurableSnapshot,
     pub volatile_before_flush: Vec<VolatileOp>,
+    pub metrics_before_flush: StoreMetrics,
+    pub trace_seq_before_flush: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -671,10 +673,15 @@ impl BlockStore {
     pub fn flush(&mut self) {
         self.flush_epoch += 1;
         if self.record_barriers && !self.volatile.is_empty() {
+            let mut m = self.metrics.clone();
+            m.pending_volatile_ops = self.volatile.len();
+            m.durable_dirty_sectors = self.durable.dirty_sector_count();
             self.barriers.push(PreFlushBarrier {
                 flush_epoch_after: self.flush_epoch,
                 durable_before_flush: self.durable.clone(),
                 volatile_before_flush: self.volatile.clone(),
+                metrics_before_flush: m,
+                trace_seq_before_flush: self.trace_seq,
             });
         }
 

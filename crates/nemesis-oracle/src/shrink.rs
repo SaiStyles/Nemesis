@@ -86,7 +86,7 @@ pub async fn shrink_crash(
             policy,
             crash_outcome: trial.crash_outcome.clone(),
             verdict: trial.report.verdict.clone(),
-            recovered: BTreeMap::new(),
+            recovered: trial.recovered.clone(),
         });
     }
 
@@ -98,7 +98,7 @@ pub async fn shrink_crash(
     let mut best_policy = trial.report.crash.policy.clone();
     let mut best_outcome = trial.crash_outcome.clone();
     let mut best_verdict = trial.report.verdict.clone();
-    let mut best_recovered = BTreeMap::new();
+    let mut best_recovered = trial.recovered.clone();
 
     // Step 0: Check whether keeping ALL volatile disk-cache ops (`KeepAllUnflushed`) still reproduces
     // ALL original violation kinds (isolating pure OS RAM page-cache loss bugs!).

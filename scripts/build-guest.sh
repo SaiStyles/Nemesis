@@ -177,11 +177,16 @@ done
 
 # Discover data disk (serial=nemesis-data) and optional read-only tools disk (serial=nemesis-tools)
 # dynamically via /sys/block/vd*/serial so virtio-mmio slot order can NEVER swap vda/vdb!
+EXPECT_TOOLS=0
+case " $(cat /proc/cmdline 2>/dev/null || true) " in
+  *" nemesis.expect_tools=1 "*) EXPECT_TOOLS=1 ;;
+esac
+
 DATA_DEV=""
 DATA_NAME=""
 TOOLS_DEV=""
 i=0
-while [ -z "$DATA_DEV" ] && [ "$i" -lt 1000 ]; do
+while [ "$i" -lt 1000 ]; do
   for d in /sys/block/vd*; do
     [ -r "$d/serial" ] || continue
     ser="$(cat "$d/serial" 2>/dev/null || true)"
@@ -193,34 +198,31 @@ while [ -z "$DATA_DEV" ] && [ "$i" -lt 1000 ]; do
       TOOLS_DEV="/dev/$bname"
     fi
   done
-  if [ -z "$DATA_DEV" ]; then
-    usleep 5000 2>/dev/null || sleep 1
-    i=$((i + 1))
+  if [ -n "$DATA_DEV" ] && { [ "$EXPECT_TOOLS" -eq 0 ] || [ -n "$TOOLS_DEV" ]; }; then
+    break
   fi
+  usleep 5000 2>/dev/null || sleep 1
+  i=$((i + 1))
 done
 if [ -z "$DATA_DEV" ]; then
   echo "NEMESIS_INIT_FATAL: block device serial=nemesis-data did not appear within 5s"
   reboot -f
   exit 1
 fi
-
-# Re-check once for tools disk in case it initialized alongside data disk
-if [ -z "$TOOLS_DEV" ]; then
-  for d in /sys/block/vd*; do
-    [ -r "$d/serial" ] || continue
-    if [ "$(cat "$d/serial" 2>/dev/null || true)" = "nemesis-tools" ]; then
-      bname="$(basename "$d")"
-      [ -b "/dev/$bname" ] && TOOLS_DEV="/dev/$bname"
-    fi
-  done
+if [ "$EXPECT_TOOLS" -eq 1 ] && [ -z "$TOOLS_DEV" ]; then
+  echo "NEMESIS_INIT_FATAL: expected tools disk serial=nemesis-tools did not appear within 5s"
+  reboot -f
+  exit 1
 fi
 
+TOOLS_FLAG=""
 if [ -n "$TOOLS_DEV" ]; then
   if ! mount -t ext4 -o ro "$TOOLS_DEV" /mnt/tools; then
     echo "NEMESIS_INIT_FATAL: failed to mount read-only tools disk $TOOLS_DEV"
     reboot -f
     exit 1
   fi
+  TOOLS_FLAG="--tools-mounted"
 fi
 
 # Discover virtio-serial port named "nemesis.ctl" dynamically (may be vport1p1!)
@@ -252,10 +254,10 @@ MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA_DE
 MOUNT_RC=$?
 
 if [ "$MOUNT_RC" -eq 0 ]; then
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME"
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG
   AGENT_RC=$?
 else
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" --mount-failed "$MOUNT_ERR"
+  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG --mount-failed "$MOUNT_ERR"
   AGENT_RC=$?
 fi
 

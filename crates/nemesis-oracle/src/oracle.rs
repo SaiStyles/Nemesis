@@ -156,18 +156,22 @@ pub fn evaluate_oracles_full(
             // Multi-statement SQL transaction atomicity check: if a transaction both inserts/updates `ik`
             // (with a distinguishable new value) AND deletes an existing acknowledged key `dk != ik`,
             // both effects must be all-or-nothing after recovery!
-            if let Some(dk) = &tx.delete_key {
-                if dk != ik && acknowledged.contains_key(dk) {
-                    let put_distinguishable = acknowledged
-                        .get(ik)
-                        .is_none_or(|old_v| old_v != iv);
-                    if put_distinguishable {
-                        let put_applied = recovered.get(ik).is_some_and(|v| v == iv);
-                        let del_applied = !recovered.contains_key(dk);
-                        if put_applied != del_applied {
-                            non_atomic_msg = Some(format!(
-                                "non-atomic transaction after crash: put({ik}) applied={put_applied}, delete({dk}) applied={del_applied}"
-                            ));
+            // Guard: when `!integrity_ok && recovered.is_empty()` (e.g. corrupt/unopenable DB), do NOT
+            // fabricate a bogus NonAtomicTransaction from an empty scan!
+            if integrity_ok || !recovered.is_empty() {
+                if let Some(dk) = &tx.delete_key {
+                    if dk != ik && acknowledged.contains_key(dk) {
+                        let put_distinguishable = acknowledged
+                            .get(ik)
+                            .is_none_or(|old_v| old_v != iv);
+                        if put_distinguishable {
+                            let put_applied = recovered.get(ik).is_some_and(|v| v == iv);
+                            let del_applied = !recovered.contains_key(dk);
+                            if put_applied != del_applied {
+                                non_atomic_msg = Some(format!(
+                                    "non-atomic transaction after crash: put({ik}) applied={put_applied}, delete({dk}) applied={del_applied}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -181,6 +185,28 @@ pub fn evaluate_oracles_full(
             }
             if recovered.contains_key(dk) {
                 zombie_keys.push(dk.clone());
+            }
+        }
+
+        // Detect unexpected phantom keys when DB opened cleanly and at least one workload/bootstrap op completed
+        if integrity_ok && (!acknowledged.is_empty() || !deleted.is_empty()) {
+            let mut phantoms = Vec::new();
+            for rk in recovered.keys() {
+                let is_expected = acknowledged.contains_key(rk)
+                    || in_flight.is_some_and(|tx| tx.put.0 == *rk)
+                    || deleted.contains(rk);
+                if !is_expected {
+                    phantoms.push(rk.clone());
+                }
+            }
+            if !phantoms.is_empty() {
+                violations.push(Violation {
+                    kind: ViolationKind::IntegrityCorruption,
+                    message: format!(
+                        "unexpected phantom keys recovered after crash (first: {:?})",
+                        &phantoms[..phantoms.len().min(5)]
+                    ),
+                });
             }
         }
     }

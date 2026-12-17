@@ -21,27 +21,9 @@
   "crash": {
     "seed": 10265459,
     "policy": {
-      "mode": "explicit_mask",
-      "actions": [
-        {
-          "op_seq": 57,
-          "offset": 8572928,
-          "len": 262144,
-          "action": {
-            "action": "keep_sectors",
-            "indices": [
-              0,
-              1,
-              2,
-              3,
-              4,
-              5,
-              6,
-              7
-            ]
-          }
-        }
-      ]
+      "mode": "torn_write",
+      "keep_prob_pct": 55,
+      "tear_prob_pct": 75
     },
     "accel": "kvm",
     "freeze_before_flush": 38
@@ -63,17 +45,62 @@
   },
   "nbd_summary": {
     "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
-    "pre_crash_durable_sha256": "6f94b0d20a8b0faa6220dcfa708d748b31a044c05b1a6d4e2f5be6c6f38b9b1f",
-    "post_crash_disk_sha256": "5eddafdf8689e997d6ec15c207f4b4479dcf5fdf112862518dd5d4b987b5b590",
-    "writes": 61,
+    "pre_crash_durable_sha256": "39565c2ba32ebb383539c638a6c0c1932dd04d876147dacf3702cc9c9cbbe5ab",
+    "post_crash_disk_sha256": "746c584f787f2c5308271c87297d31ef2087db7943b39d2a2cdc79ca5f02a374",
+    "writes": 59,
     "fua_writes": 0,
-    "flushes": 40,
+    "flushes": 37,
     "volatile_ops_total": 3,
     "volatile_ops_kept": 0,
     "volatile_ops_dropped": 2,
     "volatile_ops_torn": 1,
     "dirty_sectors_post_crash": 3240
   },
-  "exact_disk_patch_file": null,
-  "highlighted_decisions": []
+  "exact_disk_patch_file": "duckdb-v2.0.1-block0-inplace-corruption.seed.cow.json",
+  "highlighted_decisions": [
+    {
+      "op_seq": 57,
+      "flush_epoch": 37,
+      "offset": 8572928,
+      "len": 262144,
+      "total_sectors": 512,
+      "action": {
+        "action": "keep_sectors",
+        "indices": [
+          1,
+          2,
+          3,
+          4,
+          6,
+          8,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ]
+      }
+    },
+    {
+      "op_seq": 58,
+      "flush_epoch": 37,
+      "offset": 9359360,
+      "len": 524288,
+      "total_sectors": 1024,
+      "action": {
+        "action": "drop"
+      }
+    },
+    {
+      "op_seq": 59,
+      "flush_epoch": 37,
+      "offset": 2465792,
+      "len": 16384,
+      "total_sectors": 32,
+      "action": {
+        "action": "drop"
+      }
+    }
+  ]
 }

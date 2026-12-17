@@ -123,7 +123,8 @@ enum Commands {
         nested_crash: bool,
 
         /// 1-based NBD_CMD_FLUSH index during Recovery VM #1 at which Crash #2 strikes
-        #[arg(long, default_value_t = 1)]
+        /// (default 2 skips ext4 mount()'s unjournaled 1024B superblock update at flush #1)
+        #[arg(long, default_value_t = 2)]
         nested_flush: u64,
 
         /// Crash-amnesia policy for nested Crash #2 during recovery
@@ -432,8 +433,8 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         seed.workload.trigger_writeback
     );
     println!(
-        "Acknowledged:     total={} (workload_ops={}, bootstrap_completed={})",
-        seed.acknowledged_count, seed.acked_op_count, seed.bootstrap_completed
+        "Acknowledged:     total={} (workload_ops={}, in_flight_op={:?}, bootstrap_completed={})",
+        seed.acknowledged_count, seed.acked_op_count, seed.in_flight_op, seed.bootstrap_completed
     );
     println!(
         "Crash:            seed={} accel={:?} freeze_before_flush={:?}",
@@ -636,6 +637,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             validate_common_args(ops, crash_after, value_bytes, freeze_before_flush)?;
             if nested_crash && nested_flush == 0 {
                 bail!("--nested-flush is 1-based and must be >= 1");
+            }
+            if nested_crash && shrink {
+                bail!("--shrink cannot be combined with --nested-crash (use --exact-disk replay on the saved bug.seed)");
             }
             let target_spec = build_target(
                 target,
@@ -874,6 +878,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         } => {
             if branches_per_barrier == 0 {
                 bail!("--branches-per-barrier must be >= 1");
+            }
+            if nested_crash && max_nested_barriers == 0 {
+                bail!("--max-nested-barriers must be >= 1 when --nested-crash is enabled");
             }
             validate_common_args(ops, None, value_bytes, None)?;
             let target_spec = build_target(

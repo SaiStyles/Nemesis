@@ -208,10 +208,14 @@ impl RunningVm {
         F: std::future::Future<Output = ()>,
     {
         tokio::pin!(cancel);
-        if cfg.tools_disk.is_some() {
-            cfg.assets.validate_duckdb()?;
-        } else {
-            cfg.assets.validate()?;
+        cfg.assets.validate()?;
+        if let Some(tools_path) = &cfg.tools_disk {
+            if !tools_path.is_file() {
+                bail!(
+                    "missing tools_disk image at {} — run `./scripts/build-guest.sh` or `nemesis pack` first",
+                    tools_path.display()
+                );
+            }
         }
         let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
         let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
@@ -296,6 +300,13 @@ impl RunningVm {
                 .ok_or_else(|| anyhow::anyhow!("non-UTF-8 console_log path"))?
         );
 
+        let mut append_cmdline =
+            "console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1"
+                .to_string();
+        if cfg.tools_disk.is_some() {
+            append_cmdline.push_str(" nemesis.expect_tools=1");
+        }
+
         cmd.arg("-m")
             .arg(format!("{}M", cfg.memory_mb))
             .arg("-smp")
@@ -311,7 +322,7 @@ impl RunningVm {
             .arg("-initrd")
             .arg(&cfg.assets.initramfs)
             .arg("-append")
-            .arg("console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1")
+            .arg(&append_cmdline)
             .arg("-serial")
             .arg(&serial_arg)
             .arg("-blockdev")
@@ -465,6 +476,11 @@ impl RunningVm {
                 "SAFETY INVARIANT VIOLATED: guest /dev/vda write_cache is {:?}, expected \"write back\" (guest would skip FLUSH barriers!)",
                 ready.write_cache
             );
+        }
+
+        if cfg.tools_disk.is_some() && !ready.tools_mounted {
+            kill_and_reap(&mut child).await;
+            bail!("guest failed to mount attached read-only tools_disk at /mnt/tools");
         }
 
         if cfg.require_mount_ok && (!ready.mount_ok || ready.remounted_ro) {
@@ -708,11 +724,13 @@ impl RunningVm {
         &mut self,
         db: &str,
         run_checkpoint: bool,
+        fsync_mode: Option<&str>,
     ) -> Result<DuckdbVerifyResult> {
         let resp = self
             .call(GuestRequest::DuckdbVerify {
                 db: db.to_string(),
                 run_checkpoint,
+                fsync_mode: fsync_mode.map(|s| s.to_string()),
             })
             .await?;
         match resp {
@@ -743,9 +761,7 @@ impl RunningVm {
 
     pub async fn fsck(&mut self) -> Result<(i32, String)> {
         let resp = self
-            .call(GuestRequest::Fsck {
-                device: "/dev/vda".to_string(),
-            })
+            .call(GuestRequest::Fsck { device: None })
             .await?;
         match resp {
             GuestResponse::FsckResult {

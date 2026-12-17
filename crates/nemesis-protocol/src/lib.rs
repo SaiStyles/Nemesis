@@ -80,6 +80,9 @@ pub enum GuestRequest {
         /// If true, run CHECKPOINT after recovery scan to exercise post-recovery checkpointing too.
         #[serde(default)]
         run_checkpoint: bool,
+        /// Optional fsync_mode ("STANDARD" | "FULL" | "NONE") applied before recovery CHECKPOINT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fsync_mode: Option<String>,
     },
     Exec {
         program: String,
@@ -87,8 +90,9 @@ pub enum GuestRequest {
         args: Vec<String>,
     },
     Fsck {
-        #[serde(default = "default_block_dev")]
-        device: String,
+        /// Optional block device path; defaults to active `/dev/<block_name>` inside the guest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
     },
     /// Push dirty OS page-cache file blocks to /dev/vda via sync_file_range (NO fsync/FLUSH).
     TriggerWriteback,
@@ -99,10 +103,6 @@ fn default_wal_autocheckpoint() -> i64 {
     4
 }
 
-fn default_block_dev() -> String {
-    "/dev/vda".to_string()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadyInfo {
     pub protocol_version: u32,
@@ -111,6 +111,8 @@ pub struct ReadyInfo {
     pub mount_err: Option<String>,
     pub remounted_ro: bool,
     pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub tools_mounted: bool,
     pub sqlite_version: Option<String>,
     #[serde(default)]
     pub duckdb_version: Option<String>,

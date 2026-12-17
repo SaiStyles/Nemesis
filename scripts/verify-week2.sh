@@ -52,15 +52,13 @@ if [ "$rc" -ne 2 ]; then
 fi
 "$NEMESIS" replay "$OUT_DIR/duckdb-none.seed" --exact-disk
 
-echo "[4/5] Replaying Committed Upstream DuckDB v2.0.1 Block-0 Corruption Reproducers (STANDARD & FULL, 4 KiB-atomic)..."
-for seed in \
-  "$ROOT_DIR/docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed" \
-  "$ROOT_DIR/docs/reproducers/duckdb-v2.0.1-block0-inplace-full.seed"; do
-  sz=$(stat -c%s "$seed")
-  echo "  -> Checking $seed ($sz bytes)"
-  test "$sz" -lt 5120
-  "$NEMESIS" replay "$seed"
-done
+echo "[4/5] Replaying Committed Upstream DuckDB v2.0.1 (#27837) Reproducer (live & --exact-disk)..."
+seed="$ROOT_DIR/docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed"
+sz=$(stat -c%s "$seed")
+echo "  -> Checking $seed ($sz bytes)"
+test "$sz" -lt 5120
+"$NEMESIS" replay "$seed" --exact-disk
+"$NEMESIS" replay "$seed"
 
 echo "[5/5] Verifying zero leaked qemu-system-x86_64 processes and zero leaked /tmp/nemesis-* dirs..."
 if pgrep -x qemu-system-x86_64 >/dev/null 2>&1; then

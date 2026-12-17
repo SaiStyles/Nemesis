@@ -206,6 +206,7 @@ pub struct TrialArtifacts {
     pub crash_outcome: CrashOutcome,
     pub acknowledged: BTreeMap<String, String>,
     pub deleted: BTreeSet<String>,
+    pub recovered: BTreeMap<String, String>,
     pub in_flight: Option<InFlightTx>,
     pub in_flight_op: Option<u64>,
     pub acked_op_count: u64,
@@ -377,6 +378,7 @@ impl TrialArtifacts {
             crash_outcome,
             acknowledged,
             deleted,
+            recovered,
             in_flight,
             in_flight_op,
             acked_op_count,
@@ -614,11 +616,12 @@ async fn verify_snapshot_recovery_inner(
             }
             TargetSpec::DuckdbWal {
                 db,
+                fsync_mode,
                 verify_checkpoint,
                 ..
             } => {
                 let run_ckpt = *verify_checkpoint || force_recovery_checkpoint;
-                let res = vm.duckdb_verify(db, run_ckpt).await?;
+                let res = vm.duckdb_verify(db, run_ckpt, Some(fsync_mode)).await?;
                 let mut ok = res.integrity_ok && res.error.is_none();
                 let mut out = if let Some(err) = res.error {
                     err
@@ -690,32 +693,52 @@ async fn apply_nested_recovery_crash(
 
     let cfg = make_vm_config(assets, target, nbd_sock, tmp.path(), accel, false);
     let boot_start = Instant::now();
-    let vm_opt = RunningVm::boot_cancellable(cfg, nbd.wait_until_frozen()).await?;
+    let mut vm_opt = RunningVm::boot_cancellable(cfg, nbd.wait_until_frozen()).await?;
     let recovery_boot_ms = boot_start.elapsed().as_millis() as u64;
 
-    if let Some(mut vm) = vm_opt {
-        if vm.ready_info().mount_ok && !nbd.is_frozen() {
-            let _rec_res = tokio::select! {
+    if let Some(mut vm) = vm_opt.take() {
+        let ready = vm.ready_info().clone();
+        if ready.mount_ok && !ready.remounted_ro && ready.ext4_errors_count == 0 && !nbd.is_frozen()
+        {
+            let rec_res = tokio::select! {
                 biased;
                 _ = nbd.wait_until_frozen() => None,
                 r = async {
                     match target {
                         TargetSpec::Kv { .. } => vm.kv_read_all().await.map(|_| ()),
                         TargetSpec::SqliteWal { db, .. } => vm.sqlite_verify(db).await.map(|_| ()),
-                        TargetSpec::DuckdbWal { db, .. } => {
-                            vm.duckdb_verify(db, nested.run_recovery_checkpoint)
+                        TargetSpec::DuckdbWal {
+                            db,
+                            fsync_mode,
+                            verify_checkpoint,
+                            ..
+                        } => {
+                            let run_ckpt = *verify_checkpoint || nested.run_recovery_checkpoint;
+                            vm.duckdb_verify(db, run_ckpt, Some(fsync_mode))
                                 .await
                                 .map(|_| ())
                         }
                     }
                 } => Some(r),
             };
+            if let Some(Err(e)) = rec_res {
+                if !nbd.is_frozen() {
+                    nbd.freeze();
+                    let _ = vm.kill_hard().await;
+                    let _ = nbd.shutdown().await;
+                    return Err(e).context("nested recovery RPC failed unexpectedly");
+                }
+            }
         }
-        let _ = vm.kill_hard().await;
+        vm_opt = Some(vm);
     }
 
+    // Freeze NBD & capture barrier flag BEFORE SIGKILL so no trailing I/O races into the store!
     let frozen_by_barrier = nbd.was_frozen_by_barrier();
     nbd.freeze();
+    if let Some(vm) = vm_opt {
+        let _ = vm.kill_hard().await;
+    }
     let final_store = nbd.shutdown().await?;
     let metrics = final_store.metrics();
 
@@ -1141,6 +1164,14 @@ pub async fn replay_seed(
                 seed.crash.clone(),
             )
             .await?;
+            if matches!(seed.crash.policy, CrashPolicy::ExplicitMask { .. })
+                && trial.crash_outcome.unmatched_explicit_ops > 0
+            {
+                bail!(
+                    "ExplicitMask replay had {} unmatched explicit op(s) (live op_seq/offset shifted; re-run with --exact-disk or refresh bug.seed)",
+                    trial.crash_outcome.unmatched_explicit_ops
+                );
+            }
             let wall_ms = start.elapsed().as_millis() as u64;
             let obs_sig = trial.report.verdict.failure_signature.as_ref();
             let reproduced_failure = !trial.report.verdict.passed;
@@ -1666,9 +1697,28 @@ struct BarrierCutPoint {
     frozen_by_barrier: bool,
     durable: DurableSnapshot,
     volatile: Vec<VolatileOp>,
+    metrics: StoreMetrics,
+    trace_seq_cut: u64,
     acked_op_count: u64,
     in_flight_op: Option<u64>,
     bootstrap_completed: bool,
+}
+
+fn truncate_trace_at_seq(base_trace: &[TraceRecord], max_seq: u64) -> Vec<TraceRecord> {
+    base_trace
+        .iter()
+        .filter(|rec| match rec {
+            TraceRecord::Header { .. } => true,
+            TraceRecord::TargetReady { nbd_trace_seq, .. }
+            | TraceRecord::WorkloadAck { nbd_trace_seq, .. }
+            | TraceRecord::Writeback { nbd_trace_seq, .. } => *nbd_trace_seq <= max_seq,
+            TraceRecord::NbdEvent { event } => event.seq <= max_seq,
+            TraceRecord::PowerCut { .. }
+            | TraceRecord::NestedPowerCut { .. }
+            | TraceRecord::OracleResult { .. } => false,
+        })
+        .cloned()
+        .collect()
 }
 
 /// Week-2 Flagship Engine: **NBD-Barrier CoW Branching + Recursive Nested Recovery Crash Sweep**.
@@ -1779,10 +1829,14 @@ pub async fn run_barrier_sweep(
 
     let ready_flush_epoch = nbd.with_store(|st| st.flush_epoch());
     let ops = generate_workload_ops(&cfg.workload);
-    let mut spans = Vec::with_capacity(ops.len());
+    let cut_at = cfg.workload.crash_after_op.min(ops.len() as u64);
+    let mut spans = Vec::with_capacity(cut_at as usize);
 
     for (idx_zero, (k, v)) in ops.iter().enumerate() {
         let op_idx = (idx_zero as u64) + 1;
+        if op_idx > cut_at {
+            break;
+        }
         let start_epoch = nbd.with_store(|st| st.flush_epoch());
         let delete_key = delete_target_for_op(op_idx, &cfg.target);
 
@@ -1834,15 +1888,21 @@ pub async fn run_barrier_sweep(
     }
 
     // Snapshot barriers & trailing unflushed writes BEFORE clean shutdown/umount!
-    let (recorded_barriers, trailing_durable, trailing_volatile, recording_metrics) =
-        nbd.with_store(|st| {
-            (
-                st.barriers().to_vec(),
-                st.durable_snapshot().clone(),
-                st.volatile_ops().to_vec(),
-                st.metrics(),
-            )
-        });
+    let (
+        recorded_barriers,
+        trailing_durable,
+        trailing_volatile,
+        recording_metrics,
+        trailing_trace_seq,
+    ) = nbd.with_store(|st| {
+        (
+            st.barriers().to_vec(),
+            st.durable_snapshot().clone(),
+            st.volatile_ops().to_vec(),
+            st.metrics(),
+            st.trace_seq(),
+        )
+    });
     drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
 
     let _ = vm.shutdown_graceful().await;
@@ -1874,6 +1934,8 @@ pub async fn run_barrier_sweep(
             frozen_by_barrier: true,
             durable: b.durable_before_flush,
             volatile: b.volatile_before_flush,
+            metrics: b.metrics_before_flush,
+            trace_seq_cut: b.trace_seq_before_flush,
             acked_op_count,
             in_flight_op,
             bootstrap_completed: boot_done,
@@ -1887,7 +1949,9 @@ pub async fn run_barrier_sweep(
             frozen_by_barrier: false,
             durable: trailing_durable,
             volatile: trailing_volatile,
-            acked_op_count: ops.len() as u64,
+            metrics: recording_metrics.clone(),
+            trace_seq_cut: trailing_trace_seq,
+            acked_op_count: cut_at,
             in_flight_op: None,
             bootstrap_completed,
         });
@@ -1896,8 +1960,10 @@ pub async fn run_barrier_sweep(
     let barriers_tested = cuts.iter().filter(|c| c.frozen_by_barrier).count();
     let branches = cfg.branches_per_barrier.max(1);
 
-    let mut seen_single_shas = BTreeSet::new();
-    let mut seen_nested_shas = BTreeSet::new();
+    // Key dedup on (post_crash_disk_sha256, acked_op_count, in_flight_op, bootstrap_completed)
+    // so an earlier cut with a weaker durability oracle NEVER skips a later stricter cut!
+    let mut seen_single_shas: BTreeSet<(String, u64, Option<u64>, bool)> = BTreeSet::new();
+    let mut seen_nested_shas: BTreeSet<(String, u64, Option<u64>, bool)> = BTreeSet::new();
     let mut unique_crashed_disks_tested = 0usize;
     let mut nested_recovery_barriers_captured = 0usize;
     let mut nested_crashes_tested = 0usize;
@@ -1908,6 +1974,14 @@ pub async fn run_barrier_sweep(
     let mut first_failure: Option<TrialArtifacts> = None;
     let mut first_bug_seed_path: Option<String> = None;
     let mut seed_seq = 0u64;
+    let effective_nested_ckpt = cfg.nested_recovery_checkpoint
+        || matches!(
+            cfg.target,
+            TargetSpec::DuckdbWal {
+                verify_checkpoint: true,
+                ..
+            }
+        );
 
     // Stage 3: Branch CoW crash-amnesia snapshots across EVERY cut point (+ optional nested recovery barriers!)
     'outer: for cut in &cuts {
@@ -1926,7 +2000,13 @@ pub async fn run_barrier_sweep(
             let crash_seed = cfg.base_seed.wrapping_add(seed_seq * 104729 + 17);
             let outcome = apply_crash(&cut.durable, &cut.volatile, &policy, crash_seed);
 
-            if !seen_single_shas.insert(outcome.post_crash_disk_sha256.clone()) {
+            let single_key = (
+                outcome.post_crash_disk_sha256.clone(),
+                cut.acked_op_count,
+                cut.in_flight_op,
+                cut.bootstrap_completed,
+            );
+            if !seen_single_shas.insert(single_key) {
                 deduped_snapshots_skipped += 1;
                 continue;
             }
@@ -1935,7 +2015,7 @@ pub async fn run_barrier_sweep(
             *policy_counts.entry(pname).or_default() += 1;
 
             let v_start = Instant::now();
-            let (verdict, recovered, boot2_ms, rec_barriers, rec_metrics) =
+            let (verdict, recovered, boot2_ms, rec_barriers, _rec_metrics) =
                 verify_snapshot_recovery_inner(
                     assets,
                     &cfg.target,
@@ -1961,6 +2041,7 @@ pub async fn run_barrier_sweep(
                         freeze_before_flush: cut.freeze_before_flush,
                         nested_crash: None,
                     };
+                    let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                     let art = TrialArtifacts::assemble_from_outcome(
                         cfg.target.clone(),
                         cfg.workload.clone(),
@@ -1971,7 +2052,7 @@ pub async fn run_barrier_sweep(
                         guest_wc.clone(),
                         guest_sv.clone(),
                         guest_dv.clone(),
-                        recording_metrics.clone(),
+                        cut.metrics.clone(),
                         cut.durable.clone(),
                         cut.volatile.clone(),
                         outcome,
@@ -1985,7 +2066,7 @@ pub async fn run_barrier_sweep(
                         cut.frozen_by_barrier,
                         verdict,
                         recovered,
-                        base_trace.clone(),
+                        cut_trace,
                         None,
                     )?;
                     if let Some(out_dir) = &cfg.output_dir {
@@ -2020,8 +2101,8 @@ pub async fn run_barrier_sweep(
                 for (n_i, r_idx) in chosen_idxs.into_iter().enumerate() {
                     let rb = non_empty_rec[r_idx];
                     seed_seq += 1;
-                    // Alternate TornWrite and DropAllUnflushed/ReorderSubset for maximum recovery torture!
-                    let (n_pname, n_policy) = pick_sweep_policy(&mut rng, n_i + 1);
+                    // Cycle starting at 0 so DropAllUnflushed, TornWrite, ReorderSubset, PrefixCut are all exercised
+                    let (n_pname, n_policy) = pick_sweep_policy(&mut rng, n_i);
                     let n_seed = cfg.base_seed.wrapping_add(seed_seq * 224737 + 31);
                     let n_outcome = apply_crash(
                         &rb.durable_before_flush,
@@ -2029,7 +2110,13 @@ pub async fn run_barrier_sweep(
                         &n_policy,
                         n_seed,
                     );
-                    if !seen_nested_shas.insert(n_outcome.post_crash_disk_sha256.clone()) {
+                    let nested_key = (
+                        n_outcome.post_crash_disk_sha256.clone(),
+                        cut.acked_op_count,
+                        cut.in_flight_op,
+                        cut.bootstrap_completed,
+                    );
+                    if !seen_nested_shas.insert(nested_key) {
                         deduped_snapshots_skipped += 1;
                         continue;
                     }
@@ -2061,13 +2148,13 @@ pub async fn run_barrier_sweep(
                                 recovery_flush: rb.flush_epoch_after,
                                 policy: n_policy,
                                 seed: n_seed,
-                                run_recovery_checkpoint: cfg.nested_recovery_checkpoint,
+                                run_recovery_checkpoint: effective_nested_ckpt,
                             };
                             let nested_sum = NestedCrashSummary {
                                 recovery_flush_target: rb.flush_epoch_after,
                                 frozen_by_barrier: true,
                                 recovery_boot_ms: boot2_ms,
-                                flushes_observed: rec_metrics.flushes,
+                                flushes_observed: rb.metrics_before_flush.flushes,
                                 volatile_ops_total: n_outcome.volatile_ops_total,
                                 volatile_ops_kept: n_outcome.volatile_ops_kept,
                                 volatile_ops_dropped: n_outcome.volatile_ops_dropped,
@@ -2083,6 +2170,7 @@ pub async fn run_barrier_sweep(
                                 freeze_before_flush: cut.freeze_before_flush,
                                 nested_crash: Some(nested_spec),
                             };
+                            let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                             let art = TrialArtifacts::assemble_from_outcome(
                                 cfg.target.clone(),
                                 cfg.workload.clone(),
@@ -2093,7 +2181,7 @@ pub async fn run_barrier_sweep(
                                 guest_wc.clone(),
                                 guest_sv.clone(),
                                 guest_dv.clone(),
-                                recording_metrics.clone(),
+                                cut.metrics.clone(),
                                 cut.durable.clone(),
                                 cut.volatile.clone(),
                                 outcome.clone(),
@@ -2107,7 +2195,7 @@ pub async fn run_barrier_sweep(
                                 cut.frozen_by_barrier,
                                 n_verdict,
                                 n_recovered,
-                                base_trace.clone(),
+                                cut_trace,
                                 None,
                             )?;
                             if let Some(out_dir) = &cfg.output_dir {

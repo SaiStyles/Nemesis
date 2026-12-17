@@ -86,10 +86,10 @@ impl PersistentSqlCli {
                 .stdin
                 .as_mut()
                 .ok_or_else(|| format!("{} stdin already closed", self.label))?;
-            stdin
-                .write_all(full_sql.as_bytes())
-                .and_then(|()| stdin.flush())
-                .map_err(|e| format!("{} write failed: {e}", self.label))?;
+            if let Err(e) = stdin.write_all(full_sql.as_bytes()).and_then(|()| stdin.flush()) {
+                self.close_graceful();
+                return Err(format!("{} write failed: {e}", self.label));
+            }
         }
 
         let mut stdout_done = false;
@@ -101,6 +101,8 @@ impl PersistentSqlCli {
 
         let out_fd = self.stdout.as_raw_fd();
         let err_fd = self.stderr.as_raw_fd();
+        // Single monotonic deadline (< host KVM 10s rpc_timeout) so guest always reports cleanly
+        let deadline = Instant::now() + Duration::from_secs(8);
 
         while !(stdout_done && stderr_done) {
             while let Some(line) = take_line(&mut self.stdout_buf) {
@@ -120,7 +122,8 @@ impl PersistentSqlCli {
             if stdout_done && stderr_done {
                 break;
             }
-            if stdout_eof && stderr_eof {
+            // Break whenever no active pipe remains (prevents 15s poll(-1,-1) hang on asymmetric EOF!)
+            if (stdout_eof || stdout_done) && (stderr_eof || stderr_done) {
                 let status = self.child.wait().ok();
                 self.exited = true;
                 let leftover_err = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
@@ -134,6 +137,17 @@ impl PersistentSqlCli {
                 ));
             }
 
+            let now = Instant::now();
+            if now >= deadline {
+                self.close_graceful();
+                return Err(format!(
+                    "timed out waiting for {} fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
+                    self.label,
+                    err_lines.join(" | ")
+                ));
+            }
+            let remaining_ms = (deadline - now).as_millis().clamp(1, 8_000) as libc::c_int;
+
             let mut fds = [
                 libc::pollfd {
                     fd: if stdout_eof || stdout_done { -1 } else { out_fd },
@@ -146,15 +160,17 @@ impl PersistentSqlCli {
                     revents: 0,
                 },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 15_000) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, remaining_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
+                self.close_graceful();
                 return Err(format!("poll on {} pipes failed: {err}", self.label));
             }
             if rc == 0 {
+                self.close_graceful();
                 return Err(format!(
                     "timed out waiting for {} fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
                     self.label,
@@ -166,19 +182,27 @@ impl PersistentSqlCli {
                 match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
-                    Err(e) => return Err(format!("{} stdout read failed: {e}", self.label)),
+                    Err(e) => {
+                        self.close_graceful();
+                        return Err(format!("{} stdout read failed: {e}", self.label));
+                    }
                 }
             }
             if fds[1].revents != 0 {
                 match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
-                    Err(e) => return Err(format!("{} stderr read failed: {e}", self.label)),
+                    Err(e) => {
+                        self.close_graceful();
+                        return Err(format!("{} stderr read failed: {e}", self.label));
+                    }
                 }
             }
         }
 
         if !err_lines.is_empty() {
+            // Invalidate session on any SQL/CLI stderr so wedged transactions are never reused
+            self.close_graceful();
             return Err(format!("{} stderr: {}", self.label, err_lines.join(" | ")));
         }
         Ok(out_lines.join("\n"))
@@ -845,18 +869,11 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
             }
         }
         Err(e) => {
-            return GuestResponse::SqliteState(SqliteVerifyResult {
-                db_exists: true,
-                db_size_bytes,
-                wal_exists,
-                shm_exists,
-                integrity_ok: false,
-                integrity_output: format!("spawn sqlite3 failed: {e}"),
-                entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
-                error: Some(format!("spawn sqlite3 failed: {e}")),
-            });
+            // Binary spawn failure (e.g., ENOENT) is a harness error, NOT database corruption!
+            return GuestResponse::Error {
+                ok: false,
+                error: format!("spawn sqlite3 failed: {e}"),
+            };
         }
     };
 
@@ -887,7 +904,9 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
                 match (hex_decode(kh), hex_decode(vh)) {
                     (Ok(kb), Ok(vb)) => match (String::from_utf8(kb), String::from_utf8(vb)) {
                         (Ok(k), Ok(v)) => {
-                            entries.insert(k, v);
+                            if entries.insert(k.clone(), v).is_some() {
+                                parse_err = Some(format!("duplicate primary key returned by sqlite3: {k}"));
+                            }
                         }
                         (Err(e), _) | (_, Err(e)) => {
                             parse_err = Some(format!("corrupt non-UTF-8 row bytes in kv: {e}"));
@@ -904,7 +923,11 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
     }
 
     let ic_text = ic_lines.join("\n").trim().to_string();
-    let no_such_table = stderr.contains("no such table: kv");
+    let no_such_table = saw_ic_end
+        && ic_text == "ok"
+        && stderr.contains("no such table: kv")
+        && !stderr.to_ascii_lowercase().contains("corrupt")
+        && !stderr.to_ascii_lowercase().contains("malformed");
     let query_failed = !out.status.success() && !no_such_table;
     let unexpected_stderr = !stderr.is_empty() && !no_such_table;
 
@@ -969,11 +992,19 @@ fn handle_duckdb_verify(
     data_dir: &Path,
     db: &str,
     run_checkpoint: bool,
+    fsync_mode: Option<&str>,
     block_name: &str,
 ) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
+    let validated_fsync = match fsync_mode {
+        Some(m) => match validate_duckdb_fsync_mode(m) {
+            Ok(v) => Some(v),
+            Err(e) => return GuestResponse::Error { ok: false, error: e },
+        },
+        None => None,
+    };
     let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
     let db_path = data_dir.join(db);
     let wal_path = data_dir.join(format!("{db}.wal"));
@@ -1031,11 +1062,16 @@ fn handle_duckdb_verify(
          .mode list\n\
          .headers off\n\
          SET memory_limit = '128MB';\n\
-         SET threads = 1;\n\
-         SELECT '__DUCK_START__';\n\
+         SET threads = 1;\n",
+    );
+    if let Some(mode) = validated_fsync {
+        verify_sql.push_str(&format!("SET fsync_mode = '{mode}';\n"));
+    }
+    verify_sql.push_str(
+        "SELECT '__DUCK_START__';\n\
          SELECT count(*) || '|' || count(DISTINCT k) FROM kv;\n\
          SELECT '__DUCK_ROWS__';\n\
-         SELECT hex(k::BLOB) || '|' || hex(v::BLOB) FROM kv ORDER BY k;\n\
+         SELECT hex(encode(k)) || '|' || hex(encode(v)) FROM kv ORDER BY k;\n\
          SELECT '__DUCK_END__';\n",
     );
     if run_checkpoint {
@@ -1074,18 +1110,11 @@ fn handle_duckdb_verify(
             }
         }
         Err(e) => {
-            return GuestResponse::DuckdbState(DuckdbVerifyResult {
-                db_exists: true,
-                db_size_bytes,
-                wal_exists,
-                wal_size_bytes,
-                integrity_ok: false,
-                integrity_output: format!("spawn duckdb failed: {e}"),
-                entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
-                error: Some(format!("spawn duckdb failed: {e}")),
-            });
+            // Binary spawn failure (e.g., ENOENT if tools disk missing) is a harness error, NOT DB corruption!
+            return GuestResponse::Error {
+                ok: false,
+                error: format!("spawn duckdb failed: {e}"),
+            };
         }
     };
 
@@ -1095,6 +1124,7 @@ fn handle_duckdb_verify(
     let mut stage = 0u8; // 0=pre, 1=counts, 2=rows, 3=done
     let mut saw_end = false;
     let mut saw_ckpt = !run_checkpoint;
+    let mut reported_count: Option<usize> = None;
     let mut count_mismatch: Option<String> = None;
     let mut entries = BTreeMap::new();
     let mut parse_err: Option<String> = None;
@@ -1113,11 +1143,18 @@ fn handle_duckdb_verify(
             other => {
                 if stage == 1 {
                     if let Some((c_all, c_dist)) = other.split_once('|') {
+                        if let Ok(n) = c_all.trim().parse::<usize>() {
+                            reported_count = Some(n);
+                        } else {
+                            count_mismatch = Some(format!("malformed count(*) line: {other:?}"));
+                        }
                         if c_all != c_dist {
                             count_mismatch = Some(format!(
                                 "PK uniqueness/index corruption: count(*)={c_all} != count(DISTINCT k)={c_dist}"
                             ));
                         }
+                    } else {
+                        count_mismatch = Some(format!("unexpected count format: {other:?}"));
                     }
                 } else if stage == 2 {
                     if let Some((kh, vh)) = other.split_once('|') {
@@ -1125,7 +1162,11 @@ fn handle_duckdb_verify(
                             (Ok(kb), Ok(vb)) => match (String::from_utf8(kb), String::from_utf8(vb))
                             {
                                 (Ok(k), Ok(v)) => {
-                                    entries.insert(k, v);
+                                    if entries.insert(k.clone(), v).is_some() {
+                                        parse_err = Some(format!(
+                                            "duplicate primary key returned by duckdb: {k}"
+                                        ));
+                                    }
                                 }
                                 (Err(e), _) | (_, Err(e)) => {
                                     parse_err =
@@ -1144,7 +1185,32 @@ fn handle_duckdb_verify(
         }
     }
 
-    let no_such_table = stderr.contains("Table with name kv does not exist");
+    if saw_end {
+        match reported_count {
+            Some(c) if c != entries.len() => {
+                count_mismatch = Some(format!(
+                    "row scan count mismatch: count(*)={c} != scanned rows={}",
+                    entries.len()
+                ));
+            }
+            None => {
+                count_mismatch = Some("missing count(*) row from duckdb".to_string());
+            }
+            Some(_) => {}
+        }
+    }
+
+    let stderr_lc = stderr.to_ascii_lowercase();
+    let has_fatal_marker = stderr_lc.contains("corrupt")
+        || stderr_lc.contains("io error")
+        || stderr_lc.contains("wal")
+        || stderr_lc.contains("fatal")
+        || stderr_lc.contains("internal error")
+        || stderr_lc.contains("checksum");
+    // Only treat missing `kv` table as benign if DuckDB opened & printed __DUCK_START__ cleanly with no corruption warnings
+    let no_such_table = stage >= 1
+        && stderr.contains("Table with name kv does not exist")
+        && !has_fatal_marker;
     let query_failed = !out.status.success() && !no_such_table;
     let unexpected_stderr = !stderr.is_empty() && !no_such_table;
 
@@ -1297,10 +1363,11 @@ fn write_response_with_retry(
     unreachable!()
 }
 
-fn parse_args() -> (PathBuf, PathBuf, String, bool, Option<String>) {
+fn parse_args() -> (PathBuf, PathBuf, String, bool, bool, Option<String>) {
     let mut ctl = PathBuf::from("/dev/vport0p1");
     let mut data = PathBuf::from("/mnt/data");
     let mut block_name = "vda".to_string();
+    let mut tools_mounted = false;
     let mut mount_ok = true;
     let mut mount_err = None;
 
@@ -1320,6 +1387,10 @@ fn parse_args() -> (PathBuf, PathBuf, String, bool, Option<String>) {
                 block_name = args[i + 1].clone();
                 i += 2;
             }
+            "--tools-mounted" => {
+                tools_mounted = true;
+                i += 1;
+            }
             "--mount-failed" if i + 1 < args.len() => {
                 mount_ok = false;
                 mount_err = Some(args[i + 1].clone());
@@ -1330,12 +1401,12 @@ fn parse_args() -> (PathBuf, PathBuf, String, bool, Option<String>) {
             }
         }
     }
-    (ctl, data, block_name, mount_ok, mount_err)
+    (ctl, data, block_name, tools_mounted, mount_ok, mount_err)
 }
 
 fn main() {
     let start = Instant::now();
-    let (ctl_path, data_dir, block_name, mount_ok, mount_err) = parse_args();
+    let (ctl_path, data_dir, block_name, tools_mounted, mount_ok, mount_err) = parse_args();
 
     let ctl_read = OpenOptions::new()
         .read(true)
@@ -1365,6 +1436,7 @@ fn main() {
             mount_err,
             remounted_ro,
             ext4_errors_count,
+            tools_mounted,
             sqlite_version: read_cmd_version(SQLITE_BIN),
             duckdb_version: read_cmd_version(DUCKDB_BIN),
             uptime_ms: start.elapsed().as_millis() as u64,
@@ -1613,13 +1685,13 @@ fn main() {
                     let v_hex = hex_encode(value.as_bytes());
                     let mut sql = format!(
                         "BEGIN TRANSACTION;\n\
-                         INSERT INTO kv(k, v) VALUES(CAST(from_hex('{k_hex}') AS VARCHAR), CAST(from_hex('{v_hex}') AS VARCHAR)) \
+                         INSERT INTO kv(k, v) VALUES(decode(from_hex('{k_hex}')), decode(from_hex('{v_hex}'))) \
                          ON CONFLICT(k) DO UPDATE SET v = excluded.v;\n"
                     );
                     if let Some(dk) = delete_key {
                         let dk_hex = hex_encode(dk.as_bytes());
                         sql.push_str(&format!(
-                            "DELETE FROM kv WHERE k = CAST(from_hex('{dk_hex}') AS VARCHAR);\n"
+                            "DELETE FROM kv WHERE k = decode(from_hex('{dk_hex}'));\n"
                         ));
                     }
                     sql.push_str("COMMIT;");
@@ -1646,14 +1718,24 @@ fn main() {
                     }
                 }
             }
-            GuestRequest::DuckdbVerify { db, run_checkpoint } => {
+            GuestRequest::DuckdbVerify {
+                db,
+                run_checkpoint,
+                fsync_mode,
+            } => {
                 if !mounted {
                     GuestResponse::Error {
                         ok: false,
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
-                    handle_duckdb_verify(&data_dir, &db, run_checkpoint, &block_name)
+                    handle_duckdb_verify(
+                        &data_dir,
+                        &db,
+                        run_checkpoint,
+                        fsync_mode.as_deref(),
+                        &block_name,
+                    )
                 }
             }
             GuestRequest::Exec { program, args } => {
@@ -1671,10 +1753,11 @@ fn main() {
                 }
             }
             GuestRequest::Fsck { device } => {
-                if !device.starts_with("/dev/") || device.contains("..") {
+                let target_dev = device.unwrap_or_else(|| format!("/dev/{block_name}"));
+                if !target_dev.starts_with("/dev/") || target_dev.contains("..") {
                     GuestResponse::Error {
                         ok: false,
-                        error: format!("invalid block device path for fsck: {device:?}"),
+                        error: format!("invalid block device path for fsck: {target_dev:?}"),
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
@@ -1702,7 +1785,7 @@ fn main() {
                         }
                     } else {
                         match Command::new("/sbin/e2fsck")
-                            .args(["-f", "-n", "--", &device])
+                            .args(["-f", "-n", "--", &target_dev])
                             .output()
                         {
                             Ok(out) => {
