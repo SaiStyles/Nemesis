@@ -1629,7 +1629,7 @@ fn trigger_writeback_dir(dir: &Path, errors: &mut Vec<String>) -> usize {
                 continue;
             }
         };
-        if entry.file_name() == "lost+found" {
+        if entry.file_name() == "lost+found" || entry.file_name() == ".nemesis-enospc-filler" {
             continue;
         }
         let ft = match entry.file_type() {
@@ -1669,6 +1669,170 @@ fn trigger_writeback_dir(dir: &Path, errors: &mut Vec<String>) -> usize {
         }
     }
     count
+}
+
+fn query_fs_space(fd: libc::c_int) -> Result<(u64, u64), String> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatvfs(fd, &mut st) };
+    if rc != 0 {
+        return Err(format!("fstatvfs failed: {}", io::Error::last_os_error()));
+    }
+    let frsize = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else if st.f_bsize > 0 {
+        st.f_bsize as u64
+    } else {
+        4096
+    };
+    let bfree_bytes = (st.f_bfree as u64).saturating_mul(frsize);
+    Ok((frsize, bfree_bytes))
+}
+
+fn query_file_allocated_bytes(fd: libc::c_int) -> u64 {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc == 0 && st.st_blocks > 0 {
+        (st.st_blocks as u64).saturating_mul(512)
+    } else {
+        0
+    }
+}
+
+fn align_down(val: u64, unit: u64) -> u64 {
+    val.checked_div(unit).map_or(val, |q| q * unit)
+}
+
+fn cleanup_enospc_filler_if_present(data_dir: &Path) {
+    let filler_path = data_dir.join(".nemesis-enospc-filler");
+    let _ = fs::remove_file(&filler_path);
+}
+
+fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
+    let filler_path = data_dir.join(".nemesis-enospc-filler");
+    let _ = fs::remove_file(&filler_path);
+
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&filler_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return GuestResponse::DiskFillResult {
+                ok: false,
+                allocated_bytes: 0,
+                avail_bytes: 0,
+                error: Some(format!("open filler {} failed: {e}", filler_path.display())),
+            };
+        }
+    };
+    let fd = file.as_raw_fd();
+    let (block_sz, mut avail) = match query_fs_space(fd) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&filler_path);
+            return GuestResponse::DiskFillResult {
+                ok: false,
+                allocated_bytes: 0,
+                avail_bytes: 0,
+                error: Some(e),
+            };
+        }
+    };
+
+    let mut allocated: u64 = 0;
+    let mut step = align_down(avail.saturating_sub(leave_bytes), block_sz);
+    let zeros = vec![0u8; block_sz.clamp(512, 65536) as usize];
+
+    while avail >= leave_bytes.saturating_add(block_sz) && step >= block_sz {
+        let rc = unsafe { libc::fallocate(fd, 0, allocated as libc::off_t, step as libc::off_t) };
+        if rc == 0 {
+            allocated = allocated.saturating_add(step);
+            avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+            let want = align_down(avail.saturating_sub(leave_bytes), block_sz);
+            step = step.min(want);
+        } else {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw == libc::ENOSPC {
+                // Linux ext4_alloc_file_blocks may retain partial extents before returning -ENOSPC.
+                // Reconcile actual allocated bytes via fstat; if ext4 overshot below `leave_bytes`,
+                // truncate back to restore `leave_bytes` before retrying with a smaller step.
+                let actual = query_file_allocated_bytes(fd);
+                let now_avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+                if actual > allocated {
+                    allocated = actual;
+                }
+                if now_avail < leave_bytes && allocated > 0 {
+                    let deficit = leave_bytes.saturating_sub(now_avail);
+                    let shrink = align_down(deficit.saturating_add(block_sz - 1), block_sz);
+                    let new_len = allocated.saturating_sub(shrink);
+                    let _ = unsafe { libc::ftruncate(fd, new_len as libc::off_t) };
+                    allocated = query_file_allocated_bytes(fd);
+                    avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(now_avail);
+                } else {
+                    avail = now_avail;
+                }
+                step = align_down(step / 2, block_sz);
+            } else if raw == libc::EOPNOTSUPP || raw == libc::ENOSYS {
+                // Fallback to block-sized zero writes if filesystem rejects fallocate.
+                while avail >= leave_bytes.saturating_add(block_sz) {
+                    if file.write_all(&zeros).is_err() {
+                        break;
+                    }
+                    allocated = allocated.saturating_add(zeros.len() as u64);
+                    avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+                }
+                break;
+            } else {
+                drop(file);
+                let _ = fs::remove_file(&filler_path);
+                return GuestResponse::DiskFillResult {
+                    ok: false,
+                    allocated_bytes: 0,
+                    avail_bytes: avail,
+                    error: Some(format!("fallocate({step}) failed: {err}")),
+                };
+            }
+        }
+    }
+
+    let final_allocated = query_file_allocated_bytes(fd).max(allocated);
+    let final_avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(avail);
+    GuestResponse::DiskFillResult {
+        ok: true,
+        allocated_bytes: final_allocated,
+        avail_bytes: final_avail,
+        error: None,
+    }
+}
+
+fn handle_release_disk(data_dir: &Path) -> GuestResponse {
+    let filler_path = data_dir.join(".nemesis-enospc-filler");
+    if let Err(e) = fs::remove_file(&filler_path) {
+        if e.kind() != ErrorKind::NotFound {
+            return GuestResponse::DiskFillResult {
+                ok: false,
+                allocated_bytes: 0,
+                avail_bytes: 0,
+                error: Some(format!("unlink filler {} failed: {e}", filler_path.display())),
+            };
+        }
+    }
+    // Intentionally do NOT call d.sync_all() here: fsync(/mnt/data) emits a device-wide
+    // NBD_CMD_FLUSH that would silently commit unrelated target volatile_ops before a power cut.
+    let avail = match File::open(data_dir) {
+        Ok(d) => query_fs_space(d.as_raw_fd()).map(|(_, b)| b).unwrap_or(0),
+        Err(_) => 0,
+    };
+    GuestResponse::DiskFillResult {
+        ok: true,
+        allocated_bytes: 0,
+        avail_bytes: avail,
+        error: None,
+    }
 }
 
 fn write_response_with_retry(
@@ -2610,6 +2774,7 @@ fn run_agent() -> i32 {
                     if let Some(mut old) = sqlite_sess.take() {
                         old.close_graceful(true);
                     }
+                    cleanup_enospc_filler_if_present(&data_dir);
                     handle_sqlite_verify(&data_dir, &db, &block_name, child_timeout)
                 }
             }
@@ -2718,6 +2883,7 @@ fn run_agent() -> i32 {
                     if let Some(mut old) = duckdb_sess.take() {
                         old.close_graceful(true);
                     }
+                    cleanup_enospc_filler_if_present(&data_dir);
                     handle_duckdb_verify(
                         &data_dir,
                         &db,
@@ -2805,6 +2971,7 @@ fn run_agent() -> i32 {
                         svc.stop_graceful();
                     }
                     client_pool.shutdown_all(false);
+                    cleanup_enospc_filler_if_present(&data_dir);
                     handle_pack_verify(
                         &data_dir,
                         &adapter,
@@ -3002,6 +3169,30 @@ fn run_agent() -> i32 {
                     ok: true,
                     remounted_ro: ro,
                     ext4_errors_count: errs,
+                }
+            }
+            GuestRequest::FillDisk { leave_bytes } => {
+                if !mounted {
+                    GuestResponse::DiskFillResult {
+                        ok: false,
+                        allocated_bytes: 0,
+                        avail_bytes: 0,
+                        error: Some("data filesystem is not mounted".to_string()),
+                    }
+                } else {
+                    handle_fill_disk(&data_dir, leave_bytes)
+                }
+            }
+            GuestRequest::ReleaseDisk => {
+                if !mounted {
+                    GuestResponse::DiskFillResult {
+                        ok: false,
+                        allocated_bytes: 0,
+                        avail_bytes: 0,
+                        error: Some("data filesystem is not mounted".to_string()),
+                    }
+                } else {
+                    handle_release_disk(&data_dir)
                 }
             }
             GuestRequest::TriggerWriteback => {

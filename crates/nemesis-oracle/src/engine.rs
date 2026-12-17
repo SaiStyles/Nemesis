@@ -242,8 +242,13 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-/// Resolve a `GenericPack.tools_img` path: check as-is first, then relative to `seed_dir` if provided.
-fn resolve_tools_img_path(raw: &str, seed_dir: Option<&Path>) -> PathBuf {
+/// Resolve a `GenericPack.tools_img` path: check as-is first, then relative to `seed_dir`,
+/// then rebase `.nemesis-cache/...` suffixes against the configured `cache_dir` (`NEMESIS_CACHE_DIR` / `--cache-dir`).
+fn resolve_tools_img_path(
+    raw: &str,
+    seed_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> PathBuf {
     let direct = PathBuf::from(raw);
     if direct.is_absolute() || direct.is_file() {
         return direct;
@@ -252,6 +257,17 @@ fn resolve_tools_img_path(raw: &str, seed_dir: Option<&Path>) -> PathBuf {
         let joined = dir.join(raw);
         if joined.is_file() {
             return joined;
+        }
+    }
+    if let Some(cdir) = cache_dir {
+        if let Some(suffix) = raw
+            .strip_prefix(".nemesis-cache/")
+            .or_else(|| raw.strip_prefix("./.nemesis-cache/"))
+        {
+            let rebased = cdir.join(suffix);
+            if rebased.is_file() {
+                return rebased;
+            }
         }
     }
     direct
@@ -291,20 +307,77 @@ pub fn validate_target_assets(assets: &GuestAssets, target: &TargetSpec) -> Resu
     Ok(())
 }
 
-/// Heuristic for errors induced downstream of a prior live NBD `EIO`/`ENOSPC` fault
-/// (e.g., ext4 remounted read-only on an earlier write so the next RPC gets `-EROFS` without hitting NBD).
-fn is_io_or_ro_error(err: &anyhow::Error) -> bool {
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = abs + wlen == bytes.len() || !bytes[abs + wlen].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn looks_like_corruption_error(msg: &str) -> bool {
+    msg.contains("checksum")
+        || msg.contains("corrupt")
+        || msg.contains("malformed")
+        || msg.contains("invalid page")
+        || msg.contains("bad magic")
+        || msg.contains("crc")
+}
+
+/// True Linux VFS `-ENOSPC` error matcher (used when `FillDisk` is active without NBD `EIO`).
+fn is_enospc_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
+    if looks_like_corruption_error(&msg) {
+        return false;
+    }
+    msg.contains("no space")
+        || msg.contains("space left")
+        || msg.contains("disk full")
+        || msg.contains("disk is full")
+        || msg.contains("out of space")
+        || msg.contains("enospc")
+        || msg.contains("sqlite_full")
+        || msg.contains("mdb_map_full")
+        || msg.contains("nospace")
+        || msg.contains("errno=28")
+        || msg.contains("errno 28")
+        || msg.contains("os error 28")
+}
+
+/// Heuristic for errors induced downstream of a prior live NBD `EIO` fault
+/// (e.g., ext4 remounted read-only on an earlier write so the next RPC gets `-EROFS` without hitting NBD).
+fn is_eio_or_ro_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if looks_like_corruption_error(&msg) {
+        return false;
+    }
     msg.contains("read-only")
         || msg.contains("readonly")
         || msg.contains("erofs")
         || msg.contains("i/o error")
-        || msg.contains("io error")
         || msg.contains("input/output")
-        || msg.contains("no space left")
-        || msg.contains("enospc")
-        || msg.contains("disk full")
-        || msg.contains("eio")
+        || msg.contains("os error 5")
+        || msg.contains("errno=5")
+        || contains_ascii_word(&msg, "eio")
+        || is_enospc_error(err)
+}
+
+fn is_expected_fault_error(err: &anyhow::Error, faults_now: u64, disk_filled: bool) -> bool {
+    if faults_now > 0 {
+        is_eio_or_ro_error(err)
+    } else if disk_filled {
+        is_enospc_error(err)
+    } else {
+        false
+    }
 }
 
 fn make_vm_config(
@@ -1209,7 +1282,7 @@ pub async fn run_trial(
                             let faults_now = nbd.faults_injected();
                             if nbd.is_frozen()
                                 || faults_now > faults_before_open
-                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                                || (faults_now > 0 && is_eio_or_ro_error(&e))
                             {
                                 fault_aborted = true;
                             } else {
@@ -1251,7 +1324,7 @@ pub async fn run_trial(
                             let faults_now = nbd.faults_injected();
                             if nbd.is_frozen()
                                 || faults_now > faults_before_open
-                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                                || (faults_now > 0 && is_eio_or_ro_error(&e))
                             {
                                 fault_aborted = true;
                             } else {
@@ -1287,7 +1360,7 @@ pub async fn run_trial(
                             let faults_now = nbd.faults_injected();
                             if nbd.is_frozen()
                                 || faults_now > faults_before_open
-                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                                || (faults_now > 0 && is_eio_or_ro_error(&e))
                             {
                                 fault_aborted = true;
                             } else {
@@ -1304,6 +1377,45 @@ pub async fn run_trial(
         // 4. Execute deterministic workload up to crash_after_op
         let ops = generate_workload_ops(&workload);
         let cut_at = workload.crash_after_op.min(ops.len() as u64);
+        let fill_leave_bytes = crash.fill_disk_leave_bytes.unwrap_or(4096);
+        let mut disk_filled = false;
+
+        if !fault_aborted && !nbd.is_frozen() && crash.fill_disk_after_op == Some(0) {
+            let faults_before_fill = nbd.faults_injected();
+            let fill_res = tokio::select! {
+                biased;
+                _ = nbd.wait_until_frozen() => None,
+                r = vm.fill_disk(fill_leave_bytes) => Some(r),
+            };
+            match fill_res {
+                None => {}
+                Some(Ok((allocated_bytes, avail_bytes))) => {
+                    disk_filled = true;
+                    let (nbd_trace_seq, _, _, _) =
+                        drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                    trace_records.push(TraceRecord::FillDisk {
+                        after_op: 0,
+                        leave_bytes: fill_leave_bytes,
+                        allocated_bytes,
+                        avail_bytes,
+                        nbd_trace_seq,
+                    });
+                }
+                Some(Err(e)) => {
+                    let faults_now = nbd.faults_injected();
+                    if nbd.is_frozen()
+                        || faults_now > faults_before_fill
+                        || (faults_now > 0 && is_eio_or_ro_error(&e))
+                    {
+                        fault_aborted = true;
+                    } else {
+                        let _ = vm.kill_hard().await;
+                        let _ = nbd.shutdown().await;
+                        return Err(e).context("fill_disk(after_op=0) failed");
+                    }
+                }
+            }
+        }
 
         if !fault_aborted {
             for (idx_zero, (k, v)) in ops.iter().enumerate() {
@@ -1368,12 +1480,52 @@ pub async fn run_trial(
                             nbd_flush_epoch,
                             nbd_pending_volatile,
                         });
+                        if crash.fill_disk_after_op == Some(op_idx) && !nbd.is_frozen() {
+                            let faults_before_fill = nbd.faults_injected();
+                            let fill_res = tokio::select! {
+                                biased;
+                                _ = nbd.wait_until_frozen() => None,
+                                r = vm.fill_disk(fill_leave_bytes) => Some(r),
+                            };
+                            match fill_res {
+                                None => break,
+                                Some(Ok((allocated_bytes, avail_bytes))) => {
+                                    disk_filled = true;
+                                    let (nbd_trace_seq, _, _, _) = drain_nbd_trace(
+                                        &nbd,
+                                        &mut last_trace_len,
+                                        &mut trace_records,
+                                    );
+                                    trace_records.push(TraceRecord::FillDisk {
+                                        after_op: op_idx,
+                                        leave_bytes: fill_leave_bytes,
+                                        allocated_bytes,
+                                        avail_bytes,
+                                        nbd_trace_seq,
+                                    });
+                                }
+                                Some(Err(e)) => {
+                                    let faults_now = nbd.faults_injected();
+                                    if nbd.is_frozen()
+                                        || faults_now > faults_before_fill
+                                        || (faults_now > 0 && is_eio_or_ro_error(&e))
+                                    {
+                                        fault_aborted = true;
+                                        break;
+                                    }
+                                    let _ = vm.kill_hard().await;
+                                    let _ = nbd.shutdown().await;
+                                    return Err(e)
+                                        .with_context(|| format!("fill_disk(after_op={op_idx}) failed"));
+                                }
+                            }
+                        }
                     }
                     Some(Err(e)) => {
                         let faults_now = nbd.faults_injected();
                         if nbd.is_frozen()
                             || faults_now > faults_before_op
-                            || (faults_now > 0 && is_io_or_ro_error(&e))
+                            || is_expected_fault_error(&e, faults_now, disk_filled)
                         {
                             in_flight = Some(InFlightTx {
                                 put: (k.clone(), v.clone()),
@@ -1389,6 +1541,24 @@ pub async fn run_trial(
                             .with_context(|| format!("workload op #{op_idx} failed unexpectedly"));
                     }
                 }
+            }
+        }
+
+        // Optional release of ENOSPC filler before power-cut (uses RunningVm's accel-scaled rpc_timeout
+        // without outer cancellation so virtio-serial cannot be poisoned, and never calls fsync).
+        if disk_filled && crash.release_disk_before_crash && !nbd.is_frozen() {
+            let rel_res = tokio::select! {
+                biased;
+                _ = nbd.wait_until_frozen() => None,
+                r = vm.release_disk() => Some(r),
+            };
+            if let Some(Ok(avail_bytes)) = rel_res {
+                let (nbd_trace_seq, _, _, _) =
+                    drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                trace_records.push(TraceRecord::ReleaseDisk {
+                    avail_bytes,
+                    nbd_trace_seq,
+                });
             }
         }
 
@@ -1413,7 +1583,7 @@ pub async fn run_trial(
                 let faults_now = nbd.faults_injected();
                 if !nbd.is_frozen()
                     && faults_now == faults_before_wb
-                    && !(faults_now > 0 && is_io_or_ro_error(&e))
+                    && !is_expected_fault_error(&e, faults_now, disk_filled)
                 {
                     let _ = vm.kill_hard().await;
                     let _ = nbd.shutdown().await;
@@ -1566,13 +1736,7 @@ pub async fn replay_seed_with_overrides(
     let seed: BugSeed = serde_json::from_str(&raw)
         .with_context(|| format!("invalid bug seed JSON in {}", seed_path.display()))?;
 
-    if seed.schema_version != SCHEMA_VERSION {
-        bail!(
-            "unsupported bug.seed schema_version {} (expected {})",
-            seed.schema_version,
-            SCHEMA_VERSION
-        );
-    }
+    seed.validate()?;
     validate_workload_spec(&seed.workload)?;
 
     if base_disk.sha256() != seed.nbd_summary.base_disk_sha256 {
@@ -1583,9 +1747,10 @@ pub async fn replay_seed_with_overrides(
         );
     }
 
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let mut effective_target = target_override.unwrap_or_else(|| seed.target.clone());
     if let TargetSpec::GenericPack { tools_img, .. } = &mut effective_target {
-        let resolved = resolve_tools_img_path(tools_img, seed_path.parent());
+        let resolved = resolve_tools_img_path(tools_img, seed_path.parent(), cache_dir);
         *tools_img = resolved.display().to_string();
     }
     validate_target_assets(assets, &effective_target)?;
@@ -1856,6 +2021,9 @@ pub async fn run_campaign(
             freeze_before_flush,
             fault_schedule: None,
             nested_crash: None,
+            fill_disk_after_op: None,
+            fill_disk_leave_bytes: None,
+            release_disk_before_crash: false,
         };
 
         let trial = run_trial(assets, base_disk, cfg.target.clone(), workload.clone(), crash).await?;
@@ -1966,6 +2134,9 @@ pub async fn run_campaign(
                             freeze_before_flush,
                             fault_schedule: None,
                             nested_crash: None,
+                            fill_disk_after_op: None,
+                            fill_disk_leave_bytes: None,
+                            release_disk_before_crash: false,
                         };
                         let branch_art = TrialArtifacts::assemble_from_outcome(
                             cfg.target.clone(),
@@ -2213,7 +2384,9 @@ fn truncate_trace_at_seq(base_trace: &[TraceRecord], max_seq: u64) -> Vec<TraceR
             TraceRecord::Header { .. } => true,
             TraceRecord::TargetReady { nbd_trace_seq, .. }
             | TraceRecord::WorkloadAck { nbd_trace_seq, .. }
-            | TraceRecord::Writeback { nbd_trace_seq, .. } => *nbd_trace_seq <= max_seq,
+            | TraceRecord::Writeback { nbd_trace_seq, .. }
+            | TraceRecord::FillDisk { nbd_trace_seq, .. }
+            | TraceRecord::ReleaseDisk { nbd_trace_seq, .. } => *nbd_trace_seq <= max_seq,
             TraceRecord::NbdEvent { event } => event.seq <= max_seq,
             TraceRecord::PowerCut { .. }
             | TraceRecord::NestedPowerCut { .. }
@@ -2258,6 +2431,9 @@ pub async fn run_barrier_sweep(
             freeze_before_flush: None,
             fault_schedule: None,
             nested_crash: None,
+            fill_disk_after_op: None,
+            fill_disk_leave_bytes: None,
+            release_disk_before_crash: false,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -2768,6 +2944,9 @@ pub async fn run_barrier_sweep(
                     freeze_before_flush: cut.freeze_before_flush,
                     fault_schedule: None,
                     nested_crash: None,
+                    fill_disk_after_op: None,
+                    fill_disk_leave_bytes: None,
+                    release_disk_before_crash: false,
                 };
                 let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                 let art = TrialArtifacts::assemble_from_outcome(
@@ -3031,6 +3210,9 @@ pub async fn run_barrier_sweep(
                         freeze_before_flush: cut.freeze_before_flush,
                         fault_schedule: None,
                         nested_crash: Some(nested_spec),
+                        fill_disk_after_op: None,
+                        fill_disk_leave_bytes: None,
+                        release_disk_before_crash: false,
                     };
                     let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                     let art = TrialArtifacts::assemble_from_outcome(
@@ -3164,6 +3346,9 @@ pub async fn run_guided_search(
             freeze_before_flush: None,
             fault_schedule: None,
             nested_crash: None,
+            fill_disk_after_op: None,
+            fill_disk_leave_bytes: None,
+            release_disk_before_crash: false,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -3536,6 +3721,9 @@ pub async fn run_guided_search(
                     freeze_before_flush: cut.freeze_before_flush,
                     fault_schedule: None,
                     nested_crash: None,
+                    fill_disk_after_op: None,
+                    fill_disk_leave_bytes: None,
+                    release_disk_before_crash: false,
                 };
                 let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                 let art = TrialArtifacts::assemble_from_outcome(
@@ -3684,5 +3872,72 @@ mod tests {
         assert!(ack.contains_key("k0006"));
         assert!(del.contains("k0001"));
         assert!(del.contains("k0004"));
+    }
+
+    #[test]
+    fn fault_error_classification_separates_enospc_eio_and_corruption() {
+        let corrupt = anyhow::anyhow!("IO Error: Checksum mismatch in WAL block");
+        assert!(!is_enospc_error(&corrupt));
+        assert!(!is_eio_or_ro_error(&corrupt));
+        assert!(!is_expected_fault_error(&corrupt, 1, true));
+
+        let fileio = anyhow::anyhow!("fileio subsystem invariant violated");
+        assert!(!is_eio_or_ro_error(&fileio));
+
+        let sqlite_full = anyhow::anyhow!("SQLITE_FULL: database or disk is full");
+        assert!(is_enospc_error(&sqlite_full));
+        assert!(is_expected_fault_error(&sqlite_full, 0, true));
+        assert!(!is_expected_fault_error(&sqlite_full, 0, false));
+
+        let lmdb_full = anyhow::anyhow!("MDB_MAP_FULL (os error 28)");
+        assert!(is_enospc_error(&lmdb_full));
+
+        let eio = anyhow::anyhow!("fsync failed: EIO (Input/output error)");
+        assert!(is_eio_or_ro_error(&eio));
+        assert!(!is_enospc_error(&eio));
+        assert!(!is_expected_fault_error(&eio, 0, true));
+        assert!(is_expected_fault_error(&eio, 1, false));
+    }
+
+    #[test]
+    fn bug_seed_denies_unknown_fields_and_validates_invariants() {
+        let bad_typo = r#"{
+            "schema_version": 1,
+            "nemesis_version": "0.1.0",
+            "target": {"kind": "kv", "mode": "full_fsync"},
+            "workload": {"workload_seed": 1, "total_ops": 4, "crash_after_op": 4, "value_bytes": 32},
+            "crash": {"seed": 1, "policy": {"mode": "drop_all_unflushed"}, "accel": "kvm", "fill_disk_at_op": 2},
+            "acknowledged_count": 4,
+            "expected_failure": {"violation_kinds": [], "missing_key_count": 0, "mismatched_key_count": 0, "integrity_ok": true, "mount_ok": true, "digest_sha256": "00"},
+            "nbd_summary": {"base_disk_sha256": "00", "pre_crash_durable_sha256": "00", "post_crash_disk_sha256": "00", "writes": 0, "fua_writes": 0, "flushes": 0, "volatile_ops_total": 0, "volatile_ops_kept": 0, "volatile_ops_dropped": 0, "volatile_ops_torn": 0, "dirty_sectors_post_crash": 0}
+        }"#;
+        assert!(serde_json::from_str::<BugSeed>(bad_typo).is_err());
+
+        let wl = WorkloadSpec {
+            workload_seed: 1,
+            total_ops: 4,
+            crash_after_op: 4,
+            value_bytes: 32,
+            trigger_writeback: true,
+        };
+        let orphan_release = CrashSpec {
+            seed: 1,
+            policy: CrashPolicy::DropAllUnflushed,
+            accel: VmAccel::Kvm,
+            freeze_before_flush: None,
+            fault_schedule: None,
+            nested_crash: None,
+            fill_disk_after_op: None,
+            fill_disk_leave_bytes: None,
+            release_disk_before_crash: true,
+        };
+        assert!(orphan_release.validate(&wl).is_err());
+
+        let oob_fill = CrashSpec {
+            fill_disk_after_op: Some(4),
+            release_disk_before_crash: false,
+            ..orphan_release
+        };
+        assert!(oob_fill.validate(&wl).is_err());
     }
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +141,13 @@ pub enum GuestRequest {
     },
     /// Query live ext4 health (`remounted_ro`, `ext4_errors_count`) on `/mnt/data` (and `/mnt/data2` if mounted).
     Ext4Health,
+    /// Allocate `/mnt/data/.nemesis-enospc-filler` leaving `leave_bytes` free on ext4 to inject true Linux `-ENOSPC`
+    /// without triggering ext4 read-only remounts.
+    FillDisk {
+        leave_bytes: u64,
+    },
+    /// Remove `/mnt/data/.nemesis-enospc-filler` and durably sync `/mnt/data` to restore free disk space.
+    ReleaseDisk,
     /// Push dirty OS page-cache file blocks to /dev/vda via sync_file_range (NO fsync/FLUSH).
     TriggerWriteback,
     Shutdown,
@@ -297,6 +304,13 @@ pub enum GuestResponse {
         ok: bool,
         remounted_ro: bool,
         ext4_errors_count: u64,
+    },
+    DiskFillResult {
+        ok: bool,
+        allocated_bytes: u64,
+        avail_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     WritebackDone {
         ok: bool,

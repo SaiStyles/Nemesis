@@ -1033,6 +1033,45 @@ impl RunningVm {
         }
     }
 
+    pub async fn fill_disk(&mut self, leave_bytes: u64) -> Result<(u64, u64)> {
+        let resp = self.call(GuestRequest::FillDisk { leave_bytes }).await?;
+        match resp {
+            GuestResponse::DiskFillResult {
+                ok: true,
+                allocated_bytes,
+                avail_bytes,
+                ..
+            } => Ok((allocated_bytes, avail_bytes)),
+            GuestResponse::DiskFillResult {
+                ok: false, error, ..
+            } => bail!(
+                "fill_disk failed: {}",
+                error.unwrap_or_else(|| "unknown error".to_string())
+            ),
+            GuestResponse::Error { error, .. } => bail!("fill_disk failed: {error}"),
+            other => bail!("unexpected fill_disk response: {other:?}"),
+        }
+    }
+
+    pub async fn release_disk(&mut self) -> Result<u64> {
+        let resp = self.call(GuestRequest::ReleaseDisk).await?;
+        match resp {
+            GuestResponse::DiskFillResult {
+                ok: true,
+                avail_bytes,
+                ..
+            } => Ok(avail_bytes),
+            GuestResponse::DiskFillResult {
+                ok: false, error, ..
+            } => bail!(
+                "release_disk failed: {}",
+                error.unwrap_or_else(|| "unknown error".to_string())
+            ),
+            GuestResponse::Error { error, .. } => bail!("release_disk failed: {error}"),
+            other => bail!("unexpected release_disk response: {other:?}"),
+        }
+    }
+
     pub async fn service_start(
         &mut self,
         program: &str,

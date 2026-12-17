@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "meilisearch-1.60.2",
+    "tools_img": ".nemesis-cache/packs/meilisearch.img",
+    "tools_sha256": "3d0a109d17db89e8cc1ff370066f0acb0e76b70beecde936294fac11509dc035",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"compact_after_op\":3,\"compact_tasks_after_op\":0,\"graceful_close_after_op\":4,\"sync_before_compact\":true,\"continue_after_compact_err\":true,\"sync_on_graceful_close\":true}",
+    "mix_deletes": false,
+    "memory_mb": 384
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 4,
+    "crash_after_op": 4,
+    "value_bytes": 256,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 42,
+    "policy": {
+      "mode": "keep_all_unflushed"
+    },
+    "accel": "kvm",
+    "fault_schedule": {
+      "fail_write_at": 126,
+      "error": "eio",
+      "sticky": false
+    }
+  },
+  "acked_op_count": 4,
+  "bootstrap_completed": false,
+  "acknowledged_count": 4,
+  "expected_failure": {
+    "violation_kinds": [
+      "integrity_corruption",
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 4,
+    "mismatched_key_count": 0,
+    "integrity_ok": false,
+    "mount_ok": true,
+    "digest_sha256": "4d495c8c54ef75061a343f777f8683ee8ebcc68c2dc55e3241b458cdb12c72b4"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "72dbf5316a2e6e567d2d6ecc810192504bec137a23781349169145b2deeb63cf",
+    "post_crash_disk_sha256": "72dbf5316a2e6e567d2d6ecc810192504bec137a23781349169145b2deeb63cf",
+    "writes": 159,
+    "fua_writes": 0,
+    "flushes": 97,
+    "volatile_ops_total": 0,
+    "volatile_ops_kept": 0,
+    "volatile_ops_dropped": 0,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 2056,
+    "faults_injected": 1
+  },
+  "exact_disk_patch_file": "meilisearch-1.60.2-compact-persist-before-fsync-eio.seed.cow.json"
+}

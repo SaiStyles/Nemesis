@@ -6,7 +6,7 @@
 //! and deletes over HTTP/1.1, and on `verify` restarts `qdrant` cleanly and scrolls back all
 //! surviving points to verify durability and crash-recovery integrity.
 
-use nemesis_hunt_adapters::{run_adapter, NemesisAdapter, VerifyOutput};
+use nemesis_hunt_adapters::{pid_temp_path, run_adapter, NemesisAdapter, VerifyOutput};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -27,6 +27,9 @@ struct QdrantCfg {
     on_disk_vectors: bool,
     payload_index: bool,
     io_uring: bool,
+    retry_on_err: bool,
+    batch_ops_per_step: usize,
+    sleep_after_op_ms: u64,
 }
 
 impl Default for QdrantCfg {
@@ -39,6 +42,9 @@ impl Default for QdrantCfg {
             on_disk_vectors: false,
             payload_index: true,
             io_uring: false,
+            retry_on_err: false,
+            batch_ops_per_step: 1,
+            sleep_after_op_ms: 0,
         }
     }
 }
@@ -55,7 +61,7 @@ fn write_qdrant_config(data_dir: &Path, cfg: &QdrantCfg) -> Result<PathBuf, Stri
     let snapshots_dir = data_dir.join("qdrant_snapshots");
     fs::create_dir_all(&storage_dir).map_err(|e| format!("mkdir storage failed: {e}"))?;
     fs::create_dir_all(&snapshots_dir).map_err(|e| format!("mkdir snapshots failed: {e}"))?;
-    let cfg_path = PathBuf::from("/tmp/nemesis-qdrant-config.yaml");
+    let cfg_path = pid_temp_path("nemesis-qdrant-config", "yaml");
     let yaml = [
         "log_level: WARN".to_string(),
         "storage:".to_string(),
@@ -175,7 +181,7 @@ struct QdrantProc {
 
 impl QdrantProc {
     fn start(cfg_path: &Path) -> Result<Self, String> {
-        let log_path = PathBuf::from("/tmp/nemesis-qdrant.log");
+        let log_path = pid_temp_path("nemesis-qdrant", "log");
         let log_f = File::create(&log_path).map_err(|e| format!("create qdrant log failed: {e}"))?;
         let log_f2 = log_f.try_clone().map_err(|e| format!("clone log fd failed: {e}"))?;
 
@@ -213,13 +219,7 @@ impl QdrantProc {
 
     fn stop(&mut self) {
         let _ = self.child.kill();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        let _ = self.child.wait();
     }
 }
 
@@ -248,6 +248,7 @@ fn key_to_point_id(key: &str) -> u64 {
 
 struct QdrantAdapter {
     proc: QdrantProc,
+    cfg: QdrantCfg,
 }
 
 impl NemesisAdapter for QdrantAdapter {
@@ -290,7 +291,7 @@ impl NemesisAdapter for QdrantAdapter {
             "qdrant-v1.20.4 on_disk_payload={} on_disk_vec={} io_uring={} idx_thresh={}",
             cfg.on_disk_payload, cfg.on_disk_vectors, cfg.io_uring, cfg.indexing_threshold
         );
-        Ok((Self { proc }, info))
+        Ok((Self { proc, cfg }, info))
     }
 
     fn put(&mut self, seq: u64, key: &str, value: &str, delete_key: Option<&str>) -> Result<(), String> {
@@ -306,22 +307,47 @@ impl NemesisAdapter for QdrantAdapter {
         let pid = key_to_point_id(key);
         let f1 = ((seq % 97) as f64 + 1.0) / 100.0;
         let f2 = ((pid % 89) as f64 + 1.0) / 100.0;
-        let upsert = serde_json::json!({
-            "points": [{
-                "id": pid,
-                "vector": [f1, f2, 0.5, 0.25],
-                "payload": { "k": key, "v": value }
-            }]
-        })
-        .to_string();
-        let (st, body) = http_req(
-            "PUT",
-            "/collections/kv/points?wait=true",
-            &upsert,
-            Duration::from_secs(6),
-        )?;
+        let (method, path, payload_body) = if self.cfg.batch_ops_per_step > 1 {
+            let mut ops = Vec::with_capacity(self.cfg.batch_ops_per_step);
+            for _ in 0..self.cfg.batch_ops_per_step {
+                ops.push(serde_json::json!({
+                    "upsert": {
+                        "points": [{
+                            "id": pid,
+                            "vector": [f1, f2, 0.5, 0.25],
+                            "payload": { "k": key, "v": value }
+                        }]
+                    }
+                }));
+            }
+            (
+                "POST",
+                "/collections/kv/points/batch?wait=true",
+                serde_json::json!({ "operations": ops }).to_string(),
+            )
+        } else {
+            let upsert = serde_json::json!({
+                "points": [{
+                    "id": pid,
+                    "vector": [f1, f2, 0.5, 0.25],
+                    "payload": { "k": key, "v": value }
+                }]
+            })
+            .to_string();
+            ("PUT", "/collections/kv/points?wait=true", upsert)
+        };
+        let (mut st, mut body) = http_req(method, path, &payload_body, Duration::from_secs(10))?;
+        if !(200..=299).contains(&st) && self.cfg.retry_on_err {
+            thread::sleep(Duration::from_millis(50));
+            let (st2, body2) = http_req(method, path, &payload_body, Duration::from_secs(10))?;
+            st = st2;
+            body = body2;
+        }
         if !(200..=299).contains(&st) {
             return Err(format!("seq={seq} qdrant upsert failed ({st}): {body}"));
+        }
+        if self.cfg.sleep_after_op_ms > 0 {
+            thread::sleep(Duration::from_millis(self.cfg.sleep_after_op_ms));
         }
         // Periodically exercise vector search live (on-disk vectors + HNSW + io_uring async_scorer).
         if seq.is_multiple_of(4) {

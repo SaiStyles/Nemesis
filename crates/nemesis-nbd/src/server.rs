@@ -75,6 +75,7 @@ struct NbdSharedState {
     store: BlockStore,
     frozen: bool,
     frozen_by_barrier: bool,
+    freeze_before_flush: Option<u64>,
     writes_seen: u64,
     flushes_seen: u64,
     faults_injected: u64,
@@ -126,6 +127,7 @@ impl NbdServerHandle {
             store,
             frozen: false,
             frozen_by_barrier: false,
+            freeze_before_flush: opts.freeze_before_flush,
             writes_seen: 0,
             flushes_seen: 0,
             faults_injected: 0,
@@ -265,6 +267,25 @@ impl NbdServerHandle {
             guard.one_shot_flush_fired = false;
         }
         Ok(())
+    }
+
+    /// Atomically arm `freeze_before_flush` relative to current `flushes_seen` under the state mutex.
+    /// `rel_flushes` is 1-based (`1` = freeze immediately before the very next `NBD_CMD_FLUSH`).
+    pub fn arm_relative_freeze_before_flush(&self, rel_flushes: u64) -> Result<u64> {
+        if rel_flushes == 0 {
+            bail!("relative freeze_before_flush is 1-based and cannot be 0");
+        }
+        let arc = self
+            .state
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("NBD state already taken"))?;
+        let mut guard = arc.lock().unwrap();
+        if guard.frozen {
+            bail!("NBD server is already frozen; cannot arm relative freeze_before_flush");
+        }
+        let target = guard.flushes_seen.saturating_add(rel_flushes);
+        guard.freeze_before_flush = Some(target);
+        Ok(target)
     }
 
     /// Wait until at least `target` flushes have been observed (or until the server freezes/shuts down).
@@ -507,6 +528,33 @@ async fn handle_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     opts: NbdServerOptions,
 ) -> Result<()> {
+    let res = handle_connection_inner(
+        &mut stream,
+        state,
+        frozen_tx,
+        &mut frozen_rx,
+        flushes_tx,
+        &mut shutdown_rx,
+        opts,
+    )
+    .await;
+    // Hold the UnixStream open while frozen so a live QEMU guest does not receive
+    // a synthetic NBD EOF / -EIO before the host delivers SIGKILL and calls shutdown().
+    if *frozen_rx.borrow() && !*shutdown_rx.borrow() {
+        let _ = shutdown_rx.wait_for(|&s| s).await;
+    }
+    res
+}
+
+async fn handle_connection_inner(
+    stream: &mut UnixStream,
+    state: Arc<Mutex<NbdSharedState>>,
+    frozen_tx: watch::Sender<bool>,
+    frozen_rx: &mut watch::Receiver<bool>,
+    flushes_tx: watch::Sender<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    opts: NbdServerOptions,
+) -> Result<()> {
     let export_size = {
         let guard = state.lock().unwrap();
         if guard.frozen {
@@ -521,13 +569,13 @@ async fn handle_connection(
     greet[8..16].copy_from_slice(&NBD_OPT_MAGIC.to_be_bytes());
     let server_flags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
     greet[16..18].copy_from_slice(&server_flags.to_be_bytes());
-    if !write_all_cancel(&mut stream, &greet, &mut frozen_rx, &mut shutdown_rx).await? {
+    if !write_all_cancel(stream, &greet, frozen_rx, shutdown_rx).await? {
         return Ok(());
     }
 
     // 2. Client flags (4 bytes)
     let mut cflags_buf = [0u8; 4];
-    if !read_exact_cancel(&mut stream, &mut cflags_buf, &mut frozen_rx, &mut shutdown_rx).await? {
+    if !read_exact_cancel(stream, &mut cflags_buf, frozen_rx, shutdown_rx).await? {
         return Ok(());
     }
     let client_flags = u32::from_be_bytes(cflags_buf);
@@ -541,7 +589,7 @@ async fn handle_connection(
     // 3. Option haggling loop
     loop {
         let mut opt_hdr = [0u8; 16];
-        if !read_exact_cancel(&mut stream, &mut opt_hdr, &mut frozen_rx, &mut shutdown_rx).await? {
+        if !read_exact_cancel(stream, &mut opt_hdr, frozen_rx, shutdown_rx).await? {
             return Ok(());
         }
         let magic = u64::from_be_bytes(opt_hdr[0..8].try_into().unwrap());
@@ -555,7 +603,7 @@ async fn handle_connection(
         }
         let mut payload = vec![0u8; data_len as usize];
         if data_len > 0
-            && !read_exact_cancel(&mut stream, &mut payload, &mut frozen_rx, &mut shutdown_rx)
+            && !read_exact_cancel(stream, &mut payload, frozen_rx, shutdown_rx)
                 .await?
         {
             return Ok(());
@@ -565,23 +613,23 @@ async fn handle_connection(
             NBD_OPT_ABORT => {
                 if data_len != 0 {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_INVALID,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
                 }
                 let _ = write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_ACK,
                     &[],
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await;
                 return Ok(());
@@ -589,12 +637,12 @@ async fn handle_connection(
             NBD_OPT_LIST => {
                 if data_len != 0 {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_INVALID,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
@@ -604,24 +652,24 @@ async fn handle_connection(
                 rep.extend_from_slice(&(name.len() as u32).to_be_bytes());
                 rep.extend_from_slice(name);
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_SERVER,
                     &rep,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
                     return Ok(());
                 }
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_ACK,
                     &[],
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -640,7 +688,7 @@ async fn handle_connection(
                 if !no_zeroes {
                     resp.extend_from_slice(&[0u8; 124]);
                 }
-                if !write_all_cancel(&mut stream, &resp, &mut frozen_rx, &mut shutdown_rx).await? {
+                if !write_all_cancel(stream, &resp, frozen_rx, shutdown_rx).await? {
                     return Ok(());
                 }
                 break;
@@ -649,12 +697,12 @@ async fn handle_connection(
                 // Exact wire framing: 4B name_len + name_bytes + 2B info_req_count + (2B * count)
                 if payload.len() < 6 {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_INVALID,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
@@ -664,12 +712,12 @@ async fn handle_connection(
                     Some(v) if v + 2 <= payload.len() => v,
                     _ => {
                         write_opt_reply(
-                            &mut stream,
+                            stream,
                             opt,
                             NBD_REP_ERR_INVALID,
                             &[],
-                            &mut frozen_rx,
-                            &mut shutdown_rx,
+                            frozen_rx,
+                            shutdown_rx,
                         )
                         .await?;
                         continue;
@@ -683,36 +731,36 @@ async fn handle_connection(
                     .and_then(|v| v.checked_add(info_count * 2));
                 if expected_len != Some(payload.len()) {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_INVALID,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
                 }
                 let Ok(req_name) = std::str::from_utf8(&payload[4..count_off]) else {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_INVALID,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
                 };
                 if !export_name_matches(req_name, &opts.export_name) {
                     write_opt_reply(
-                        &mut stream,
+                        stream,
                         opt,
                         NBD_REP_ERR_UNKNOWN,
                         &[],
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?;
                     continue;
@@ -724,12 +772,12 @@ async fn handle_connection(
                 info_export[2..10].copy_from_slice(&export_size.to_be_bytes());
                 info_export[10..12].copy_from_slice(&DEFAULT_TRANSMISSION_FLAGS.to_be_bytes());
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_INFO,
                     &info_export,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -740,12 +788,12 @@ async fn handle_connection(
                 info_name.extend_from_slice(&NBD_INFO_NAME.to_be_bytes());
                 info_name.extend_from_slice(opts.export_name.as_bytes());
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_INFO,
                     &info_name,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -758,12 +806,12 @@ async fn handle_connection(
                 info_bs[6..10].copy_from_slice(&PREFERRED_BLOCK_SIZE.to_be_bytes());
                 info_bs[10..14].copy_from_slice(&MAX_BLOCK_IO_LEN.to_be_bytes());
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_INFO,
                     &info_bs,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -771,12 +819,12 @@ async fn handle_connection(
                 }
 
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_ACK,
                     &[],
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -788,12 +836,12 @@ async fn handle_connection(
             }
             NBD_OPT_STRUCTURED_REPLY | NBD_OPT_EXTENDED_HEADERS => {
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_ERR_UNSUP,
                     &[],
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -802,12 +850,12 @@ async fn handle_connection(
             }
             _ => {
                 if !write_opt_reply(
-                    &mut stream,
+                    stream,
                     opt,
                     NBD_REP_ERR_UNSUP,
                     &[],
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -820,7 +868,7 @@ async fn handle_connection(
     // 4. Transmission phase (sequential processing + mutex-guarded freeze checks)
     loop {
         let mut req_hdr = [0u8; 28];
-        if !read_exact_cancel(&mut stream, &mut req_hdr, &mut frozen_rx, &mut shutdown_rx).await? {
+        if !read_exact_cancel(stream, &mut req_hdr, frozen_rx, shutdown_rx).await? {
             return Ok(());
         }
 
@@ -841,7 +889,7 @@ async fn handle_connection(
             }
             let mut b = vec![0u8; length as usize];
             if length > 0
-                && !read_exact_cancel(&mut stream, &mut b, &mut frozen_rx, &mut shutdown_rx).await?
+                && !read_exact_cancel(stream, &mut b, frozen_rx, shutdown_rx).await?
             {
                 return Ok(());
             }
@@ -856,13 +904,13 @@ async fn handle_connection(
 
         if let Err(err_code) = validate_cmd_flags(cmd, flags) {
             if !write_simple_reply(
-                &mut stream,
+                stream,
                 err_code,
                 handle,
                 None,
                 &state,
-                &mut frozen_rx,
-                &mut shutdown_rx,
+                frozen_rx,
+                shutdown_rx,
             )
             .await?
             {
@@ -883,25 +931,25 @@ async fn handle_connection(
                 let ok = match res {
                     Ok(data) => {
                         write_simple_reply(
-                            &mut stream,
+                            stream,
                             NBD_OK,
                             handle,
                             Some(&data),
                             &state,
-                            &mut frozen_rx,
-                            &mut shutdown_rx,
+                            frozen_rx,
+                            shutdown_rx,
                         )
                         .await?
                     }
                     Err(_) => {
                         write_simple_reply(
-                            &mut stream,
+                            stream,
                             NBD_EINVAL,
                             handle,
                             None,
                             &state,
-                            &mut frozen_rx,
-                            &mut shutdown_rx,
+                            frozen_rx,
+                            shutdown_rx,
                         )
                         .await?
                     }
@@ -939,13 +987,13 @@ async fn handle_connection(
                     }
                 };
                 if !write_simple_reply(
-                    &mut stream,
+                    stream,
                     code,
                     handle,
                     None,
                     &state,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -956,13 +1004,13 @@ async fn handle_connection(
                 // RFC NBD spec mandates offset == 0 && length == 0 BEFORE counting or freezing.
                 if offset != 0 || length != 0 {
                     if !write_simple_reply(
-                        &mut stream,
+                        stream,
                         NBD_EINVAL,
                         handle,
                         None,
                         &state,
-                        &mut frozen_rx,
-                        &mut shutdown_rx,
+                        frozen_rx,
+                        shutdown_rx,
                     )
                     .await?
                     {
@@ -977,7 +1025,7 @@ async fn handle_connection(
                     }
                     guard.flushes_seen += 1;
                     let fc = guard.flushes_seen;
-                    if opts.freeze_before_flush == Some(fc) {
+                    if guard.freeze_before_flush == Some(fc) {
                         guard.frozen = true;
                         guard.frozen_by_barrier = true;
                         (Err(()), None)
@@ -1002,13 +1050,13 @@ async fn handle_connection(
                     Ok(code) => code,
                 };
                 if !write_simple_reply(
-                    &mut stream,
+                    stream,
                     reply_code,
                     handle,
                     None,
                     &state,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -1045,13 +1093,13 @@ async fn handle_connection(
                     }
                 };
                 if !write_simple_reply(
-                    &mut stream,
+                    stream,
                     code,
                     handle,
                     None,
                     &state,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -1084,13 +1132,13 @@ async fn handle_connection(
                     }
                 };
                 if !write_simple_reply(
-                    &mut stream,
+                    stream,
                     code,
                     handle,
                     None,
                     &state,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -1099,13 +1147,13 @@ async fn handle_connection(
             }
             _ => {
                 if !write_simple_reply(
-                    &mut stream,
+                    stream,
                     NBD_EINVAL,
                     handle,
                     None,
                     &state,
-                    &mut frozen_rx,
-                    &mut shutdown_rx,
+                    frozen_rx,
+                    shutdown_rx,
                 )
                 .await?
                 {
@@ -1476,6 +1524,7 @@ mod tests {
         .await
         .unwrap();
         handle.freeze();
+        assert!(handle.arm_relative_freeze_before_flush(1).is_err());
         tokio::time::timeout(Duration::from_millis(100), handle.wait_until_frozen())
             .await
             .expect("wait_until_frozen lost wakeup");

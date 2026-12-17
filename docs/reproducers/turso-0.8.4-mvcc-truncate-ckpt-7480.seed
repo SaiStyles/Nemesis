@@ -5,7 +5,7 @@
     "kind": "generic_pack",
     "name": "turso-0.8.4-mvcc-nowb",
     "tools_img": ".nemesis-cache/packs/turso.img",
-    "tools_sha256": "082ba3a007ccd171cb7bf2ef1c99eea90c37412a1867d64555594930dd8351ec",
+    "tools_sha256": "3dc1e5b4de1bb4e39d6826b8e06eb2b862006ee0486ddcd0b98468587cc9e8fd",
     "adapter": "bin/nemesis-adapter",
     "config_json": "{\"journal_mode\":\"mvcc\",\"synchronous\":\"FULL\",\"checkpoint_every\":2,\"checkpoint_mode\":\"TRUNCATE\",\"mvcc_checkpoint\":true}",
     "mix_deletes": false,

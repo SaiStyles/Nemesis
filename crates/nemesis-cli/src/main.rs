@@ -30,9 +30,9 @@ use std::sync::Arc;
     about = "Open-Core Rootless Deterministic Crash-Consistency & Chaos-Replay Engine"
 )]
 struct Cli {
-    /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img
-    #[arg(long, global = true, default_value = ".nemesis-cache")]
-    cache_dir: PathBuf,
+    /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -253,6 +253,18 @@ enum Commands {
         /// Keep failing all subsequent writes/flushes once live I/O error triggers
         #[arg(long)]
         io_error_sticky: bool,
+
+        /// Fill `/mnt/data` via `fallocate` spacer after 0-based op N (`0` = right after open) to inject true Linux `-ENOSPC`
+        #[arg(long)]
+        fill_disk_after_op: Option<u64>,
+
+        /// Free bytes left on `/mnt/data` when `--fill-disk-after-op` triggers
+        #[arg(long, default_value_t = 4096)]
+        fill_disk_leave_bytes: u64,
+
+        /// Unlink the ENOSPC filler file before power-cut/reboot so recovery boots with free space
+        #[arg(long, default_value_t = false)]
+        release_disk_before_crash: bool,
 
         /// Inject a nested second power-cut (SIGKILL #2) during crash recovery
         #[arg(long)]
@@ -787,6 +799,21 @@ fn build_target(
             let img = pack_args.tools_img.ok_or_else(|| {
                 anyhow::anyhow!("--tools-img <path> is required when --target pack")
             })?;
+            anyhow::ensure!(
+                pack_args.memory_mb >= 64,
+                "--memory-mb must be >= 64 (got {})",
+                pack_args.memory_mb
+            );
+            let adapter_path = Path::new(&pack_args.adapter);
+            anyhow::ensure!(
+                !pack_args.adapter.trim().is_empty()
+                    && !adapter_path.is_absolute()
+                    && adapter_path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "invalid --adapter {:?}: must be a relative path inside /mnt/tools without '..'",
+                pack_args.adapter
+            );
             let sha = pack::sha256_file(&img)?;
             TargetSpec::GenericPack {
                 name: pack_args.name,
@@ -857,7 +884,17 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     let val: serde_json::Value = serde_json::from_str(&raw)?;
     match val.get("kind").and_then(|k| k.as_str()) {
         Some("http_service_seed") => {
+            if trace_file.is_some() {
+                bail!("--trace is only supported for single-node bug.seed files, not http_service_seed");
+            }
             let seed: HttpServiceSeed = serde_json::from_value(val)?;
+            if seed.schema_version != SCHEMA_VERSION {
+                bail!(
+                    "unsupported http_service_seed schema_version {} (expected {})",
+                    seed.schema_version,
+                    SCHEMA_VERSION
+                );
+            }
             println!(
                 "=== Nemesis HTTP Service Seed ({size_bytes} bytes, schema v{}) ===",
                 seed.schema_version
@@ -896,7 +933,17 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             return Ok(());
         }
         Some("cluster_seed") => {
+            if trace_file.is_some() {
+                bail!("--trace is only supported for single-node bug.seed files, not cluster_seed");
+            }
             let seed: ClusterSeed = serde_json::from_value(val)?;
+            if seed.schema_version != SCHEMA_VERSION {
+                bail!(
+                    "unsupported cluster_seed schema_version {} (expected {})",
+                    seed.schema_version,
+                    SCHEMA_VERSION
+                );
+            }
             println!(
                 "=== Nemesis Cluster Seed ({size_bytes} bytes, schema v{}) ===",
                 seed.schema_version
@@ -944,17 +991,14 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             }
             return Ok(());
         }
-        _ => {}
+        Some(other) => {
+            bail!("unsupported seed kind {other:?} in {}", seed_file.display());
+        }
+        None => {}
     }
 
     let seed: BugSeed = serde_json::from_value(val)?;
-    if seed.schema_version != SCHEMA_VERSION {
-        bail!(
-            "unsupported bug.seed schema_version {} (expected {})",
-            seed.schema_version,
-            SCHEMA_VERSION
-        );
-    }
+    seed.validate()?;
 
     println!("=== Nemesis Bug Seed ({size_bytes} bytes, schema v{}) ===", seed.schema_version);
     println!("Target:           {:?}", seed.target);
@@ -979,6 +1023,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         println!(
             "Fault Schedule:   fail_write_at={:?} fail_flush_at={:?} error={:?} sticky={}",
             fs.fail_write_at, fs.fail_flush_at, fs.error, fs.sticky
+        );
+    }
+    if let Some(op) = seed.crash.fill_disk_after_op {
+        println!(
+            "FillDisk ENOSPC:  after_op={op} leave_bytes={} release_before_crash={}",
+            seed.crash.fill_disk_leave_bytes.unwrap_or(4096),
+            seed.crash.release_disk_before_crash
         );
     }
     if let Some(nc) = &seed.crash.nested_crash {
@@ -1062,6 +1113,20 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     println!(
                         "  [WRBACK  ] files={files_flushed} pending_volatile={nbd_pending_volatile}"
                     );
+                }
+                TraceRecord::FillDisk {
+                    after_op,
+                    leave_bytes,
+                    allocated_bytes,
+                    avail_bytes,
+                    ..
+                } => {
+                    println!(
+                        "  [FILLDISK] after_op={after_op} leave={leave_bytes}B allocated={allocated_bytes}B avail={avail_bytes}B"
+                    );
+                }
+                TraceRecord::ReleaseDisk { avail_bytes, .. } => {
+                    println!("  [RELDISK ] avail={avail_bytes}B");
                 }
                 TraceRecord::NbdEvent { event } => match event.kind {
                     NbdEventKind::Write { len, fua, .. } => {
@@ -1147,7 +1212,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         missing_keys.len()
                     );
                 }
-                TraceRecord::Header { .. } => {}
+                TraceRecord::Header { schema_version, .. } => {
+                    if schema_version != SCHEMA_VERSION {
+                        bail!(
+                            "unsupported trace.jsonl schema_version {schema_version} (expected {SCHEMA_VERSION})"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1155,7 +1226,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
 }
 
 async fn run_cli(cli: Cli) -> Result<ExitCode> {
-    let assets = GuestAssets::from_cache_dir(&cli.cache_dir);
+    let cache_dir = cli
+        .cache_dir
+        .or_else(|| std::env::var_os("NEMESIS_CACHE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(".nemesis-cache"));
+    let assets = GuestAssets::from_cache_dir(&cache_dir);
 
     match cli.command {
         Commands::Run {
@@ -1185,6 +1260,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             fail_flush_at,
             io_error,
             io_error_sticky,
+            fill_disk_after_op,
+            fill_disk_leave_bytes,
+            release_disk_before_crash,
             nested_crash,
             nested_flush,
             nested_policy,
@@ -1200,8 +1278,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if nested_crash && nested_flush == 0 {
                 bail!("--nested-flush is 1-based and must be >= 1");
             }
+            if !nested_crash && nested_checkpoint {
+                bail!("--nested-checkpoint requires --nested-crash");
+            }
             if nested_crash && shrink {
                 bail!("--shrink cannot be combined with --nested-crash (use --exact-disk replay on the saved bug.seed)");
+            }
+            if io_error_sticky && fail_write_at.is_none() && fail_flush_at.is_none() {
+                bail!("--io-error-sticky requires --fail-write-at and/or --fail-flush-at");
+            }
+            let effective_crash_after = crash_after.unwrap_or(ops);
+            if let Some(fill_op) = fill_disk_after_op {
+                if fill_op >= effective_crash_after {
+                    bail!(
+                        "--fill-disk-after-op ({fill_op}) must be < effective --crash-after ({effective_crash_after}) so at least one op executes under ENOSPC"
+                    );
+                }
+            } else if release_disk_before_crash {
+                bail!("--release-disk-before-crash requires --fill-disk-after-op");
             }
             let target_spec = build_target(
                 target,
@@ -1268,6 +1362,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 freeze_before_flush,
                 fault_schedule,
                 nested_crash: nested_spec,
+                fill_disk_after_op,
+                fill_disk_leave_bytes: fill_disk_after_op.map(|_| fill_disk_leave_bytes),
+                release_disk_before_crash,
             };
 
             let mut trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
@@ -1322,8 +1419,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         )
                     })
                     .unwrap_or_default();
+                let faults_tag = if r.nbd_summary.faults_injected > 0 {
+                    format!(" faults={}", r.nbd_summary.faults_injected)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "[{status}] target={} ack={}/{} recovered={} flushes={} volatile={} (dropped={} torn={}){nested_tag} wall={}ms (boot1={}ms boot2={}ms)",
+                    "[{status}] target={} ack={}/{} recovered={} flushes={} volatile={} (dropped={} torn={}){faults_tag}{nested_tag} wall={}ms (boot1={}ms boot2={}ms)",
                     r.target.short_name(),
                     r.acked_op_count,
                     r.workload.total_ops,
@@ -1687,6 +1789,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             if check_history {
+                if exact_disk {
+                    bail!("--check-history is an offline zero-VM check and cannot be combined with --exact-disk");
+                }
                 // Accept either a raw `cluster-history.jsonl` OR a `cluster.seed` (auto-resolving confined `recorded_history_file`).
                 let seed_dir = seed_file.parent().unwrap_or_else(|| Path::new("."));
                 let history_path = match fs::read_to_string(&seed_file)
@@ -1706,6 +1811,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                 )
                             })?;
                         resolve_confined_rel_path(seed_dir, rel)?
+                    }
+                    Some(v) if v.is_object() && v.get("schema_version").is_some() => {
+                        bail!(
+                            "--check-history expects a cluster_seed or cluster-history.jsonl, not a single-node/HTTP seed ({})",
+                            seed_file.display()
+                        );
                     }
                     _ => seed_file.clone(),
                 };
@@ -1806,6 +1917,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            if let Some(other) = kind_tag.as_deref() {
+                bail!("unsupported seed kind {other:?} in {}", seed_file.display());
+            }
+
             let mode = if exact_disk {
                 ReplayMode::ExactDisk
             } else {
@@ -1860,7 +1975,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             size_mb,
         } => {
             let (out_path, sha, mb) =
-                pack::build_tools_pack(&cli.cache_dir, &src_dir, &out, size_mb)?;
+                pack::build_tools_pack(&cache_dir, &src_dir, &out, size_mb)?;
             println!(
                 "[PACKED] {} ({} MiB, sha256={})",
                 out_path.display(),
@@ -1922,7 +2037,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         let bin_path = resolve_confined_rel_path(cfg_dir, bin_rel)?;
                         dx::assert_binary_microvm_compatible(&bin_path)?;
                         let (tp, sha, _) = pack::build_single_binary_pack(
-                            &cli.cache_dir,
+                            &cache_dir,
                             &bin_path,
                             &tools_out,
                             svc_toml.size_mb,
@@ -1944,7 +2059,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             }
                         }
                         let (tp, sha, _) = pack::build_tools_pack(
-                            &cli.cache_dir,
+                            &cache_dir,
                             &pack_src,
                             &tools_out,
                             svc_toml.size_mb,
@@ -2023,7 +2138,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     faults: cfg_toml.faults,
                     sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
                     accel: resolved_accel,
-                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    jobs: jobs.unwrap_or_else(|| {
+                        let d = default_parallel_jobs();
+                        if matches!(resolved_accel, VmAccel::TcgIcount) {
+                            d.min(2)
+                        } else {
+                            d
+                        }
+                    }),
                     out_dir: Some(work_out),
                 };
 
@@ -2092,7 +2214,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             let tools_out = work_out.join(format!("{}.tools.img", target_toml.name));
             let (tools_path, tools_sha, _) = pack::build_tools_pack(
-                &cli.cache_dir,
+                &cache_dir,
                 &pack_src,
                 &tools_out,
                 target_toml.size_mb,
@@ -2242,6 +2364,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     freeze_before_flush: None,
                     fault_schedule: None,
                     nested_crash: None,
+                    fill_disk_after_op: None,
+                    fill_disk_leave_bytes: None,
+                    release_disk_before_crash: false,
                 };
                 let trial = run_trial(&assets, &base_disk, target_spec, wl, crash).await?;
                 let seed_out = work_out.join("bug.seed");
@@ -2312,6 +2437,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             anyhow::ensure!((1..=5).contains(&nodes), "--nodes must be in 1..=5");
+            anyhow::ensure!(
+                server_memory_mb >= 64,
+                "--server-memory-mb must be >= 64 (got {server_memory_mb})"
+            );
+            anyhow::ensure!(ops >= 1, "--ops must be >= 1");
+            anyhow::ensure!(clients >= 1, "--clients must be >= 1");
+            anyhow::ensure!(keys >= 1, "--keys must be >= 1");
+            anyhow::ensure!(
+                write_pct.saturating_add(cas_pct) <= 100,
+                "--write-pct ({write_pct}) + --cas-pct ({cas_pct}) cannot exceed 100"
+            );
             assets.validate()?;
             let base_disk = Arc::new(BaseDisk::from_file(&assets.base_ext4)?);
             let fault_schedule = if let Some(sf) = schedule_file {
@@ -2391,7 +2527,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             })
         }
         Commands::Doctor { binary, json } => {
-            let ok = dx::run_doctor(&cli.cache_dir, binary.as_deref(), json)?;
+            let ok = dx::run_doctor(&cache_dir, binary.as_deref(), json)?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -2410,7 +2546,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::NetSmoke { accel, seed, json } => {
-            let assets = GuestAssets::from_cache_dir(&cli.cache_dir);
+            let assets = GuestAssets::from_cache_dir(&cache_dir);
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
             let vm_accel = VmAccel::from(accel);

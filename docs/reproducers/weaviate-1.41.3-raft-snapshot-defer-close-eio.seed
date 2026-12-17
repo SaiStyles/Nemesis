@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "weaviate-1.41.3",
+    "tools_img": ".nemesis-cache/packs/weaviate.img",
+    "tools_sha256": "a1d194ce5f6997198674b2dc416f62c3feb1e668be7677c46a7741dc7608848c",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"snapshot_interval_sec\":2,\"snapshot_threshold\":4,\"trailing_logs\":1,\"wait_snapshot_after_op\":0,\"wait_snapshot_ms\":0,\"sleep_before_op\":5,\"sleep_before_op_ms\":3000,\"graceful_close_after_op\":5,\"sync_on_graceful_close\":true}",
+    "mix_deletes": false,
+    "memory_mb": 512
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 5,
+    "crash_after_op": 5,
+    "value_bytes": 256,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 42,
+    "policy": {
+      "mode": "keep_all_unflushed"
+    },
+    "accel": "kvm",
+    "fault_schedule": {
+      "fail_write_at": 125,
+      "error": "eio",
+      "sticky": false
+    }
+  },
+  "acked_op_count": 5,
+  "bootstrap_completed": false,
+  "acknowledged_count": 5,
+  "expected_failure": {
+    "violation_kinds": [
+      "integrity_corruption",
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 5,
+    "mismatched_key_count": 0,
+    "integrity_ok": false,
+    "mount_ok": true,
+    "digest_sha256": "df33a91e7fc8ddaed5714781cf78c671f21c88d115c3ae730900ccdee30f2103"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "986c50e6b96813b8d799699f047258711a17d36fcecbb9eaad59a1e53643a289",
+    "post_crash_disk_sha256": "986c50e6b96813b8d799699f047258711a17d36fcecbb9eaad59a1e53643a289",
+    "writes": 192,
+    "fua_writes": 0,
+    "flushes": 176,
+    "volatile_ops_total": 0,
+    "volatile_ops_kept": 0,
+    "volatile_ops_dropped": 0,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 3752,
+    "faults_injected": 1
+  },
+  "exact_disk_patch_file": "weaviate-1.41.3-raft-snapshot-defer-close-eio.seed.cow.json"
+}

@@ -1,8 +1,87 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// PID-scoped temporary file path under `/tmp` to avoid collisions across concurrent adapter invocations.
+pub fn pid_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/{prefix}-{}.{ext}", std::process::id()))
+}
+
+/// Strictly decode an HTTP/1.1 `Transfer-Encoding: chunked` payload, returning an error on truncation.
+pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked HTTP response (missing chunk-size CRLF)".to_string());
+        };
+        let len_str = String::from_utf8_lossy(&data[..pos]);
+        let len_hex = len_str.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(len_hex, 16)
+            .map_err(|_| format!("invalid chunked HTTP size {len_hex:?}"))?;
+        data = &data[pos + 2..];
+        if n == 0 {
+            return Ok(out);
+        }
+        if data.len() < n + 2 || &data[n..n + 2] != b"\r\n" {
+            return Err(format!(
+                "truncated chunked HTTP body (expected {n} bytes + CRLF, got {} bytes)",
+                data.len()
+            ));
+        }
+        out.extend_from_slice(&data[..n]);
+        data = &data[n + 2..];
+    }
+}
+
+/// Check HTTP response headers for `Transfer-Encoding` containing `chunked` (case-insensitive, whitespace-tolerant).
+pub fn header_is_chunked(headers: &str) -> bool {
+    headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+/// Gracefully stop a child daemon via SIGTERM, escalating to SIGKILL and ALWAYS reaping with `wait()`.
+pub fn stop_child_graceful(child: &mut Child, timeout: Duration) {
+    let pid = child.id().to_string();
+    let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Recursively `sync_all()` every regular file and directory in a directory tree.
+pub fn sync_tree(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                sync_tree(&p);
+            } else if p.is_file() {
+                if let Ok(f) = File::open(&p) {
+                    let _ = f.sync_all();
+                }
+            }
+        }
+    }
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

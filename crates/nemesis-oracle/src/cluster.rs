@@ -207,6 +207,37 @@ pub enum ClusterFaultAction {
         node: u8,
         schedule: NbdFaultSchedule,
     },
+    /// Fill node's `/mnt/data` ext4 via `fallocate` spacer leaving `leave_bytes` free (true Linux `-ENOSPC`!).
+    FillDisk {
+        node: u8,
+        leave_bytes: u64,
+    },
+    /// Remove `/mnt/data/.nemesis-enospc-filler` and sync dir to restore free space on node.
+    ReleaseDisk {
+        node: u8,
+    },
+    /// Armed TCP-payload asymmetric blackhole: once a TCP payload frame flows `trigger_src -> trigger_dst`,
+    /// atomically drop all `block_src -> block_dst` traffic.
+    BlockAfterTcpPayload {
+        trigger_src: u8,
+        trigger_dst: u8,
+        block_src: u8,
+        block_dst: u8,
+    },
+    /// Arm `freeze_before_flush` (`relative_flushes` 1-based from live flush counter) on `node`, wait up to
+    /// `timeout_ms` for the exact pre-flush barrier freeze, then kill & snapshot with `policy`.
+    PowerCutOnFlush {
+        node: u8,
+        relative_flushes: u64,
+        policy: CrashPolicy,
+        crash_seed: u64,
+        #[serde(default = "default_power_cut_flush_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+fn default_power_cut_flush_timeout_ms() -> u64 {
+    5_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +278,8 @@ pub struct ClusterRunDigest {
     pub total_wall_ms: u64,
     pub switch_stats: NetSwitchStats,
     pub node_crash_disk_sha_prefixes: BTreeMap<u8, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_by_barrier_nodes: Vec<u8>,
 }
 
 /// Self-contained `<5 KB` reproducible multi-node cluster failure artifact (`cluster.seed`).
@@ -326,6 +359,8 @@ struct LiveServerNode {
     nbd: Option<NbdServerHandle>,
     boot_ext4_errors: u64,
     allow_preexisting_ext4_errors: bool,
+    disk_filled: bool,
+    frozen_by_barrier: bool,
     crashed_snapshot: Option<DurableSnapshot>,
     last_crash_patch: Option<CowDiskPatch>,
 }
@@ -534,6 +569,103 @@ fn validate_topology(topo: &ClusterTopologySpec) -> Result<()> {
     Ok(())
 }
 
+fn validate_cluster_fault_schedule(
+    topo: &ClusterTopologySpec,
+    sched: &ClusterFaultSchedule,
+) -> Result<()> {
+    let servers: BTreeSet<u8> = topo.server_nodes.iter().copied().collect();
+    let mut all_nodes = servers.clone();
+    all_nodes.insert(topo.client_node);
+
+    for (idx, sf) in sched.faults.iter().enumerate() {
+        if let FaultTrigger::AfterNodeFlushes { node, flushes } = sf.trigger {
+            anyhow::ensure!(
+                servers.contains(&node),
+                "cluster fault #{idx}: AfterNodeFlushes references unknown server node {node} (known: {:?})",
+                topo.server_nodes
+            );
+            anyhow::ensure!(
+                flushes >= 1,
+                "cluster fault #{idx}: AfterNodeFlushes flushes must be >= 1"
+            );
+        }
+        match &sf.action {
+            ClusterFaultAction::SetPartition { blocked_links, .. } => {
+                for &(a, b) in blocked_links {
+                    anyhow::ensure!(
+                        all_nodes.contains(&a) && all_nodes.contains(&b),
+                        "cluster fault #{idx}: SetPartition link ({a}, {b}) references unknown node"
+                    );
+                }
+            }
+            ClusterFaultAction::SetNetImpairment { links: Some(list), .. } => {
+                for &(a, b) in list {
+                    anyhow::ensure!(
+                        all_nodes.contains(&a) && all_nodes.contains(&b),
+                        "cluster fault #{idx}: SetNetImpairment link ({a}, {b}) references unknown node"
+                    );
+                }
+            }
+            ClusterFaultAction::InjectDiskFault { node, schedule } => {
+                anyhow::ensure!(
+                    servers.contains(node),
+                    "cluster fault #{idx}: InjectDiskFault references unknown server node {node}"
+                );
+                anyhow::ensure!(
+                    schedule.fail_write_at != Some(0) && schedule.fail_flush_at != Some(0),
+                    "cluster fault #{idx}: InjectDiskFault fail_write_at/fail_flush_at are 1-based and cannot be 0"
+                );
+            }
+            ClusterFaultAction::FillDisk { node, .. }
+            | ClusterFaultAction::ReleaseDisk { node } => {
+                anyhow::ensure!(
+                    servers.contains(node),
+                    "cluster fault #{idx}: FillDisk/ReleaseDisk references unknown server node {node}"
+                );
+            }
+            ClusterFaultAction::BlockAfterTcpPayload {
+                trigger_src,
+                trigger_dst,
+                block_src,
+                block_dst,
+            } => {
+                for n in [*trigger_src, *trigger_dst, *block_src, *block_dst] {
+                    anyhow::ensure!(
+                        all_nodes.contains(&n),
+                        "cluster fault #{idx}: BlockAfterTcpPayload references unknown node {n}"
+                    );
+                }
+            }
+            ClusterFaultAction::PowerCutOnFlush {
+                node,
+                relative_flushes,
+                ..
+            } => {
+                anyhow::ensure!(
+                    servers.contains(node),
+                    "cluster fault #{idx}: PowerCutOnFlush references unknown server node {node}"
+                );
+                anyhow::ensure!(
+                    *relative_flushes >= 1,
+                    "cluster fault #{idx}: PowerCutOnFlush relative_flushes is 1-based and cannot be 0"
+                );
+            }
+            ClusterFaultAction::PowerCut { nodes, .. }
+            | ClusterFaultAction::RestartNodes { nodes, .. } => {
+                for n in nodes {
+                    anyhow::ensure!(
+                        servers.contains(n),
+                        "cluster fault #{idx}: PowerCut/RestartNodes references unknown server node {n}"
+                    );
+                }
+            }
+            ClusterFaultAction::SetNetImpairment { links: None, .. }
+            | ClusterFaultAction::HealNetwork => {}
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn boot_server_node(
     node_id: u8,
@@ -590,6 +722,9 @@ async fn boot_server_node(
     let boot_ext4_errors = vm.ready_info().ext4_errors_count;
 
     if vm.ready_info().mount_ok {
+        // Remove any leftover `.nemesis-enospc-filler` from a prior FillDisk crash so
+        // restarted nodes do not fail pack_open with synthetic ENOSPC.
+        let _ = vm.release_disk().await;
         if let Err(e) = vm.pack_open(&adapter, &server_config_json).await {
             let _ = vm.kill_hard().await;
             let _ = nbd.shutdown().await;
@@ -606,6 +741,8 @@ async fn boot_server_node(
         vm: Some(vm),
         boot_ext4_errors,
         allow_preexisting_ext4_errors: false,
+        disk_filled: false,
+        frozen_by_barrier: false,
         crashed_snapshot: None,
         last_crash_patch: None,
     })
@@ -834,15 +971,26 @@ pub async fn run_cluster_trial(
     cfg: &ClusterTrialConfig,
 ) -> Result<ClusterTrialReport> {
     validate_topology(&cfg.topology)?;
+    validate_cluster_fault_schedule(&cfg.topology, &cfg.fault_schedule)?;
     anyhow::ensure!(
-        cfg.workload.total_ops <= MAX_CLUSTER_OPS,
-        "cluster total_ops {} exceeds maximum ({MAX_CLUSTER_OPS})",
+        cfg.workload.total_ops > 0 && cfg.workload.total_ops <= MAX_CLUSTER_OPS,
+        "cluster total_ops {} must be in 1..={MAX_CLUSTER_OPS}",
         cfg.workload.total_ops
     );
     anyhow::ensure!(
-        cfg.workload.key_space <= MAX_CLUSTER_KEY_SPACE,
-        "cluster key_space {} exceeds maximum ({MAX_CLUSTER_KEY_SPACE})",
+        cfg.workload.key_space > 0 && cfg.workload.key_space <= MAX_CLUSTER_KEY_SPACE,
+        "cluster key_space {} must be in 1..={MAX_CLUSTER_KEY_SPACE}",
         cfg.workload.key_space
+    );
+    anyhow::ensure!(
+        cfg.workload.num_clients >= 1,
+        "cluster num_clients must be >= 1"
+    );
+    anyhow::ensure!(
+        cfg.workload.write_pct.saturating_add(cfg.workload.cas_pct) <= 100,
+        "cluster write_pct ({}) + cas_pct ({}) cannot exceed 100",
+        cfg.workload.write_pct,
+        cfg.workload.cas_pct
     );
     assets.validate()?;
 
@@ -1032,7 +1180,8 @@ pub async fn run_cluster_trial(
     // Drive the ClusterFaultSchedule concurrently while client workers execute!
     let fault_start = Instant::now();
     let mut prev_fault_time = fault_start;
-    let mut fault_errors: Vec<String> = Vec::new();
+    let mut recovery_errors: Vec<String> = Vec::new();
+    let mut harness_error: Option<anyhow::Error> = None;
 
     for sf in &cfg.fault_schedule.faults {
         // Wait for trigger; skip an unreachable single trigger (e.g. dead node flush) without dropping later Heal/Restart!
@@ -1055,6 +1204,7 @@ pub async fn run_cluster_trial(
         if let Err(e) = execute_cluster_fault_action(
             &sf.action,
             &mut guard,
+            &active_clients,
             base_disk,
             assets,
             &tools_path,
@@ -1065,22 +1215,43 @@ pub async fn run_cluster_trial(
         )
         .await
         {
-            fault_errors.push(format!("{e:#}"));
+            if matches!(sf.action, ClusterFaultAction::RestartNodes { .. }) {
+                recovery_errors.push(format!("{e:#}"));
+            } else {
+                harness_error = Some(e.context("cluster fault action failed"));
+                break;
+            }
         }
     }
 
     // Wait for all client tasks to complete.
     while let Some(res) = client_set.join_next().await {
         if let Err(je) = res {
-            fault_errors.push(format!("cluster client task failed: {je}"));
+            if harness_error.is_none() {
+                harness_error = Some(anyhow::anyhow!("cluster client task failed: {je}"));
+            }
         }
     }
     workload_done.store(true, Ordering::Release);
 
-    // Post-workload convergence: heal network, restart any still-crashed server nodes,
+    if let Some(err) = harness_error {
+        let _ = guard.teardown().await;
+        return Err(err);
+    }
+
+    // Post-workload convergence: heal network, release any filled disks (even if workload
+    // finished before a scheduled ReleaseDisk fired), restart any still-crashed server nodes,
     // wait briefly for quorum recovery, and run final read verification on every key!
     if let Some(sw) = guard.switch.as_ref() {
         sw.heal_all();
+    }
+    for srv in guard.servers.values_mut() {
+        if srv.disk_filled {
+            if let Some(vm) = srv.vm.as_mut() {
+                let _ = vm.release_disk().await;
+            }
+            srv.disk_filled = false;
+        }
     }
     let dead_nodes: Vec<u8> = guard
         .servers
@@ -1095,6 +1266,7 @@ pub async fn run_cluster_trial(
                 fault_schedule: None,
             },
             &mut guard,
+            &active_clients,
             base_disk,
             assets,
             &tools_path,
@@ -1105,7 +1277,7 @@ pub async fn run_cluster_trial(
         )
         .await
         {
-            fault_errors.push(format!("post-workload node restart failed: {e:#}"));
+            recovery_errors.push(format!("post-workload node restart failed: {e:#}"));
         }
         tokio::time::sleep(Duration::from_millis(cfg.target.cluster_settle_ms.min(2_500))).await;
     } else if !cfg.fault_schedule.faults.is_empty() {
@@ -1160,7 +1332,7 @@ pub async fn run_cluster_trial(
     }
 
     // Check quorum availability & per-node ext4 health / optional PackVerify.
-    for err in fault_errors {
+    for err in recovery_errors {
         violations.push(Violation {
             kind: ViolationKind::RecoveryHealthViolation,
             message: err,
@@ -1178,7 +1350,11 @@ pub async fn run_cluster_trial(
 
     let mut node_crash_disk_sha_prefixes = BTreeMap::new();
     let mut node_patches = BTreeMap::new();
+    let mut frozen_by_barrier_nodes = Vec::new();
     for (&nid, node) in &mut guard.servers {
+        if node.frozen_by_barrier {
+            frozen_by_barrier_nodes.push(nid);
+        }
         if let Some(patch) = &node.last_crash_patch {
             node_crash_disk_sha_prefixes.insert(
                 nid,
@@ -1308,6 +1484,7 @@ pub async fn run_cluster_trial(
         total_wall_ms,
         switch_stats,
         node_crash_disk_sha_prefixes,
+        frozen_by_barrier_nodes,
     };
 
     let failure_signature = if violations.is_empty() {
@@ -1418,16 +1595,24 @@ async fn wait_for_fault_trigger(
             let Some(nbd) = srv.nbd.as_ref() else {
                 return TriggerWait::Unreachable;
             };
-            while nbd.flushes_seen() < flushes {
+            if nbd.flushes_seen() >= flushes {
+                return TriggerWait::Met;
+            }
+            if nbd.is_frozen() {
+                return TriggerWait::Unreachable;
+            }
+            loop {
                 if all_clients_done() {
                     return TriggerWait::WorkloadDone;
                 }
-                if nbd.is_frozen() {
-                    return TriggerWait::Unreachable;
+                tokio::select! {
+                    biased;
+                    reached = nbd.wait_for_flush(flushes) => {
+                        return if reached { TriggerWait::Met } else { TriggerWait::Unreachable };
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            TriggerWait::Met
         }
         FaultTrigger::AtElapsedMs { ms } => {
             let dur = Duration::from_millis(ms.min(MAX_FAULT_WAIT_MS));
@@ -1462,6 +1647,7 @@ async fn wait_for_fault_trigger(
 async fn execute_cluster_fault_action(
     action: &ClusterFaultAction,
     guard: &mut ClusterGuard,
+    active_clients: &Arc<AtomicU64>,
     base_disk: &Arc<BaseDisk>,
     assets: &GuestAssets,
     tools_path: &Path,
@@ -1517,6 +1703,96 @@ async fn execute_cluster_fault_action(
                     // Atomically compute absolute trigger against live server counters under state lock.
                     nbd.set_relative_fault_schedule(schedule.clone())?;
                     srv.allow_preexisting_ext4_errors = true;
+                }
+            }
+        }
+        ClusterFaultAction::FillDisk { node, leave_bytes } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(vm) = srv.vm.as_mut() {
+                    // Use RunningVm's accel-scaled rpc_timeout directly (no outer cancellation timeout
+                    // that would drop RunningVm::call mid-flight and poison virtio-serial).
+                    let _ = vm
+                        .fill_disk(*leave_bytes)
+                        .await
+                        .with_context(|| format!("FillDisk failed on node {node}"))?;
+                    srv.disk_filled = true;
+                }
+            }
+        }
+        ClusterFaultAction::ReleaseDisk { node } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(vm) = srv.vm.as_mut() {
+                    let _ = vm
+                        .release_disk()
+                        .await
+                        .with_context(|| format!("ReleaseDisk failed on node {node}"))?;
+                    srv.disk_filled = false;
+                }
+            }
+        }
+        ClusterFaultAction::BlockAfterTcpPayload {
+            trigger_src,
+            trigger_dst,
+            block_src,
+            block_dst,
+        } => {
+            if let Some(sw) = guard.switch.as_ref() {
+                sw.block_after_tcp_payload(*trigger_src, *trigger_dst, *block_src, *block_dst);
+            }
+        }
+        ClusterFaultAction::PowerCutOnFlush {
+            node,
+            relative_flushes,
+            policy,
+            crash_seed,
+            timeout_ms,
+        } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(nbd) = srv.nbd.as_ref() {
+                    let _ = nbd.arm_relative_freeze_before_flush(*relative_flushes)?;
+                    let base_ms = (*timeout_ms).clamp(200, 15_000);
+                    let wait_ms = if matches!(accel, VmAccel::TcgIcount) {
+                        base_ms.saturating_mul(3)
+                    } else {
+                        base_ms
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                    loop {
+                        if nbd.is_frozen() || active_clients.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let slice = rem.min(Duration::from_millis(50));
+                        tokio::select! {
+                            biased;
+                            _ = nbd.wait_until_frozen() => break,
+                            _ = tokio::time::sleep(slice) => {}
+                        }
+                    }
+                    srv.frozen_by_barrier |= nbd.was_frozen_by_barrier();
+                    nbd.freeze();
+                }
+                if let Some(vm) = srv.vm.take() {
+                    let _ = vm.kill_hard().await;
+                }
+                if let Some(nbd) = srv.nbd.take() {
+                    let had_faults = nbd.faults_injected() > 0;
+                    let store = nbd.shutdown().await?;
+                    let outcome = apply_crash(
+                        store.durable_snapshot(),
+                        store.volatile_ops(),
+                        policy,
+                        crash_seed ^ ((*node as u64) << 40),
+                    );
+                    let patch = CowDiskPatch::from_snapshot(&outcome.snapshot)?;
+                    srv.crashed_snapshot = Some(outcome.snapshot);
+                    srv.last_crash_patch = Some(patch);
+                    if had_faults {
+                        srv.allow_preexisting_ext4_errors = true;
+                    }
                 }
             }
         }
@@ -1614,6 +1890,7 @@ async fn execute_cluster_fault_action(
                         restarted.allow_preexisting_ext4_errors = allow_err;
                         if let Some(old) = guard.servers.get(&nid) {
                             restarted.last_crash_patch = old.last_crash_patch.clone();
+                            restarted.frozen_by_barrier = old.frozen_by_barrier;
                         }
                         guard.servers.insert(nid, restarted);
                     }

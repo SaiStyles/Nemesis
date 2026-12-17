@@ -5,7 +5,7 @@
     "kind": "generic_pack",
     "name": "valkey-9.2.2-concurrent",
     "tools_img": ".nemesis-cache/packs/valkey.img",
-    "tools_sha256": "bb79848c423ad82012a32176f172ee4dc40c1ceecd31c1200bc746013e5a1b6e",
+    "tools_sha256": "35cd6ee248890dd6fde9e6113578f0a3ed389d70865e8be4aee595e759d9ac52",
     "adapter": "bin/nemesis-adapter",
     "config_json": "{\"aof_use_rdb_preamble\":false,\"rewrite_every\":2,\"wait_rewrite\":false}",
     "mix_deletes": true,

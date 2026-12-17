@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "nemesis_version": "0.1.0",
+  "target": {
+    "kind": "generic_pack",
+    "name": "prometheus-3.17.0-tsdb-checkpoint-fsync-eio",
+    "tools_img": ".nemesis-cache/packs/prometheus-tsdb.img",
+    "tools_sha256": "35b923f464dc9f15c651b2329553e6622554bf71e07a1d96eb73eb495e050a77",
+    "adapter": "bin/nemesis-adapter",
+    "config_json": "{\"wal_segment_size\":32768,\"checkpoint_after_op\":5,\"checkpoint_mint\":100,\"close_after_checkpoint\":true}",
+    "mix_deletes": false,
+    "memory_mb": 256
+  },
+  "workload": {
+    "workload_seed": 1,
+    "total_ops": 5,
+    "crash_after_op": 5,
+    "value_bytes": 40960,
+    "trigger_writeback": true
+  },
+  "crash": {
+    "seed": 42,
+    "policy": {
+      "mode": "keep_all_unflushed"
+    },
+    "accel": "kvm",
+    "fault_schedule": {
+      "fail_write_at": 16,
+      "error": "eio",
+      "sticky": false
+    }
+  },
+  "acked_op_count": 5,
+  "bootstrap_completed": false,
+  "acknowledged_count": 5,
+  "expected_failure": {
+    "violation_kinds": [
+      "lost_acknowledged_write"
+    ],
+    "missing_key_count": 3,
+    "mismatched_key_count": 0,
+    "integrity_ok": true,
+    "mount_ok": true,
+    "digest_sha256": "2c843051b5f7ba60fdf25883ce79ca1cd3dd26bb7ce47f188c7ab80659c1eb9e"
+  },
+  "nbd_summary": {
+    "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
+    "pre_crash_durable_sha256": "c693b1e3366a33021eace1cd106277cca89351134f6ac13a84e4accdc9c687b8",
+    "post_crash_disk_sha256": "c693b1e3366a33021eace1cd106277cca89351134f6ac13a84e4accdc9c687b8",
+    "writes": 40,
+    "fua_writes": 0,
+    "flushes": 28,
+    "volatile_ops_total": 0,
+    "volatile_ops_kept": 0,
+    "volatile_ops_dropped": 0,
+    "volatile_ops_torn": 0,
+    "dirty_sectors_post_crash": 1696,
+    "faults_injected": 1
+  },
+  "exact_disk_patch_file": "prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed.cow.json"
+}
