@@ -2,12 +2,15 @@ use anyhow::{Context, Result};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -19,6 +22,8 @@ pub type NodeId = u8;
 const MAX_FRAME_LEN: usize = 65_536;
 const OUTBOUND_QUEUE_CAP: usize = 512;
 const MAX_TRACE_EVENTS: usize = 100_000;
+/// Per-node cap on learned unicast MAC entries so a hostile guest cannot OOM the switch or evict peers.
+const MAX_MACS_PER_NODE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct NetSwitchConfig {
@@ -47,6 +52,7 @@ pub enum NetAction {
     Broadcast,
     DropPartition,
     DropRandom,
+    DropQueueFull,
     Duplicate,
     DelayForward,
 }
@@ -72,33 +78,145 @@ pub struct NetSwitchStats {
     pub frames_duplicated: u64,
     pub frames_delayed: u64,
     pub frames_dropped_disconnected: u64,
+    #[serde(default)]
+    pub frames_dropped_queue_full: u64,
+}
+
+/// Outbound frame queued to a node's writer task (bounded by `OUTBOUND_QUEUE_CAP`).
+struct OutboundFrame {
+    deliver_at: Option<Instant>,
+    seq: u64,
+    data: Vec<u8>,
+}
+
+/// Aborts the wrapped task automatically on drop so parent cancellation can never leak writer tasks.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Removes bound Unix socket files automatically if `NetSwitchHandle::start()` fails partway through.
+struct SocketPathsGuard {
+    paths: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+impl SocketPathsGuard {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            disarmed: false,
+        }
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SocketPathsGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn seed_for_link(base_seed: u64, src: NodeId, dst: NodeId) -> u64 {
+    let link_key = ((src as u64) << 8) | (dst as u64);
+    splitmix64(base_seed ^ splitmix64(link_key.wrapping_mul(0x517cc1b727220a95)))
 }
 
 struct SwitchState {
     started_at: Instant,
+    base_seed: u64,
     nodes: Vec<NodeId>,
     mac_table: HashMap<[u8; 6], NodeId>,
-    senders: BTreeMap<NodeId, mpsc::Sender<Vec<u8>>>,
+    mac_counts: HashMap<NodeId, usize>,
+    senders: BTreeMap<NodeId, mpsc::Sender<OutboundFrame>>,
     faults: NetFaultMatrix,
-    rng: ChaCha8Rng,
+    /// Independent per-link RNGs so multi-node scheduling jitter never alters link fault sequences.
+    link_rngs: BTreeMap<(NodeId, NodeId), ChaCha8Rng>,
     stats: NetSwitchStats,
     trace: Vec<NetFaultEvent>,
     next_seq: u64,
+    next_outbound_seq: u64,
 }
 
 impl SwitchState {
     fn new(nodes: Vec<NodeId>, seed: u64) -> Self {
         Self {
             started_at: Instant::now(),
+            base_seed: seed,
             nodes,
             mac_table: HashMap::new(),
+            mac_counts: HashMap::new(),
             senders: BTreeMap::new(),
             faults: NetFaultMatrix::default(),
-            rng: ChaCha8Rng::seed_from_u64(seed),
+            link_rngs: BTreeMap::new(),
             stats: NetSwitchStats::default(),
             trace: Vec::new(),
             next_seq: 1,
+            next_outbound_seq: 1,
         }
+    }
+
+    fn link_rng(&mut self, src: NodeId, dst: NodeId) -> &mut ChaCha8Rng {
+        let base = self.base_seed;
+        self.link_rngs
+            .entry((src, dst))
+            .or_insert_with(|| ChaCha8Rng::seed_from_u64(seed_for_link(base, src, dst)))
+    }
+
+    fn learn_mac(&mut self, src_mac: [u8; 6], node: NodeId) {
+        // Ignore zero, broadcast, and multicast source MACs (RFC / IEEE 802.3 invalid source MACs).
+        if src_mac == [0u8; 6] || (src_mac[0] & 0x01) != 0 {
+            return;
+        }
+        if let Some(&existing_node) = self.mac_table.get(&src_mac) {
+            if existing_node == node {
+                return;
+            }
+            // Enforce per-node cap before reassigning ownership from another node.
+            let node_count = self.mac_counts.get(&node).copied().unwrap_or(0);
+            if node_count >= MAX_MACS_PER_NODE {
+                return;
+            }
+            if let Some(prev_cnt) = self.mac_counts.get_mut(&existing_node) {
+                *prev_cnt = prev_cnt.saturating_sub(1);
+            }
+            self.mac_table.insert(src_mac, node);
+            *self.mac_counts.entry(node).or_insert(0) += 1;
+            return;
+        }
+        let node_count = self.mac_counts.get(&node).copied().unwrap_or(0);
+        if node_count >= MAX_MACS_PER_NODE {
+            return;
+        }
+        self.mac_table.insert(src_mac, node);
+        *self.mac_counts.entry(node).or_insert(0) += 1;
+    }
+
+    fn purge_node_macs(&mut self, node: NodeId) {
+        self.mac_table.retain(|_, &mut owner| owner != node);
+        self.mac_counts.remove(&node);
     }
 
     fn record(
@@ -144,6 +262,12 @@ impl NetSwitchHandle {
     /// Listeners stay alive across VM power-cuts so rebooted VMs reconnect seamlessly.
     pub async fn start(cfg: NetSwitchConfig) -> Result<Self> {
         anyhow::ensure!(!cfg.nodes.is_empty(), "NetSwitchConfig.nodes cannot be empty");
+        for &node_id in &cfg.nodes {
+            anyhow::ensure!(
+                (1..=254).contains(&node_id),
+                "invalid node_id {node_id}: must be in 1..=254 (usable IPv4 host ID on 10.77.0.0/24)"
+            );
+        }
         std::fs::create_dir_all(&cfg.socket_dir).with_context(|| {
             format!("failed to create switch socket dir {}", cfg.socket_dir.display())
         })?;
@@ -152,11 +276,9 @@ impl NetSwitchHandle {
         unique_nodes.sort_unstable();
         unique_nodes.dedup();
 
-        let state = Arc::new(Mutex::new(SwitchState::new(unique_nodes.clone(), cfg.seed)));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut sockets = BTreeMap::new();
-        let mut tasks = Vec::with_capacity(unique_nodes.len());
-
+        // Pre-bind ALL listeners before spawning any tasks; guard removes partial sockets on error.
+        let mut sock_guard = SocketPathsGuard::new();
+        let mut bound: Vec<(NodeId, PathBuf, UnixListener)> = Vec::with_capacity(unique_nodes.len());
         for &node_id in &unique_nodes {
             let sock_path = cfg.socket_dir.join(format!("net-node-{node_id}.sock"));
             if sock_path.exists() {
@@ -165,8 +287,17 @@ impl NetSwitchHandle {
             let listener = UnixListener::bind(&sock_path).with_context(|| {
                 format!("failed to bind switch socket {}", sock_path.display())
             })?;
-            sockets.insert(node_id, sock_path);
+            sock_guard.push(sock_path.clone());
+            bound.push((node_id, sock_path, listener));
+        }
 
+        let state = Arc::new(Mutex::new(SwitchState::new(unique_nodes, cfg.seed)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sockets = BTreeMap::new();
+        let mut tasks = Vec::with_capacity(bound.len());
+
+        for (node_id, sock_path, listener) in bound {
+            sockets.insert(node_id, sock_path);
             let st = Arc::clone(&state);
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
@@ -174,6 +305,7 @@ impl NetSwitchHandle {
             }));
         }
 
+        sock_guard.disarm();
         Ok(Self {
             sockets,
             state,
@@ -257,87 +389,217 @@ impl Drop for NetSwitchHandle {
     }
 }
 
+/// Bounded per-node outbound writer handling BOTH immediate frames and delayed frames
+/// via a bounded min-heap (zero per-frame `tokio::spawn` tasks!).
+async fn run_node_writer(
+    mut writer: OwnedWriteHalf,
+    mut rx: mpsc::Receiver<OutboundFrame>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut delayed: BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>> = BinaryHeap::new();
+    let mut rx_closed = false;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        // Flush any delayed frames whose delivery deadline has already elapsed.
+        let now = Instant::now();
+        while let Some(Reverse((due, _, _))) = delayed.peek() {
+            if *due <= now {
+                let Reverse((_, _, data)) = delayed.pop().unwrap();
+                if write_qemu_frame(&mut writer, &data).await.is_err() {
+                    return;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if rx_closed && delayed.is_empty() {
+            break;
+        }
+
+        // Only accept new messages from `rx` when delayed buffer stays strictly bounded.
+        let can_recv = !rx_closed && delayed.len() < OUTBOUND_QUEUE_CAP;
+        let next_due = delayed.peek().map(|Reverse((due, _, _))| *due);
+
+        enum WriterEvent {
+            Shutdown,
+            Wake,
+            Frame(OutboundFrame),
+            Closed,
+        }
+
+        let ev = match (can_recv, next_due) {
+            (true, Some(due)) => {
+                let sleep_fut = tokio::time::sleep_until(tokio::time::Instant::from_std(due));
+                tokio::pin!(sleep_fut);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&s| s) => WriterEvent::Shutdown,
+                    _ = &mut sleep_fut => WriterEvent::Wake,
+                    maybe_frame = rx.recv() => match maybe_frame {
+                        Some(f) => WriterEvent::Frame(f),
+                        None => WriterEvent::Closed,
+                    },
+                }
+            }
+            (true, None) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&s| s) => WriterEvent::Shutdown,
+                    maybe_frame = rx.recv() => match maybe_frame {
+                        Some(f) => WriterEvent::Frame(f),
+                        None => WriterEvent::Closed,
+                    },
+                }
+            }
+            (false, Some(due)) => {
+                let sleep_fut = tokio::time::sleep_until(tokio::time::Instant::from_std(due));
+                tokio::pin!(sleep_fut);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|&s| s) => WriterEvent::Shutdown,
+                    _ = &mut sleep_fut => WriterEvent::Wake,
+                }
+            }
+            (false, None) => WriterEvent::Shutdown,
+        };
+
+        match ev {
+            WriterEvent::Shutdown => break,
+            WriterEvent::Wake => {}
+            WriterEvent::Closed => rx_closed = true,
+            WriterEvent::Frame(frame) => {
+                if let Some(at) = frame.deliver_at {
+                    if at <= Instant::now() {
+                        if write_qemu_frame(&mut writer, &frame.data).await.is_err() {
+                            return;
+                        }
+                    } else {
+                        delayed.push(Reverse((at, frame.seq, frame.data)));
+                    }
+                } else if write_qemu_frame(&mut writer, &frame.data).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn cleanup_node_connection(
+    state: &Arc<Mutex<SwitchState>>,
+    node_id: NodeId,
+    tx: &mpsc::Sender<OutboundFrame>,
+) {
+    let mut st = state.lock().unwrap();
+    if let Some(cur) = st.senders.get(&node_id) {
+        if cur.same_channel(tx) {
+            st.senders.remove(&node_id);
+        }
+    }
+    st.purge_node_macs(node_id);
+}
+
 async fn run_node_listener(
     node_id: NodeId,
     listener: UnixListener,
     state: Arc<Mutex<SwitchState>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut pending_stream: Option<UnixStream> = None;
+
     loop {
-        let accept_res = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let stream = if let Some(s) = pending_stream.take() {
+            s
+        } else {
+            let accept_res = tokio::select! {
+                biased;
+                res = shutdown.wait_for(|&s| s) => {
+                    // Break on BOTH shutdown=true (`Ok`) AND `shutdown_tx` dropped (`Err`) — never spin!
+                    let _ = res;
                     break;
                 }
-                continue;
-            }
-            res = listener.accept() => res,
-        };
-
-        let (stream, _) = match accept_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!("nemesis-net node {node_id} accept error: {e}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
+                res = listener.accept() => res,
+            };
+            match accept_res {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    warn!("nemesis-net node {node_id} accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
             }
         };
 
         debug!("nemesis-net node {node_id} connected");
-        let (mut reader, mut writer) = stream.into_split();
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_CAP);
+        let (mut reader, writer) = stream.into_split();
+        let (tx, rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_QUEUE_CAP);
 
         {
             let mut st = state.lock().unwrap();
             st.senders.insert(node_id, tx.clone());
         }
 
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if write_qemu_frame(&mut writer, &frame).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let writer_shutdown = shutdown.clone();
+        let mut writer_guard = AbortOnDrop(tokio::spawn(async move {
+            run_node_writer(writer, rx, writer_shutdown).await;
+        }));
 
         loop {
-            let read_res = tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+            tokio::select! {
+                biased;
+                res = shutdown.wait_for(|&s| s) => {
+                    let _ = res;
+                    break;
+                }
+                // Preempt lingering/half-open old connection immediately when a rebooted VM reconnects!
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((new_stream, _)) => {
+                            debug!("nemesis-net node {node_id} reconnected; replacing prior connection");
+                            pending_stream = Some(new_stream);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!("nemesis-net node {node_id} accept error during active conn: {e}");
+                        }
                     }
-                    continue;
                 }
-                res = read_qemu_frame(&mut reader) => res,
-            };
-
-            match read_res {
-                Ok(Some(frame)) => {
-                    route_frame(node_id, frame, &state);
-                }
-                Ok(None) => {
-                    debug!("nemesis-net node {node_id} disconnected cleanly");
+                // Evict dead sender promptly if outbound writer fails on broken socket.
+                _ = &mut writer_guard.0 => {
+                    debug!("nemesis-net node {node_id} writer exited");
                     break;
                 }
-                Err(e) => {
-                    debug!("nemesis-net node {node_id} read closed: {e}");
-                    break;
+                read_res = read_qemu_frame(&mut reader) => {
+                    match read_res {
+                        Ok(Some(frame)) => {
+                            route_frame(node_id, frame, &state);
+                        }
+                        Ok(None) => {
+                            debug!("nemesis-net node {node_id} disconnected cleanly");
+                            break;
+                        }
+                        Err(e) => {
+                            debug!("nemesis-net node {node_id} read closed: {e}");
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        writer_task.abort();
-        let _ = writer_task.await;
+        // Abort & await writer task cleanly before cleaning up sender/MAC table.
+        writer_guard.0.abort();
+        let _ = (&mut writer_guard.0).await;
+        drop(writer_guard);
 
-        {
-            let mut st = state.lock().unwrap();
-            // Only remove if no newer reconnect already replaced it.
-            if let Some(cur) = st.senders.get(&node_id) {
-                if cur.same_channel(&tx) {
-                    st.senders.remove(&node_id);
-                }
-            }
-        }
+        cleanup_node_connection(&state, node_id, &tx);
 
         if *shutdown.borrow() {
             break;
@@ -386,105 +648,128 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     let is_broadcast_or_mcast = dst_mac == [0xff; 6] || (dst_mac[0] & 0x01) != 0;
 
-    // Collect deliveries while holding the lock briefly, then dispatch outside the lock.
-    enum Delivery {
-        Immediate(mpsc::Sender<Vec<u8>>, Vec<u8>),
-        Delayed(mpsc::Sender<Vec<u8>>, Vec<u8>, Duration),
-    }
+    let mut st = state.lock().unwrap();
+    st.stats.frames_rx += 1;
+    st.learn_mac(src_mac, src);
 
-    let mut deliveries: Vec<Delivery> = Vec::new();
-    {
-        let mut st = state.lock().unwrap();
-        st.stats.frames_rx += 1;
-        st.mac_table.insert(src_mac, src);
-
-        let targets: Vec<(NodeId, bool)> = if is_broadcast_or_mcast {
-            st.nodes
-                .iter()
-                .copied()
-                .filter(|&n| n != src)
-                .map(|n| (n, true))
-                .collect()
-        } else if let Some(&learned_dst) = st.mac_table.get(&dst_mac) {
-            if learned_dst == src {
-                Vec::new()
-            } else {
-                vec![(learned_dst, false)]
-            }
+    let targets: Vec<(NodeId, bool)> = if is_broadcast_or_mcast {
+        st.nodes
+            .iter()
+            .copied()
+            .filter(|&n| n != src)
+            .map(|n| (n, true))
+            .collect()
+    } else if let Some(&learned_dst) = st.mac_table.get(&dst_mac) {
+        if learned_dst == src {
+            Vec::new()
         } else {
-            // Unknown unicast: flood like a real L2 learning switch.
-            st.nodes
-                .iter()
-                .copied()
-                .filter(|&n| n != src)
-                .map(|n| (n, true))
-                .collect()
+            vec![(learned_dst, false)]
+        }
+    } else {
+        // Unknown unicast: flood like a real L2 learning switch.
+        st.nodes
+            .iter()
+            .copied()
+            .filter(|&n| n != src)
+            .map(|n| (n, true))
+            .collect()
+    };
+
+    let drop_pct = st.faults.drop_pct;
+    let dup_pct = st.faults.duplicate_pct;
+    let delay_ms = st.faults.delay_ms;
+
+    for (dst, was_flood) in targets {
+        if st.faults.blocked_links.contains(&(src, dst)) {
+            st.stats.frames_dropped_partition += 1;
+            st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropPartition);
+            continue;
+        }
+        // Check receiver connectivity BEFORE rolling drop_pct so dead nodes don't skew RNG or random-drop stats.
+        let Some(sender) = st.senders.get(&dst).cloned() else {
+            st.stats.frames_dropped_disconnected += 1;
+            continue;
         };
+        if drop_pct > 0 && st.link_rng(src, dst).gen_range(0..100) < drop_pct {
+            st.stats.frames_dropped_random += 1;
+            st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropRandom);
+            continue;
+        }
 
-        let drop_pct = st.faults.drop_pct;
-        let dup_pct = st.faults.duplicate_pct;
-        let delay_ms = st.faults.delay_ms;
-
-        for (dst, was_flood) in targets {
-            if st.faults.blocked_links.contains(&(src, dst)) {
-                st.stats.frames_dropped_partition += 1;
-                st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropPartition);
-                continue;
-            }
-            if drop_pct > 0 && st.rng.gen_range(0..100) < drop_pct {
-                st.stats.frames_dropped_random += 1;
-                st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropRandom);
-                continue;
-            }
-            let Some(sender) = st.senders.get(&dst).cloned() else {
-                st.stats.frames_dropped_disconnected += 1;
-                continue;
-            };
-
-            let dup = dup_pct > 0 && st.rng.gen_range(0..100) < dup_pct;
+        let (dup, delay, dup_delay) = {
+            let rng = st.link_rng(src, dst);
+            let dup = dup_pct > 0 && rng.gen_range(0..100) < dup_pct;
             let delay = if delay_ms > 0 {
-                st.rng.gen_range(1..=delay_ms)
+                rng.gen_range(1..=delay_ms)
             } else {
                 0
             };
-
-            if delay > 0 {
-                st.stats.frames_delayed += 1;
-                st.record(src, Some(dst), ethertype, frame.len(), NetAction::DelayForward);
-                deliveries.push(Delivery::Delayed(
-                    sender.clone(),
-                    frame.clone(),
-                    Duration::from_millis(delay),
-                ));
+            // Route duplicates through the same bounded delay pipeline so delay invariants hold.
+            let dup_delay = if dup && delay_ms > 0 {
+                rng.gen_range(1..=delay_ms)
             } else {
-                if was_flood {
+                0
+            };
+            (dup, delay, dup_delay)
+        };
+
+        let out_seq = st.next_outbound_seq;
+        st.next_outbound_seq += 1;
+        let deliver_at = if delay > 0 {
+            Some(Instant::now() + Duration::from_millis(delay))
+        } else {
+            None
+        };
+        match sender.try_send(OutboundFrame {
+            deliver_at,
+            seq: out_seq,
+            data: frame.clone(),
+        }) {
+            Ok(()) => {
+                if delay > 0 {
+                    st.stats.frames_delayed += 1;
+                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::DelayForward);
+                } else if was_flood {
                     st.stats.frames_broadcast += 1;
                     st.record(src, Some(dst), ethertype, frame.len(), NetAction::Broadcast);
                 } else {
                     st.stats.frames_forwarded += 1;
                     st.record(src, Some(dst), ethertype, frame.len(), NetAction::Forward);
                 }
-                deliveries.push(Delivery::Immediate(sender.clone(), frame.clone()));
             }
-
-            if dup {
-                st.stats.frames_duplicated += 1;
-                st.record(src, Some(dst), ethertype, frame.len(), NetAction::Duplicate);
-                deliveries.push(Delivery::Immediate(sender, frame.clone()));
+            Err(TrySendError::Full(_)) => {
+                st.stats.frames_dropped_queue_full += 1;
+                st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropQueueFull);
+            }
+            Err(TrySendError::Closed(_)) => {
+                st.stats.frames_dropped_disconnected += 1;
             }
         }
-    }
 
-    for d in deliveries {
-        match d {
-            Delivery::Immediate(tx, buf) => {
-                let _ = tx.try_send(buf);
-            }
-            Delivery::Delayed(tx, buf, dur) => {
-                tokio::spawn(async move {
-                    tokio::time::sleep(dur).await;
-                    let _ = tx.try_send(buf);
-                });
+        if dup {
+            let dup_seq = st.next_outbound_seq;
+            st.next_outbound_seq += 1;
+            let dup_at = if dup_delay > 0 {
+                Some(Instant::now() + Duration::from_millis(dup_delay))
+            } else {
+                None
+            };
+            match sender.try_send(OutboundFrame {
+                deliver_at: dup_at,
+                seq: dup_seq,
+                data: frame.clone(),
+            }) {
+                Ok(()) => {
+                    st.stats.frames_duplicated += 1;
+                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::Duplicate);
+                }
+                Err(TrySendError::Full(_)) => {
+                    st.stats.frames_dropped_queue_full += 1;
+                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropQueueFull);
+                }
+                Err(TrySendError::Closed(_)) => {
+                    st.stats.frames_dropped_disconnected += 1;
+                }
             }
         }
     }
@@ -493,8 +778,18 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::UnixStream;
     use tokio::time::timeout;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("nemesis-net-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     fn make_eth_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(14 + payload.len());
@@ -507,8 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn l2_switch_learning_asymmetric_partition_and_duplication() -> Result<()> {
-        let tmp = std::env::temp_dir().join(format!("nemesis-net-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = unique_tmp_dir("basic");
 
         let sw = NetSwitchHandle::start(NetSwitchConfig {
             nodes: vec![1, 2, 3],
@@ -577,9 +871,10 @@ mod tests {
             Some(allowed_12)
         );
 
-        // 3. Heal and test 100% duplication.
+        // 3. Heal and test 100% duplication + bounded delay pipeline.
         sw.heal_all();
         sw.set_duplicate_pct(100);
+        sw.set_delay_ms(15);
         let dup_frame = make_eth_frame(m3, m1, 0x0800, b"dup-me");
         write_qemu_frame(&mut s1, &dup_frame).await?;
         assert_eq!(
@@ -594,7 +889,119 @@ mod tests {
         let stats = sw.stats();
         assert!(stats.frames_dropped_partition >= 1);
         assert!(stats.frames_duplicated >= 1);
+        assert!(stats.frames_delayed >= 1);
         assert!(!sw.trace().is_empty());
+
+        sw.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_node_ids_and_cleans_up_on_partial_bind_error() -> Result<()> {
+        let tmp = unique_tmp_dir("invalid");
+        assert!(NetSwitchHandle::start(NetSwitchConfig {
+            nodes: vec![0, 1],
+            socket_dir: tmp.clone(),
+            seed: 1,
+        })
+        .await
+        .is_err());
+        assert!(NetSwitchHandle::start(NetSwitchConfig {
+            nodes: vec![1, 255],
+            socket_dir: tmp.clone(),
+            seed: 1,
+        })
+        .await
+        .is_err());
+
+        // Construct a socket_dir long enough so net-node-9.sock succeeds (<108B) and net-node-10.sock fails (>107B)
+        // or exceeds SUN_LEN -> verify zero sockets remain on disk after error!
+        let mut long_dir = tmp.clone();
+        while long_dir.join("net-node-9.sock").to_string_lossy().len() < 106 {
+            long_dir = long_dir.join("abcdefghij");
+        }
+        let s = long_dir.to_string_lossy().to_string();
+        let pad_needed = 107usize.saturating_sub(s.len() + "/net-node-9.sock".len());
+        let exact_dir = if pad_needed > 0 {
+            PathBuf::from(format!("{s}/{}", "x".repeat(pad_needed)))
+        } else {
+            long_dir
+        };
+        let res = NetSwitchHandle::start(NetSwitchConfig {
+            nodes: vec![9, 100],
+            socket_dir: exact_dir.clone(),
+            seed: 1,
+        })
+        .await;
+        if res.is_err() {
+            assert!(
+                !exact_dir.join("net-node-9.sock").exists(),
+                "partial bind leaked net-node-9.sock"
+            );
+        } else if let Ok(sw) = res {
+            sw.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_preempts_lingering_connection_and_mac_table_is_bounded() -> Result<()> {
+        let tmp = unique_tmp_dir("reconn");
+        let sw = NetSwitchHandle::start(NetSwitchConfig {
+            nodes: vec![1, 2],
+            socket_dir: tmp.clone(),
+            seed: 99,
+        })
+        .await?;
+
+        let mut s1 = UnixStream::connect(sw.socket_path(1).unwrap()).await?;
+        let _lingering_s2 = UnixStream::connect(sw.socket_path(2).unwrap()).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Reconnect node 2 WITHOUT closing `_lingering_s2` — switch MUST accept immediately!
+        let mut new_s2 = UnixStream::connect(sw.socket_path(2).unwrap()).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let m1 = NetSwitchHandle::mac_for_node(1);
+        let m2 = NetSwitchHandle::mac_for_node(2);
+        let msg = make_eth_frame(m2, m1, 0x0800, b"after-reconnect");
+        write_qemu_frame(&mut s1, &msg).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), read_qemu_frame(&mut new_s2)).await??,
+            Some(msg)
+        );
+
+        // Flood randomized + multicast/zero source MACs from node 1 -> mac_table must stay bounded and reject mcast!
+        let mcast_src = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+        write_qemu_frame(&mut s1, &make_eth_frame([0xff; 6], mcast_src, 0x0800, b"mcast")).await?;
+        write_qemu_frame(&mut s1, &make_eth_frame([0xff; 6], [0; 6], 0x0800, b"zero")).await?;
+        for i in 0..200u16 {
+            let fake_mac = [0x02, 0x00, 0x00, 0x00, (i >> 8) as u8, (i & 0xff) as u8];
+            write_qemu_frame(&mut s1, &make_eth_frame(m2, fake_mac, 0x0800, b"flood")).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let st = sw.state.lock().unwrap();
+            assert!(!st.mac_table.contains_key(&mcast_src));
+            assert!(!st.mac_table.contains_key(&[0; 6]));
+            assert!(
+                st.mac_table.len() <= MAX_MACS_PER_NODE * 2,
+                "mac_table grew unbounded: {}",
+                st.mac_table.len()
+            );
+        }
+
+        // Disconnected node frames must count as disconnected, NOT random drops!
+        drop(new_s2);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        sw.set_drop_pct(100);
+        write_qemu_frame(&mut s1, &make_eth_frame([0xff; 6], m1, 0x0800, b"to-dead")).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let stats = sw.stats();
+        assert_eq!(stats.frames_dropped_random, 0);
+        assert!(stats.frames_dropped_disconnected >= 1);
 
         sw.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

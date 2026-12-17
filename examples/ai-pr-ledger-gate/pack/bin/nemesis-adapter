@@ -32,6 +32,21 @@ json_field() {
   printf '%s' "$2" | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
+json_escape() {
+  # Escape \, ", and control chars so arbitrary SQLite diagnostics/corrupt rows always emit valid JSON.
+  printf '%s' "$1" | awk '
+    BEGIN { ORS="" }
+    {
+      if (NR > 1) printf "\\n"
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\r/, "\\r")
+      gsub(/\t/, "\\t")
+      printf "%s", $0
+    }
+  '
+}
+
 if [ "$MODE" = "open" ]; then
   "$SQLITE" -batch "$DB" <<SQL >/dev/null
 .bail on
@@ -82,34 +97,76 @@ fi
 
 if [ "$MODE" = "verify" ]; then
   if [ ! -f "$DB" ]; then
+    if [ -f "${DB}-wal" ]; then
+      printf '{"integrity_ok":false,"integrity_output":"orphaned ledger.db-wal without ledger.db","entries":{},"error":"orphaned ledger.db-wal without ledger.db"}\n'
+      exit 1
+    fi
     printf '{"integrity_ok":true,"integrity_output":"ok (no ledger.db yet)","entries":{}}\n'
     exit 0
   fi
 
-  CHECK_OUT="$("$SQLITE" -batch "$DB" "PRAGMA integrity_check;" 2>&1 || true)"
-  if [ "$CHECK_OUT" != "ok" ]; then
-    ESC="$(printf '%s' "$CHECK_OUT" | tr '\n\r"' '   ')"
+  set +e
+  CHECK_OUT="$("$SQLITE" -batch "$DB" "PRAGMA integrity_check;" 2>&1)"
+  CHECK_RC=$?
+  set -e
+  if [ "$CHECK_RC" -ne 0 ] || [ "$CHECK_OUT" != "ok" ]; then
+    ESC="$(json_escape "$CHECK_OUT")"
     printf '{"integrity_ok":false,"integrity_output":"%s","entries":{},"error":"%s"}\n' "$ESC" "$ESC"
     exit 1
   fi
 
-  ROWS="$("$SQLITE" -batch -separator '|' "$DB" "SELECT k, v FROM ledger ORDER BY k;" 2>/dev/null || true)"
-  ENTRIES="{"
-  FIRST=1
-  if [ -n "$ROWS" ]; then
-    while IFS='|' read -r k v; do
-      [ -n "$k" ] || continue
-      if [ "$FIRST" -eq 1 ]; then
-        FIRST=0
-      else
-        ENTRIES="$ENTRIES,"
-      fi
-      ENTRIES="$ENTRIES\"$k\":\"$v\""
-    done <<EOF
-$ROWS
-EOF
+  ERR_FILE="$(mktemp)"
+  set +e
+  ROWS="$("$SQLITE" -batch -noheader "$DB" "SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM ledger ORDER BY k;" 2>"$ERR_FILE")"
+  SEL_RC=$?
+  SEL_ERR="$(cat "$ERR_FILE")"
+  rm -f "$ERR_FILE"
+  set -e
+
+  if [ "$SEL_RC" -ne 0 ]; then
+    case "$SEL_ERR" in
+      *"no such table: ledger"*)
+        # Clean DB created before table creation commit
+        printf '{"integrity_ok":true,"integrity_output":"ok (ledger table not created yet)","entries":{}}\n'
+        exit 0
+        ;;
+      *)
+        ESC="$(json_escape "$SEL_ERR")"
+        printf '{"integrity_ok":false,"integrity_output":"%s","entries":{},"error":"%s"}\n' "$ESC" "$ESC"
+        exit 1
+        ;;
+    esac
   fi
-  ENTRIES="$ENTRIES}"
+
+  # Decode hex rows safely and emit strictly JSON-escaped key/value strings (zero delimiter injection!).
+  ENTRIES="$(printf '%s\n' "$ROWS" | awk -F'|' '
+    function hex2str(h,    i, c, v, out, hi, lo) {
+      out = ""
+      for (i = 1; i <= length(h); i += 2) {
+        hi = index("0123456789ABCDEF", toupper(substr(h, i, 1))) - 1
+        lo = index("0123456789ABCDEF", toupper(substr(h, i + 1, 1))) - 1
+        if (hi < 0 || lo < 0) return "__HEX_ERR__"
+        v = hi * 16 + lo
+        if (v == 92) out = out "\\\\"
+        else if (v == 34) out = out "\\\""
+        else if (v == 10) out = out "\\n"
+        else if (v == 13) out = out "\\r"
+        else if (v == 9) out = out "\\t"
+        else if (v < 32 || v >= 127) out = out sprintf("\\u%04x", v)
+        else out = out sprintf("%c", v)
+      }
+      return out
+    }
+    BEGIN { printf "{"; first = 1 }
+    NF == 2 && length($1) > 0 {
+      k = hex2str($1)
+      v = hex2str($2)
+      if (!first) printf ","
+      first = 0
+      printf "\"%s\":\"%s\"", k, v
+    }
+    END { printf "}" }
+  ')"
   printf '{"integrity_ok":true,"integrity_output":"ok","entries":%s}\n' "$ENTRIES"
   exit 0
 fi

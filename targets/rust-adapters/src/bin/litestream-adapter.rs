@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -32,10 +33,17 @@ impl Default for LitestreamConfig {
 }
 
 fn parse_cfg(raw: &str) -> Result<LitestreamConfig, String> {
-    if raw.trim().is_empty() {
-        return Ok(LitestreamConfig::default());
+    let cfg: LitestreamConfig = if raw.trim().is_empty() {
+        LitestreamConfig::default()
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("invalid litestream config JSON: {e}"))?
+    };
+    match cfg.mode.as_str() {
+        "once" | "daemon" => Ok(cfg),
+        other => Err(format!(
+            "invalid litestream mode {other:?} (expected once|daemon)"
+        )),
     }
-    serde_json::from_str(raw).map_err(|e| format!("invalid litestream config JSON: {e}"))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -183,10 +191,13 @@ impl NemesisAdapter for LitestreamAdapter {
                 .map_err(|e| format!("spawn litestream daemon failed: {e}"))?;
 
             let deadline = Instant::now() + Duration::from_secs(6);
-            while !sock_path.exists() {
+            loop {
                 if let Ok(Some(st)) = child.try_wait() {
                     let log = fs::read_to_string("/tmp/nemesis-litestream-daemon.log").unwrap_or_default();
                     return Err(format!("litestream daemon exited early ({st}): {}", log.trim()));
+                }
+                if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {
+                    break;
                 }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -418,27 +429,46 @@ impl NemesisAdapter for LitestreamAdapter {
 
         if cfg.verify_resume && db_path.exists() {
             let sock = PathBuf::from("/tmp/nemesis-litestream-verify.sock");
-            if let Ok(cfg_path) = write_litestream_yml(&db_path, &replica_dir, &sock) {
-                if let Ok(res) = Command::new("/mnt/tools/bin/litestream")
-                    .args(["replicate", "-once", "-config"])
-                    .arg(&cfg_path)
-                    .output()
-                {
-                    if !res.status.success() {
-                        let msg = format!(
-                            "litestream post-crash resume replicate -once failed ({}): {} {}",
-                            res.status,
-                            String::from_utf8_lossy(&res.stdout).trim(),
-                            String::from_utf8_lossy(&res.stderr).trim()
-                        );
-                        return VerifyOutput {
-                            integrity_ok: false,
-                            integrity_output: msg.clone(),
-                            entries,
-                            error: Some(msg),
-                        };
-                    }
+            let cfg_path = match write_litestream_yml(&db_path, &replica_dir, &sock) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return VerifyOutput {
+                        integrity_ok: false,
+                        integrity_output: msg.clone(),
+                        entries,
+                        error: Some(msg),
+                    };
                 }
+            };
+            let res = match Command::new("/mnt/tools/bin/litestream")
+                .args(["replicate", "-once", "-config"])
+                .arg(&cfg_path)
+                .output()
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    let msg = format!("litestream post-crash resume spawn failed: {e}");
+                    return VerifyOutput {
+                        integrity_ok: false,
+                        integrity_output: msg.clone(),
+                        entries,
+                        error: Some(msg),
+                    };
+                }
+            };
+            if !res.status.success() {
+                let msg = format!(
+                    "litestream post-crash resume replicate -once failed ({}): {} {}",
+                    res.status,
+                    String::from_utf8_lossy(&res.stdout).trim(),
+                    String::from_utf8_lossy(&res.stderr).trim()
+                );
+                return VerifyOutput {
+                    integrity_ok: false,
+                    integrity_output: msg.clone(),
+                    entries,
+                    error: Some(msg),
+                };
             }
         }
 
@@ -448,6 +478,12 @@ impl NemesisAdapter for LitestreamAdapter {
             entries,
             error: None,
         }
+    }
+}
+
+impl Drop for LitestreamAdapter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

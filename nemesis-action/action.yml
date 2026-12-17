@@ -22,9 +22,9 @@ inputs:
     required: false
     default: "nemesis-gate-out"
   nemesis-bin:
-    description: "Path to prebuilt nemesis binary (builds from source if absent)"
+    description: "Optional path to prebuilt nemesis binary (defaults to building from this action's repo)"
     required: false
-    default: "target/release/nemesis"
+    default: ""
 
 outputs:
   exit-code:
@@ -40,6 +40,7 @@ runs:
     - name: Detect KVM & QEMU availability
       shell: bash
       run: |
+        set -euo pipefail
         if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
         fi
@@ -50,28 +51,59 @@ runs:
         fi
 
     - name: Build Nemesis CLI & reproducible guest assets (if missing)
+      id: build
       shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}/..
+        INPUT_NEMESIS_BIN: ${{ inputs.nemesis-bin }}
+        INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
       run: |
-        if [ ! -x "${{ inputs.nemesis-bin }}" ]; then
-          cargo build --release --bin nemesis
+        set -euo pipefail
+        BIN_PATH="$INPUT_NEMESIS_BIN"
+        if [ -z "$BIN_PATH" ]; then
+          BIN_PATH="$ACTION_ROOT/target/release/nemesis"
         fi
-        if [ ! -f "${{ inputs.cache-dir }}/guest/initramfs.cpio" ] || [ ! -f "${{ inputs.cache-dir }}/guest/base-ext4-32m.img" ]; then
-          ./scripts/build-guest.sh
+        if [ ! -x "$BIN_PATH" ]; then
+          cargo build --locked --release --manifest-path "$ACTION_ROOT/Cargo.toml" --bin nemesis
         fi
+        # Ensure all 6 required guest + pinned host-tools assets exist under INPUT_CACHE_DIR
+        if [ ! -f "$INPUT_CACHE_DIR/guest/vmlinuz-virt" ] \
+          || [ ! -f "$INPUT_CACHE_DIR/guest/initramfs.cpio" ] \
+          || [ ! -f "$INPUT_CACHE_DIR/guest/base-ext4-32m.img" ] \
+          || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
+          || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
+          || [ ! -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]; then
+          NEMESIS_CACHE_DIR="$INPUT_CACHE_DIR" "$ACTION_ROOT/scripts/build-guest.sh"
+        fi
+        {
+          echo "resolved_bin<<NEMESIS_EOF_BIN"
+          printf '%s\n' "$BIN_PATH"
+          echo "NEMESIS_EOF_BIN"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Run Nemesis PR Gate
       id: gate
       shell: bash
+      env:
+        RESOLVED_BIN: ${{ steps.build.outputs.resolved_bin }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_ACCEL: ${{ inputs.accel }}
+        INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
       run: |
         set +e
-        "${{ inputs.nemesis-bin }}" --cache-dir "${{ inputs.cache-dir }}" gate "${{ inputs.config }}" \
-          --accel "${{ inputs.accel }}" \
-          --out-dir "${{ inputs.out-dir }}"
+        "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" gate "$INPUT_CONFIG" \
+          --accel "$INPUT_ACCEL" \
+          --out-dir "$INPUT_OUT_DIR"
         RC=$?
         set -e
         echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
-        if [ -f "${{ inputs.out-dir }}/bug.seed" ]; then
-          echo "bug_seed=${{ inputs.out-dir }}/bug.seed" >> "$GITHUB_OUTPUT"
+        if [ "$RC" -eq 2 ] && [ -f "$INPUT_OUT_DIR/bug.seed" ]; then
+          {
+            echo "bug_seed<<NEMESIS_EOF_SEED"
+            printf '%s/bug.seed\n' "$INPUT_OUT_DIR"
+            echo "NEMESIS_EOF_SEED"
+          } >> "$GITHUB_OUTPUT"
         fi
         exit "${RC}"
 
@@ -84,4 +116,5 @@ runs:
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json
           ${{ inputs.out-dir }}/trace.jsonl
+          ${{ inputs.out-dir }}/*.tools.img
         if-no-files-found: ignore

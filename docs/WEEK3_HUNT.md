@@ -14,10 +14,12 @@ Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistenc
 
 | Target (Version) | Upstream Status (Verified Live) | Crash Fault Required | Discovery Wall Time | Replay Wall Time (`exact-disk` / `live`) | Reproducer (`.seed`) |
 |---|---|---|---|---|---|
-| **DuckDB `v2.0.1`** | **OPEN** (`duckdb/duckdb#27837`; PRs `#29393`/`#29518` unmerged) | `TornWrite4K` (4 KiB-atomic) | **1.26 s** (**1 boot** via UCB1 `nemesis search`!) | `486 ms` / `1,048 ms` | [duckdb-v2.0.1-block0-inplace-corruption.seed](reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) (`2.4 KB`) |
-| **Valkey `9.2.2`** | **OPEN** (`valkey-io/valkey#1148` / `redis/redis#5177`; previously had **no deterministic reproducer**) | **Zero torn/dropped sectors** (clean power-cut during concurrent `BGREWRITEAOF`) | **6.88 s** (`17` states) | `412 ms` (`exact-disk`) | [valkey-9.2.2-aof-zero-pad-1148.seed](reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) (`2.2 KB`) |
-| **Tantivy `v0.27.0`** | **OPEN** (`quickwit-oss/tantivy#3276`; unfixed on `main`) | **`DropAllUnflushed`** (zero torn writes) | **51.14 s** (`41` states) | `375 ms` / `789 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) (`2.1 KB`) |
-| **Turso `v0.8.4`** | **BROKEN in latest stable `v0.8.4`** (fixed on `main` as `tursodatabase/turso#7480`) | **Zero torn/dropped sectors** (clean power-cut, `--no-writeback`) | **4.88 s** (`19` states, `4` ops) | `455 ms` / `808 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) (`2.1 KB`) |
+| **DuckDB `v2.0.1`** | **OPEN** (`duckdb/duckdb#27837`; PRs `#29393`/`#29518` unmerged) | `TornWrite4K` (`head_only`, 4 KiB-atomic) | **1.25 s** (**1 boot** via UCB1 `nemesis search`!) | `494 ms` / `1,068 ms` | [duckdb-v2.0.1-block0-inplace-corruption.seed](reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) (`2.1 KB`) |
+| **Valkey `9.2.2`** | **OPEN** (`valkey-io/valkey#1148` / `redis/redis#5177`; previously had **no deterministic reproducer**) | **`KeepAllUnflushed`** (zero torn/dropped sectors; clean power-cut during concurrent `BGREWRITEAOF`) | **6.88 s** (`17` states) | `411 ms` (`--exact-disk`\* required) | [valkey-9.2.2-aof-zero-pad-1148.seed](reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) (`1.8 KB`) |
+| **Tantivy `v0.27.0`** | **OPEN** (`quickwit-oss/tantivy#3276`; unfixed on `main`) | **`DropAllUnflushed`** (zero torn writes) | **24.7 s** (`27` states) | `404 ms` / `801 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) (`2.1 KB`) |
+| **Turso `v0.8.4`** | **BROKEN in latest stable `v0.8.4`** (fixed on `main` as `tursodatabase/turso#7480`) | **`KeepAllUnflushed`** (zero torn/dropped sectors; clean power-cut, `--no-writeback`) | **5.67 s** (`22` states, `4` ops) | `400 ms` / `792 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) (`1.9 KB`) |
+
+> **Pack Reproducers & Determinism Note:** Build the SHA-256-pinned target packs once via `./scripts/build-packs.sh` (outputs into `.nemesis-cache/packs/*.img`). DuckDB, Tantivy, and Turso replay deterministically in both `--exact-disk` and full live end-to-end modes; \*Valkey `#1148` requires `--exact-disk` (using the committed `.cow.json` disk image) for 100% single-run determinism because `BGREWRITEAOF` forks a background child whose `fsync` races asynchronously with the parent's `dioread_nolock` extent conversion.
 
 ### Forensic Root-Cause Summaries
 
@@ -31,7 +33,7 @@ Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistenc
   - `stat /valkey/appendonlydir/appendonly.aof.2.incr.aof` reveals **`Size: 1133`** and **`EXTENTS: (0[u]):1587`** — an **unwritten (`[u]`) ext4 extent** created under Linux's default `dioread_nolock` mount semantics!
   - Physical block `1587` (`offset 6500352`) already contains the valid RESP command (`*1\r\n$5\r\nMULTI\r\n...SET k0003...`), yet because the concurrent `BGREWRITEAOF` child's `fsync()` committed the JBD2 transaction *before* `ext4_convert_unwritten_extents` flipped `(0[u])` to written, POSIX `read()` after reboot returns **1,133 NUL (`0x00`) bytes**.
   - Valkey's `loadSingleAppendOnlyFile()` fails closed with `Bad file format` on trailing NUL bytes instead of truncating them under `aof-load-truncated yes`.
-- **Significance:** Provides the first `<2.5 KB`, `412 ms` deterministic Linux ext4 reproducer + exact kernel/filesystem root cause for open `valkey-io/valkey#1148` (and legacy `redis/redis#5177`).
+- **Significance:** Provides the first `<2 KB`, `411 ms` deterministic Linux ext4 `--exact-disk` reproducer (+ `.cow.json` image) and exact kernel/filesystem root cause for open `valkey-io/valkey#1148` (and legacy `redis/redis#5177`).
 
 #### B. Tantivy `v0.27.0` — Silent Loss of Acknowledged `IndexWriter::commit()` (`quickwit-oss/tantivy#3276`)
 - **Configuration:** Standard `Index::open_or_create(MmapDirectory::open(...))` + `IndexWriter::commit()` (`tantivy 0.27.0`, `mmap + lz4-compression`).
@@ -39,7 +41,7 @@ Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistenc
 - **On-Disk Forensic Proof (`debugfs`):**
   - `ls -l /tantivy_idx` shows all 6 flushed segment files (`71ec7af4...`) AND an orphaned **641-byte `.tmpyT87My`** (the flushed new `meta.json`), while `meta.json` (`524` bytes) still holds `"segments": [], "opstamp": 0`.
   - Root cause in `tantivy-0.27.0/src/indexer/segment_updater.rs:47-48` (still unfixed on `main`): `save_metas()` calls `directory.sync_directory()?` *before* `directory.atomic_write(&META_FILEPATH, &buffer[..])?` and omits a trailing `directory.sync_directory()?` after `rename()`.
-- **Significance:** Provides the first live Linux ext4 `<1s` deterministic reproducer (`375 ms` exact-disk / `789 ms` live) proving silent acknowledged data loss on `quickwit-oss/tantivy#3276`.
+- **Significance:** Provides the first live Linux ext4 `<1s` deterministic reproducer (`404 ms` exact-disk / `801 ms` live) proving silent acknowledged data loss on `quickwit-oss/tantivy#3276`.
 
 #### C. Turso / Limbo `v0.8.4` — MVCC `TRUNCATE` Checkpoint Bricks DB on Clean Power-Cut (`tursodatabase/turso#7480`)
 - **Configuration:** 100% standard `PRAGMA journal_mode = mvcc; PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);` (no experimental flags, `--no-writeback`, `4` ops, no deletes).
@@ -48,8 +50,8 @@ Across Week 2 and Week 3, Nemesis automatically caught **4 real crash-consistenc
   turso recovery open failed: Corrupt database: WAL has committed frames but logical log header is missing
   ```
 - **On-Disk Forensic Proof (`debugfs` + source):**
-  - Crashed ext4 root contains `turso.db` (`53,248 B`), `turso.db-wal` (`53,592 B`, committed frames), and `turso.db-log` (**`0 B`**).
-  - In `turso_core-0.8.4/mvcc/database/checkpoint_state_machine.rs:186,2913-3047`, Step 8 truncates and `fsync()`s `turso.db-log` to `0` bytes *before* Step 10 truncates `turso.db-wal`. On reboot, `turso_core-0.8.4/mvcc/database/mod.rs:8861-8869` rejects `HeaderReadResult::NoLog` with `Corrupt` whenever `experimental_mvcc_passive_checkpoint_enabled()` is `false` (default). Confirmed independently fixed on `main` ahead of `v0.9` (`#7480`).
+  - Crashed ext4 root (post-journal replay on the committed `.cow.json`) contains `turso.db` (`24,576 B`), `turso.db-wal` (`24,752 B`, committed frames), and `turso.db-log` (**`0 B`**).
+  - In `turso_core-0.8.4/mvcc/database/checkpoint_state_machine.rs:178-187, 2913-3047`, `TruncateLogicalLog` truncates and `fsync()`s `turso.db-log` to `0` bytes *before* `TruncateWal` (L3026) truncates `turso.db-wal`. On reboot, `turso_core-0.8.4/mvcc/database/mod.rs:8861-8869` rejects `HeaderReadResult::NoLog` with `Corrupt` whenever `experimental_mvcc_passive_checkpoint_enabled()` is `false` (default). Confirmed independently fixed on `main` ahead of `v0.9` (`#7480`).
 
 #### D. Redb `5.0.1` — Non-Atomic Initial `Database::create()` Paper-Cut (Steady-State `2,431/2,431` Clean)
 - When `--include-init-barriers` power-cuts `Database::create()` at flush #3 (between `header.to_bytes(false)` flush #1 and `header.to_bytes(true)` magic-number flush #2 in `page_manager.rs:1261-1276`), the newly created file has `len > 0` and zeroed magic bytes, causing subsequent `open()`/`create()` calls to fail with `Not a redb database: magic number mismatch` until manually deleted. Steady-state Redb `5.0.1` (`Durability::Immediate` 1PC + `CompactionMode::Maximum` + `quick_repair`) passed **2,431/2,431** single + nested crash states with zero failures.
@@ -81,12 +83,12 @@ Every negative control and clean production target sweep executed on real Linux 
 
 - **UCB1 Guided Search (`nemesis-search`) vs Linear Sweep (`DuckDB v2.0.1`, `--torn-4k`):**
   - Linear NBD-Barrier Sweep: `48` recovery boots (`28.2 s`).
-  - UCB1 `nemesis search`: **`1` recovery boot (`1.26 s`) — 48× fewer boots, 22× faster** (`InPlaceMultiPage` prior immediately targeted Block-0's 256 KiB overwrite).
+  - UCB1 `nemesis search`: **`1` recovery boot (`1.25 s`) — 48× fewer boots, 22× faster** (`InPlaceMultiPage` prior immediately targeted Block-0's multi-page overwrite).
   - SQLite negative control (`--budget 12 --torn-4k`): `12/12 PASSED, 0 FAILED` in `5.23 s`.
 - **Rootless 3-Node KVM Cluster (`nemesis-net` + `nemesis net-smoke`):**
-  - Simultaneous 3-node boot (`10.77.0.{1,2,3}`): **`383 ms`** (`3,944 ms` end-to-end).
+  - Simultaneous 3-node boot (`10.77.0.{1,2,3}`): **`360–383 ms`** (`<4 s` end-to-end).
   - Verified full mesh ICMP, non-transitive asymmetric partition (`1↮3` dropping `11` frames while `1↔2` & `2↔3` stay live), 100% packet duplication (`10` duplicated frames), and simultaneous dual-node `SIGKILL` power-cut & reboot reconnection onto post-crash NBD disks.
 - **Skepticism Receipts (Caught & Eliminated Harness Artifacts):**
   1. Initial `Litestream` daemon test omitted `-wait` on `litestream sync` (which defaults to async); adding `-wait` eliminated the false positive (`125/125 PASS`).
   2. Initial `NATS` heavy test set `stream_max_bytes: 65536` with `discard: old` and 8 KiB payloads, legitimately evicting `k0001` on op #8; raising to 16 MiB passed `114/114`.
-  3. Live `EIO` injection onto ext4 JBD2 flushes persists `s_error_count=1` into ext4's superblock (expected kernel behavior on hardware `EIO`), which must be distinguished from application-level corruption in future `fsyncgate` sweeps.
+  3. Live `EIO` injection onto ext4 JBD2 flushes persists `s_error_count=1` into ext4's superblock (expected kernel behavior on hardware `EIO`). `nemesis-oracle` now tracks pre-existing vs post-verify `s_error_count` deltas (`post_errs <= boot_ext4_errors`, `remounted_ro == false`) so live-`EIO` sweeps distinguish expected Boot-1 ext4 errors from genuine recovery corruption (`0-FP` verified on `sqlite-wal-full`).

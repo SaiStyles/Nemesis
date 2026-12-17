@@ -189,6 +189,8 @@ pub struct NbdSummary {
     pub volatile_ops_dropped: usize,
     pub volatile_ops_torn: usize,
     pub dirty_sectors_post_crash: usize,
+    #[serde(default)]
+    pub faults_injected: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

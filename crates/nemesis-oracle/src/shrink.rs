@@ -1,4 +1,4 @@
-use crate::engine::{verify_snapshot_recovery, TrialArtifacts};
+use crate::engine::{verify_snapshot_recovery_with_fault_mode, TrialArtifacts};
 use crate::oracle::{OracleVerdict, ViolationKind};
 use anyhow::{bail, Result};
 use nemesis_nbd::{apply_crash, CrashOutcome, CrashPolicy, ExplicitOpAction, OpCrashAction};
@@ -91,6 +91,8 @@ pub async fn shrink_crash(
     }
 
     let expected_db_exists = trial.bootstrap_completed || trial.acked_op_count > 0;
+    let allow_preexisting_ext4_errors =
+        trial.report.nbd_summary.faults_injected > 0 || trial.report.crash.fault_schedule.is_some();
     let mut candidate_boots = 0usize;
     let mut memo: HashMap<String, bool> = HashMap::new();
 
@@ -111,7 +113,7 @@ pub async fn shrink_crash(
             trial.report.crash.seed,
         );
         candidate_boots += 1;
-        let (verdict, recovered, _) = verify_snapshot_recovery(
+        let (verdict, recovered, _) = verify_snapshot_recovery_with_fault_mode(
             assets,
             &trial.report.target,
             trial.report.crash.accel,
@@ -120,6 +122,7 @@ pub async fn shrink_crash(
             &trial.deleted,
             trial.in_flight.as_ref(),
             expected_db_exists,
+            allow_preexisting_ext4_errors,
         )
         .await?;
         let ok = preserves_violation_kinds(&verdict, &required_kinds);
@@ -162,6 +165,7 @@ pub async fn shrink_crash(
                     &candidate,
                     &required_kinds,
                     expected_db_exists,
+                    allow_preexisting_ext4_errors,
                     &mut memo,
                     &mut candidate_boots,
                 )
@@ -197,6 +201,7 @@ pub async fn shrink_crash(
                         &complement,
                         &required_kinds,
                         expected_db_exists,
+                        allow_preexisting_ext4_errors,
                         &mut memo,
                         &mut candidate_boots,
                     )
@@ -258,13 +263,14 @@ fn preserves_violation_kinds(verdict: &OracleVerdict, required: &[ViolationKind]
     required.iter().all(|k| sig.violation_kinds.contains(k))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 async fn try_candidate(
     assets: &GuestAssets,
     trial: &TrialArtifacts,
     actions: &[ExplicitOpAction],
     required_kinds: &[ViolationKind],
     expected_db_exists: bool,
+    allow_preexisting_ext4_errors: bool,
     memo: &mut HashMap<String, bool>,
     candidate_boots: &mut usize,
 ) -> Result<Option<(CrashPolicy, CrashOutcome, OracleVerdict, BTreeMap<String, String>)>> {
@@ -283,7 +289,7 @@ async fn try_candidate(
         }
     }
     *candidate_boots += 1;
-    let (verdict, recovered, _boot_ms) = verify_snapshot_recovery(
+    let (verdict, recovered, _boot_ms) = verify_snapshot_recovery_with_fault_mode(
         assets,
         &trial.report.target,
         trial.report.crash.accel,
@@ -292,6 +298,7 @@ async fn try_candidate(
         &trial.deleted,
         trial.in_flight.as_ref(),
         expected_db_exists,
+        allow_preexisting_ext4_errors,
     )
     .await?;
     let ok = preserves_violation_kinds(&verdict, required_kinds);

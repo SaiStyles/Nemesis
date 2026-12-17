@@ -4,8 +4,8 @@
   "target": {
     "kind": "generic_pack",
     "name": "turso-0.8.4-mvcc-nowb",
-    "tools_img": "runs/week3/packs/turso.img",
-    "tools_sha256": "b4e07a6d85c91336e47110b2ce11661b2c358681e12b0f3b3da089fd174399c9",
+    "tools_img": ".nemesis-cache/packs/turso.img",
+    "tools_sha256": "f3ad496bd2f6980c7b7b20680193e25f609b7aa5a2b4ea752f9a38be51ac3ba2",
     "adapter": "bin/nemesis-adapter",
     "config_json": "{\"journal_mode\":\"mvcc\",\"synchronous\":\"FULL\",\"checkpoint_every\":2,\"checkpoint_mode\":\"TRUNCATE\",\"mvcc_checkpoint\":true}",
     "mix_deletes": false,
@@ -19,12 +19,9 @@
     "trigger_writeback": false
   },
   "crash": {
-    "seed": 2515513,
+    "seed": 42,
     "policy": {
-      "mode": "torn_write4_k",
-      "keep_prob_pct": 71,
-      "tear_prob_pct": 86,
-      "pattern": "random"
+      "mode": "keep_all_unflushed"
     },
     "accel": "kvm",
     "freeze_before_flush": 39
@@ -46,8 +43,8 @@
   },
   "nbd_summary": {
     "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
-    "pre_crash_durable_sha256": "6240a0d8f624aeee7babca386f9ca385a1b07efddfce728157c375681fa37997",
-    "post_crash_disk_sha256": "d6036841caea4b04286000ec4be6a68762ea43a73422197029da79885a574b87",
+    "pre_crash_durable_sha256": "41f70a713ffd69f30ad0044cea8db44a7ce0ed70897a966590ba682f68fbc393",
+    "post_crash_disk_sha256": "bbabba7c46623b7e1cc423f0bb5b3aadb32d449b40b6fd6a6d0aac454a57b85c",
     "writes": 57,
     "fua_writes": 0,
     "flushes": 38,
@@ -55,7 +52,8 @@
     "volatile_ops_kept": 1,
     "volatile_ops_dropped": 0,
     "volatile_ops_torn": 0,
-    "dirty_sectors_post_crash": 904
+    "dirty_sectors_post_crash": 904,
+    "faults_injected": 0
   },
   "exact_disk_patch_file": "turso-0.8.4-mvcc-truncate-ckpt-7480.seed.cow.json"
 }

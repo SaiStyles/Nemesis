@@ -119,31 +119,21 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                 if let Some(dk) = delete_key {
                     writer.delete_term(Term::from_field_text(k_field, &dk));
                 }
-                if let Err(e) = writer.add_document(doc!(k_field => key, v_field => value)) {
-                    let mut stdout = io::stdout().lock();
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"ok": false, "error": format!("add_document seq={seq}: {e}")})
-                    );
-                    let _ = stdout.flush();
-                    return Err(format!("add_document seq={seq}: {e}"));
-                }
-                if let Err(e) = writer.commit() {
-                    let mut stdout = io::stdout().lock();
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({"ok": false, "error": format!("commit seq={seq}: {e}")})
-                    );
-                    let _ = stdout.flush();
-                    return Err(format!("commit seq={seq}: {e}"));
-                }
+                writer
+                    .add_document(doc!(k_field => key, v_field => value))
+                    .map_err(|e| format!("add_document seq={seq}: {e}"))?;
+                writer
+                    .commit()
+                    .map_err(|e| format!("commit seq={seq}: {e}"))?;
                 if cfg.merge_every > 0 && seq % cfg.merge_every == 0 {
-                    if let Ok(seg_ids) = index.searchable_segment_ids() {
-                        if seg_ids.len() >= 2 {
-                            let _ = writer.merge(&seg_ids).wait();
-                        }
+                    let seg_ids = index
+                        .searchable_segment_ids()
+                        .map_err(|e| format!("searchable_segment_ids seq={seq}: {e}"))?;
+                    if seg_ids.len() >= 2 {
+                        writer
+                            .merge(&seg_ids)
+                            .wait()
+                            .map_err(|e| format!("merge seq={seq}: {e}"))?;
                     }
                 }
                 let mut stdout = io::stdout().lock();
@@ -155,13 +145,6 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                 break;
             }
             Err(err) => {
-                let mut stdout = io::stdout().lock();
-                let _ = writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::json!({"ok": false, "error": format!("bad cmd JSON: {err}")})
-                );
-                let _ = stdout.flush();
                 return Err(format!("bad cmd JSON: {err}"));
             }
         }
@@ -171,7 +154,38 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
 
 fn run_verify(data_dir: &Path) -> VerifyOutput {
     let idx_dir = data_dir.join("tantivy_idx");
-    if !idx_dir.exists() || !idx_dir.join("meta.json").exists() {
+    if !idx_dir.exists() {
+        return VerifyOutput {
+            integrity_ok: true,
+            integrity_output: "ok (no tantivy_idx dir yet)".to_string(),
+            entries: BTreeMap::new(),
+            error: None,
+        };
+    }
+    if !idx_dir.join("meta.json").exists() {
+        // Detect orphaned segment/data files when meta.json is missing (ignore benign lockfiles).
+        let mut orphans = Vec::new();
+        if let Ok(rd) = fs::read_dir(&idx_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name != ".tantivy-meta.lock" && name != ".tantivy-writer.lock" {
+                    orphans.push(name);
+                }
+            }
+        }
+        if !orphans.is_empty() {
+            orphans.sort();
+            let msg = format!(
+                "orphaned tantivy index files present without meta.json: {:?}",
+                orphans
+            );
+            return VerifyOutput {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                error: Some(msg),
+            };
+        }
         return VerifyOutput {
             integrity_ok: true,
             integrity_output: "ok (no tantivy meta.json yet)".to_string(),

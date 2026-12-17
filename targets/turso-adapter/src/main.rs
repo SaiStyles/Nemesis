@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 use turso_core::{Connection, Database, SqliteDialect, StepResult, UnixIO, IO};
 
 #[derive(Debug, Deserialize)]
@@ -62,47 +64,91 @@ impl Default for TursoConfig {
 }
 
 fn parse_cfg(raw: &str) -> Result<TursoConfig, String> {
-    if raw.trim().is_empty() {
-        return Ok(TursoConfig::default());
+    let mut cfg: TursoConfig = if raw.trim().is_empty() {
+        TursoConfig::default()
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("invalid turso config JSON: {e}"))?
+    };
+    cfg.journal_mode = cfg.journal_mode.trim().to_ascii_uppercase();
+    if !matches!(
+        cfg.journal_mode.as_str(),
+        "WAL" | "MVCC" | "DELETE" | "TRUNCATE" | "PERSIST" | "MEMORY" | "OFF"
+    ) {
+        return Err(format!("unsupported turso journal_mode {:?}", cfg.journal_mode));
     }
-    serde_json::from_str(raw).map_err(|e| format!("invalid turso config JSON: {e}"))
+    cfg.synchronous = cfg.synchronous.trim().to_ascii_uppercase();
+    if !matches!(cfg.synchronous.as_str(), "OFF" | "NORMAL" | "FULL" | "EXTRA") {
+        return Err(format!("unsupported turso synchronous {:?}", cfg.synchronous));
+    }
+    cfg.checkpoint_mode = cfg.checkpoint_mode.trim().to_ascii_uppercase();
+    if !matches!(
+        cfg.checkpoint_mode.as_str(),
+        "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE"
+    ) {
+        return Err(format!(
+            "unsupported turso checkpoint_mode {:?}",
+            cfg.checkpoint_mode
+        ));
+    }
+    Ok(cfg)
 }
 
-fn sql_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn exec_query(
     io: &Arc<dyn IO>,
     conn: &Arc<Connection>,
     sql: &str,
+    strict_text: bool,
 ) -> Result<Vec<Vec<String>>, String> {
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("prepare {sql:?} failed: {e}"))?;
     let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         match stmt.step().map_err(|e| format!("step {sql:?} failed: {e}"))? {
             StepResult::Row => {
                 if let Some(row) = stmt.row() {
-                    let cols: Vec<String> = row
-                        .get_values()
-                        .map(|v| {
-                            v.to_text()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("{v}"))
-                        })
-                        .collect();
+                    let mut cols = Vec::new();
+                    for v in row.get_values() {
+                        if let Some(s) = v.to_text() {
+                            cols.push(s.to_string());
+                        } else if strict_text {
+                            return Err(format!(
+                                "unexpected non-TEXT cell in {sql:?}: {v:?}"
+                            ));
+                        } else {
+                            cols.push(format!("{v}"));
+                        }
+                    }
                     out.push(cols);
                 }
             }
             StepResult::IO => {
+                if Instant::now() >= deadline {
+                    return Err(format!("turso statement timed out waiting for IO: {sql:?}"));
+                }
                 io.step().map_err(|e| format!("io.step failed: {e}"))?;
             }
             StepResult::Done => break,
             StepResult::Interrupt => return Err("turso statement interrupted".to_string()),
             StepResult::Busy | StepResult::Yield | StepResult::Sleep { .. } => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "turso statement timed out in Busy/Yield/Sleep after 6s: {sql:?}"
+                    ));
+                }
                 io.step().map_err(|e| format!("io.step failed: {e}"))?;
+                thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -110,7 +156,19 @@ fn exec_query(
 }
 
 fn exec_stmt(io: &Arc<dyn IO>, conn: &Arc<Connection>, sql: &str) -> Result<(), String> {
-    let _ = exec_query(io, conn, sql)?;
+    let _ = exec_query(io, conn, sql, false)?;
+    Ok(())
+}
+
+fn run_wal_checkpoint(io: &Arc<dyn IO>, conn: &Arc<Connection>, mode: &str) -> Result<(), String> {
+    let rows = exec_query(io, conn, &format!("PRAGMA wal_checkpoint({mode});"), false)?;
+    if let Some(first_row) = rows.first() {
+        if let Some(busy) = first_row.first() {
+            if busy.trim() != "0" {
+                return Err(format!("turso PRAGMA wal_checkpoint({mode}) reported busy={busy:?} ({first_row:?})"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -126,7 +184,23 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
     .map_err(|e| format!("turso open failed: {e}"))?;
     let conn = db.connect().map_err(|e| format!("turso connect failed: {e}"))?;
 
-    exec_stmt(&io, &conn, &format!("PRAGMA journal_mode = {};", cfg.journal_mode))?;
+    let jm_rows = exec_query(
+        &io,
+        &conn,
+        &format!("PRAGMA journal_mode = {};", cfg.journal_mode),
+        false,
+    )?;
+    let actual_jm = jm_rows
+        .first()
+        .and_then(|r| r.first())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if actual_jm != cfg.journal_mode {
+        return Err(format!(
+            "turso PRAGMA journal_mode mismatch: requested {}, got {actual_jm:?}",
+            cfg.journal_mode
+        ));
+    }
     exec_stmt(&io, &conn, &format!("PRAGMA synchronous = {};", cfg.synchronous))?;
     if cfg.wal_autocheckpoint >= 0 && !cfg.journal_mode.eq_ignore_ascii_case("mvcc") {
         exec_stmt(
@@ -150,7 +224,7 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
 
     if cfg.bootstrap_durable {
         if !cfg.journal_mode.eq_ignore_ascii_case("mvcc") {
-            let _ = exec_stmt(&io, &conn, "PRAGMA wal_checkpoint(TRUNCATE);");
+            run_wal_checkpoint(&io, &conn, "TRUNCATE")?;
         }
         for p in [db_path.as_path(), data_dir] {
             if let Ok(f) = File::open(p) {
@@ -187,16 +261,22 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                 let step_res: Result<(), String> = (|| {
                     exec_stmt(&io, &conn, "BEGIN IMMEDIATE;")?;
                     let res: Result<(), String> = (|| {
-                        let kq = sql_quote(&key);
-                        let vq = sql_quote(&value);
+                        let k_hex = hex_encode(key.as_bytes());
+                        let v_hex = hex_encode(value.as_bytes());
                         exec_stmt(
                             &io,
                             &conn,
-                            &format!("INSERT OR REPLACE INTO kv(k, v) VALUES({kq}, {vq});"),
+                            &format!(
+                                "INSERT OR REPLACE INTO kv(k, v) VALUES(CAST(X'{k_hex}' AS TEXT), CAST(X'{v_hex}' AS TEXT));"
+                            ),
                         )?;
                         if let Some(dk) = delete_key {
-                            let dkq = sql_quote(&dk);
-                            exec_stmt(&io, &conn, &format!("DELETE FROM kv WHERE k = {dkq};"))?;
+                            let dk_hex = hex_encode(dk.as_bytes());
+                            exec_stmt(
+                                &io,
+                                &conn,
+                                &format!("DELETE FROM kv WHERE k = CAST(X'{dk_hex}' AS TEXT);"),
+                            )?;
                         }
                         exec_stmt(&io, &conn, "COMMIT;")?;
                         Ok(())
@@ -209,11 +289,7 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                         && seq % cfg.checkpoint_every == 0
                         && (!cfg.journal_mode.eq_ignore_ascii_case("mvcc") || cfg.mvcc_checkpoint)
                     {
-                        exec_stmt(
-                            &io,
-                            &conn,
-                            &format!("PRAGMA wal_checkpoint({});", cfg.checkpoint_mode),
-                        )?;
+                        run_wal_checkpoint(&io, &conn, &cfg.checkpoint_mode)?;
                     }
                     if cfg.vacuum_every > 0 && seq % cfg.vacuum_every == 0 {
                         exec_stmt(&io, &conn, "VACUUM;")?;
@@ -221,32 +297,20 @@ fn run_open(data_dir: &Path, config_json: &str) -> Result<(), String> {
                     Ok(())
                 })();
 
-                let mut stdout = io::stdout().lock();
                 match step_res {
                     Ok(()) => {
+                        let mut stdout = io::stdout().lock();
                         let _ = writeln!(stdout, r#"{{"ok":true}}"#);
                         let _ = stdout.flush();
                     }
                     Err(err) => {
-                        let _ = writeln!(
-                            stdout,
-                            "{}",
-                            serde_json::json!({"ok": false, "error": err})
-                        );
-                        let _ = stdout.flush();
+                        // Return Err so main() emits the SINGLE {"ok":false,"error":...} JSON line!
                         return Err(err);
                     }
                 }
             }
             Ok(AdapterCmd::Close) => break,
             Err(err) => {
-                let mut stdout = io::stdout().lock();
-                let _ = writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::json!({"ok": false, "error": format!("bad cmd JSON: {err}")})
-                );
-                let _ = stdout.flush();
                 return Err(format!("bad cmd JSON: {err}"));
             }
         }
@@ -267,7 +331,22 @@ fn run_verify(data_dir: &Path, config_json: &str) -> VerifyOutput {
         }
     };
     let db_path = data_dir.join("turso.db");
+    let wal_path = data_dir.join("turso.db-wal");
+    let log_path = data_dir.join("turso.db-log");
     if !db_path.exists() {
+        if wal_path.exists() || log_path.exists() {
+            let msg = format!(
+                "orphaned turso sidecar present without turso.db (wal={}, log={})",
+                wal_path.exists(),
+                log_path.exists()
+            );
+            return VerifyOutput {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                error: Some(msg),
+            };
+        }
         return VerifyOutput {
             integrity_ok: true,
             integrity_output: "ok (no turso.db yet)".to_string(),
@@ -318,7 +397,7 @@ fn run_verify(data_dir: &Path, config_json: &str) -> VerifyOutput {
     };
 
     if cfg.verify_checkpoint && !cfg.journal_mode.eq_ignore_ascii_case("mvcc") {
-        if let Err(e) = exec_stmt(&io, &conn, "PRAGMA wal_checkpoint(TRUNCATE);") {
+        if let Err(e) = run_wal_checkpoint(&io, &conn, "TRUNCATE") {
             let msg = format!("turso recovery checkpoint failed: {e}");
             return VerifyOutput {
                 integrity_ok: false,
@@ -329,7 +408,7 @@ fn run_verify(data_dir: &Path, config_json: &str) -> VerifyOutput {
         }
     }
 
-    let check_rows = match exec_query(&io, &conn, "PRAGMA integrity_check;") {
+    let check_rows = match exec_query(&io, &conn, "PRAGMA integrity_check;", false) {
         Ok(r) => r,
         Err(e) => {
             let msg = format!("turso PRAGMA integrity_check failed: {e}");
@@ -359,6 +438,7 @@ fn run_verify(data_dir: &Path, config_json: &str) -> VerifyOutput {
         &io,
         &conn,
         "SELECT name FROM sqlite_master WHERE type='table' AND name='kv';",
+        false,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -380,7 +460,7 @@ fn run_verify(data_dir: &Path, config_json: &str) -> VerifyOutput {
         };
     }
 
-    let rows = match exec_query(&io, &conn, "SELECT k, v FROM kv ORDER BY k;") {
+    let rows = match exec_query(&io, &conn, "SELECT k, v FROM kv ORDER BY k;", true) {
         Ok(r) => r,
         Err(e) => {
             let msg = format!("turso SELECT kv failed: {e}");

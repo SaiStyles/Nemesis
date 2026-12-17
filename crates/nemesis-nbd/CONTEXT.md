@@ -4,9 +4,9 @@
 Layer 1 Virtual Block Crash-Amnesia & Live Block-Fault Engine: an async Rust RFC-compliant NBD server over a local Unix socket connected to QEMU `virtio-blk` (`cache.no-flush=off`, `write-cache=on`).
 
 ## Owned Interfaces
-- `store.rs` — `BaseDisk`, validated `DurableSnapshot` (CoW 512B sector overlay with monotonic `seq` and reboot epoch normalization), `BlockStore` (strict 512B sector-aligned volatile write cache, zero-allocation `ZeroSectors`, faithful `FLUSH`/`FUA`/`TRIM`/`WRITE_ZEROES`, FUA pruning, optional `PreFlushBarrier` CoW capture with exact `metrics_before_flush`/`trace_seq_before_flush`), `NbdTraceEvent`.
-- `crash.rs` — `CrashPolicy` (`DropAllUnflushed`, `KeepAllUnflushed`, `ReorderSubset`, `TornWrite`, `TornWrite4K` with `Tear4kPattern`, `PrefixCut`, `ExplicitMask`), `NbdErrKind` (`Eio`/`Enospc`), `NbdFaultSchedule`, pure `apply_crash()` producing `CrashOutcome` and hardened `CowDiskPatch`.
-- `protocol.rs` & `server.rs` — Spec-validated Fixed Newstyle NBD server with unified `Mutex<NbdSharedState>` + `watch::channel` freeze/shutdown, live `EIO`/`ENOSPC` injection (`faults_injected()`), and zero TOCTOU/lost-wakeup deadlocks.
+- `store.rs` — `BaseDisk`, validated `DurableSnapshot` (CoW 512B sector overlay with monotonic `seq` and reboot epoch normalization), `BlockStore` (strict 512B sector-aligned volatile write cache, `VolatileOp::sector_number_at`, zero-allocation `ZeroSectors`, faithful `FLUSH`/`FUA`/`TRIM`/`WRITE_ZEROES`, FUA pruning, optional `PreFlushBarrier` CoW capture with exact `metrics_before_flush`/`trace_seq_before_flush`, `NbdEventKind::FaultInjected` & `StoreMetrics.faults_injected`), `NbdTraceEvent`.
+- `crash.rs` — `CrashPolicy` (`DropAllUnflushed`, `KeepAllUnflushed`, `ReorderSubset`, `TornWrite`, `TornWrite4K` grouping by actual physical 4 KiB page `sector_number_at(idx) / 8` with O(1) RAM fast path for `ZeroSectors`, `PrefixCut`, `ExplicitMask`), pure `apply_crash()` producing `CrashOutcome` and hardened `CowDiskPatch`.
+- `protocol.rs` & `server.rs` — Spec-validated Fixed Newstyle NBD server with unified `Mutex<NbdSharedState>` + `watch::channel` freeze/shutdown, `NbdErrKind` (`Eio`/`Enospc`), `NbdFaultSchedule`, unified post-validation `maybe_inject_fault()` across `WRITE`/`WRITE_ZEROES`/`TRIM`/`FLUSH` (note: QEMU `virtio-blk` maps NBD `ENOSPC` to guest `EIO`), and zero TOCTOU/lost-wakeup deadlocks.
 
 ## Hard Invariants
 - All block I/O is strictly 512B sector-aligned (`offset % 512 == 0 && len % 512 == 0 && len > 0`); no sub-sector live-RMW byte smuggling.

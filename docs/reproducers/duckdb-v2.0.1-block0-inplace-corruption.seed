@@ -5,7 +5,7 @@
     "kind": "duckdb_wal",
     "db": "test.duckdb",
     "fsync_mode": "STANDARD",
-    "wal_autocheckpoint_entries": 0,
+    "wal_autocheckpoint_entries": 4,
     "checkpoint_every": 2,
     "bootstrap_durable": false,
     "mix_deletes": false,
@@ -19,87 +19,65 @@
     "trigger_writeback": true
   },
   "crash": {
-    "seed": 10265459,
+    "seed": 107748,
     "policy": {
-      "mode": "torn_write",
-      "keep_prob_pct": 55,
-      "tear_prob_pct": 75
+      "mode": "torn_write4_k",
+      "keep_prob_pct": 100,
+      "tear_prob_pct": 100,
+      "pattern": "head_only"
     },
     "accel": "kvm",
-    "freeze_before_flush": 38
+    "freeze_before_flush": 28
   },
-  "acked_op_count": 7,
-  "in_flight_op": 8,
+  "acked_op_count": 5,
+  "in_flight_op": 6,
   "bootstrap_completed": false,
-  "acknowledged_count": 7,
+  "acknowledged_count": 5,
   "expected_failure": {
     "violation_kinds": [
       "integrity_corruption",
       "lost_acknowledged_write"
     ],
-    "missing_key_count": 7,
+    "missing_key_count": 5,
     "mismatched_key_count": 0,
     "integrity_ok": false,
     "mount_ok": true,
-    "digest_sha256": "a50b03fa5adabbe91c4d1df1030d45c2a24eb4c0cfcbe645556a76d2815cbcef"
+    "digest_sha256": "df33a91e7fc8ddaed5714781cf78c671f21c88d115c3ae730900ccdee30f2103"
   },
   "nbd_summary": {
     "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
-    "pre_crash_durable_sha256": "39565c2ba32ebb383539c638a6c0c1932dd04d876147dacf3702cc9c9cbbe5ab",
-    "post_crash_disk_sha256": "746c584f787f2c5308271c87297d31ef2087db7943b39d2a2cdc79ca5f02a374",
-    "writes": 59,
+    "pre_crash_durable_sha256": "bad619aa8be4569eb2a4594273f9bfdceea242b44d79af06bd635772abefc19a",
+    "post_crash_disk_sha256": "6400bbec19972cdaa804d7f1f4cb837c1fce5a4e70e302984dc1bad0d7f364f6",
+    "writes": 44,
     "fua_writes": 0,
-    "flushes": 37,
-    "volatile_ops_total": 3,
+    "flushes": 27,
+    "volatile_ops_total": 1,
     "volatile_ops_kept": 0,
-    "volatile_ops_dropped": 2,
+    "volatile_ops_dropped": 0,
     "volatile_ops_torn": 1,
-    "dirty_sectors_post_crash": 3240
+    "dirty_sectors_post_crash": 3096,
+    "faults_injected": 0
   },
   "exact_disk_patch_file": "duckdb-v2.0.1-block0-inplace-corruption.seed.cow.json",
   "highlighted_decisions": [
     {
-      "op_seq": 57,
-      "flush_epoch": 37,
+      "op_seq": 44,
+      "flush_epoch": 27,
       "offset": 8572928,
-      "len": 262144,
-      "total_sectors": 512,
+      "len": 786432,
+      "total_sectors": 1536,
       "action": {
         "action": "keep_sectors",
         "indices": [
+          0,
           1,
           2,
           3,
           4,
+          5,
           6,
-          8,
-          10,
-          11,
-          12,
-          13,
-          14,
-          15
+          7
         ]
-      }
-    },
-    {
-      "op_seq": 58,
-      "flush_epoch": 37,
-      "offset": 9359360,
-      "len": 524288,
-      "total_sectors": 1024,
-      "action": {
-        "action": "drop"
-      }
-    },
-    {
-      "op_seq": 59,
-      "flush_epoch": 37,
-      "offset": 2465792,
-      "len": 16384,
-      "total_sectors": 32,
-      "action": {
-        "action": "drop"
       }
     }
   ]

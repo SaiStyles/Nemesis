@@ -64,6 +64,7 @@ impl NemesisAdapter for FjallAdapter {
         let db_dir = data_dir.join("fjall_db");
 
         let db = Database::builder(&db_dir)
+            .manual_journal_persist(cfg.manual_journal_persist)
             .open()
             .map_err(|e| format!("fjall open failed: {e}"))?;
         let ks = db
@@ -99,7 +100,8 @@ impl NemesisAdapter for FjallAdapter {
         value: &str,
         delete_key: Option<&str>,
     ) -> Result<(), String> {
-        if self.cfg.use_batch {
+        // Always use an atomic write batch when `delete_key` is present so put+delete never splits across journal entries.
+        if self.cfg.use_batch || delete_key.is_some() {
             let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
             batch.insert(&self.ks, key, value);
             if let Some(dk) = delete_key {
@@ -112,11 +114,6 @@ impl NemesisAdapter for FjallAdapter {
             self.ks
                 .insert(key, value)
                 .map_err(|e| format!("fjall insert seq={seq} failed: {e}"))?;
-            if let Some(dk) = delete_key {
-                self.ks
-                    .remove(dk)
-                    .map_err(|e| format!("fjall remove seq={seq} failed: {e}"))?;
-            }
             self.db
                 .persist(PersistMode::SyncAll)
                 .map_err(|e| format!("fjall persist seq={seq} failed: {e}"))?;

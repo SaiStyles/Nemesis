@@ -3,11 +3,11 @@
 Rootless async Rust Layer-2 virtual Ethernet switch over Unix domain sockets.
 
 ## Responsibilities
-- Bind one `UnixListener` per cluster node (`net-node-<id>.sock`) speaking QEMU `-netdev stream` framing (4-byte big-endian length prefix + raw Ethernet frame).
-- Perform standard L2 MAC learning, broadcast/ARP/unknown-unicast flooding, and per-link delivery over non-blocking bounded outbound channels (`try_send`) so dead/frozen VMs never stall live peers.
-- Inject deterministic, seeded network faults via `NetFaultMatrix`: directed asymmetric partitions (`blocked_links: BTreeSet<(NodeId, NodeId)>`), random frame drop %, frame duplication %, and bounded reorder jitter (`delay_ms`).
-- Keep node listeners alive across `SIGKILL` power-cuts so rebooted VMs reconnect seamlessly to the same Unix socket.
-- Emit structured `NetFaultEvent` traces and `NetSwitchStats`.
+- Pre-bind one `UnixListener` per cluster node (`net-node-<id>.sock`, enforcing `node_id` in `1..=254`, with RAII `SocketPathsGuard` cleanup) speaking QEMU `-netdev stream` framing (4-byte big-endian length prefix + raw Ethernet frame).
+- Perform validated unicast L2 MAC learning (per-node cap 64, purged on disconnect), broadcast/ARP/unknown-unicast flooding, and per-link delivery over a single bounded `AbortOnDrop` writer task with a bounded `BinaryHeap` delay queue and non-blocking `try_send` so dead/frozen VMs never stall live peers.
+- Inject deterministic, per-link seeded (`SplitMix64` -> `ChaCha8Rng`) network faults via `NetFaultMatrix`: directed asymmetric partitions (`blocked_links: BTreeSet<(NodeId, NodeId)>`), random frame drop %, frame duplication % (routed through the same delay pipeline), and bounded reorder jitter (`delay_ms`).
+- Keep node listeners alive across `SIGKILL` power-cuts with immediate reconnect preemption (`select!`) and zero-spin `watch::Receiver::wait_for` shutdown.
+- Emit structured `NetFaultEvent` traces and accurate `NetSwitchStats` (`frames_dropped_queue_full`).
 
 ## Boundaries
 - Depends only on `tokio`, `rand_chacha`, `serde`, `anyhow`, `tracing` — zero dependency on `nemesis-vm` or `nemesis-nbd`.

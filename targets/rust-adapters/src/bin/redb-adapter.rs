@@ -146,6 +146,40 @@ impl NemesisAdapter for RedbAdapter {
             }
         };
 
+        let read_all_entries = |database: &Database| -> Result<Option<BTreeMap<String, String>>, String> {
+            let rx = database
+                .begin_read()
+                .map_err(|e| format!("redb begin_read failed: {e}"))?;
+            let tbl = match rx.open_table(KV_TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(e) => return Err(format!("redb open_table kv failed: {e}")),
+            };
+            let iter = tbl
+                .iter()
+                .map_err(|e| format!("redb iter failed: {e}"))?;
+            let mut map = BTreeMap::new();
+            for item in iter {
+                let (k, v) = item.map_err(|e| format!("redb table scan error: {e}"))?;
+                map.insert(k.value().to_string(), v.value().to_string());
+            }
+            Ok(Some(map))
+        };
+
+        // Read user-visible state BEFORE `check_integrity()` (which can mutate/repair on-disk state!),
+        // then run `check_integrity()` and verify post-repair reads match pre-repair reads!
+        let pre_entries = match read_all_entries(&db) {
+            Ok(m) => m,
+            Err(msg) => {
+                return VerifyOutput {
+                    integrity_ok: false,
+                    integrity_output: msg.clone(),
+                    entries: BTreeMap::new(),
+                    error: Some(msg),
+                };
+            }
+        };
+
         let clean = match db.check_integrity() {
             Ok(c) => c,
             Err(e) => {
@@ -159,63 +193,22 @@ impl NemesisAdapter for RedbAdapter {
             }
         };
 
-        let rx = match db.begin_read() {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("redb begin_read failed: {e}");
-                return VerifyOutput {
-                    integrity_ok: false,
-                    integrity_output: msg.clone(),
-                    entries: BTreeMap::new(),
-                    error: Some(msg),
-                };
-            }
-        };
-
-        let tbl = match rx.open_table(KV_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return VerifyOutput {
-                    integrity_ok: true,
-                    integrity_output: format!(
-                        "ok (table kv not yet created, clean={clean})"
-                    ),
-                    entries: BTreeMap::new(),
-                    error: None,
-                };
-            }
-            Err(e) => {
-                let msg = format!("redb open_table kv failed: {e}");
-                return VerifyOutput {
-                    integrity_ok: false,
-                    integrity_output: msg.clone(),
-                    entries: BTreeMap::new(),
-                    error: Some(msg),
-                };
-            }
-        };
-
-        let iter = match tbl.iter() {
-            Ok(it) => it,
-            Err(e) => {
-                let msg = format!("redb iter failed: {e}");
-                return VerifyOutput {
-                    integrity_ok: false,
-                    integrity_output: msg.clone(),
-                    entries: BTreeMap::new(),
-                    error: Some(msg),
-                };
-            }
-        };
-
-        let mut entries = BTreeMap::new();
-        for item in iter {
-            match item {
-                Ok((k, v)) => {
-                    entries.insert(k.value().to_string(), v.value().to_string());
+        if !clean {
+            match read_all_entries(&db) {
+                Ok(post_entries) if post_entries != pre_entries => {
+                    let msg = format!(
+                        "redb check_integrity repaired/altered kv entries (pre={:?} post={:?})",
+                        pre_entries.as_ref().map(|m| m.len()),
+                        post_entries.as_ref().map(|m| m.len())
+                    );
+                    return VerifyOutput {
+                        integrity_ok: false,
+                        integrity_output: msg.clone(),
+                        entries: pre_entries.unwrap_or_default(),
+                        error: Some(msg),
+                    };
                 }
-                Err(e) => {
-                    let msg = format!("redb table scan error: {e}");
+                Err(msg) => {
                     return VerifyOutput {
                         integrity_ok: false,
                         integrity_output: msg.clone(),
@@ -223,8 +216,18 @@ impl NemesisAdapter for RedbAdapter {
                         error: Some(msg),
                     };
                 }
+                Ok(_) => {}
             }
         }
+
+        let Some(entries) = pre_entries else {
+            return VerifyOutput {
+                integrity_ok: true,
+                integrity_output: format!("ok (table kv not yet created, clean={clean})"),
+                entries: BTreeMap::new(),
+                error: None,
+            };
+        };
 
         VerifyOutput {
             integrity_ok: true,

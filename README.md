@@ -10,14 +10,16 @@
 
 ## Real Upstream Crash-Consistency Reproducers Caught Automatically
 
-Across **6,534 clean 4 KiB-atomic & nested-recovery verification states (`0` false positives)** across `SQLite 3.54.1`, `Fjall 3.1.13`, `Redb 5.0.1`, `Valkey 9.2.2`, `Litestream v0.5.21`, `NATS Server v2.15.4`, `Turso v0.8.4`, and `Tantivy v0.27.0`, Nemesis independently caught **4 real crash-consistency bugs** — **3 still open on upstream `main`** and **1 broken in latest stable release**:
+Across **6,534 clean 4 KiB-atomic & nested-recovery verification states (`0` false positives)** across `SQLite 3.54.1`, `Fjall 3.1.13`, `Redb 5.0.1`, `Valkey 9.2.2`, `Litestream v0.5.21`, `NATS Server v2.15.4`, and `Turso v0.8.4`, Nemesis independently caught **4 real crash-consistency bugs** (`DuckDB v2.0.1`, `Valkey 9.2.2`, `Tantivy v0.27.0`, and `Turso v0.8.4`) — **3 still open on upstream `main`** and **1 broken in latest stable release**:
 
 | Target (Version) | Upstream Status (Verified Live) | Discovery Time | Replay (`--exact-disk` / live) | Reproducer (`<2.5 KB`) |
 |---|---|---|---|---|
-| **DuckDB `v2.0.1`** | **OPEN** ([`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837)) — Block-0 256 KiB in-place overwrite corruption | **1.26 s** (**1 boot** via UCB1 `nemesis search`!) | `512 ms` / `1.05 s` | [duckdb-v2.0.1-block0-inplace-corruption.seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
-| **Valkey `9.2.2`** | **OPEN** ([`valkey-io/valkey#1148`](https://github.com/valkey-io/valkey/issues/1148)) — ext4 `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof`, bricking boot (`Bad file format`) with 0 torn sectors | **6.88 s** | `413 ms` | [valkey-9.2.2-aof-zero-pad-1148.seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
-| **Tantivy `v0.27.0`** | **OPEN** ([`quickwit-oss/tantivy#3276`](https://github.com/quickwit-oss/tantivy/issues/3276)) — `save_metas()` omits trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` docs on `DropAllUnflushed` | **51.1 s** | `392 ms` / `789 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
-| **Turso `v0.8.4`** | **Broken in stable `v0.8.4`** (fixed on `main` as `#7480`) — MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal`, bricking reopen on clean power-cut | **4.88 s** (`4` ops) | `406 ms` / `808 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+| **DuckDB `v2.0.1`** | **OPEN** ([`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837)) — Block-0 in-place multi-page overwrite corruption (`TornWrite4K` `head_only`) | **1.25 s** (**1 boot** via UCB1 `nemesis search`!) | `494 ms` / `1.07 s` | [duckdb-v2.0.1-block0-inplace-corruption.seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
+| **Valkey `9.2.2`** | **OPEN** ([`valkey-io/valkey#1148`](https://github.com/valkey-io/valkey/issues/1148)) — ext4 `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof`, bricking boot (`Bad file format`) with 0 torn sectors | **6.88 s** | `411 ms` (`--exact-disk`\*) | [valkey-9.2.2-aof-zero-pad-1148.seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
+| **Tantivy `v0.27.0`** | **OPEN** ([`quickwit-oss/tantivy#3276`](https://github.com/quickwit-oss/tantivy/issues/3276)) — `save_metas()` omits trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` docs on `DropAllUnflushed` | **24.7 s** | `404 ms` / `801 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
+| **Turso `v0.8.4`** | **Broken in stable `v0.8.4`** (fixed on `main` as `#7480`) — MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal`, bricking reopen on clean power-cut | **5.67 s** (`4` ops) | `400 ms` / `792 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+
+\*Valkey `#1148` uses `--exact-disk` (committed `.cow.json` disk image) for 100% single-run determinism because `BGREWRITEAOF` forks an asynchronous child process. Build the SHA-256-pinned target packs (`.nemesis-cache/packs/*.img`) once with `./scripts/build-packs.sh` before replaying Valkey, Tantivy, or Turso seeds.
 
 Full forensic reports & byte-level `debugfs` evidence: [docs/WEEK2_DUCKDB_HUNT.md](docs/WEEK2_DUCKDB_HUNT.md) and [docs/WEEK3_HUNT.md](docs/WEEK3_HUNT.md).
 
@@ -30,19 +32,23 @@ Full forensic reports & byte-level `debugfs` evidence: [docs/WEEK2_DUCKDB_HUNT.m
 # 2. Build the CLI
 cargo build --release --bin nemesis
 
-# 3. UCB1 Guided Fault Search (catches DuckDB #27837 in 1 boot / ~1.3s under 4 KiB-page-atomic --torn-4k)
+# 3. Optional: build reproducible SHA-256-pinned target packs (Valkey, Tantivy, Turso, Fjall, Redb, Litestream, NATS)
+./scripts/build-packs.sh valkey tantivy turso
+
+# 4. UCB1 Guided Fault Search (catches DuckDB #27837 in 1 boot / ~1.3s under 4 KiB-page-atomic --torn-4k)
 ./target/release/nemesis search --target duckdb-wal-standard --ops 8 --checkpoint-every 2 --torn-4k --budget 20 --stop-on-fail
 
-# 4. Reproduce any bug.seed in one command (<1.5s live, or <0.5s bit-exact disk replay)
+# 5. Reproduce any bug.seed in one command (<1.5s live, or <0.5s bit-exact disk replay; works with --accel tcg too!)
 ./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
+./target/release/nemesis replay docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed --exact-disk
 
-# 5. Parallel KVM NBD-Barrier CoW Sweep + Nested Recovery Crashes (0 FP on SQLite 3.54.1 WAL FULL)
+# 6. Parallel KVM NBD-Barrier CoW Sweep + Nested Recovery Crashes (0 FP on SQLite 3.54.1 WAL FULL)
 ./target/release/nemesis sweep --target sqlite-wal-full --bootstrap-durable --ops 12 --checkpoint-every 4 --torn-4k --nested-crash --jobs 6
 
-# 6. Boot a live 3-node rootless KVM cluster on nemesis-net (383ms boot, asymmetric partition, duplication, dual power-cut reboot)
+# 7. Boot a live 3-node rootless KVM cluster on nemesis-net (~360ms boot, asymmetric partition, duplication, dual power-cut reboot)
 ./target/release/nemesis net-smoke
 
-# 7. Run the AI-Agent PR Merge Gate example (works on /dev/kvm OR free GitHub Actions TCG via --accel auto)
+# 8. Run the AI-Agent PR Merge Gate example (works on /dev/kvm OR free GitHub Actions TCG via --accel auto)
 ./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-buggy.toml --accel auto   # exits 2 + <5 KB bug.seed
 ./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-fixed.toml --accel auto   # exits 0
 ```
@@ -51,11 +57,11 @@ cargo build --release --bin nemesis
 
 | Crate / Dir | Layer | Responsibility |
 |---|---|---|
-| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v4 protocol shared by host & guest |
+| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v5 protocol shared by host & guest |
 | `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, CoW 512B store, `TornWrite4K`, live `EIO`/`ENOSPC` fault schedule, `PreFlushBarrier` recorder |
 | `crates/nemesis-net` | Layer 2 | Rootless async Rust L2 Ethernet switch over Unix sockets (QEMU `-netdev stream` 4B-BE framing), asymmetric partitions, duplication, jitter |
-| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM` + `TCG -icount shift=2`) launcher, tools & `data2` disks, `virtio-net-device`, `virtio-serial` client, `SIGKILL` power-cut |
-| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` PID-1 daemon (`PersistentSqlCli`, `PersistentPackAdapter`, corruption-as-data verifiers, ext4 health) |
+| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM` + `TCG -icount shift=2,align=off,sleep=on`) launcher, tools & `data2` disks, `virtio-net-device`, `virtio-serial` client, `SIGKILL` power-cut |
+| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` guest control daemon launched by PID-1 `/init` (`PersistentSqlCli`, `PersistentPackAdapter`, corruption-as-data verifiers, ext4 health) |
 | `crates/nemesis-search` | Layer 3 | UCB1 Guided Fault Optimizer (`BarrierClass` structural priors + novelty/violation rewards) |
 | `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, oracles, parallel KVM pool (`--jobs`), sweeps, guided search, nested recovery crashes, `ddmin` shrinker |
 | `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `search`, `pack`, `gate`, `net-smoke`, `replay`, `inspect`) |

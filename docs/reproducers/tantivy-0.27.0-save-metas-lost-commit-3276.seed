@@ -4,8 +4,8 @@
   "target": {
     "kind": "generic_pack",
     "name": "tantivy-0.27.0",
-    "tools_img": "runs/week3/packs/tantivy.img",
-    "tools_sha256": "c43b794b0414bb97d12baff3ec20ac066150a1c18e5d290baaa3e26280b0cd98",
+    "tools_img": ".nemesis-cache/packs/tantivy.img",
+    "tools_sha256": "5a420779eb50617539130496ec20c8615674f86ff7a7c98564b47ac58121b18a",
     "adapter": "bin/nemesis-adapter",
     "config_json": "{\"merge_every\":3}",
     "mix_deletes": true,
@@ -19,7 +19,7 @@
     "trigger_writeback": true
   },
   "crash": {
-    "seed": 8275608,
+    "seed": 2829700,
     "policy": {
       "mode": "drop_all_unflushed"
     },
@@ -42,8 +42,8 @@
   },
   "nbd_summary": {
     "base_disk_sha256": "3b92d4f5ce90eaf159f31f856a90348599b436db70a0051c78efc7442d017188",
-    "pre_crash_durable_sha256": "0300ff72ffa1ae1845382f83a4dcfb2fd01cc12ad86b0595d34bc8f69dd1d38c",
-    "post_crash_disk_sha256": "0300ff72ffa1ae1845382f83a4dcfb2fd01cc12ad86b0595d34bc8f69dd1d38c",
+    "pre_crash_durable_sha256": "a6a435891c0b46b551b6c1497e6d227ebc3680bf0f0e48e73c860f6072850a9b",
+    "post_crash_disk_sha256": "a6a435891c0b46b551b6c1497e6d227ebc3680bf0f0e48e73c860f6072850a9b",
     "writes": 57,
     "fua_writes": 0,
     "flushes": 37,
@@ -51,7 +51,8 @@
     "volatile_ops_kept": 0,
     "volatile_ops_dropped": 2,
     "volatile_ops_torn": 0,
-    "dirty_sectors_post_crash": 1152
+    "dirty_sectors_post_crash": 1152,
+    "faults_injected": 0
   },
   "exact_disk_patch_file": "tantivy-0.27.0-save-metas-lost-commit-3276.seed.cow.json",
   "highlighted_decisions": [

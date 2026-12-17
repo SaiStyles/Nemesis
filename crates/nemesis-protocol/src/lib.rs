@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +135,10 @@ pub struct ReadyInfo {
     pub tools_mounted: bool,
     #[serde(default)]
     pub data2_mounted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data2_mount_err: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data2_write_cache: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<u8>,
     pub sqlite_version: Option<String>,

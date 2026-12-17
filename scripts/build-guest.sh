@@ -7,6 +7,8 @@
 #   .nemesis-cache/guest/tools-duckdb.img    (Deterministic read-only ext4 disk with official upstream DuckDB v2.0.1 musl CLI, mounted at /mnt/tools via /dev/vdb)
 set -euo pipefail
 umask 022
+export TZ=UTC
+export LC_ALL=C
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_DIR="${NEMESIS_CACHE_DIR:-$ROOT_DIR/.nemesis-cache}"
@@ -39,6 +41,7 @@ ARTIFACTS=(
   "main/x86_64/libncursesw-6.6_p20261114-r0.apk|8b587a65d09ecbd5d83ad02bec88eaacf7c7420539bf4a8597b42c541216dceb"
   "main/x86_64/ncurses-terminfo-base-6.6_p20261114-r0.apk|6649525d0ab6e6e0654b7a91b06295e72b97e79cd9b875280680f6fc6a687f4b"
   "main/x86_64/e2fsprogs-1.47.4-r0.apk|36aee186fa374692a3450e36da5aad3c89730a26bed9c12721514ba76c07b8d9"
+  "main/x86_64/e2fsprogs-extra-1.47.4-r0.apk|35fef2a2f928d0ea2cf0eaba9096cf0c81a4abc7e71efc64b357577f0760814c"
   "main/x86_64/e2fsprogs-libs-1.47.4-r0.apk|fcb06a8568fda76828ce397e9b521cb30161adb9d9aebb93fd32784caaf810d5"
   "main/x86_64/libblkid-2.42.4-r3.apk|8d8dba04a09fb82112933432d3e254b6a11a4f12022da3845eb4a50772a7e03a"
   "main/x86_64/libcom_err-1.47.4-r0.apk|cabba48c794d9cf74f74b6d2455c3337ccda190aa328e3ddc51f3c920b72a1cf"
@@ -62,7 +65,7 @@ verify_sha256() {
   fi
 }
 
-echo "[1/6] Fetching and verifying 14 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
+echo "[1/6] Fetching and verifying 15 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
 for item in "${ARTIFACTS[@]}"; do
   rel="${item%%|*}"
   expected="${item##*|}"
@@ -87,8 +90,10 @@ verify_sha256 "$DUCK_DEST" "$DUCKDB_SHA256"
 echo "[2/6] Building static musl nemesis-guest-agent (with remapped paths)..."
 export PATH="$HOME/.cargo/bin:$PATH"
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-RUSTFLAGS="--remap-path-prefix=$ROOT_DIR=/nemesis --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$HOME=/home/build" \
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
+RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+# rustc applies --remap-path-prefix in reverse (last match wins): broadest ($HOME) first, narrowest ($ROOT_DIR) last!
+RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$RUSTUP_HOME_DIR=/rustup --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$ROOT_DIR=/nemesis" \
+  cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" \
   --release --target x86_64-unknown-linux-musl -p nemesis-guest-agent
 AGENT_BIN="$ROOT_DIR/target/x86_64-unknown-linux-musl/release/nemesis-guest-agent"
 if [[ ! -x "$AGENT_BIN" ]]; then
@@ -182,6 +187,7 @@ CMDLINE=" $(cat /proc/cmdline 2>/dev/null || true) "
 EXPECT_TOOLS=0
 EXPECT_DATA2=0
 NODE_ID=""
+RPC_TIMEOUT_MS=""
 case "$CMDLINE" in
   *" nemesis.expect_tools=1 "*) EXPECT_TOOLS=1 ;;
 esac
@@ -191,6 +197,7 @@ esac
 for tok in $CMDLINE; do
   case "$tok" in
     nemesis.node_id=*) NODE_ID="${tok#nemesis.node_id=}" ;;
+    nemesis.rpc_timeout_ms=*) RPC_TIMEOUT_MS="${tok#nemesis.rpc_timeout_ms=}" ;;
   esac
 done
 
@@ -198,7 +205,6 @@ done
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
 # Conditional virtio-net setup ONLY when nemesis.node_id=<N> is set (zero overhead on single-node runs!)
-NODE_FLAG=""
 if [ -n "$NODE_ID" ]; then
   for nm in failover net_failover virtio_net; do
     if ! insmod "/lib/modules/nemesis/$nm.ko"; then
@@ -217,9 +223,20 @@ if [ -n "$NODE_ID" ]; then
     reboot -f
     exit 1
   fi
-  ip addr add "10.77.0.${NODE_ID}/24" dev eth0 2>/dev/null || ifconfig eth0 "10.77.0.${NODE_ID}" netmask 255.255.255.0 up
-  ip link set eth0 up 2>/dev/null || true
-  NODE_FLAG="--node-id $NODE_ID"
+  if ! ip addr add "10.77.0.${NODE_ID}/24" dev eth0 2>/dev/null; then
+    if ! ifconfig eth0 "10.77.0.${NODE_ID}" netmask 255.255.255.0 up; then
+      echo "NEMESIS_INIT_FATAL: failed to configure eth0 for node_id=${NODE_ID}"
+      reboot -f
+      exit 1
+    fi
+  fi
+  if ! ip link set eth0 up 2>/dev/null; then
+    if ! ifconfig eth0 up 2>/dev/null; then
+      echo "NEMESIS_INIT_FATAL: failed to bring eth0 link up"
+      reboot -f
+      exit 1
+    fi
+  fi
 fi
 
 DATA_DEV=""
@@ -267,20 +284,11 @@ if [ "$EXPECT_DATA2" -eq 1 ] && [ -z "$DATA2_DEV" ]; then
   exit 1
 fi
 
-TOOLS_FLAG=""
 if [ -n "$TOOLS_DEV" ]; then
   if ! mount -t ext4 -o ro "$TOOLS_DEV" /mnt/tools; then
     echo "NEMESIS_INIT_FATAL: failed to mount read-only tools disk $TOOLS_DEV"
     reboot -f
     exit 1
-  fi
-  TOOLS_FLAG="--tools-mounted"
-fi
-
-DATA2_FLAG=""
-if [ -n "$DATA2_DEV" ]; then
-  if mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA2_DEV" /mnt/data2 2>/dev/null; then
-    DATA2_FLAG="--data2-mounted --block-name2 $DATA2_NAME"
   fi
 fi
 
@@ -309,16 +317,36 @@ if [ -z "$CTL_DEV" ]; then
   exit 1
 fi
 
+# Build properly-quoted argv via POSIX positional parameters (no word-splitting on mount errors!)
+set -- --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME"
+if [ -n "$TOOLS_DEV" ]; then
+  set -- "$@" --tools-mounted
+fi
+if [ -n "$NODE_ID" ]; then
+  set -- "$@" --node-id "$NODE_ID"
+fi
+if [ -n "$RPC_TIMEOUT_MS" ]; then
+  set -- "$@" --rpc-timeout-ms "$RPC_TIMEOUT_MS"
+fi
+if [ -n "$DATA2_DEV" ]; then
+  set -- "$@" --block-name2 "$DATA2_NAME"
+  DATA2_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA2_DEV" /mnt/data2 2>&1)"
+  DATA2_RC=$?
+  if [ "$DATA2_RC" -eq 0 ]; then
+    set -- "$@" --data2-mounted
+  else
+    set -- "$@" --data2-mount-failed "$DATA2_ERR"
+  fi
+fi
+
 MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA_DEV" /mnt/data 2>&1)"
 MOUNT_RC=$?
-
-if [ "$MOUNT_RC" -eq 0 ]; then
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG $DATA2_FLAG $NODE_FLAG
-  AGENT_RC=$?
-else
-  /usr/local/bin/nemesis-guest-agent --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" $TOOLS_FLAG $DATA2_FLAG $NODE_FLAG --mount-failed "$MOUNT_ERR"
-  AGENT_RC=$?
+if [ "$MOUNT_RC" -ne 0 ]; then
+  set -- "$@" --mount-failed "$MOUNT_ERR"
 fi
+
+/usr/local/bin/nemesis-guest-agent "$@"
+AGENT_RC=$?
 
 if [ "$AGENT_RC" -eq 0 ]; then
   umount /mnt/data2 2>/dev/null || true
@@ -331,11 +359,50 @@ chmod 0755 "$WORK_DIR/init"
 
 rm -rf "$WORK_DIR/usr/share/man" "$WORK_DIR/usr/share/doc" "$WORK_DIR/var/cache/apk" "$CACHE_DIR/work-kernel"
 
+# Extract pinned musl debugfs for deterministic UID/GID/ctime normalization (host-tools only, not initramfs)
+DEBUGFS_STAGE="$CACHE_DIR/work-debugfs"
+rm -rf "$DEBUGFS_STAGE"
+mkdir -p "$DEBUGFS_STAGE"
+tar --warning=no-unknown-keyword -ixzf "$DL_DIR/e2fsprogs-extra-1.47.4-r0.apk" -C "$DEBUGFS_STAGE" usr/sbin/debugfs
+DEBUGFS_BIN="$DEBUGFS_STAGE/usr/sbin/debugfs"
+
 run_pinned_mke2fs() {
   MKE2FS_CONFIG="$WORK_DIR/etc/mke2fs.conf" \
     "$WORK_DIR/lib/ld-musl-x86_64.so.1" \
     --library-path "$WORK_DIR/lib:$WORK_DIR/usr/lib" \
     "$WORK_DIR/sbin/mke2fs" "$@"
+}
+
+# Normalize EVERY populated inode to deterministic 0:0 ownership + SOURCE_DATE_EPOCH timestamps
+# using pinned Alpine debugfs 1.47.4 (works 100% rootlessly even when userns/unshare is restricted!).
+normalize_ext4_tree() {
+  local img="$1"
+  local stage_dir="$2"
+  local script_file="$CACHE_DIR/debugfs-norm.cmd"
+  : > "$script_file"
+  while IFS= read -r rel; do
+    local p="/${rel#./}"
+    [[ "$p" == "/." ]] && p="/"
+    {
+      echo "set_inode_field \"$p\" uid 0"
+      echo "set_inode_field \"$p\" gid 0"
+      echo "set_inode_field \"$p\" osd2.linux2.l_i_uid_high 0"
+      echo "set_inode_field \"$p\" osd2.linux2.l_i_gid_high 0"
+      echo "set_inode_field \"$p\" ctime @$SOURCE_DATE_EPOCH"
+      echo "set_inode_field \"$p\" crtime @$SOURCE_DATE_EPOCH"
+      echo "set_inode_field \"$p\" mtime @$SOURCE_DATE_EPOCH"
+      echo "set_inode_field \"$p\" atime @$SOURCE_DATE_EPOCH"
+      echo "set_inode_field \"$p\" ctime_extra 0"
+      echo "set_inode_field \"$p\" crtime_extra 0"
+      echo "set_inode_field \"$p\" mtime_extra 0"
+      echo "set_inode_field \"$p\" atime_extra 0"
+    } >> "$script_file"
+  done < <(cd "$stage_dir" && find . -mindepth 1 | LC_ALL=C sort)
+  echo "set_super_value wtime @$SOURCE_DATE_EPOCH" >> "$script_file"
+  "$WORK_DIR/lib/ld-musl-x86_64.so.1" \
+    --library-path "$WORK_DIR/lib:$WORK_DIR/usr/lib" \
+    "$DEBUGFS_BIN" -w -f "$script_file" "$img" >/dev/null 2>&1
+  rm -f "$script_file"
 }
 
 echo "[4/6] Creating deterministic 32 MiB ext4 base disk with PINNED Alpine mke2fs 1.47.4..."
@@ -351,7 +418,7 @@ run_pinned_mke2fs \
   -t ext4 -b 4096 \
   -O has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
   -J size=4 \
-  -E "lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=$BASE_EXT4_HASH_SEED,root_owner=0:0" \
+  -E "lazy_itable_init=0,lazy_journal_init=0,nodiscard,no_copy_xattrs,hash_seed=$BASE_EXT4_HASH_SEED,root_owner=0:0" \
   -U "$BASE_EXT4_UUID" \
   -d "$EMPTY_DIR" \
   -F -q "$BASE_TMP"
@@ -363,7 +430,7 @@ DUCK_STAGE="$CACHE_DIR/work-tools-duckdb"
 rm -rf "$DUCK_STAGE"
 mkdir -p "$DUCK_STAGE/bin"
 tar -xzf "$DUCK_DEST" -C "$DUCK_STAGE/bin" duckdb
-chmod 0755 "$DUCK_STAGE/bin/duckdb"
+chmod 0755 "$DUCK_STAGE/bin" "$DUCK_STAGE/bin/duckdb"
 find "$DUCK_STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 TOOLS_IMG="$OUT_DIR/tools-duckdb.img"
 TOOLS_TMP="$OUT_DIR/tools-duckdb.img.tmp"
@@ -372,22 +439,32 @@ truncate -s 84M "$TOOLS_TMP"
 run_pinned_mke2fs \
   -t ext4 -b 4096 \
   -O ^has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
-  -E "lazy_itable_init=0,nodiscard,hash_seed=$DUCKDB_TOOLS_HASH_SEED,root_owner=0:0" \
+  -E "lazy_itable_init=0,nodiscard,no_copy_xattrs,hash_seed=$DUCKDB_TOOLS_HASH_SEED,root_owner=0:0" \
   -U "$DUCKDB_TOOLS_UUID" \
   -d "$DUCK_STAGE" \
   -F -q "$TOOLS_TMP"
+normalize_ext4_tree "$TOOLS_TMP" "$DUCK_STAGE"
 mv "$TOOLS_TMP" "$TOOLS_IMG"
 rm -rf "$DUCK_STAGE"
 
-# Stage pinned Alpine mke2fs 1.47.4 + musl loader into .nemesis-cache/host-tools for `nemesis pack`
+# Atomically stage pinned Alpine mke2fs + debugfs 1.47.4 + musl loader into .nemesis-cache/host-tools for `nemesis pack`
 HOST_TOOLS="$CACHE_DIR/host-tools"
-rm -rf "$HOST_TOOLS"
-mkdir -p "$HOST_TOOLS/lib" "$HOST_TOOLS/sbin" "$HOST_TOOLS/etc"
-cp -a "$WORK_DIR/lib/ld-musl-x86_64.so.1" "$HOST_TOOLS/lib/"
-cp -a "$WORK_DIR/lib"/lib*.so* "$HOST_TOOLS/lib/" 2>/dev/null || true
-cp -a "$WORK_DIR/usr/lib"/lib*.so* "$HOST_TOOLS/lib/" 2>/dev/null || true
-cp -a "$WORK_DIR/sbin/mke2fs" "$HOST_TOOLS/sbin/"
-cp -a "$WORK_DIR/etc/mke2fs.conf" "$HOST_TOOLS/etc/"
+HOST_TOOLS_TMP="$CACHE_DIR/host-tools.tmp.$$"
+HOST_TOOLS_OLD="$CACHE_DIR/host-tools.old.$$"
+rm -rf "$HOST_TOOLS_TMP" "$HOST_TOOLS_OLD"
+mkdir -p "$HOST_TOOLS_TMP/lib" "$HOST_TOOLS_TMP/sbin" "$HOST_TOOLS_TMP/etc"
+cp -a "$WORK_DIR/lib/ld-musl-x86_64.so.1" "$HOST_TOOLS_TMP/lib/"
+cp -a "$WORK_DIR/lib"/lib*.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
+cp -a "$WORK_DIR/usr/lib"/lib*.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
+cp -a "$WORK_DIR/sbin/mke2fs" "$HOST_TOOLS_TMP/sbin/"
+cp -a "$DEBUGFS_BIN" "$HOST_TOOLS_TMP/sbin/debugfs"
+cp -a "$WORK_DIR/etc/mke2fs.conf" "$HOST_TOOLS_TMP/etc/"
+rm -rf "$DEBUGFS_STAGE"
+if [[ -e "$HOST_TOOLS" ]]; then
+  mv "$HOST_TOOLS" "$HOST_TOOLS_OLD"
+fi
+mv "$HOST_TOOLS_TMP" "$HOST_TOOLS"
+rm -rf "$HOST_TOOLS_OLD"
 
 echo "[6/6] Normalizing timestamps/ownership and packing reproducible initramfs.cpio..."
 find "$WORK_DIR" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +

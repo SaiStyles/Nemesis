@@ -241,6 +241,22 @@ impl VolatileOp {
         }
     }
 
+    pub fn sector_number_at(&self, idx: usize) -> Option<u64> {
+        match &self.payload {
+            VolatilePayload::SectorData(v) => v.get(idx).map(|(sec, _)| *sec),
+            VolatilePayload::ZeroSectors {
+                start_sector,
+                count,
+            } => {
+                if (idx as u64) < *count {
+                    Some(start_sector + idx as u64)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub fn sector_at(&self, idx: usize) -> Option<(u64, [u8; SECTOR_SIZE])> {
         match &self.payload {
             VolatilePayload::SectorData(v) => v.get(idx).copied(),
@@ -369,6 +385,13 @@ pub enum NbdEventKind {
         offset: u64,
         len: u32,
     },
+    FaultInjected {
+        cmd: String,
+        offset: u64,
+        len: u32,
+        error_code: u32,
+        sticky: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +413,8 @@ pub struct StoreMetrics {
     pub bytes_written: u64,
     pub pending_volatile_ops: usize,
     pub durable_dirty_sectors: usize,
+    #[serde(default)]
+    pub faults_injected: u64,
 }
 
 /// Faithful Linux/NVMe virtual block store with strict 512B sector boundary enforcement,
@@ -488,6 +513,35 @@ impl BlockStore {
         self.trace.push(NbdTraceEvent {
             seq: self.trace_seq,
             kind,
+        });
+    }
+
+    /// Validate a write request range (strict 512B alignment, non-zero, <= MAX_BLOCK_IO_LEN, in bounds).
+    pub fn validate_write_range(&self, offset: u64, len: u32) -> Result<(u64, u64)> {
+        self.validate_sector_range(offset, len, Some(MAX_BLOCK_IO_LEN))
+    }
+
+    /// Validate a WRITE_ZEROES or TRIM request range (strict 512B alignment, non-zero, in bounds).
+    pub fn validate_zero_range(&self, offset: u64, len: u32) -> Result<(u64, u64)> {
+        self.validate_sector_range(offset, len, None)
+    }
+
+    /// Record an injected NBD fault (`EIO` / `ENOSPC`) in metrics and `BlockStore::trace()`.
+    pub fn record_fault_injected(
+        &mut self,
+        cmd: &str,
+        offset: u64,
+        len: u32,
+        error_code: u32,
+        sticky: bool,
+    ) {
+        self.metrics.faults_injected += 1;
+        self.push_trace(NbdEventKind::FaultInjected {
+            cmd: cmd.to_string(),
+            offset,
+            len,
+            error_code,
+            sticky,
         });
     }
 

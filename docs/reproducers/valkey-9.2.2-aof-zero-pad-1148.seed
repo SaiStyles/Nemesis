@@ -4,8 +4,8 @@
   "target": {
     "kind": "generic_pack",
     "name": "valkey-9.2.2-concurrent",
-    "tools_img": "runs/week3/packs/valkey.img",
-    "tools_sha256": "0b01f58cea770cf0060e914da8233017eea79478094a11b52be830f63804e2af",
+    "tools_img": ".nemesis-cache/packs/valkey.img",
+    "tools_sha256": "bb79848c423ad82012a32176f172ee4dc40c1ceecd31c1200bc746013e5a1b6e",
     "adapter": "bin/nemesis-adapter",
     "config_json": "{\"aof_use_rdb_preamble\":false,\"rewrite_every\":2,\"wait_rewrite\":false}",
     "mix_deletes": true,
@@ -21,10 +21,7 @@
   "crash": {
     "seed": 3039158,
     "policy": {
-      "mode": "torn_write4_k",
-      "keep_prob_pct": 83,
-      "tear_prob_pct": 64,
-      "pattern": "random"
+      "mode": "keep_all_unflushed"
     },
     "accel": "kvm",
     "freeze_before_flush": 18
@@ -55,7 +52,8 @@
     "volatile_ops_kept": 1,
     "volatile_ops_dropped": 0,
     "volatile_ops_torn": 0,
-    "dirty_sectors_post_crash": 512
+    "dirty_sectors_post_crash": 512,
+    "faults_injected": 0
   },
   "exact_disk_patch_file": "valkey-9.2.2-aof-zero-pad-1148.seed.cow.json"
 }

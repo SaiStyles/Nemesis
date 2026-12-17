@@ -232,6 +232,14 @@ impl RunningVm {
                 );
             }
         }
+        if let Some(net) = &cfg.net {
+            if !(1..=254).contains(&net.node_id) {
+                bail!(
+                    "invalid VmNetConfig.node_id {}: must be in 1..=254 (usable IPv4 host ID on 10.77.0.0/24)",
+                    net.node_id
+                );
+            }
+        }
         let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
         let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
 
@@ -285,7 +293,9 @@ impl RunningVm {
             }
             VmAccel::TcgIcount => {
                 cmd.arg("-accel").arg("tcg,thread=single");
-                cmd.arg("-icount").arg("shift=2,align=off,sleep=off");
+                // sleep=on preserves deterministic instruction counting WITHOUT warping
+                // QEMU_CLOCK_VIRTUAL forward across HLT while guest poll(2) waits on host I/O!
+                cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
                 cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
                 cmd.arg("-cpu").arg("max,rdrand=off");
             }
@@ -318,6 +328,12 @@ impl RunningVm {
         let mut append_cmdline =
             "console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1"
                 .to_string();
+        let guest_rpc_ms = cfg
+            .rpc_timeout
+            .as_millis()
+            .saturating_sub(1_000)
+            .clamp(2_000, 120_000);
+        append_cmdline.push_str(&format!(" nemesis.rpc_timeout_ms={guest_rpc_ms}"));
         if cfg.tools_disk.is_some() {
             append_cmdline.push_str(" nemesis.expect_tools=1");
         }
@@ -544,6 +560,34 @@ impl RunningVm {
         if cfg.tools_disk.is_some() && !ready.tools_mounted {
             kill_and_reap(&mut child).await;
             bail!("guest failed to mount attached read-only tools_disk at /mnt/tools");
+        }
+
+        if let Some(net) = &cfg.net {
+            if ready.node_id != Some(net.node_id) {
+                kill_and_reap(&mut child).await;
+                bail!(
+                    "guest node_id mismatch: expected Some({}), guest reported {:?}",
+                    net.node_id,
+                    ready.node_id
+                );
+            }
+        }
+
+        if cfg.extra_nbd_socket.is_some() {
+            if ready.data2_write_cache.as_deref() != Some("write back") {
+                kill_and_reap(&mut child).await;
+                bail!(
+                    "SAFETY INVARIANT VIOLATED: guest data2 write_cache is {:?}, expected Some(\"write back\")",
+                    ready.data2_write_cache
+                );
+            }
+            if cfg.require_mount_ok && !ready.data2_mounted {
+                kill_and_reap(&mut child).await;
+                bail!(
+                    "guest failed clean rw mount of attached data2 disk (/mnt/data2): err={:?}",
+                    ready.data2_mount_err
+                );
+            }
         }
 
         if cfg.require_mount_ok && (!ready.mount_ok || ready.remounted_ro) {

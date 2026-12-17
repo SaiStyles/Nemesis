@@ -1,4 +1,4 @@
-use crate::store::{BaseDisk, DurableSector, DurableSnapshot, VolatileOp, SECTOR_SIZE};
+use crate::store::{BaseDisk, DurableSector, DurableSnapshot, VolatileOp, VolatilePayload, SECTOR_SIZE};
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -325,65 +325,147 @@ pub fn apply_crash(
                 if keep_roll >= (*keep_prob_pct).min(100) {
                     OpCrashAction::Drop
                 } else {
-                    // Group op sectors strictly by their physical 4 KiB block index (8 x 512B sectors)
-                    let start_sec = op.offset / (SECTOR_SIZE as u64);
-                    let mut groups: Vec<Vec<usize>> = Vec::new();
-                    let mut cur_blk: Option<u64> = None;
-                    for s_idx in 0..total_sectors {
-                        let phys_blk = (start_sec + s_idx as u64) / 8;
-                        if cur_blk != Some(phys_blk) {
-                            groups.push(Vec::with_capacity(8));
-                            cur_blk = Some(phys_blk);
-                        }
-                        groups.last_mut().unwrap().push(s_idx);
-                    }
-                    let num_pages = groups.len();
-                    if num_pages > 1 && rng.gen_range(0..100) < (*tear_prob_pct).min(100) {
-                        let chosen = match pattern {
-                            Tear4kPattern::Random => match rng.gen_range(0..4) {
-                                0 => Tear4kPattern::InOrderPrefix,
-                                1 => Tear4kPattern::OutOfOrderSubset,
-                                2 => Tear4kPattern::HeadOnly,
-                                _ => Tear4kPattern::TailOnly,
-                            },
-                            other => *other,
-                        };
-                        let mut indices = Vec::new();
-                        match chosen {
-                            Tear4kPattern::HeadOnly => {
-                                indices.extend_from_slice(&groups[0]);
-                            }
-                            Tear4kPattern::TailOnly => {
-                                for g in &groups[1..] {
-                                    indices.extend_from_slice(g);
-                                }
-                            }
-                            Tear4kPattern::InOrderPrefix => {
-                                let split = rng.gen_range(1..num_pages);
-                                for g in &groups[..split] {
-                                    indices.extend_from_slice(g);
-                                }
-                            }
-                            Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
-                                let mut picked = Vec::new();
-                                for p_idx in 0..num_pages {
-                                    if rng.gen_bool(0.5) {
-                                        picked.push(p_idx);
+                    // Group op sectors strictly by their ACTUAL physical 4 KiB block index
+                    // (`sector_number / 8`, never stale `op.offset + s_idx`, which drifts after FUA pruning!).
+                    // Use an O(1) span calculation for `ZeroSectors` so huge trims don't allocate when untouched.
+                    match &op.payload {
+                        VolatilePayload::ZeroSectors {
+                            start_sector,
+                            count,
+                        } => {
+                            let num_pages = if *count == 0 {
+                                0u64
+                            } else {
+                                let first_blk = *start_sector / 8;
+                                let last_blk = (*start_sector + *count - 1) / 8;
+                                last_blk - first_blk + 1
+                            };
+                            if num_pages > 1
+                                && rng.gen_range(0..100) < (*tear_prob_pct).min(100)
+                            {
+                                let first_blk = *start_sector / 8;
+                                let op_end = *start_sector + *count;
+                                let push_page =
+                                    |p_idx: u64, out: &mut Vec<usize>| {
+                                        let blk = first_blk + p_idx;
+                                        let blk_start = (blk * 8).max(*start_sector);
+                                        let blk_end = ((blk + 1) * 8).min(op_end);
+                                        for sec in blk_start..blk_end {
+                                            out.push((sec - *start_sector) as usize);
+                                        }
+                                    };
+                                let chosen = match pattern {
+                                    Tear4kPattern::Random => match rng.gen_range(0..4u8) {
+                                        0 => Tear4kPattern::InOrderPrefix,
+                                        1 => Tear4kPattern::OutOfOrderSubset,
+                                        2 => Tear4kPattern::HeadOnly,
+                                        _ => Tear4kPattern::TailOnly,
+                                    },
+                                    other => *other,
+                                };
+                                let mut indices = Vec::new();
+                                match chosen {
+                                    Tear4kPattern::HeadOnly => {
+                                        push_page(0, &mut indices);
+                                    }
+                                    Tear4kPattern::TailOnly => {
+                                        for p_idx in 1..num_pages {
+                                            push_page(p_idx, &mut indices);
+                                        }
+                                    }
+                                    Tear4kPattern::InOrderPrefix => {
+                                        let split = rng.gen_range(1..num_pages);
+                                        for p_idx in 0..split {
+                                            push_page(p_idx, &mut indices);
+                                        }
+                                    }
+                                    Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
+                                        let mut picked = Vec::new();
+                                        for p_idx in 0..num_pages {
+                                            if rng.gen_bool(0.5) {
+                                                picked.push(p_idx);
+                                            }
+                                        }
+                                        if picked.is_empty() {
+                                            picked.push(0);
+                                        } else if (picked.len() as u64) == num_pages {
+                                            picked.pop();
+                                        }
+                                        for p_idx in picked {
+                                            push_page(p_idx, &mut indices);
+                                        }
                                     }
                                 }
-                                if picked.is_empty() {
-                                    picked.push(0);
-                                } else if picked.len() == num_pages {
-                                    picked.pop();
-                                }
-                                for p_idx in picked {
-                                    indices.extend_from_slice(&groups[p_idx]);
-                                }
+                                OpCrashAction::KeepSectors { indices }
+                            } else {
+                                OpCrashAction::KeepAll
                             }
                         }
-                        OpCrashAction::KeepSectors { indices }
-                    } else {
-                        OpCrashAction::KeepAll
+                        VolatilePayload::SectorData(_) => {
+                            let mut groups: Vec<Vec<usize>> = Vec::new();
+                            let mut cur_blk: Option<u64> = None;
+                            for s_idx in 0..total_sectors {
+                                let Some(phys_sec) = op.sector_number_at(s_idx) else {
+                                    continue;
+                                };
+                                let phys_blk = phys_sec / 8;
+                                if cur_blk != Some(phys_blk) {
+                                    groups.push(Vec::with_capacity(8));
+                                    cur_blk = Some(phys_blk);
+                                }
+                                groups.last_mut().unwrap().push(s_idx);
+                            }
+                            let num_pages = groups.len() as u64;
+                            if num_pages > 1
+                                && rng.gen_range(0..100) < (*tear_prob_pct).min(100)
+                            {
+                                let chosen = match pattern {
+                                    Tear4kPattern::Random => match rng.gen_range(0..4u8) {
+                                        0 => Tear4kPattern::InOrderPrefix,
+                                        1 => Tear4kPattern::OutOfOrderSubset,
+                                        2 => Tear4kPattern::HeadOnly,
+                                        _ => Tear4kPattern::TailOnly,
+                                    },
+                                    other => *other,
+                                };
+                                let mut indices = Vec::new();
+                                match chosen {
+                                    Tear4kPattern::HeadOnly => {
+                                        indices.extend_from_slice(&groups[0]);
+                                    }
+                                    Tear4kPattern::TailOnly => {
+                                        for g in &groups[1..] {
+                                            indices.extend_from_slice(g);
+                                        }
+                                    }
+                                    Tear4kPattern::InOrderPrefix => {
+                                        let split = rng.gen_range(1..num_pages) as usize;
+                                        for g in &groups[..split] {
+                                            indices.extend_from_slice(g);
+                                        }
+                                    }
+                                    Tear4kPattern::OutOfOrderSubset | Tear4kPattern::Random => {
+                                        let mut picked = Vec::new();
+                                        for p_idx in 0..(num_pages as usize) {
+                                            if rng.gen_bool(0.5) {
+                                                picked.push(p_idx);
+                                            }
+                                        }
+                                        if picked.is_empty() {
+                                            picked.push(0);
+                                        } else if (picked.len() as u64) == num_pages {
+                                            picked.pop();
+                                        }
+                                        for p_idx in picked {
+                                            indices.extend_from_slice(&groups[p_idx]);
+                                        }
+                                    }
+                                }
+                                OpCrashAction::KeepSectors { indices }
+                            } else {
+                                OpCrashAction::KeepAll
+                            }
+                        }
                     }
                 }
             }

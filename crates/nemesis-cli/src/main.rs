@@ -7,9 +7,10 @@ use nemesis_nbd::{
     BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultSchedule, Tear4kPattern,
 };
 use nemesis_oracle::{
-    replay_seed, run_barrier_sweep, run_campaign, run_guided_search, run_trial, shrink_crash,
-    BugSeed, CampaignConfig, CrashSpec, GuidedSearchConfig, NestedCrashSpec, ReplayMode,
-    SweepConfig, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
+    replay_seed, replay_seed_with_overrides, run_barrier_sweep, run_campaign, run_guided_search,
+    run_trial, shrink_crash, BugSeed, CampaignConfig, CrashSpec, GuidedSearchConfig,
+    NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord, WorkloadSpec,
+    SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::fs;
@@ -96,6 +97,29 @@ enum AccelArg {
     Auto,
     Kvm,
     Tcg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReplayAccelArg {
+    /// Auto-detect KVM if /dev/kvm is R/W, else deterministic TCG (portable across laptops & free CI).
+    Auto,
+    /// Force KVM hardware acceleration.
+    Kvm,
+    /// Force deterministic single-vCPU TCG icount.
+    Tcg,
+    /// Strictly use whatever `crash.accel` was recorded inside bug.seed.
+    Seed,
+}
+
+impl ReplayAccelArg {
+    fn to_override(self) -> Option<VmAccel> {
+        match self {
+            ReplayAccelArg::Auto => Some(AccelArg::Auto.into()),
+            ReplayAccelArg::Kvm => Some(VmAccel::Kvm),
+            ReplayAccelArg::Tcg => Some(VmAccel::TcgIcount),
+            ReplayAccelArg::Seed => None,
+        }
+    }
 }
 
 fn detect_kvm_available() -> bool {
@@ -317,7 +341,7 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         cow_branches: usize,
 
-        #[arg(long, value_enum, default_value = "kvm")]
+        #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
         #[arg(long)]
@@ -502,6 +526,10 @@ enum Commands {
         /// Replay bit-identical crashed disk directly from CoW patch sidecar (<1s, 100% deterministic)
         #[arg(long)]
         exact_disk: bool,
+
+        /// QEMU acceleration override (`auto` works on BOTH KVM and free TCG CI runners; `seed` uses recorded accel)
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: ReplayAccelArg,
 
         #[arg(long)]
         json: bool,
@@ -731,6 +759,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         seed.crash.seed, seed.crash.accel, seed.crash.freeze_before_flush
     );
     println!("Crash Policy:     {:?}", seed.crash.policy);
+    if let Some(fs) = &seed.crash.fault_schedule {
+        println!(
+            "Fault Schedule:   fail_write_at={:?} fail_flush_at={:?} error={:?} sticky={}",
+            fs.fail_write_at, fs.fail_flush_at, fs.error, fs.sticky
+        );
+    }
     if let Some(nc) = &seed.crash.nested_crash {
         println!(
             "Nested Crash #2:  recovery_flush={} seed={} run_ckpt={} policy={:?}",
@@ -747,10 +781,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     );
     println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
     println!(
-        "NBD Summary:      writes={} fua={} flushes={} volatile_total={} kept={} dropped={} torn={}",
+        "NBD Summary:      writes={} fua={} flushes={} faults_injected={} volatile_total={} kept={} dropped={} torn={}",
         seed.nbd_summary.writes,
         seed.nbd_summary.fua_writes,
         seed.nbd_summary.flushes,
+        seed.nbd_summary.faults_injected,
         seed.nbd_summary.volatile_ops_total,
         seed.nbd_summary.volatile_ops_kept,
         seed.nbd_summary.volatile_ops_dropped,
@@ -842,6 +877,17 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         bytes_since_flush = 0;
                     }
                     NbdEventKind::Read { .. } => {}
+                    NbdEventKind::FaultInjected {
+                        cmd,
+                        offset,
+                        len,
+                        error_code,
+                        sticky,
+                    } => {
+                        println!(
+                            "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky}"
+                        );
+                    }
                 },
                 TraceRecord::PowerCut {
                     acked_ops,
@@ -983,10 +1029,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if fail_write_at == Some(0) || fail_flush_at == Some(0) {
                     bail!("--fail-write-at / --fail-flush-at are 1-based and must be >= 1");
                 }
+                let err_kind: NbdErrKind = io_error.into();
+                if err_kind == NbdErrKind::Enospc {
+                    eprintln!(
+                        "WARNING: --io-error enospc sends wire NBD_ENOSPC (28) over NBD, \
+                         but QEMU virtio-blk-device maps all block errors to guest -EIO (VIRTIO_BLK_S_IOERR)."
+                    );
+                }
                 Some(NbdFaultSchedule {
                     fail_write_at,
                     fail_flush_at,
-                    error: io_error.into(),
+                    error: err_kind,
                     sticky: io_error_sticky,
                 })
             } else {
@@ -1412,6 +1465,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Replay {
             seed_file,
             exact_disk,
+            accel,
             json,
         } => {
             assets.validate()?;
@@ -1421,7 +1475,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 ReplayMode::FullEndToEnd
             };
-            let res = replay_seed(&assets, &base_disk, &seed_file, mode)
+            let res = replay_seed(&assets, &base_disk, &seed_file, mode, accel.to_override())
                 .await
                 .with_context(|| format!("replay failed for {}", seed_file.display()))?;
 
@@ -1497,26 +1551,34 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
 
+            // Validate TOML & CLI inputs strictly before executing any VMs!
+            pack::validate_target_name(&cfg_toml.target.name)?;
+            validate_common_args(cfg_toml.workload.ops, None, cfg_toml.workload.value_bytes, None)?;
+            if cfg_toml.sweep.branches_per_barrier == 0 {
+                bail!("nemesis.toml sweep.branches_per_barrier must be >= 1");
+            }
+            if cfg_toml.sweep.nested_crash && cfg_toml.sweep.max_nested_barriers == 0 {
+                bail!("nemesis.toml sweep.max_nested_barriers must be >= 1 when nested_crash = true");
+            }
+            if jobs == Some(0) {
+                bail!("--jobs must be >= 1");
+            }
+
             let resolved_accel: VmAccel = accel.into();
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
 
-            // 1. Replay any checked-in regression seeds first (works on BOTH KVM and free TCG CI!)
-            for reg_rel in &cfg_toml.regressions {
-                let reg_path = cfg_dir.join(reg_rel);
-                let res = replay_seed(&assets, &base_disk, &reg_path, ReplayMode::ExactDisk)
-                    .await
-                    .with_context(|| format!("regression seed failed: {}", reg_path.display()))?;
-                if !res.reproduced_failure || !res.exact_violation_kinds_match {
-                    bail!(
-                        "regression seed {} did not match expected failure",
-                        reg_path.display()
-                    );
+            // 1. Prepare output directory, clearing stale artifacts so passing runs never leak old bug.seed!
+            let work_out = out_dir.unwrap_or_else(|| cfg_dir.join("nemesis-gate-out"));
+            fs::create_dir_all(&work_out)?;
+            for stale in ["bug.seed", "bug.seed.cow.json", "trace.jsonl"] {
+                let p = work_out.join(stale);
+                if p.exists() {
+                    let _ = fs::remove_file(&p);
                 }
             }
 
-            // 2. Pack target directory reproducibly into out_dir/tools.img (or temp path)
-            let work_out = out_dir.unwrap_or_else(|| cfg_dir.join("nemesis-gate-out"));
-            fs::create_dir_all(&work_out)?;
+            // 2. Pack PR's target directory FIRST into work_out/<name>.tools.img so BOTH regressions
+            //    and the new sweep test the PR's actual build!
             let pack_src = cfg_dir.join(&cfg_toml.target.pack_dir);
             let tools_out = work_out.join(format!("{}.tools.img", cfg_toml.target.name));
             let (tools_path, tools_sha, _) = pack::build_tools_pack(
@@ -1536,7 +1598,35 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 memory_mb: cfg_toml.target.memory_mb,
             };
 
-            // 3. Auto-size sweep vs smoke trial based on KVM vs TCG runner capability
+            // 3. Re-test checked-in regression seeds against the PR's newly packed image (`FullEndToEnd`):
+            //    a previously fixed bug MUST NOT regress (i.e., `res.reproduced_failure` MUST be false!).
+            for reg_rel in &cfg_toml.regressions {
+                let reg_path = cfg_dir.join(reg_rel);
+                let res = replay_seed_with_overrides(
+                    &assets,
+                    &base_disk,
+                    &reg_path,
+                    ReplayMode::FullEndToEnd,
+                    Some(resolved_accel),
+                    Some(target_spec.clone()),
+                )
+                .await
+                .with_context(|| format!("regression seed failed to run: {}", reg_path.display()))?;
+                if res.reproduced_failure {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "[GATE REGRESSION] PR re-introduced bug from {} ({:?})",
+                            reg_path.display(),
+                            res.observed_kinds
+                        );
+                    }
+                    return Ok(ExitCode::from(2));
+                }
+            }
+
+            // 4. Auto-size sweep vs smoke trial based on KVM vs TCG runner capability
             if resolved_accel == VmAccel::Kvm {
                 let resolved_jobs = jobs.unwrap_or_else(default_parallel_jobs);
                 let sweep_cfg = SweepConfig {
@@ -1584,11 +1674,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     ExitCode::from(2)
                 })
             } else {
-                // Free CI (no /dev/kvm): run deterministic TCG crash smoke trial + save seed on failure
+                // Free CI (no /dev/kvm): explicitly warn when downsizing config for deterministic TCG smoke mode!
+                let tcg_ops = cfg_toml.workload.ops.min(6);
+                if cfg_toml.workload.ops > 6
+                    || cfg_toml.sweep.nested_crash
+                    || cfg_toml.sweep.branches_per_barrier > 1
+                {
+                    eprintln!(
+                        "WARNING: TCG smoke mode (no /dev/kvm) downsizing gate from ops={} branches={} nested={} to ops={} single DropAllUnflushed trial; use a KVM runner for full NBD-barrier CoW sweep.",
+                        cfg_toml.workload.ops,
+                        cfg_toml.sweep.branches_per_barrier,
+                        cfg_toml.sweep.nested_crash,
+                        tcg_ops
+                    );
+                }
                 let wl = WorkloadSpec {
                     workload_seed: cfg_toml.workload.workload_seed,
-                    total_ops: cfg_toml.workload.ops.min(6),
-                    crash_after_op: cfg_toml.workload.ops.min(6),
+                    total_ops: tcg_ops,
+                    crash_after_op: tcg_ops,
                     value_bytes: cfg_toml.workload.value_bytes,
                     trigger_writeback: cfg_toml.workload.trigger_writeback,
                 };

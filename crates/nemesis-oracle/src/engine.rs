@@ -15,9 +15,10 @@ use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -134,6 +135,95 @@ pub fn reconstruct_in_flight(
     let put = ops.into_iter().nth((op_idx as usize).saturating_sub(1))?;
     let delete_key = delete_target_for_op(op_idx, target);
     Some(InFlightTx { put, delete_key })
+}
+
+/// Stream-compute the lowercase hex SHA-256 digest of a file on disk.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let f = File::open(path)
+        .with_context(|| format!("failed opening {} for SHA-256 verification", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in &digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Resolve a `GenericPack.tools_img` path: check as-is first, then relative to `seed_dir` if provided.
+fn resolve_tools_img_path(raw: &str, seed_dir: Option<&Path>) -> PathBuf {
+    let direct = PathBuf::from(raw);
+    if direct.is_absolute() || direct.is_file() {
+        return direct;
+    }
+    if let Some(dir) = seed_dir {
+        let joined = dir.join(raw);
+        if joined.is_file() {
+            return joined;
+        }
+    }
+    direct
+}
+
+/// Validate all guest + target assets (including streaming `tools_sha256` verification for `GenericPack`!).
+pub fn validate_target_assets(assets: &GuestAssets, target: &TargetSpec) -> Result<()> {
+    if target.is_duckdb() {
+        assets.validate_duckdb()?;
+    } else {
+        assets.validate()?;
+    }
+    if let TargetSpec::GenericPack {
+        name,
+        tools_img,
+        tools_sha256,
+        ..
+    } = target
+    {
+        let p = Path::new(tools_img);
+        if !p.is_file() {
+            bail!(
+                "missing GenericPack `{name}` tools_img at {} — rebuild with `nemesis pack` or `./scripts/build-packs.sh`",
+                p.display()
+            );
+        }
+        if let Some(expected) = tools_sha256 {
+            let actual = compute_file_sha256(p)?;
+            if actual != *expected {
+                bail!(
+                    "GenericPack `{name}` tools_img SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                    p.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Heuristic for errors induced downstream of a prior live NBD `EIO`/`ENOSPC` fault
+/// (e.g., ext4 remounted read-only on an earlier write so the next RPC gets `-EROFS` without hitting NBD).
+fn is_io_or_ro_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("read-only")
+        || msg.contains("readonly")
+        || msg.contains("erofs")
+        || msg.contains("i/o error")
+        || msg.contains("io error")
+        || msg.contains("input/output")
+        || msg.contains("no space left")
+        || msg.contains("enospc")
+        || msg.contains("disk full")
+        || msg.contains("eio")
 }
 
 fn make_vm_config(
@@ -287,6 +377,7 @@ impl TrialArtifacts {
             volatile_ops_dropped: crash_outcome.volatile_ops_dropped,
             volatile_ops_torn: crash_outcome.volatile_ops_torn,
             dirty_sectors_post_crash: final_snapshot.dirty_sector_count(),
+            faults_injected: nbd_metrics.faults_injected,
         };
 
         // Ensure trace_records ends with the exact PowerCut (+ optional NestedPowerCut) + OracleResult
@@ -531,6 +622,35 @@ pub async fn verify_snapshot_recovery(
     in_flight: Option<&InFlightTx>,
     expected_db_exists: bool,
 ) -> Result<(OracleVerdict, BTreeMap<String, String>, u64)> {
+    verify_snapshot_recovery_with_fault_mode(
+        assets,
+        target,
+        accel,
+        crashed_snapshot,
+        acknowledged,
+        deleted,
+        in_flight,
+        expected_db_exists,
+        false,
+    )
+    .await
+}
+
+/// Same as `verify_snapshot_recovery`, but allows pre-existing ext4 superblock `s_error_count`
+/// persisted during a live NBD `EIO`/`ENOSPC` trial (while still failing on `remounted_ro` or ANY
+/// *new* ext4 error count increase during recovery!).
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_snapshot_recovery_with_fault_mode(
+    assets: &GuestAssets,
+    target: &TargetSpec,
+    accel: VmAccel,
+    crashed_snapshot: DurableSnapshot,
+    acknowledged: &BTreeMap<String, String>,
+    deleted: &BTreeSet<String>,
+    in_flight: Option<&InFlightTx>,
+    expected_db_exists: bool,
+    allow_preexisting_ext4_errors: bool,
+) -> Result<(OracleVerdict, BTreeMap<String, String>, u64)> {
     let (verdict, recovered, boot_ms, _barriers, _metrics) = verify_snapshot_recovery_inner(
         assets,
         target,
@@ -543,6 +663,7 @@ pub async fn verify_snapshot_recovery(
         false,
         false,
         false,
+        allow_preexisting_ext4_errors,
     )
     .await?;
     Ok((verdict, recovered, boot_ms))
@@ -561,6 +682,7 @@ async fn verify_snapshot_recovery_inner(
     record_barriers: bool,
     include_mount_barriers: bool,
     force_recovery_checkpoint: bool,
+    allow_preexisting_ext4_errors: bool,
 ) -> Result<(
     OracleVerdict,
     BTreeMap<String, String>,
@@ -583,13 +705,35 @@ async fn verify_snapshot_recovery_inner(
     let ready = vm.ready_info().clone();
     let mount_ok = ready.mount_ok;
     let mount_err = ready.mount_err.clone();
+    let boot_ext4_errors = ready.ext4_errors_count;
+
+    // Single authoritative ext4 health policy:
+    // - Normal trials require `remounted_ro == false && ext4_errors_count == 0`.
+    // - Live NBD EIO/ENOSPC trials allow pre-existing superblock `s_error_count` carried over from VM-1,
+    //   but STILL fail if Recovery VM-2 remounts RO or incurs ANY new ext4 error (`post > boot`).
+    let check_post_ext4 = |post_ro: bool, post_errs: u64| -> Option<String> {
+        if post_ro {
+            Some("ext4 remounted read-only".to_string())
+        } else if !allow_preexisting_ext4_errors && post_errs > 0 {
+            Some(format!("ext4 errors_count={post_errs}"))
+        } else if allow_preexisting_ext4_errors && post_errs > boot_ext4_errors {
+            Some(format!(
+                "new ext4 errors during recovery: {boot_ext4_errors} -> {post_errs}"
+            ))
+        } else {
+            None
+        }
+    };
+
+    let boot_ext4_degraded =
+        ready.remounted_ro || (!allow_preexisting_ext4_errors && boot_ext4_errors > 0);
 
     let (integrity_ok, integrity_output, recovered) = if !mount_ok {
         (false, "mount_failed".to_string(), BTreeMap::new())
-    } else if ready.remounted_ro || ready.ext4_errors_count > 0 {
+    } else if boot_ext4_degraded {
         let msg = format!(
             "ext4 degraded on boot: remounted_ro={} errors_count={}",
-            ready.remounted_ro, ready.ext4_errors_count
+            ready.remounted_ro, boot_ext4_errors
         );
         (false, msg, BTreeMap::new())
     } else {
@@ -603,11 +747,9 @@ async fn verify_snapshot_recovery_inner(
                 for cf in &state.corrupt_files {
                     diag.push(format!("{}: {}", cf.name, cf.reason));
                 }
-                if state.remounted_ro {
-                    diag.push("ext4 remounted read-only".to_string());
-                }
-                if state.ext4_errors_count > 0 {
-                    diag.push(format!("ext4 errors_count={}", state.ext4_errors_count));
+                if let Some(ext4_msg) = check_post_ext4(state.remounted_ro, state.ext4_errors_count)
+                {
+                    diag.push(ext4_msg);
                 }
                 let ok = state.integrity_ok && diag.is_empty();
                 let out = if ok {
@@ -625,6 +767,14 @@ async fn verify_snapshot_recovery_inner(
                 } else {
                     res.integrity_output
                 };
+                if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count) {
+                    ok = false;
+                    out = if out == "ok" || out.is_empty() {
+                        ext4_msg
+                    } else {
+                        format!("{out}; {ext4_msg}")
+                    };
+                }
                 if !res.db_exists && expected_db_exists {
                     ok = false;
                     out = format!("durable database `{db}` disappeared after power cut ({out})");
@@ -645,6 +795,14 @@ async fn verify_snapshot_recovery_inner(
                 } else {
                     res.integrity_output
                 };
+                if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count) {
+                    ok = false;
+                    out = if out == "ok" || out.is_empty() {
+                        ext4_msg
+                    } else {
+                        format!("{out}; {ext4_msg}")
+                    };
+                }
                 if !res.db_exists && expected_db_exists {
                     ok = false;
                     out = format!(
@@ -659,15 +817,20 @@ async fn verify_snapshot_recovery_inner(
                 ..
             } => {
                 let res = vm.pack_verify(adapter, config_json).await?;
-                let ok = res.integrity_ok
-                    && res.error.is_none()
-                    && !res.remounted_ro
-                    && res.ext4_errors_count == 0;
-                let out = if let Some(err) = res.error {
+                let mut ok = res.integrity_ok && res.error.is_none();
+                let mut out = if let Some(err) = res.error {
                     err
                 } else {
                     res.integrity_output
                 };
+                if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count) {
+                    ok = false;
+                    out = if out == "ok" || out.is_empty() {
+                        ext4_msg
+                    } else {
+                        format!("{out}; {ext4_msg}")
+                    };
+                }
                 (ok, out, res.entries)
             }
         }
@@ -714,6 +877,7 @@ async fn apply_nested_recovery_crash(
     accel: VmAccel,
     snap1: DurableSnapshot,
     nested: &NestedCrashSpec,
+    allow_preexisting_ext4_errors: bool,
 ) -> Result<(CrashOutcome, NestedCrashSummary)> {
     let tmp = TempDirGuard::new("nested")?;
     let nbd_sock = tmp.path().join("nbd-nested.sock");
@@ -733,7 +897,10 @@ async fn apply_nested_recovery_crash(
 
     if let Some(mut vm) = vm_opt.take() {
         let ready = vm.ready_info().clone();
-        if ready.mount_ok && !ready.remounted_ro && ready.ext4_errors_count == 0 && !nbd.is_frozen()
+        if ready.mount_ok
+            && !ready.remounted_ro
+            && (allow_preexisting_ext4_errors || ready.ext4_errors_count == 0)
+            && !nbd.is_frozen()
         {
             let rec_res = tokio::select! {
                 biased;
@@ -813,11 +980,7 @@ pub async fn run_trial(
     workload: WorkloadSpec,
     crash: CrashSpec,
 ) -> Result<TrialArtifacts> {
-    if target.is_duckdb() {
-        assets.validate_duckdb()?;
-    } else {
-        assets.validate()?;
-    }
+    validate_target_assets(assets, &target)?;
 
     let total_start = Instant::now();
     let tmp = TempDirGuard::new("trial")?;
@@ -842,8 +1005,17 @@ pub async fn run_trial(
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, nbd_opts).await?;
     let mut last_trace_len = 0usize;
 
-    // 2. Boot microVM (cancellable if freeze_before_flush fires during mount!)
-    let cfg = make_vm_config(assets, &target, nbd_sock, tmp.path(), crash.accel, true);
+    // 2. Boot microVM (cancellable if freeze_before_flush fires during mount;
+    //    if live fault_schedule is active, allow mount error ONLY if an NBD fault actually fired!)
+    let require_clean_mount = crash.fault_schedule.is_none();
+    let cfg = make_vm_config(
+        assets,
+        &target,
+        nbd_sock,
+        tmp.path(),
+        crash.accel,
+        require_clean_mount,
+    );
     let boot_start = Instant::now();
     let mut vm_opt = RunningVm::boot_cancellable(cfg, nbd.wait_until_frozen()).await?;
     let boot1_ms = boot_start.elapsed().as_millis() as u64;
@@ -859,118 +1031,160 @@ pub async fn run_trial(
     let mut in_flight_op: Option<u64> = None;
 
     if let Some(mut vm) = vm_opt.take() {
-        guest_write_cache = vm.ready_info().write_cache.clone();
-        guest_sqlite_version = vm.ready_info().sqlite_version.clone();
-        guest_duckdb_version = vm.ready_info().duckdb_version.clone();
+        let ready = vm.ready_info().clone();
+        guest_write_cache = ready.write_cache.clone();
+        guest_sqlite_version = ready.sqlite_version.clone();
+        guest_duckdb_version = ready.duckdb_version.clone();
 
-        // 3. Initialize target inside guest (abort cleanly if freeze_before_flush fires during open/bootstrap)
-        match &target {
-            TargetSpec::Kv { .. } => {
-                let (trace_seq, _, flush_epoch, _) =
-                    drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
-                trace_records.push(TraceRecord::TargetReady {
-                    bootstrap_completed: false,
-                    nbd_trace_seq: trace_seq,
-                    nbd_flush_epoch: flush_epoch,
-                });
+        let mut fault_aborted = false;
+        if !ready.mount_ok || ready.remounted_ro {
+            if nbd.faults_injected() > 0 || nbd.is_frozen() {
+                // Live NBD fault injected during mount! Proceed cleanly to power-cut + recovery check.
+                fault_aborted = true;
+            } else {
+                let _ = vm.kill_hard().await;
+                let _ = nbd.shutdown().await;
+                bail!(
+                    "guest failed clean rw mount of /dev/vda before any NBD fault: mount_ok={} remounted_ro={} err={:?}",
+                    ready.mount_ok,
+                    ready.remounted_ro,
+                    ready.mount_err
+                );
             }
-            TargetSpec::SqliteWal {
-                db,
-                synchronous,
-                wal_autocheckpoint,
-                bootstrap_durable,
-                ..
-            } => {
-                let open_res = tokio::select! {
-                    biased;
-                    _ = nbd.wait_until_frozen() => None,
-                    r = vm.sqlite_open(db, "WAL", synchronous, *wal_autocheckpoint, *bootstrap_durable) => Some(r),
-                };
-                match open_res {
-                    None => {}
-                    Some(Ok(())) => {
-                        if *bootstrap_durable {
-                            bootstrap_completed = true;
-                            acknowledged = bootstrap_durable_rows();
-                        }
-                        let (trace_seq, _, flush_epoch, _) =
-                            drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
-                        trace_records.push(TraceRecord::TargetReady {
-                            bootstrap_completed,
-                            nbd_trace_seq: trace_seq,
-                            nbd_flush_epoch: flush_epoch,
-                        });
-                    }
-                    Some(Err(e)) if !nbd.is_frozen() => {
-                        let _ = vm.kill_hard().await;
-                        let _ = nbd.shutdown().await;
-                        return Err(e).context("sqlite_open failed unexpectedly");
-                    }
-                    Some(Err(_)) => {}
+        }
+
+        // 3. Initialize target inside guest (abort cleanly if freeze_before_flush or live NBD fault fires)
+        if !fault_aborted {
+            let faults_before_open = nbd.faults_injected();
+            match &target {
+                TargetSpec::Kv { .. } => {
+                    let (trace_seq, _, flush_epoch, _) =
+                        drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                    trace_records.push(TraceRecord::TargetReady {
+                        bootstrap_completed: false,
+                        nbd_trace_seq: trace_seq,
+                        nbd_flush_epoch: flush_epoch,
+                    });
                 }
-            }
-            TargetSpec::DuckdbWal {
-                db,
-                fsync_mode,
-                wal_autocheckpoint_entries,
-                bootstrap_durable,
-                ..
-            } => {
-                let open_res = tokio::select! {
-                    biased;
-                    _ = nbd.wait_until_frozen() => None,
-                    r = vm.duckdb_open(db, fsync_mode, *wal_autocheckpoint_entries, *bootstrap_durable) => Some(r),
-                };
-                match open_res {
-                    None => {}
-                    Some(Ok(())) => {
-                        if *bootstrap_durable {
-                            bootstrap_completed = true;
-                            acknowledged = bootstrap_durable_rows();
+                TargetSpec::SqliteWal {
+                    db,
+                    synchronous,
+                    wal_autocheckpoint,
+                    bootstrap_durable,
+                    ..
+                } => {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = nbd.wait_until_frozen() => None,
+                        r = vm.sqlite_open(db, "WAL", synchronous, *wal_autocheckpoint, *bootstrap_durable) => Some(r),
+                    };
+                    match open_res {
+                        None => {}
+                        Some(Ok(())) => {
+                            if *bootstrap_durable {
+                                bootstrap_completed = true;
+                                acknowledged = bootstrap_durable_rows();
+                            }
+                            let (trace_seq, _, flush_epoch, _) =
+                                drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                            trace_records.push(TraceRecord::TargetReady {
+                                bootstrap_completed,
+                                nbd_trace_seq: trace_seq,
+                                nbd_flush_epoch: flush_epoch,
+                            });
                         }
-                        let (trace_seq, _, flush_epoch, _) =
-                            drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
-                        trace_records.push(TraceRecord::TargetReady {
-                            bootstrap_completed,
-                            nbd_trace_seq: trace_seq,
-                            nbd_flush_epoch: flush_epoch,
-                        });
+                        Some(Err(e)) => {
+                            let faults_now = nbd.faults_injected();
+                            if nbd.is_frozen()
+                                || faults_now > faults_before_open
+                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                            {
+                                fault_aborted = true;
+                            } else {
+                                let _ = vm.kill_hard().await;
+                                let _ = nbd.shutdown().await;
+                                return Err(e).context("sqlite_open failed unexpectedly");
+                            }
+                        }
                     }
-                    Some(Err(e)) if !nbd.is_frozen() => {
-                        let _ = vm.kill_hard().await;
-                        let _ = nbd.shutdown().await;
-                        return Err(e).context("duckdb_open failed unexpectedly");
-                    }
-                    Some(Err(_)) => {}
                 }
-            }
-            TargetSpec::GenericPack {
-                adapter,
-                config_json,
-                ..
-            } => {
-                let open_res = tokio::select! {
-                    biased;
-                    _ = nbd.wait_until_frozen() => None,
-                    r = vm.pack_open(adapter, config_json) => Some(r),
-                };
-                match open_res {
-                    None => {}
-                    Some(Ok(_info)) => {
-                        let (trace_seq, _, flush_epoch, _) =
-                            drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
-                        trace_records.push(TraceRecord::TargetReady {
-                            bootstrap_completed: false,
-                            nbd_trace_seq: trace_seq,
-                            nbd_flush_epoch: flush_epoch,
-                        });
+                TargetSpec::DuckdbWal {
+                    db,
+                    fsync_mode,
+                    wal_autocheckpoint_entries,
+                    bootstrap_durable,
+                    ..
+                } => {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = nbd.wait_until_frozen() => None,
+                        r = vm.duckdb_open(db, fsync_mode, *wal_autocheckpoint_entries, *bootstrap_durable) => Some(r),
+                    };
+                    match open_res {
+                        None => {}
+                        Some(Ok(())) => {
+                            if *bootstrap_durable {
+                                bootstrap_completed = true;
+                                acknowledged = bootstrap_durable_rows();
+                            }
+                            let (trace_seq, _, flush_epoch, _) =
+                                drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                            trace_records.push(TraceRecord::TargetReady {
+                                bootstrap_completed,
+                                nbd_trace_seq: trace_seq,
+                                nbd_flush_epoch: flush_epoch,
+                            });
+                        }
+                        Some(Err(e)) => {
+                            let faults_now = nbd.faults_injected();
+                            if nbd.is_frozen()
+                                || faults_now > faults_before_open
+                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                            {
+                                fault_aborted = true;
+                            } else {
+                                let _ = vm.kill_hard().await;
+                                let _ = nbd.shutdown().await;
+                                return Err(e).context("duckdb_open failed unexpectedly");
+                            }
+                        }
                     }
-                    Some(Err(e)) if !nbd.is_frozen() => {
-                        let _ = vm.kill_hard().await;
-                        let _ = nbd.shutdown().await;
-                        return Err(e).context("pack_open failed unexpectedly");
+                }
+                TargetSpec::GenericPack {
+                    adapter,
+                    config_json,
+                    ..
+                } => {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = nbd.wait_until_frozen() => None,
+                        r = vm.pack_open(adapter, config_json) => Some(r),
+                    };
+                    match open_res {
+                        None => {}
+                        Some(Ok(_info)) => {
+                            let (trace_seq, _, flush_epoch, _) =
+                                drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                            trace_records.push(TraceRecord::TargetReady {
+                                bootstrap_completed: false,
+                                nbd_trace_seq: trace_seq,
+                                nbd_flush_epoch: flush_epoch,
+                            });
+                        }
+                        Some(Err(e)) => {
+                            let faults_now = nbd.faults_injected();
+                            if nbd.is_frozen()
+                                || faults_now > faults_before_open
+                                || (faults_now > 0 && is_io_or_ro_error(&e))
+                            {
+                                fault_aborted = true;
+                            } else {
+                                let _ = vm.kill_hard().await;
+                                let _ = nbd.shutdown().await;
+                                return Err(e).context("pack_open failed unexpectedly");
+                            }
+                        }
                     }
-                    Some(Err(_)) => {}
                 }
             }
         }
@@ -979,70 +1193,43 @@ pub async fn run_trial(
         let ops = generate_workload_ops(&workload);
         let cut_at = workload.crash_after_op.min(ops.len() as u64);
 
-        for (idx_zero, (k, v)) in ops.iter().enumerate() {
-            let op_idx = (idx_zero as u64) + 1;
-            if op_idx > cut_at || nbd.is_frozen() {
-                break;
-            }
-            let delete_key = delete_target_for_op(op_idx, &target);
-
-            let op_res = tokio::select! {
-                biased;
-                _ = nbd.wait_until_frozen() => None,
-                res = async {
-                    match &target {
-                        TargetSpec::Kv { mode } => vm.kv_put(*mode, k, v).await,
-                        TargetSpec::SqliteWal {
-                            checkpoint_every, ..
-                        } => {
-                            let do_ckpt = *checkpoint_every > 0 && op_idx.is_multiple_of(*checkpoint_every);
-                            vm.sqlite_put(op_idx, k, v, do_ckpt).await
-                        }
-                        TargetSpec::DuckdbWal {
-                            checkpoint_every, ..
-                        } => {
-                            let do_ckpt = *checkpoint_every > 0 && op_idx.is_multiple_of(*checkpoint_every);
-                            vm.duckdb_put(op_idx, k, v, delete_key.clone(), do_ckpt).await
-                        }
-                        TargetSpec::GenericPack { .. } => {
-                            vm.pack_step(op_idx, k, v, delete_key.clone()).await
-                        }
-                    }
-                } => Some(res),
-            };
-
-            match op_res {
-                None => {
-                    // NBD froze RIGHT BEFORE target NBD_CMD_FLUSH — this op was dispatched in-flight!
-                    in_flight = Some(InFlightTx {
-                        put: (k.clone(), v.clone()),
-                        delete_key,
-                    });
-                    in_flight_op = Some(op_idx);
+        if !fault_aborted {
+            for (idx_zero, (k, v)) in ops.iter().enumerate() {
+                let op_idx = (idx_zero as u64) + 1;
+                if op_idx > cut_at || nbd.is_frozen() {
                     break;
                 }
-                Some(Ok(())) => {
-                    acked_op_count = op_idx;
-                    deleted.remove(k);
-                    acknowledged.insert(k.clone(), v.clone());
-                    if let Some(dk) = delete_key {
-                        acknowledged.remove(&dk);
-                        deleted.insert(dk);
-                    }
-                    let (nbd_trace_seq, nbd_op_seq, nbd_flush_epoch, nbd_pending_volatile) =
-                        drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
-                    trace_records.push(TraceRecord::WorkloadAck {
-                        op_index: op_idx,
-                        key: k.clone(),
-                        value_len: v.len(),
-                        nbd_trace_seq,
-                        nbd_op_seq,
-                        nbd_flush_epoch,
-                        nbd_pending_volatile,
-                    });
-                }
-                Some(Err(e)) => {
-                    if nbd.is_frozen() || nbd.faults_injected() > 0 {
+                let delete_key = delete_target_for_op(op_idx, &target);
+                let faults_before_op = nbd.faults_injected();
+
+                let op_res = tokio::select! {
+                    biased;
+                    _ = nbd.wait_until_frozen() => None,
+                    res = async {
+                        match &target {
+                            TargetSpec::Kv { mode } => vm.kv_put(*mode, k, v).await,
+                            TargetSpec::SqliteWal {
+                                checkpoint_every, ..
+                            } => {
+                                let do_ckpt = *checkpoint_every > 0 && op_idx.is_multiple_of(*checkpoint_every);
+                                vm.sqlite_put(op_idx, k, v, do_ckpt).await
+                            }
+                            TargetSpec::DuckdbWal {
+                                checkpoint_every, ..
+                            } => {
+                                let do_ckpt = *checkpoint_every > 0 && op_idx.is_multiple_of(*checkpoint_every);
+                                vm.duckdb_put(op_idx, k, v, delete_key.clone(), do_ckpt).await
+                            }
+                            TargetSpec::GenericPack { .. } => {
+                                vm.pack_step(op_idx, k, v, delete_key.clone()).await
+                            }
+                        }
+                    } => Some(res),
+                };
+
+                match op_res {
+                    None => {
+                        // NBD froze RIGHT BEFORE target NBD_CMD_FLUSH — this op was dispatched in-flight!
                         in_flight = Some(InFlightTx {
                             put: (k.clone(), v.clone()),
                             delete_key,
@@ -1050,16 +1237,52 @@ pub async fn run_trial(
                         in_flight_op = Some(op_idx);
                         break;
                     }
-                    let _ = vm.kill_hard().await;
-                    let _ = nbd.shutdown().await;
-                    return Err(e)
-                        .with_context(|| format!("workload op #{op_idx} failed unexpectedly"));
+                    Some(Ok(())) => {
+                        acked_op_count = op_idx;
+                        deleted.remove(k);
+                        acknowledged.insert(k.clone(), v.clone());
+                        if let Some(dk) = delete_key {
+                            acknowledged.remove(&dk);
+                            deleted.insert(dk);
+                        }
+                        let (nbd_trace_seq, nbd_op_seq, nbd_flush_epoch, nbd_pending_volatile) =
+                            drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
+                        trace_records.push(TraceRecord::WorkloadAck {
+                            op_index: op_idx,
+                            key: k.clone(),
+                            value_len: v.len(),
+                            nbd_trace_seq,
+                            nbd_op_seq,
+                            nbd_flush_epoch,
+                            nbd_pending_volatile,
+                        });
+                    }
+                    Some(Err(e)) => {
+                        let faults_now = nbd.faults_injected();
+                        if nbd.is_frozen()
+                            || faults_now > faults_before_op
+                            || (faults_now > 0 && is_io_or_ro_error(&e))
+                        {
+                            in_flight = Some(InFlightTx {
+                                put: (k.clone(), v.clone()),
+                                delete_key,
+                            });
+                            in_flight_op = Some(op_idx);
+                            fault_aborted = true;
+                            break;
+                        }
+                        let _ = vm.kill_hard().await;
+                        let _ = nbd.shutdown().await;
+                        return Err(e)
+                            .with_context(|| format!("workload op #{op_idx} failed unexpectedly"));
+                    }
                 }
             }
         }
 
         // Optional background writeback simulation (sync_file_range without fsync/FLUSH) before post-ACK power cut
-        if workload.trigger_writeback && !nbd.is_frozen() && nbd.faults_injected() == 0 {
+        if workload.trigger_writeback && !fault_aborted && !nbd.is_frozen() {
+            let faults_before_wb = nbd.faults_injected();
             let wb_res = tokio::select! {
                 biased;
                 _ = nbd.wait_until_frozen() => None,
@@ -1075,7 +1298,11 @@ pub async fn run_trial(
                     nbd_pending_volatile,
                 });
             } else if let Some(Err(e)) = wb_res {
-                if !nbd.is_frozen() {
+                let faults_now = nbd.faults_injected();
+                if !nbd.is_frozen()
+                    && faults_now == faults_before_wb
+                    && !(faults_now > 0 && is_io_or_ro_error(&e))
+                {
                     let _ = vm.kill_hard().await;
                     let _ = nbd.shutdown().await;
                     return Err(e).context("trigger_writeback failed unexpectedly");
@@ -1102,6 +1329,7 @@ pub async fn run_trial(
     }
 
     let nbd_metrics = final_store.metrics();
+    let allow_preexisting_ext4_errors = nbd_metrics.faults_injected > 0;
     let pre_crash_durable = final_store.durable_snapshot().clone();
     let volatile_ops = final_store.volatile_ops().to_vec();
 
@@ -1122,6 +1350,7 @@ pub async fn run_trial(
                 crash.accel,
                 crash_outcome.snapshot.clone(),
                 nested_spec,
+                allow_preexisting_ext4_errors,
             )
             .await?,
         )
@@ -1136,7 +1365,7 @@ pub async fn run_trial(
 
     // 7. Boot fresh final verification microVM on the crashed disk snapshot & verify invariants
     let expected_db_exists = bootstrap_completed || acked_op_count > 0;
-    let (verdict, recovered, boot2_ms) = verify_snapshot_recovery(
+    let (verdict, recovered, boot2_ms) = verify_snapshot_recovery_with_fault_mode(
         assets,
         &target,
         crash.accel,
@@ -1145,6 +1374,7 @@ pub async fn run_trial(
         &deleted,
         in_flight.as_ref(),
         expected_db_exists,
+        allow_preexisting_ext4_errors,
     )
     .await?;
 
@@ -1204,6 +1434,20 @@ pub async fn replay_seed(
     base_disk: &BaseDisk,
     seed_path: &Path,
     mode: ReplayMode,
+    accel_override: Option<VmAccel>,
+) -> Result<ReplayResult> {
+    replay_seed_with_overrides(assets, base_disk, seed_path, mode, accel_override, None).await
+}
+
+/// Replay a `bug.seed` with optional accelerator override (enabling KVM->TCG replay on free CI runners)
+/// and optional target override (enabling `nemesis gate` to rebind regression seeds to a PR's newly packed `tools.img`).
+pub async fn replay_seed_with_overrides(
+    assets: &GuestAssets,
+    base_disk: &BaseDisk,
+    seed_path: &Path,
+    mode: ReplayMode,
+    accel_override: Option<VmAccel>,
+    target_override: Option<TargetSpec>,
 ) -> Result<ReplayResult> {
     let raw = fs::read_to_string(seed_path)
         .with_context(|| format!("failed reading bug seed {}", seed_path.display()))?;
@@ -1226,15 +1470,27 @@ pub async fn replay_seed(
         );
     }
 
+    let mut effective_target = target_override.unwrap_or_else(|| seed.target.clone());
+    if let TargetSpec::GenericPack { tools_img, .. } = &mut effective_target {
+        let resolved = resolve_tools_img_path(tools_img, seed_path.parent());
+        *tools_img = resolved.display().to_string();
+    }
+    validate_target_assets(assets, &effective_target)?;
+
+    let mut effective_crash = seed.crash.clone();
+    if let Some(accel) = accel_override {
+        effective_crash.accel = accel;
+    }
+
     let start = Instant::now();
     match mode {
         ReplayMode::FullEndToEnd => {
             let trial = run_trial(
                 assets,
                 base_disk,
-                seed.target.clone(),
+                effective_target,
                 seed.workload.clone(),
-                seed.crash.clone(),
+                effective_crash,
             )
             .await?;
             if matches!(seed.crash.policy, CrashPolicy::ExplicitMask { .. })
@@ -1289,23 +1545,27 @@ pub async fn replay_seed(
                 seed.acknowledged_count as u64
             };
             let (acknowledged, deleted) = reconstruct_expected_state(
-                &seed.target,
+                &effective_target,
                 &seed.workload,
                 acked_ops,
                 seed.bootstrap_completed,
             );
-            let in_flight = reconstruct_in_flight(&seed.target, &seed.workload, seed.in_flight_op);
+            let in_flight =
+                reconstruct_in_flight(&effective_target, &seed.workload, seed.in_flight_op);
             let expected_db_exists = seed.bootstrap_completed || acked_ops > 0;
+            let allow_preexisting_ext4_errors =
+                seed.nbd_summary.faults_injected > 0 || seed.crash.fault_schedule.is_some();
 
-            let (verdict, _rec, _boot_ms) = verify_snapshot_recovery(
+            let (verdict, _rec, _boot_ms) = verify_snapshot_recovery_with_fault_mode(
                 assets,
-                &seed.target,
-                seed.crash.accel,
+                &effective_target,
+                effective_crash.accel,
                 crashed_snap,
                 &acknowledged,
                 &deleted,
                 in_flight.as_ref(),
                 expected_db_exists,
+                allow_preexisting_ext4_errors,
             )
             .await?;
 
@@ -1865,11 +2125,7 @@ pub async fn run_barrier_sweep(
     base_disk: &BaseDisk,
     cfg: SweepConfig,
 ) -> Result<(SweepSummary, Option<TrialArtifacts>)> {
-    if cfg.target.is_duckdb() {
-        assets.validate_duckdb()?;
-    } else {
-        assets.validate()?;
-    }
+    validate_target_assets(assets, &cfg.target)?;
 
     let sweep_start = Instant::now();
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.base_seed);
@@ -2091,7 +2347,10 @@ pub async fn run_barrier_sweep(
         });
     }
 
-    let trailing_volatile_tested = !trailing_volatile.is_empty();
+    // ALWAYS include the post-workload cut whenever any ops were acknowledged (or bootstrap ran),
+    // even if `trailing_volatile` is empty (e.g., `--no-writeback` or target wrote to `:memory:`/`/tmp`!),
+    // preventing silent 0/0 false-negative sweeps!
+    let trailing_volatile_tested = !trailing_volatile.is_empty() || cut_at > 0 || bootstrap_completed;
     if trailing_volatile_tested {
         cuts.push(BarrierCutPoint {
             freeze_before_flush: None,
@@ -2159,9 +2418,14 @@ pub async fn run_barrier_sweep(
         let in_flight = reconstruct_in_flight(&cfg.target, &cfg.workload, cut.in_flight_op);
         let expected_db_exists = cut.bootstrap_completed || cut.acked_op_count > 0;
 
-        for b_idx in 0..branches {
+        let cut_branches = if cut.volatile.is_empty() { 1 } else { branches };
+        for b_idx in 0..cut_branches {
             seed_seq += 1;
-            let (pname, policy) = pick_sweep_policy(&mut rng, b_idx, cfg.torn_4k_only);
+            let (pname, policy) = if cut.volatile.is_empty() {
+                ("drop_all_unflushed".to_string(), CrashPolicy::DropAllUnflushed)
+            } else {
+                pick_sweep_policy(&mut rng, b_idx, cfg.torn_4k_only)
+            };
             let crash_seed = cfg.base_seed.wrapping_add(seed_seq * 104729 + 17);
             let outcome = apply_crash(&cut.durable, &cut.volatile, &policy, crash_seed);
 
@@ -2224,6 +2488,7 @@ pub async fn run_barrier_sweep(
                     cfg.nested_crash,
                     false,
                     cfg.nested_crash && cfg.nested_recovery_checkpoint,
+                    false,
                 )
                 .await?;
             if !verdict.passed && cfg.stop_on_first_failure {
@@ -2239,10 +2504,36 @@ pub async fn run_barrier_sweep(
             });
         }
     } else {
-        let mut join_set: JoinSet<Result<Option<SingleOutcome>>> = JoinSet::new();
+        // Deterministic gap-free parallel pool: check `stop_flag` ONLY before spawning so
+        // indices `0..m-1` always finish without gaps (`first_failure` and counts are bit-identical
+        // to `--jobs 1`!), and always `join_set.shutdown().await` on error so zero VMs/tempdirs leak!
+        let mut join_set: JoinSet<Result<SingleOutcome>> = JoinSet::new();
+        let mut first_err: Option<anyhow::Error> = None;
         for task in &single_tasks {
+            while let Some(res) = join_set.try_join_next() {
+                match res {
+                    Ok(Ok(out)) => single_results.push(out),
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(je) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::anyhow!("recovery worker panicked: {je}"));
+                        }
+                    }
+                }
+            }
+            if first_err.is_some()
+                || (cfg.stop_on_first_failure && stop_flag.load(Ordering::Relaxed))
+            {
+                break;
+            }
             let permit = Arc::clone(&sem).acquire_owned().await?;
-            if cfg.stop_on_first_failure && stop_flag.load(Ordering::Relaxed) {
+            if first_err.is_some()
+                || (cfg.stop_on_first_failure && stop_flag.load(Ordering::Relaxed))
+            {
                 drop(permit);
                 break;
             }
@@ -2262,9 +2553,6 @@ pub async fn run_barrier_sweep(
 
             join_set.spawn(async move {
                 let _permit = permit;
-                if stop_on_fail && stop_c.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
                 let v_start = Instant::now();
                 let (verdict, recovered, boot2_ms, rec_barriers, _rec_metrics) =
                     verify_snapshot_recovery_inner(
@@ -2279,24 +2567,37 @@ pub async fn run_barrier_sweep(
                         record_b,
                         false,
                         force_ckpt,
+                        false,
                     )
                     .await?;
                 if !verdict.passed && stop_on_fail {
                     stop_c.store(true, Ordering::Relaxed);
                 }
-                Ok(Some(SingleOutcome {
+                Ok(SingleOutcome {
                     task_idx,
                     verdict,
                     recovered,
                     boot2_ms,
                     wall_ms: v_start.elapsed().as_millis() as u64,
                     rec_barriers,
-                }))
+                })
             });
         }
+        if let Some(err) = first_err {
+            join_set.shutdown().await;
+            return Err(err);
+        }
         while let Some(res) = join_set.join_next().await {
-            if let Some(out) = res?? {
-                single_results.push(out);
+            match res {
+                Ok(Ok(out)) => single_results.push(out),
+                Ok(Err(e)) => {
+                    join_set.shutdown().await;
+                    return Err(e);
+                }
+                Err(je) => {
+                    join_set.shutdown().await;
+                    return Err(anyhow::anyhow!("recovery worker panicked: {je}"));
+                }
             }
         }
         single_results.sort_by_key(|r| r.task_idx);
@@ -2466,10 +2767,34 @@ pub async fn run_barrier_sweep(
                 });
             }
         } else {
-            let mut join_set: JoinSet<Result<Option<NestedOutcome>>> = JoinSet::new();
+            let mut join_set: JoinSet<Result<NestedOutcome>> = JoinSet::new();
+            let mut first_err: Option<anyhow::Error> = None;
             for nt in &nested_tasks {
+                while let Some(res) = join_set.try_join_next() {
+                    match res {
+                        Ok(Ok(out)) => nested_results.push(out),
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(je) => {
+                            if first_err.is_none() {
+                                first_err =
+                                    Some(anyhow::anyhow!("nested recovery worker panicked: {je}"));
+                            }
+                        }
+                    }
+                }
+                if first_err.is_some()
+                    || (cfg.stop_on_first_failure && stop_nested.load(Ordering::Relaxed))
+                {
+                    break;
+                }
                 let permit = Arc::clone(&sem).acquire_owned().await?;
-                if cfg.stop_on_first_failure && stop_nested.load(Ordering::Relaxed) {
+                if first_err.is_some()
+                    || (cfg.stop_on_first_failure && stop_nested.load(Ordering::Relaxed))
+                {
                     drop(permit);
                     break;
                 }
@@ -2488,9 +2813,6 @@ pub async fn run_barrier_sweep(
 
                 join_set.spawn(async move {
                     let _permit = permit;
-                    if stop_on_fail && stop_c.load(Ordering::Relaxed) {
-                        return Ok(None);
-                    }
                     let nv_start = Instant::now();
                     let (verdict, recovered, boot3_ms) = verify_snapshot_recovery(
                         &assets_c,
@@ -2506,18 +2828,30 @@ pub async fn run_barrier_sweep(
                     if !verdict.passed && stop_on_fail {
                         stop_c.store(true, Ordering::Relaxed);
                     }
-                    Ok(Some(NestedOutcome {
+                    Ok(NestedOutcome {
                         nested_idx,
                         verdict,
                         recovered,
                         boot3_ms,
                         wall_ms: nv_start.elapsed().as_millis() as u64,
-                    }))
+                    })
                 });
             }
+            if let Some(err) = first_err {
+                join_set.shutdown().await;
+                return Err(err);
+            }
             while let Some(res) = join_set.join_next().await {
-                if let Some(out) = res?? {
-                    nested_results.push(out);
+                match res {
+                    Ok(Ok(out)) => nested_results.push(out),
+                    Ok(Err(e)) => {
+                        join_set.shutdown().await;
+                        return Err(e);
+                    }
+                    Err(je) => {
+                        join_set.shutdown().await;
+                        return Err(anyhow::anyhow!("nested recovery worker panicked: {je}"));
+                    }
                 }
             }
             nested_results.sort_by_key(|r| r.nested_idx);
@@ -2606,6 +2940,10 @@ pub async fn run_barrier_sweep(
         }
     }
 
+    if (cut_at > 0 || bootstrap_completed) && (passed_states + failed_states == 0) {
+        bail!("barrier sweep evaluated 0 recovery states for a non-empty workload (cut_at={cut_at}, bootstrap_completed={bootstrap_completed})");
+    }
+
     let summary = SweepSummary {
         schema_version: SCHEMA_VERSION,
         target: cfg.target,
@@ -2671,11 +3009,7 @@ pub async fn run_guided_search(
         Ucb1Scheduler,
     };
 
-    if cfg.target.is_duckdb() {
-        assets.validate_duckdb()?;
-    } else {
-        assets.validate()?;
-    }
+    validate_target_assets(assets, &cfg.target)?;
 
     let start = Instant::now();
     let tmp = TempDirGuard::new("search")?;
@@ -2819,8 +3153,15 @@ pub async fn run_guided_search(
         });
     }
     if cfg.workload.trigger_writeback {
-        let _ = vm.trigger_writeback().await?;
-        drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
+        let (files_flushed, errors) = vm.trigger_writeback().await?;
+        let (nbd_trace_seq, _, _, nbd_pending_volatile) =
+            drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
+        base_trace.push(TraceRecord::Writeback {
+            files_flushed,
+            errors,
+            nbd_trace_seq,
+            nbd_pending_volatile,
+        });
     }
 
     let (recorded_barriers, trailing_dur, trailing_vol, trailing_metrics, trailing_seq) =
@@ -2833,6 +3174,7 @@ pub async fn run_guided_search(
                 st.trace_seq(),
             )
         });
+    drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
     let _ = vm.shutdown_graceful().await;
     let _ = nbd.shutdown().await;
 
@@ -2867,7 +3209,9 @@ pub async fn run_guided_search(
             feat,
         ));
     }
-    if !trailing_vol.is_empty() {
+    // ALWAYS append the final post-workload cut whenever ops were acked (or bootstrap ran),
+    // even when `trailing_vol` is empty (`--no-writeback` or target wrote to `:memory:`/`/tmp`!).
+    if !trailing_vol.is_empty() || cut_at > 0 || bootstrap_completed {
         let synth = PreFlushBarrier {
             flush_epoch_after: trailing_metrics.flushes + 1,
             durable_before_flush: trailing_dur.clone(),
@@ -2934,6 +3278,10 @@ pub async fn run_guided_search(
             continue;
         }
         for &ff in &families {
+            // Exclude zero-fault Torn4k* families on single-page (`Small`) barriers!
+            if !ff.is_applicable_to(class) {
+                continue;
+            }
             let arm = DiskFaultArm {
                 barrier_class: class,
                 fault_family: ff,
@@ -2982,6 +3330,7 @@ pub async fn run_guided_search(
             cut.bootstrap_completed,
         );
         if !seen_keys.insert(key) {
+            sched.observe_dedup(&arm);
             continue;
         }
 
@@ -3004,6 +3353,7 @@ pub async fn run_guided_search(
             &deleted,
             in_flight.as_ref(),
             expected_db_exists,
+            false,
             false,
             false,
             false,
@@ -3070,6 +3420,10 @@ pub async fn run_guided_search(
         } else {
             passed_states += 1;
         }
+    }
+
+    if (cut_at > 0 || bootstrap_completed) && evaluated == 0 {
+        bail!("guided search evaluated 0 recovery states for a non-empty workload (cut_at={cut_at}, bootstrap_completed={bootstrap_completed})");
     }
 
     let inplace_multipage_barriers = cuts

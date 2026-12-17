@@ -16,8 +16,9 @@ struct NatsConfig {
     sync_interval: String,
     bootstrap_durable: bool,
     stream_max_bytes: u64,
-    /// Optional small block size override (bytes) to force frequent filestore block rotation & compaction
-    filestore_max_block_size: Option<u64>,
+    /// Optional JetStream stream `max_msg_size` cap in bytes.
+    #[serde(alias = "filestore_max_block_size")]
+    stream_max_msg_size: Option<u64>,
 }
 
 impl Default for NatsConfig {
@@ -26,16 +27,56 @@ impl Default for NatsConfig {
             sync_interval: "always".to_string(),
             bootstrap_durable: false,
             stream_max_bytes: 16 * 1024 * 1024,
-            filestore_max_block_size: None,
+            stream_max_msg_size: None,
         }
     }
 }
 
 fn parse_cfg(raw: &str) -> Result<NatsConfig, String> {
-    if raw.trim().is_empty() {
-        return Ok(NatsConfig::default());
+    let cfg: NatsConfig = if raw.trim().is_empty() {
+        NatsConfig::default()
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("invalid nats config JSON: {e}"))?
+    };
+    let si = cfg.sync_interval.trim();
+    if si.is_empty()
+        || !si
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        return Err(format!("invalid nats sync_interval {si:?}"));
     }
-    serde_json::from_str(raw).map_err(|e| format!("invalid nats config JSON: {e}"))
+    Ok(cfg)
+}
+
+/// Parse the numeric status code (2nd whitespace token of line 1, e.g. `NATS/1.0 404 No Messages`)
+/// from a NATS `HMSG` header block without false-matching subsequent header values like `Nats-Sequence: 40`.
+fn parse_hmsg_status(hdr: &str) -> Option<u16> {
+    let first_line = hdr.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let _proto = parts.next()?;
+    parts.next()?.parse::<u16>().ok()
+}
+
+struct ChildGuard(Option<Child>);
+impl ChildGuard {
+    fn new(c: Child) -> Self {
+        Self(Some(c))
+    }
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+    fn into_inner(mut self) -> Child {
+        self.0.take().expect("child already taken")
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 struct NatsClient {
@@ -216,8 +257,11 @@ fn wait_nats_ready(child: &mut Child, port: u16, log_path: &Path) -> Result<Nats
         }
         if let Ok(mut client) = NatsClient::connect(&addr) {
             if let Ok((hdr, body)) = client.request("$JS.API.INFO", b"") {
-                let status_503 = hdr.as_deref().is_some_and(|h| h.contains(" 503"));
-                if !status_503 && !body.is_empty() {
+                let status_err = hdr
+                    .as_deref()
+                    .and_then(parse_hmsg_status)
+                    .is_some_and(|code| code >= 400);
+                if !status_err && !body.is_empty() {
                     return Ok(client);
                 }
             }
@@ -245,15 +289,8 @@ impl NemesisAdapter for NatsAdapter {
         let conf_path = PathBuf::from("/tmp/nemesis-nats-open.conf");
         let log_path = PathBuf::from("/tmp/nemesis-nats-open.log");
 
-        let mut child = spawn_nats(&store_dir, 4222, &conf_path, &log_path, &cfg)?;
-        let mut client = match wait_nats_ready(&mut child, 4222, &log_path) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
+        let mut child_guard = ChildGuard::new(spawn_nats(&store_dir, 4222, &conf_path, &log_path, &cfg)?);
+        let mut client = wait_nats_ready(child_guard.as_mut(), 4222, &log_path)?;
 
         let mut create_req = serde_json::json!({
             "name": "NEMESIS",
@@ -265,16 +302,22 @@ impl NemesisAdapter for NatsAdapter {
             "allow_direct": true,
             "discard": "old"
         });
-        if let Some(bs) = cfg.filestore_max_block_size {
-            create_req["max_msg_size"] = serde_json::json!(bs);
+        if let Some(ms) = cfg.stream_max_msg_size {
+            create_req["max_msg_size"] = serde_json::json!(ms);
         }
         let body_bytes = serde_json::to_vec(&create_req).unwrap();
-        let (_, resp_bytes) = client.request("$JS.API.STREAM.CREATE.NEMESIS", &body_bytes)?;
+        let (hdr, resp_bytes) = client.request("$JS.API.STREAM.CREATE.NEMESIS", &body_bytes)?;
+        if let Some(code) = hdr.as_deref().and_then(parse_hmsg_status) {
+            if code >= 400 {
+                return Err(format!(
+                    "STREAM.CREATE.NEMESIS HTTP/NATS status error {code}: {:?}",
+                    hdr.as_deref().unwrap_or("")
+                ));
+            }
+        }
         let resp: Value = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("parse STREAM.CREATE resp failed: {e}"))?;
         if let Some(err) = resp.get("error") {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(format!("STREAM.CREATE.NEMESIS failed: {err}"));
         }
 
@@ -286,6 +329,7 @@ impl NemesisAdapter for NatsAdapter {
             }
         }
 
+        let child = child_guard.into_inner();
         let info = format!(
             "nats-server-2.15.4 jetstream-file sync_interval={}",
             cfg.sync_interval
@@ -300,11 +344,20 @@ impl NemesisAdapter for NatsAdapter {
         value: &str,
         delete_key: Option<&str>,
     ) -> Result<(), String> {
+        if delete_key.is_some() {
+            return Err(
+                "nats-adapter does not support --mix-deletes (JetStream lacks atomic multi-subject publish+purge)"
+                    .to_string(),
+            );
+        }
         let subj = format!("kv.{key}");
         let (hdr, resp_bytes) = self.client.request(&subj, value.as_bytes())?;
-        if let Some(h) = hdr {
-            if h.contains(" 503") || h.contains(" 40") || h.contains(" 50") {
-                return Err(format!("JetStream PUB {subj} seq={seq} header error: {h}"));
+        if let Some(code) = hdr.as_deref().and_then(parse_hmsg_status) {
+            if code >= 400 {
+                return Err(format!(
+                    "JetStream PUB {subj} seq={seq} status error {code}: {:?}",
+                    hdr.as_deref().unwrap_or("")
+                ));
             }
         }
         let ack: Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
@@ -318,18 +371,6 @@ impl NemesisAdapter for NatsAdapter {
         }
         if ack.get("stream").and_then(|v| v.as_str()) != Some("NEMESIS") {
             return Err(format!("unexpected PubAck seq={seq}: {ack}"));
-        }
-
-        if let Some(dk) = delete_key {
-            let purge = serde_json::json!({ "filter": format!("kv.{dk}") });
-            let (_, p_resp) = self
-                .client
-                .request("$JS.API.STREAM.PURGE.NEMESIS", &serde_json::to_vec(&purge).unwrap())?;
-            let pv: Value = serde_json::from_slice(&p_resp)
-                .map_err(|e| format!("parse PURGE resp failed: {e}"))?;
-            if let Some(err) = pv.get("error") {
-                return Err(format!("JetStream PURGE {dk} error: {err}"));
-            }
         }
         Ok(())
     }
@@ -395,112 +436,153 @@ impl NemesisAdapter for NatsAdapter {
         let mut expected_msgs: u64 = 0;
 
         match info_res {
-            Ok((_, body)) => match serde_json::from_slice::<Value>(&body) {
-                Ok(v) => {
-                    if let Some(err) = v.get("error") {
-                        let code = err.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
-                        if code == 404 {
-                            // Stream was not yet durably created before power-cut.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return VerifyOutput {
-                                integrity_ok: true,
-                                integrity_output: "ok (stream NEMESIS not yet created)".to_string(),
-                                entries: BTreeMap::new(),
-                                error: None,
-                            };
-                        }
-                        err_msg = Some(format!("STREAM.INFO error: {err}"));
-                    } else if let Some(state) = v.get("state") {
-                        expected_msgs = state.get("messages").and_then(|m| m.as_u64()).unwrap_or(0);
-                        let first_seq = state.get("first_seq").and_then(|m| m.as_u64()).unwrap_or(0);
-                        let last_seq = state.get("last_seq").and_then(|m| m.as_u64()).unwrap_or(0);
-                        if expected_msgs > 0 && last_seq >= first_seq && first_seq > 0 {
-                            let mut cursor = first_seq;
-                            while cursor <= last_seq {
-                                let req = serde_json::json!({
-                                    "seq": cursor,
-                                    "next_by_subj": "kv.*"
-                                });
-                                match client.request(
-                                    "$JS.API.DIRECT.GET.NEMESIS",
-                                    &serde_json::to_vec(&req).unwrap(),
-                                ) {
-                                    Ok((Some(hdr), msg_body)) => {
-                                        let first_line = hdr.lines().next().unwrap_or("");
-                                        if first_line.contains(" 404") {
-                                            break;
-                                        }
-                                        if first_line.contains(" 50") || first_line.contains(" 40") {
-                                            err_msg = Some(format!(
-                                                "DIRECT.GET seq={cursor} failed: {first_line}"
-                                            ));
-                                            break;
-                                        }
-                                        let mut subj: Option<&str> = None;
-                                        let mut got_seq: Option<u64> = None;
-                                        for hline in hdr.lines().skip(1) {
-                                            if let Some((hk, hv)) = hline.split_once(':') {
-                                                let hk = hk.trim();
-                                                let hv = hv.trim();
-                                                if hk.eq_ignore_ascii_case("Nats-Subject") {
-                                                    subj = Some(hv);
-                                                } else if hk.eq_ignore_ascii_case("Nats-Sequence") {
-                                                    got_seq = hv.parse().ok();
+            Ok((info_hdr, body)) => {
+                if let Some(code) = info_hdr.as_deref().and_then(parse_hmsg_status) {
+                    if code >= 400 {
+                        err_msg = Some(format!(
+                            "STREAM.INFO status error {code}: {:?}",
+                            info_hdr.as_deref().unwrap_or("")
+                        ));
+                    }
+                }
+                if err_msg.is_none() {
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(v) => {
+                            if let Some(err) = v.get("error") {
+                                let code = err.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
+                                if code == 404 {
+                                    // Stream was not yet durably created before power-cut.
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return VerifyOutput {
+                                        integrity_ok: true,
+                                        integrity_output: "ok (stream NEMESIS not yet created)"
+                                            .to_string(),
+                                        entries: BTreeMap::new(),
+                                        error: None,
+                                    };
+                                }
+                                err_msg = Some(format!("STREAM.INFO error: {err}"));
+                            } else if let Some(state) = v.get("state") {
+                                expected_msgs =
+                                    state.get("messages").and_then(|m| m.as_u64()).unwrap_or(0);
+                                let first_seq =
+                                    state.get("first_seq").and_then(|m| m.as_u64()).unwrap_or(0);
+                                let last_seq =
+                                    state.get("last_seq").and_then(|m| m.as_u64()).unwrap_or(0);
+                                if expected_msgs > 0 && (first_seq == 0 || last_seq < first_seq) {
+                                    err_msg = Some(format!(
+                                        "corrupt JetStream metadata: messages={expected_msgs} with first_seq={first_seq} last_seq={last_seq}"
+                                    ));
+                                } else if expected_msgs > 0 {
+                                    let mut cursor = first_seq;
+                                    while cursor <= last_seq {
+                                        let req = serde_json::json!({
+                                            "seq": cursor,
+                                            "next_by_subj": "kv.*"
+                                        });
+                                        match client.request(
+                                            "$JS.API.DIRECT.GET.NEMESIS",
+                                            &serde_json::to_vec(&req).unwrap(),
+                                        ) {
+                                            Ok((Some(hdr), msg_body)) => {
+                                                let status = parse_hmsg_status(&hdr);
+                                                if status == Some(404) {
+                                                    break;
                                                 }
+                                                if let Some(code) = status {
+                                                    if code >= 400 {
+                                                        err_msg = Some(format!(
+                                                            "DIRECT.GET seq={cursor} failed with status {code}: {:?}",
+                                                            hdr.lines().next().unwrap_or("")
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                                let mut subj: Option<&str> = None;
+                                                let mut got_seq: Option<u64> = None;
+                                                for hline in hdr.lines().skip(1) {
+                                                    if let Some((hk, hv)) = hline.split_once(':') {
+                                                        let hk = hk.trim();
+                                                        let hv = hv.trim();
+                                                        if hk.eq_ignore_ascii_case("Nats-Subject") {
+                                                            subj = Some(hv);
+                                                        } else if hk
+                                                            .eq_ignore_ascii_case("Nats-Sequence")
+                                                        {
+                                                            got_seq = hv.parse().ok();
+                                                        }
+                                                    }
+                                                }
+                                                let Some(s) =
+                                                    subj.and_then(|s| s.strip_prefix("kv."))
+                                                else {
+                                                    err_msg = Some(format!(
+                                                        "DIRECT.GET missing Nats-Subject header: {hdr:?}"
+                                                    ));
+                                                    break;
+                                                };
+                                                let Some(snum) = got_seq else {
+                                                    err_msg = Some(format!(
+                                                        "DIRECT.GET missing Nats-Sequence header: {hdr:?}"
+                                                    ));
+                                                    break;
+                                                };
+                                                if snum < cursor {
+                                                    err_msg = Some(format!(
+                                                        "DIRECT.GET returned non-monotonic Nats-Sequence {snum} < cursor {cursor}"
+                                                    ));
+                                                    break;
+                                                }
+                                                match String::from_utf8(msg_body) {
+                                                    Ok(val) => {
+                                                        if entries.insert(s.to_string(), val).is_some()
+                                                        {
+                                                            err_msg = Some(format!(
+                                                                "JetStream duplicate live subject kv.{s} violating max_msgs_per_subject=1"
+                                                            ));
+                                                            break;
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        err_msg = Some(format!(
+                                                            "corrupt non-UTF8 payload for {s:?}: {e}"
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                                cursor = snum + 1;
                                             }
-                                        }
-                                        let Some(s) = subj.and_then(|s| s.strip_prefix("kv.")) else {
-                                            err_msg = Some(format!(
-                                                "DIRECT.GET missing Nats-Subject header: {hdr:?}"
-                                            ));
-                                            break;
-                                        };
-                                        let Some(snum) = got_seq else {
-                                            err_msg = Some(format!(
-                                                "DIRECT.GET missing Nats-Sequence header: {hdr:?}"
-                                            ));
-                                            break;
-                                        };
-                                        match String::from_utf8(msg_body) {
-                                            Ok(val) => {
-                                                entries.insert(s.to_string(), val);
+                                            Ok((None, body)) => {
+                                                err_msg = Some(format!(
+                                                    "DIRECT.GET returned unheaded MSG: {:?}",
+                                                    String::from_utf8_lossy(&body)
+                                                ));
+                                                break;
                                             }
                                             Err(e) => {
                                                 err_msg = Some(format!(
-                                                    "corrupt non-UTF8 payload for {s:?}: {e}"
+                                                    "DIRECT.GET seq={cursor} err: {e}"
                                                 ));
                                                 break;
                                             }
                                         }
-                                        cursor = snum + 1;
-                                    }
-                                    Ok((None, body)) => {
-                                        err_msg = Some(format!(
-                                            "DIRECT.GET returned unheaded MSG: {:?}",
-                                            String::from_utf8_lossy(&body)
-                                        ));
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        err_msg = Some(format!("DIRECT.GET seq={cursor} err: {e}"));
-                                        break;
                                     }
                                 }
-                            }
-                            if err_msg.is_none() && entries.len() as u64 != expected_msgs {
-                                err_msg = Some(format!(
-                                    "JetStream state mismatch: state.messages={expected_msgs} but DIRECT.GET yielded {}",
-                                    entries.len()
-                                ));
+                                if err_msg.is_none() && entries.len() as u64 != expected_msgs {
+                                    err_msg = Some(format!(
+                                        "JetStream state mismatch: state.messages={expected_msgs} but DIRECT.GET yielded {}",
+                                        entries.len()
+                                    ));
+                                }
+                            } else {
+                                err_msg = Some(format!("STREAM.INFO missing state: {v}"));
                             }
                         }
-                    } else {
-                        err_msg = Some(format!("STREAM.INFO missing state: {v}"));
+                        Err(e) => err_msg = Some(format!("STREAM.INFO JSON parse err: {e}")),
                     }
                 }
-                Err(e) => err_msg = Some(format!("STREAM.INFO JSON parse err: {e}")),
-            },
+            }
             Err(e) => err_msg = Some(format!("STREAM.INFO request err: {e}")),
         }
 
@@ -536,6 +618,12 @@ impl NemesisAdapter for NatsAdapter {
                 error: None,
             }
         }
+    }
+}
+
+impl Drop for NatsAdapter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

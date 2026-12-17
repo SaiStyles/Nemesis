@@ -89,6 +89,7 @@ pub fn run_adapter<A: NemesisAdapter>() {
             let _ = stdout.flush();
 
             let stdin = io::stdin();
+            let mut closed = false;
             for line_res in stdin.lock().lines() {
                 let line = match line_res {
                     Ok(l) => l,
@@ -121,6 +122,7 @@ pub fn run_adapter<A: NemesisAdapter>() {
                     },
                     Ok(AdapterCmd::Close) => {
                         adapter.close();
+                        closed = true;
                         break;
                     }
                     Err(err) => {
@@ -134,6 +136,9 @@ pub fn run_adapter<A: NemesisAdapter>() {
                         std::process::exit(1);
                     }
                 }
+            }
+            if !closed {
+                adapter.close();
             }
         }
         "verify" => {

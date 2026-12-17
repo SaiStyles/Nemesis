@@ -1,12 +1,16 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CrashPolicy, NbdServerHandle, NbdServerOptions,
 };
 use nemesis_net::{NetSwitchConfig, NetSwitchHandle, NetSwitchStats};
 use nemesis_vm::{GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::Serialize;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NET_SMOKE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Serialize)]
 pub struct NetSmokeReport {
@@ -19,6 +23,70 @@ pub struct NetSmokeReport {
     pub dual_power_cut_reboot_ok: bool,
     pub total_wall_ms: u64,
     pub switch_stats: NetSwitchStats,
+}
+
+/// Holds all live cluster resources (switch + nodes) so EVERY early-return, failure, or `?`
+/// path performs full async VM + NBD + switch teardown BEFORE temp dir deletion.
+struct SmokeCluster {
+    sw: Option<NetSwitchHandle>,
+    nodes: BTreeMap<u8, (NbdServerHandle, RunningVm)>,
+}
+
+impl SmokeCluster {
+    fn new(sw: NetSwitchHandle) -> Self {
+        Self {
+            sw: Some(sw),
+            nodes: BTreeMap::new(),
+        }
+    }
+
+    fn sw(&self) -> &NetSwitchHandle {
+        self.sw.as_ref().expect("switch already shut down")
+    }
+
+    fn vm_mut(&mut self, node_id: u8) -> &mut RunningVm {
+        &mut self.nodes.get_mut(&node_id).expect("node missing").1
+    }
+
+    fn take_node(&mut self, node_id: u8) -> (NbdServerHandle, RunningVm) {
+        self.nodes.remove(&node_id).expect("node missing")
+    }
+
+    fn insert_node(&mut self, node_id: u8, pair: (NbdServerHandle, RunningVm)) {
+        self.nodes.insert(node_id, pair);
+    }
+
+    async fn teardown(mut self, graceful: bool) -> NetSwitchStats {
+        let mut nbds = Vec::with_capacity(self.nodes.len());
+        let mut vms = Vec::with_capacity(self.nodes.len());
+        for (_, (nbd, vm)) in std::mem::take(&mut self.nodes) {
+            nbds.push(nbd);
+            vms.push(vm);
+        }
+        // Tear down VMs first (freeze NBD first on hard kill), then NBD servers, then switch.
+        if !graceful {
+            for nbd in &nbds {
+                nbd.freeze();
+            }
+        }
+        for vm in vms {
+            if graceful {
+                let _ = vm.shutdown_graceful().await;
+            } else {
+                let _ = vm.kill_hard().await;
+            }
+        }
+        for nbd in nbds {
+            let _ = nbd.shutdown().await;
+        }
+        if let Some(sw) = self.sw.take() {
+            let stats = sw.stats();
+            sw.shutdown().await;
+            stats
+        } else {
+            NetSwitchStats::default()
+        }
+    }
 }
 
 async fn ping_ok(
@@ -71,16 +139,23 @@ async fn boot_node_with_store(
         mac: NetSwitchHandle::mac_for_node(node_id),
     });
 
-    let vm = RunningVm::boot(cfg)
+    match RunningVm::boot(cfg)
         .await
-        .with_context(|| format!("boot node {node_id} gen {generation}"))?;
-    if vm.ready_info().node_id != Some(node_id) {
-        bail!(
-            "node {node_id} reported wrong node_id: {:?}",
-            vm.ready_info().node_id
-        );
+        .with_context(|| format!("boot node {node_id} gen {generation}"))
+    {
+        Ok(vm) => Ok((nbd, vm)),
+        Err(e) => {
+            let _ = nbd.shutdown().await;
+            Err(e)
+        }
     }
-    Ok((nbd, vm))
+}
+
+struct RunDirGuard(PathBuf);
+impl Drop for RunDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub async fn run_net_smoke(
@@ -90,29 +165,14 @@ pub async fn run_net_smoke(
     seed: u64,
 ) -> Result<NetSmokeReport> {
     let total_start = Instant::now();
+    let seq = NET_SMOKE_SEQ.fetch_add(1, Ordering::Relaxed);
     let run_dir = std::env::temp_dir().join(format!(
-        "nemesis-netsmoke-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
+        "nemesis-netsmoke-{}-{seq}",
+        std::process::id()
     ));
     std::fs::create_dir_all(&run_dir)?;
+    let _dir_guard = RunDirGuard(run_dir.clone());
 
-    let res = run_net_smoke_inner(assets, base_disk, accel, seed, &run_dir, total_start).await;
-    let _ = std::fs::remove_dir_all(&run_dir);
-    res
-}
-
-async fn run_net_smoke_inner(
-    assets: &GuestAssets,
-    base_disk: &BaseDisk,
-    accel: VmAccel,
-    seed: u64,
-    run_dir: &Path,
-    total_start: Instant,
-) -> Result<NetSmokeReport> {
     let sw = NetSwitchHandle::start(NetSwitchConfig {
         nodes: vec![1, 2, 3],
         socket_dir: run_dir.join("net"),
@@ -120,16 +180,42 @@ async fn run_net_smoke_inner(
     })
     .await?;
 
-    // 1. Boot 3 rootless microVMs simultaneously over the virtual L2 switch.
+    let mut cluster = SmokeCluster::new(sw);
+    match run_net_smoke_steps(&mut cluster, assets, base_disk, accel, seed, &run_dir, total_start)
+        .await
+    {
+        Ok((graceful, mut report)) => {
+            report.switch_stats = cluster.teardown(graceful).await;
+            report.total_wall_ms = total_start.elapsed().as_millis() as u64;
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = cluster.teardown(false).await;
+            Err(e)
+        }
+    }
+}
+
+async fn run_net_smoke_steps(
+    cluster: &mut SmokeCluster,
+    assets: &GuestAssets,
+    base_disk: &BaseDisk,
+    accel: VmAccel,
+    seed: u64,
+    run_dir: &Path,
+    total_start: Instant,
+) -> Result<(bool, NetSmokeReport)> {
+    // 1. Boot 3 rootless microVMs simultaneously via `tokio::join!` (NEVER `try_join!`,
+    //    which cancels sibling boot futures mid-spawn and leaks dying QEMU children!).
     let boot_start = Instant::now();
-    let ((nbd1, mut vm1), (nbd2, mut vm2), (nbd3, mut vm3)) = tokio::try_join!(
+    let (r1, r2, r3) = tokio::join!(
         boot_node_with_store(
             assets,
             BlockStore::new(base_disk.clone()),
             run_dir,
             1,
             accel,
-            &sw,
+            cluster.sw(),
             1
         ),
         boot_node_with_store(
@@ -138,7 +224,7 @@ async fn run_net_smoke_inner(
             run_dir,
             2,
             accel,
-            &sw,
+            cluster.sw(),
             1
         ),
         boot_node_with_store(
@@ -147,60 +233,84 @@ async fn run_net_smoke_inner(
             run_dir,
             3,
             accel,
-            &sw,
+            cluster.sw(),
             1
         ),
-    )?;
+    );
     let boot_3nodes_wall_ms = boot_start.elapsed().as_millis() as u64;
 
+    let mut boot_err: Option<anyhow::Error> = None;
+    for (id, res) in [(1u8, r1), (2u8, r2), (3u8, r3)] {
+        match res {
+            Ok(pair) => cluster.insert_node(id, pair),
+            Err(e) => {
+                if boot_err.is_none() {
+                    boot_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = boot_err {
+        return Err(e);
+    }
+
+    let make_report = |full_mesh_ok: bool,
+                       asymmetric_partition_ok: bool,
+                       duplication_ok: bool,
+                       dual_power_cut_reboot_ok: bool|
+     -> NetSmokeReport {
+        NetSmokeReport {
+            passed: full_mesh_ok
+                && asymmetric_partition_ok
+                && duplication_ok
+                && dual_power_cut_reboot_ok,
+            accel: format!("{accel:?}"),
+            boot_3nodes_wall_ms,
+            full_mesh_ok,
+            asymmetric_partition_ok,
+            duplication_ok,
+            dual_power_cut_reboot_ok,
+            total_wall_ms: total_start.elapsed().as_millis() as u64,
+            switch_stats: NetSwitchStats::default(),
+        }
+    };
+
     // 2. Full mesh ICMP connectivity check (1<->2, 2<->3, 1<->3).
-    let (p12, o12) = ping_ok(&mut vm1, "10.77.0.2", 1, 2).await?;
-    let (p23, o23) = ping_ok(&mut vm2, "10.77.0.3", 1, 2).await?;
-    let (p13, o13) = ping_ok(&mut vm1, "10.77.0.3", 1, 2).await?;
+    let (p12, _) = ping_ok(cluster.vm_mut(1), "10.77.0.2", 1, 2).await?;
+    let (p23, _) = ping_ok(cluster.vm_mut(2), "10.77.0.3", 1, 2).await?;
+    let (p13, _) = ping_ok(cluster.vm_mut(1), "10.77.0.3", 1, 2).await?;
     let full_mesh_ok = p12 && p23 && p13;
     if !full_mesh_ok {
-        let _ = tokio::join!(vm1.kill_hard(), vm2.kill_hard(), vm3.kill_hard());
-        let _ = tokio::join!(nbd1.shutdown(), nbd2.shutdown(), nbd3.shutdown());
-        sw.shutdown().await;
-        bail!(
-            "full mesh connectivity failed: 1->2={p12} ({o12:?}), 2->3={p23} ({o23:?}), 1->3={p13} ({o13:?})"
-        );
+        return Ok((false, make_report(false, false, false, false)));
     }
 
     // 3. Asymmetric (non-transitive) partition: block 1 <-> 3 while keeping 1 <-> 2 and 2 <-> 3 open!
-    sw.block_bidirectional(1, 3);
-    let (p13_blocked, _) = ping_ok(&mut vm1, "10.77.0.3", 1, 1).await?;
-    let (p31_blocked, _) = ping_ok(&mut vm3, "10.77.0.1", 1, 1).await?;
-    let (p12_open, _) = ping_ok(&mut vm1, "10.77.0.2", 1, 2).await?;
-    let (p23_open, _) = ping_ok(&mut vm2, "10.77.0.3", 1, 2).await?;
-    let dropped_part = sw.stats().frames_dropped_partition;
+    cluster.sw().block_bidirectional(1, 3);
+    let (p13_blocked, _) = ping_ok(cluster.vm_mut(1), "10.77.0.3", 1, 1).await?;
+    let (p31_blocked, _) = ping_ok(cluster.vm_mut(3), "10.77.0.1", 1, 1).await?;
+    let (p12_open, _) = ping_ok(cluster.vm_mut(1), "10.77.0.2", 1, 2).await?;
+    let (p23_open, _) = ping_ok(cluster.vm_mut(2), "10.77.0.3", 1, 2).await?;
+    let dropped_part = cluster.sw().stats().frames_dropped_partition;
     let asymmetric_partition_ok =
         !p13_blocked && !p31_blocked && p12_open && p23_open && dropped_part > 0;
     if !asymmetric_partition_ok {
-        let _ = tokio::join!(vm1.kill_hard(), vm2.kill_hard(), vm3.kill_hard());
-        let _ = tokio::join!(nbd1.shutdown(), nbd2.shutdown(), nbd3.shutdown());
-        sw.shutdown().await;
-        bail!(
-            "asymmetric partition check failed: 1->3={p13_blocked} 3->1={p31_blocked} 1->2={p12_open} 2->3={p23_open} dropped_part={dropped_part}"
-        );
+        return Ok((false, make_report(true, false, false, false)));
     }
 
     // 4. Heal partition + inject 100% packet duplication and confirm switch records duplicates while ping succeeds.
-    sw.heal_all();
-    sw.set_duplicate_pct(100);
-    let (p13_dup, _) = ping_ok(&mut vm1, "10.77.0.3", 2, 2).await?;
-    let dup_count = sw.stats().frames_duplicated;
+    cluster.sw().heal_all();
+    cluster.sw().set_duplicate_pct(100);
+    let (p13_dup, _) = ping_ok(cluster.vm_mut(1), "10.77.0.3", 2, 2).await?;
+    let dup_count = cluster.sw().stats().frames_duplicated;
     let duplication_ok = p13_dup && dup_count >= 2;
-    sw.heal_all();
+    cluster.sw().heal_all();
     if !duplication_ok {
-        let _ = tokio::join!(vm1.kill_hard(), vm2.kill_hard(), vm3.kill_hard());
-        let _ = tokio::join!(nbd1.shutdown(), nbd2.shutdown(), nbd3.shutdown());
-        sw.shutdown().await;
-        bail!("duplication check failed: p13_dup={p13_dup} dup_count={dup_count}");
+        return Ok((false, make_report(true, true, false, false)));
     }
 
     // 5. Simultaneous dual-node power-cut (freeze NBD + SIGKILL node 2 & node 3) while node 1 stays alive!
-    let _ = vm2
+    let (w2_code, _, w2_err) = cluster
+        .vm_mut(2)
         .exec(
             "/bin/sh",
             vec![
@@ -209,7 +319,10 @@ async fn run_net_smoke_inner(
             ],
         )
         .await?;
-    let _ = vm3
+    anyhow::ensure!(w2_code == 0, "node 2 durable write failed (rc={w2_code}): {w2_err}");
+
+    let (w3_code, _, w3_err) = cluster
+        .vm_mut(3)
         .exec(
             "/bin/sh",
             vec![
@@ -218,11 +331,16 @@ async fn run_net_smoke_inner(
             ],
         )
         .await?;
+    anyhow::ensure!(w3_code == 0, "node 3 durable write failed (rc={w3_code}): {w3_err}");
 
+    let (nbd2, vm2) = cluster.take_node(2);
+    let (nbd3, vm3) = cluster.take_node(3);
     nbd2.freeze();
     nbd3.freeze();
     let _ = tokio::join!(vm2.kill_hard(), vm3.kill_hard());
-    let (store2, store3) = tokio::try_join!(nbd2.shutdown(), nbd3.shutdown())?;
+    let (s2_res, s3_res) = tokio::join!(nbd2.shutdown(), nbd3.shutdown());
+    let store2 = s2_res?;
+    let store3 = s3_res?;
     let out2 = apply_crash(
         store2.durable_snapshot(),
         store2.volatile_ops(),
@@ -237,7 +355,8 @@ async fn run_net_smoke_inner(
     );
 
     // Node 1 must remain responsive while nodes 2 and 3 are dead.
-    let (n1_code, _, _) = vm1
+    let (n1_code, _, _) = cluster
+        .vm_mut(1)
         .exec("/bin/true", vec![])
         .await
         .context("node 1 exec failed during dual-node outage")?;
@@ -245,14 +364,14 @@ async fn run_net_smoke_inner(
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Reboot nodes 2 & 3 simultaneously onto their post-crash disks + SAME virtual switch sockets!
-    let ((nbd2_rec, mut vm2_rec), (nbd3_rec, mut vm3_rec)) = tokio::try_join!(
+    let (r2_rec, r3_rec) = tokio::join!(
         boot_node_with_store(
             assets,
             BlockStore::from_durable_snapshot(out2.snapshot.normalize_for_reboot()),
             run_dir,
             2,
             accel,
-            &sw,
+            cluster.sw(),
             2
         ),
         boot_node_with_store(
@@ -261,18 +380,34 @@ async fn run_net_smoke_inner(
             run_dir,
             3,
             accel,
-            &sw,
+            cluster.sw(),
             2
         ),
-    )?;
+    );
+    let mut rec_err: Option<anyhow::Error> = None;
+    for (id, res) in [(2u8, r2_rec), (3u8, r3_rec)] {
+        match res {
+            Ok(pair) => cluster.insert_node(id, pair),
+            Err(e) => {
+                if rec_err.is_none() {
+                    rec_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = rec_err {
+        return Err(e);
+    }
 
-    let (p12_after, _) = ping_ok(&mut vm1, "10.77.0.2", 1, 2).await?;
-    let (p13_after, _) = ping_ok(&mut vm1, "10.77.0.3", 1, 2).await?;
-    let (p23_after, _) = ping_ok(&mut vm2_rec, "10.77.0.3", 1, 2).await?;
-    let (c2, txt2, _) = vm2_rec
+    let (p12_after, _) = ping_ok(cluster.vm_mut(1), "10.77.0.2", 1, 2).await?;
+    let (p13_after, _) = ping_ok(cluster.vm_mut(1), "10.77.0.3", 1, 2).await?;
+    let (p23_after, _) = ping_ok(cluster.vm_mut(2), "10.77.0.3", 1, 2).await?;
+    let (c2, txt2, _) = cluster
+        .vm_mut(2)
         .exec("/bin/cat", vec!["/mnt/data/alive.txt".to_string()])
         .await?;
-    let (c3, txt3, _) = vm3_rec
+    let (c3, txt3, _) = cluster
+        .vm_mut(3)
         .exec("/bin/cat", vec!["/mnt/data/alive.txt".to_string()])
         .await?;
 
@@ -284,24 +419,8 @@ async fn run_net_smoke_inner(
         && c3 == 0
         && txt3.trim() == "node3-durable";
 
-    let _ = tokio::join!(
-        vm1.shutdown_graceful(),
-        vm2_rec.shutdown_graceful(),
-        vm3_rec.shutdown_graceful()
-    );
-    let _ = tokio::join!(nbd1.shutdown(), nbd2_rec.shutdown(), nbd3_rec.shutdown());
-    let switch_stats = sw.stats();
-    sw.shutdown().await;
-
-    Ok(NetSmokeReport {
-        passed: full_mesh_ok && asymmetric_partition_ok && duplication_ok && dual_power_cut_reboot_ok,
-        accel: format!("{accel:?}"),
-        boot_3nodes_wall_ms,
-        full_mesh_ok,
-        asymmetric_partition_ok,
-        duplication_ok,
-        dual_power_cut_reboot_ok,
-        total_wall_ms: total_start.elapsed().as_millis() as u64,
-        switch_stats,
-    })
+    Ok((
+        true,
+        make_report(true, true, true, dual_power_cut_reboot_ok),
+    ))
 }

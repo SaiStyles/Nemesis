@@ -8,13 +8,179 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DUCKDB_BIN: &str = "/mnt/tools/bin/duckdb";
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_ONESHOT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn spawn_in_new_pgroup(cmd: &mut Command) -> io::Result<Child> {
+    // SAFETY: setpgid(0, 0) is async-signal-safe and isolates child + any grandchild daemons
+    // into their own process group so teardown kills the entire tree cleanly.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+fn kill_pgroup_and_reap(child: &mut Child) -> Option<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+fn reap_with_deadline(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            // Even after direct child exits, sweep its process group in case a daemon detached.
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            return Some(st);
+        }
+        if Instant::now() >= deadline {
+            return kill_pgroup_and_reap(child);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct OneshotOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+enum OneshotErr {
+    Spawn(io::Error),
+    TimedOut,
+    Io(String),
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<OneshotOutput, OneshotErr> {
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = spawn_in_new_pgroup(cmd).map_err(OneshotErr::Spawn)?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(bytes) {
+                if e.kind() != ErrorKind::BrokenPipe {
+                    let _ = kill_pgroup_and_reap(&mut child);
+                    return Err(OneshotErr::Io(format!("stdin write failed: {e}")));
+                }
+            }
+            drop(stdin);
+        }
+    }
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| OneshotErr::Io("missing child stdout".to_string()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| OneshotErr::Io("missing child stderr".to_string()))?;
+
+    if let Err(e) = set_nonblocking(stdout.as_raw_fd()).and_then(|()| set_nonblocking(stderr.as_raw_fd())) {
+        let _ = kill_pgroup_and_reap(&mut child);
+        return Err(OneshotErr::Io(e));
+    }
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let out_fd = stdout.as_raw_fd();
+    let err_fd = stderr.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+
+    while !(out_eof && err_eof) {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = kill_pgroup_and_reap(&mut child);
+            return Err(OneshotErr::TimedOut);
+        }
+        let rem_ms = (deadline - now).as_millis().clamp(1, 5_000) as libc::c_int;
+        let mut fds = [
+            libc::pollfd {
+                fd: if out_eof { -1 } else { out_fd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if err_eof { -1 } else { err_fd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = kill_pgroup_and_reap(&mut child);
+            return Err(OneshotErr::Io(format!("poll failed: {e}")));
+        }
+        if rc == 0 {
+            continue;
+        }
+        if fds[0].revents != 0 {
+            match read_nonblocking_capped(&mut stdout, &mut out_buf, MAX_ONESHOT_OUTPUT_BYTES) {
+                Ok(true) => {}
+                Ok(false) => out_eof = true,
+                Err(e) => {
+                    let _ = kill_pgroup_and_reap(&mut child);
+                    return Err(OneshotErr::Io(format!("stdout read failed: {e}")));
+                }
+            }
+        }
+        if fds[1].revents != 0 {
+            match read_nonblocking_capped(&mut stderr, &mut err_buf, MAX_STDERR_BYTES) {
+                Ok(true) => {}
+                Ok(false) => err_eof = true,
+                Err(_) => err_eof = true,
+            }
+        }
+    }
+
+    let status = reap_with_deadline(&mut child, Duration::from_millis(500))
+        .ok_or_else(|| OneshotErr::Io("failed to reap child exit status".to_string()))?;
+    Ok(OneshotOutput {
+        status,
+        stdout: out_buf,
+        stderr: err_buf,
+    })
+}
 
 /// Reusable single-threaded `poll(2)` + dual-stream fenced persistent SQL CLI driver
 /// shared cleanly by both `sqlite3` and `duckdb` (eliminates detached stderr thread races).
@@ -27,18 +193,25 @@ struct PersistentSqlCli {
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     ack_counter: u64,
+    timeout: Duration,
     exited: bool,
 }
 
 impl PersistentSqlCli {
-    fn spawn(label: &'static str, bin: &str, args: &[&str], db_path: &Path) -> Result<Self, String> {
-        let mut child = Command::new(bin)
-            .args(args)
+    fn spawn(
+        label: &'static str,
+        bin: &str,
+        args: &[&str],
+        db_path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .arg(db_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_in_new_pgroup(&mut cmd)
             .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
 
         let stdin = child
@@ -66,6 +239,7 @@ impl PersistentSqlCli {
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
             ack_counter: 0,
+            timeout,
             exited: false,
         })
     }
@@ -102,8 +276,7 @@ impl PersistentSqlCli {
 
         let out_fd = self.stdout.as_raw_fd();
         let err_fd = self.stderr.as_raw_fd();
-        // Single monotonic deadline (< host KVM 10s rpc_timeout) so guest always reports cleanly
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + self.timeout;
 
         while !(stdout_done && stderr_done) {
             while let Some(line) = take_line(&mut self.stdout_buf) {
@@ -123,9 +296,11 @@ impl PersistentSqlCli {
             if stdout_done && stderr_done {
                 break;
             }
-            // Break whenever no active pipe remains (prevents 15s poll(-1,-1) hang on asymmetric EOF!)
+            // Break whenever no active pipe remains (never call unbounded blocking child.wait()!)
             if (stdout_eof || stdout_done) && (stderr_eof || stderr_done) {
-                let status = self.child.wait().ok();
+                let _ = self.stdin.take();
+                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES);
+                let status = reap_with_deadline(&mut self.child, Duration::from_millis(500));
                 self.exited = true;
                 let leftover_err = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
                 if !leftover_err.is_empty() {
@@ -147,7 +322,7 @@ impl PersistentSqlCli {
                     err_lines.join(" | ")
                 ));
             }
-            let remaining_ms = (deadline - now).as_millis().clamp(1, 8_000) as libc::c_int;
+            let remaining_ms = (deadline - now).as_millis().clamp(1, 5_000) as libc::c_int;
 
             let mut fds = [
                 libc::pollfd {
@@ -171,16 +346,11 @@ impl PersistentSqlCli {
                 return Err(format!("poll on {} pipes failed: {err}", self.label));
             }
             if rc == 0 {
-                self.close_graceful();
-                return Err(format!(
-                    "timed out waiting for {} fences (stdout_done={stdout_done}, stderr_done={stderr_done}, stderr={:?})",
-                    self.label,
-                    err_lines.join(" | ")
-                ));
+                continue;
             }
 
             if fds[0].revents != 0 {
-                match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
+                match read_nonblocking_capped(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
                     Err(e) => {
@@ -190,7 +360,7 @@ impl PersistentSqlCli {
                 }
             }
             if fds[1].revents != 0 {
-                match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
+                match read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
                     Err(e) => {
@@ -218,16 +388,7 @@ impl PersistentSqlCli {
             let _ = stdin.flush();
             drop(stdin);
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.exited = true;
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = reap_with_deadline(&mut self.child, Duration::from_millis(500));
         self.exited = true;
     }
 }
@@ -244,15 +405,22 @@ fn open_sqlite(
     synchronous: &str,
     wal_autocheckpoint: i64,
     bootstrap_durable: bool,
+    timeout: Duration,
 ) -> Result<(PersistentSqlCli, String, String), String> {
     let jm_expected = validate_journal_mode(journal_mode)?;
     let sync_expected = validate_synchronous_mode(synchronous)?;
 
     if bootstrap_durable {
-        bootstrap_sqlite(db_path, &jm_expected)?;
+        bootstrap_sqlite(db_path, &jm_expected, timeout)?;
     }
 
-    let mut sess = PersistentSqlCli::spawn("sqlite3", SQLITE_BIN, &["-batch", "-noheader"], db_path)?;
+    let mut sess = PersistentSqlCli::spawn(
+        "sqlite3",
+        SQLITE_BIN,
+        &["-batch", "-noheader"],
+        db_path,
+        timeout,
+    )?;
     let init_sql = format!(
         ".bail on\n\
          PRAGMA busy_timeout = 5000;\n\
@@ -297,7 +465,7 @@ fn open_sqlite(
     Ok((sess, actual_jm, sync_expected))
 }
 
-fn bootstrap_sqlite(db_path: &Path, journal_mode: &str) -> Result<(), String> {
+fn bootstrap_sqlite(db_path: &Path, journal_mode: &str, timeout: Duration) -> Result<(), String> {
     let mut seed_inserts = String::new();
     let pad = "B".repeat(1500);
     for i in 1..=16 {
@@ -316,22 +484,14 @@ fn bootstrap_sqlite(db_path: &Path, journal_mode: &str) -> Result<(), String> {
          COMMIT;\n\
          PRAGMA wal_checkpoint(TRUNCATE);\n"
     );
-    let mut child = Command::new(SQLITE_BIN)
-        .args(["-batch", "-noheader"])
-        .arg(db_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("bootstrap sqlite3 spawn failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(boot_sql.as_bytes())
-            .map_err(|e| format!("bootstrap sqlite3 stdin write failed: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("bootstrap sqlite3 wait failed: {e}"))?;
+    let mut cmd = Command::new(SQLITE_BIN);
+    cmd.args(["-batch", "-noheader"]).arg(db_path);
+    let out = match run_command_with_timeout(&mut cmd, Some(boot_sql.as_bytes()), timeout) {
+        Ok(o) => o,
+        Err(OneshotErr::Spawn(e)) => return Err(format!("bootstrap sqlite3 spawn failed: {e}")),
+        Err(OneshotErr::TimedOut) => return Err("bootstrap sqlite3 timed out".to_string()),
+        Err(OneshotErr::Io(e)) => return Err(format!("bootstrap sqlite3 failed: {e}")),
+    };
     if !out.status.success() {
         return Err(format!(
             "bootstrap sqlite3 exited {:?}: {}",
@@ -363,14 +523,15 @@ fn open_duckdb(
     fsync_mode: &str,
     wal_autocheckpoint_entries: u64,
     bootstrap_durable: bool,
+    timeout: Duration,
 ) -> Result<(PersistentSqlCli, String), String> {
     let fsync_expected = validate_duckdb_fsync_mode(fsync_mode)?;
 
     if bootstrap_durable {
-        bootstrap_duckdb(db_path)?;
+        bootstrap_duckdb(db_path, timeout)?;
     }
 
-    let mut sess = PersistentSqlCli::spawn("duckdb", DUCKDB_BIN, &["-batch"], db_path)?;
+    let mut sess = PersistentSqlCli::spawn("duckdb", DUCKDB_BIN, &["-batch"], db_path, timeout)?;
     let mut init_sql = format!(
         ".bail on\n\
          .mode list\n\
@@ -404,7 +565,7 @@ fn open_duckdb(
     Ok((sess, actual_fsync))
 }
 
-fn bootstrap_duckdb(db_path: &Path) -> Result<(), String> {
+fn bootstrap_duckdb(db_path: &Path, timeout: Duration) -> Result<(), String> {
     let mut seed_inserts = String::new();
     let pad = "B".repeat(1500);
     for i in 1..=16 {
@@ -425,22 +586,14 @@ fn bootstrap_duckdb(db_path: &Path) -> Result<(), String> {
          COMMIT;\n\
          CHECKPOINT;\n"
     );
-    let mut child = Command::new(DUCKDB_BIN)
-        .arg("-batch")
-        .arg(db_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("bootstrap duckdb spawn failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(boot_sql.as_bytes())
-            .map_err(|e| format!("bootstrap duckdb stdin write failed: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("bootstrap duckdb wait failed: {e}"))?;
+    let mut cmd = Command::new(DUCKDB_BIN);
+    cmd.arg("-batch").arg(db_path);
+    let out = match run_command_with_timeout(&mut cmd, Some(boot_sql.as_bytes()), timeout) {
+        Ok(o) => o,
+        Err(OneshotErr::Spawn(e)) => return Err(format!("bootstrap duckdb spawn failed: {e}")),
+        Err(OneshotErr::TimedOut) => return Err("bootstrap duckdb timed out".to_string()),
+        Err(OneshotErr::Io(e)) => return Err(format!("bootstrap duckdb failed: {e}")),
+    };
     if !out.status.success() {
         return Err(format!(
             "bootstrap duckdb exited {:?}: {}",
@@ -477,7 +630,11 @@ fn set_nonblocking(fd: i32) -> Result<(), String> {
     Ok(())
 }
 
-fn read_nonblocking(src: &mut impl Read, dst: &mut Vec<u8>) -> io::Result<bool> {
+fn read_nonblocking_capped(
+    src: &mut impl Read,
+    dst: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<bool> {
     let mut tmp = [0u8; 4096];
     let mut got_eof = false;
     loop {
@@ -486,7 +643,13 @@ fn read_nonblocking(src: &mut impl Read, dst: &mut Vec<u8>) -> io::Result<bool> 
                 got_eof = true;
                 break;
             }
-            Ok(n) => dst.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                // Always drain pipe to prevent child SIGPIPE/blocking, but cap RAM stored in `dst`.
+                if dst.len() < cap {
+                    let take = (cap - dst.len()).min(n);
+                    dst.extend_from_slice(&tmp[..take]);
+                }
+            }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -761,8 +924,8 @@ fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
         }
     }
 
-    let integrity_ok =
-        error.is_none() && corrupt_files.is_empty() && !remounted_ro && ext4_errors_count == 0;
+    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
+    let integrity_ok = error.is_none() && corrupt_files.is_empty() && !remounted_ro;
 
     KvVerifyResult {
         dir_exists,
@@ -775,7 +938,12 @@ fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
     }
 }
 
-fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestResponse {
+fn handle_sqlite_verify(
+    data_dir: &Path,
+    db: &str,
+    block_name: &str,
+    timeout: Duration,
+) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
@@ -790,7 +958,7 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
     let db_meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let integrity_ok = !remounted_ro && ext4_errors_count == 0 && !wal_exists;
+            let integrity_ok = !remounted_ro && !wal_exists;
             let err = if wal_exists {
                 Some("orphaned -wal file present while main database file is missing".to_string())
             } else {
@@ -838,43 +1006,48 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
         SELECT '__IC_END__';\n\
         SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM kv ORDER BY k;\n";
 
-    let spawn_res = Command::new(SQLITE_BIN)
-        .args(["-batch", "-noheader"])
-        .arg(&db_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let out = match spawn_res {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(verify_sql.as_bytes());
-            }
-            match child.wait_with_output() {
-                Ok(o) => o,
-                Err(e) => {
-                    return GuestResponse::SqliteState(SqliteVerifyResult {
-                        db_exists: true,
-                        db_size_bytes,
-                        wal_exists,
-                        shm_exists,
-                        integrity_ok: false,
-                        integrity_output: format!("sqlite3 wait failed: {e}"),
-                        entries: BTreeMap::new(),
-                        remounted_ro,
-                        ext4_errors_count,
-                        error: Some(format!("sqlite3 wait failed: {e}")),
-                    });
-                }
-            }
-        }
-        Err(e) => {
+    let mut cmd = Command::new(SQLITE_BIN);
+    cmd.args(["-batch", "-noheader"]).arg(&db_path);
+    let out = match run_command_with_timeout(&mut cmd, Some(verify_sql.as_bytes()), timeout) {
+        Ok(o) => o,
+        Err(OneshotErr::Spawn(e)) => {
             // Binary spawn failure (e.g., ENOENT) is a harness error, NOT database corruption!
             return GuestResponse::Error {
                 ok: false,
                 error: format!("spawn sqlite3 failed: {e}"),
             };
+        }
+        Err(OneshotErr::TimedOut) => {
+            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let msg = format!("sqlite3 verify timed out after {}ms", timeout.as_millis());
+            return GuestResponse::SqliteState(SqliteVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                shm_exists,
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro: remounted_ro || post_ro,
+                ext4_errors_count: ext4_errors_count.max(post_err),
+                error: Some(msg),
+            });
+        }
+        Err(OneshotErr::Io(e)) => {
+            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let msg = format!("sqlite3 verify failed: {e}");
+            return GuestResponse::SqliteState(SqliteVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                shm_exists,
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro: remounted_ro || post_ro,
+                ext4_errors_count: ext4_errors_count.max(post_err),
+                error: Some(msg),
+            });
         }
     };
 
@@ -937,12 +1110,12 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
     let final_ext4_err = ext4_errors_count.max(post_ext4_err);
 
     let ic_passed = saw_ic_end && ic_text == "ok";
+    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
     let integrity_ok = ic_passed
         && !query_failed
         && !unexpected_stderr
         && parse_err.is_none()
-        && !final_ro
-        && final_ext4_err == 0;
+        && !final_ro;
 
     let mut diag_parts = Vec::new();
     if !ic_text.is_empty() && ic_text != "ok" {
@@ -956,9 +1129,6 @@ fn handle_sqlite_verify(data_dir: &Path, db: &str, block_name: &str) -> GuestRes
     }
     if final_ro {
         diag_parts.push("ext4 remounted read-only".to_string());
-    }
-    if final_ext4_err > 0 {
-        diag_parts.push(format!("ext4 errors_count={final_ext4_err}"));
     }
 
     let error = if integrity_ok {
@@ -995,6 +1165,7 @@ fn handle_duckdb_verify(
     run_checkpoint: bool,
     fsync_mode: Option<&str>,
     block_name: &str,
+    timeout: Duration,
 ) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
         return GuestResponse::Error { ok: false, error: e };
@@ -1018,7 +1189,7 @@ fn handle_duckdb_verify(
     let db_meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let integrity_ok = !remounted_ro && ext4_errors_count == 0 && !wal_exists;
+            let integrity_ok = !remounted_ro && !wal_exists;
             let err = if wal_exists {
                 Some("orphaned .wal file present while main DuckDB file is missing".to_string())
             } else {
@@ -1079,43 +1250,48 @@ fn handle_duckdb_verify(
         verify_sql.push_str("CHECKPOINT;\nSELECT '__DUCK_CKPT_OK__';\n");
     }
 
-    let spawn_res = Command::new(DUCKDB_BIN)
-        .arg("-batch")
-        .arg(&db_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let out = match spawn_res {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(verify_sql.as_bytes());
-            }
-            match child.wait_with_output() {
-                Ok(o) => o,
-                Err(e) => {
-                    return GuestResponse::DuckdbState(DuckdbVerifyResult {
-                        db_exists: true,
-                        db_size_bytes,
-                        wal_exists,
-                        wal_size_bytes,
-                        integrity_ok: false,
-                        integrity_output: format!("duckdb wait failed: {e}"),
-                        entries: BTreeMap::new(),
-                        remounted_ro,
-                        ext4_errors_count,
-                        error: Some(format!("duckdb wait failed: {e}")),
-                    });
-                }
-            }
-        }
-        Err(e) => {
+    let mut cmd = Command::new(DUCKDB_BIN);
+    cmd.arg("-batch").arg(&db_path);
+    let out = match run_command_with_timeout(&mut cmd, Some(verify_sql.as_bytes()), timeout) {
+        Ok(o) => o,
+        Err(OneshotErr::Spawn(e)) => {
             // Binary spawn failure (e.g., ENOENT if tools disk missing) is a harness error, NOT DB corruption!
             return GuestResponse::Error {
                 ok: false,
                 error: format!("spawn duckdb failed: {e}"),
             };
+        }
+        Err(OneshotErr::TimedOut) => {
+            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let msg = format!("duckdb verify timed out after {}ms", timeout.as_millis());
+            return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                wal_size_bytes,
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro: remounted_ro || post_ro,
+                ext4_errors_count: ext4_errors_count.max(post_err),
+                error: Some(msg),
+            });
+        }
+        Err(OneshotErr::Io(e)) => {
+            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let msg = format!("duckdb verify failed: {e}");
+            return GuestResponse::DuckdbState(DuckdbVerifyResult {
+                db_exists: true,
+                db_size_bytes,
+                wal_exists,
+                wal_size_bytes,
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro: remounted_ro || post_ro,
+                ext4_errors_count: ext4_errors_count.max(post_err),
+                error: Some(msg),
+            });
         }
     };
 
@@ -1220,13 +1396,13 @@ fn handle_duckdb_verify(
     let final_ext4_err = ext4_errors_count.max(post_ext4_err);
 
     let structural_ok = (saw_end && saw_ckpt) || no_such_table;
+    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
     let integrity_ok = structural_ok
         && !query_failed
         && !unexpected_stderr
         && count_mismatch.is_none()
         && parse_err.is_none()
-        && !final_ro
-        && final_ext4_err == 0;
+        && !final_ro;
 
     let mut diag_parts = Vec::new();
     if query_failed {
@@ -1247,9 +1423,6 @@ fn handle_duckdb_verify(
     }
     if final_ro {
         diag_parts.push("ext4 remounted read-only".to_string());
-    }
-    if final_ext4_err > 0 {
-        diag_parts.push(format!("ext4 errors_count={final_ext4_err}"));
     }
 
     let error = if integrity_ok {
@@ -1413,24 +1586,35 @@ struct PersistentPackAdapter {
     stderr: ChildStderr,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
+    timeout: Duration,
     exited: bool,
 }
 
 impl PersistentPackAdapter {
-    fn open(adapter: &str, data_dir: &Path, config_json: &str) -> Result<(Self, String), String> {
+    fn open(
+        adapter: &str,
+        data_dir: &Path,
+        config_json: &str,
+        data2_mounted: bool,
+        timeout: Duration,
+    ) -> Result<(Self, String), String> {
         let bin = validate_adapter_rel_path(adapter)?;
-        let mut child = Command::new(&bin)
-            .args(["open", "--data"])
+        let mut cmd = Command::new(&bin);
+        cmd.args(["open", "--data"])
             .arg(data_dir)
             .args(["--config", config_json])
             .env("NEMESIS_DATA", data_dir)
-            .env("NEMESIS_DATA2", "/mnt/data2")
             .env("NEMESIS_TOOLS", "/mnt/tools")
             .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        if data2_mounted {
+            cmd.env("NEMESIS_DATA2", "/mnt/data2");
+        } else {
+            cmd.env_remove("NEMESIS_DATA2");
+        }
+        let mut child = spawn_in_new_pgroup(&mut cmd)
             .map_err(|e| format!("failed to spawn adapter {}: {e}", bin.display()))?;
 
         let stdin = child.stdin.take().ok_or("missing adapter stdin")?;
@@ -1446,9 +1630,10 @@ impl PersistentPackAdapter {
             stderr,
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
+            timeout,
             exited: false,
         };
-        let line = sess.read_line_with_timeout(Duration::from_secs(8))?;
+        let line = sess.read_line_with_timeout(timeout)?;
         let parsed: AdapterOpenResp = serde_json::from_str(&line).map_err(|e| {
             sess.close_graceful();
             format!("invalid adapter open JSON ({e}): {line:?}")
@@ -1469,6 +1654,8 @@ impl PersistentPackAdapter {
         value: &str,
         delete_key: Option<&str>,
     ) -> Result<(), String> {
+        // Clear stale per-step stderr so bounded error diagnostics always belong to the current step.
+        self.stderr_buf.clear();
         let req = serde_json::json!({
             "cmd": "put",
             "seq": seq,
@@ -1485,7 +1672,7 @@ impl PersistentPackAdapter {
                 return Err(format!("adapter stdin write failed: {e}"));
             }
         }
-        let line = self.read_line_with_timeout(Duration::from_secs(8))?;
+        let line = self.read_line_with_timeout(self.timeout)?;
         let parsed: AdapterStepResp = serde_json::from_str(&line).map_err(|e| {
             self.close_graceful();
             format!("invalid adapter step JSON ({e}): {line:?}")
@@ -1507,13 +1694,15 @@ impl PersistentPackAdapter {
         let deadline = Instant::now() + timeout;
 
         loop {
-            if let Some(line) = take_line(&mut self.stdout_buf) {
+            while let Some(line) = take_line(&mut self.stdout_buf) {
                 if !line.trim().is_empty() {
                     return Ok(line);
                 }
             }
             if stdout_eof {
-                let status = self.child.wait().ok();
+                let _ = self.stdin.take();
+                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES);
+                let status = reap_with_deadline(&mut self.child, Duration::from_millis(500));
                 self.exited = true;
                 let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
                 return Err(format!(
@@ -1526,7 +1715,7 @@ impl PersistentPackAdapter {
                 let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
                 return Err(format!("adapter timed out waiting for JSON response (stderr={err_txt:?})"));
             }
-            let rem_ms = (deadline - now).as_millis().clamp(1, 8_000) as libc::c_int;
+            let rem_ms = (deadline - now).as_millis().clamp(1, 5_000) as libc::c_int;
             let mut fds = [
                 libc::pollfd {
                     fd: out_fd,
@@ -1549,12 +1738,10 @@ impl PersistentPackAdapter {
                 return Err(format!("adapter poll failed: {e}"));
             }
             if rc == 0 {
-                self.close_graceful();
-                let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
-                return Err(format!("adapter timed out (stderr={err_txt:?})"));
+                continue;
             }
             if fds[0].revents != 0 {
-                match read_nonblocking(&mut self.stdout, &mut self.stdout_buf) {
+                match read_nonblocking_capped(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stdout_eof = true,
                     Err(e) => {
@@ -1564,7 +1751,7 @@ impl PersistentPackAdapter {
                 }
             }
             if fds[1].revents != 0 {
-                match read_nonblocking(&mut self.stderr, &mut self.stderr_buf) {
+                match read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
                     Err(_) => stderr_eof = true,
@@ -1582,16 +1769,7 @@ impl PersistentPackAdapter {
             let _ = stdin.flush();
             drop(stdin);
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.exited = true;
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = reap_with_deadline(&mut self.child, Duration::from_millis(500));
         self.exited = true;
     }
 }
@@ -1602,12 +1780,16 @@ impl Drop for PersistentPackAdapter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_pack_verify(
     data_dir: &Path,
     adapter: &str,
     config_json: &str,
     block_name: &str,
     block_name2: Option<&str>,
+    data2_mounted: bool,
+    data2_mount_err: Option<&str>,
+    timeout: Duration,
 ) -> GuestResponse {
     let bin = match validate_adapter_rel_path(adapter) {
         Ok(p) => p,
@@ -1615,37 +1797,86 @@ fn handle_pack_verify(
     };
     let (mut remounted_ro, mut ext4_errors_count) = read_ext4_health(data_dir, block_name);
     if let Some(b2) = block_name2 {
+        if !data2_mounted {
+            let msg = format!(
+                "attached data2 device /dev/{b2} failed to mount at /mnt/data2: {}",
+                data2_mount_err.unwrap_or("unknown mount failure")
+            );
+            return GuestResponse::PackState(PackVerifyResult {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(msg),
+            });
+        }
         let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
         remounted_ro |= ro2;
         ext4_errors_count = ext4_errors_count.max(err2);
     }
 
-    let out = match Command::new(&bin)
-        .args(["verify", "--data"])
+    let mut cmd = Command::new(&bin);
+    cmd.args(["verify", "--data"])
         .arg(data_dir)
         .args(["--config", config_json])
         .env("NEMESIS_DATA", data_dir)
-        .env("NEMESIS_DATA2", "/mnt/data2")
         .env("NEMESIS_TOOLS", "/mnt/tools")
-        .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
-        .output()
-    {
+        .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib");
+    if data2_mounted {
+        cmd.env("NEMESIS_DATA2", "/mnt/data2");
+    } else {
+        cmd.env_remove("NEMESIS_DATA2");
+    }
+
+    let out = match run_command_with_timeout(&mut cmd, None, timeout) {
         Ok(o) => o,
-        Err(e) => {
+        Err(OneshotErr::Spawn(e)) => {
             return GuestResponse::Error {
                 ok: false,
                 error: format!("spawn adapter {} verify failed: {e}", bin.display()),
             };
+        }
+        Err(OneshotErr::TimedOut) => {
+            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            remounted_ro |= post_ro;
+            ext4_errors_count = ext4_errors_count.max(post_err);
+            let msg = format!(
+                "adapter {} verify timed out after {}ms",
+                bin.display(),
+                timeout.as_millis()
+            );
+            return GuestResponse::PackState(PackVerifyResult {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(msg),
+            });
+        }
+        Err(OneshotErr::Io(e)) => {
+            let msg = format!("adapter {} verify I/O failed: {e}", bin.display());
+            return GuestResponse::PackState(PackVerifyResult {
+                integrity_ok: false,
+                integrity_output: msg.clone(),
+                entries: BTreeMap::new(),
+                remounted_ro,
+                ext4_errors_count,
+                error: Some(msg),
+            });
         }
     };
 
     let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
     remounted_ro |= post_ro;
     ext4_errors_count = ext4_errors_count.max(post_err);
-    if let Some(b2) = block_name2 {
-        let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-        remounted_ro |= ro2;
-        ext4_errors_count = ext4_errors_count.max(err2);
+    if data2_mounted {
+        if let Some(b2) = block_name2 {
+            let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+            remounted_ro |= ro2;
+            ext4_errors_count = ext4_errors_count.max(err2);
+        }
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1669,10 +1900,8 @@ fn handle_pack_verify(
             if remounted_ro {
                 diag.push("ext4 remounted read-only".to_string());
             }
-            if ext4_errors_count > 0 {
-                diag.push(format!("ext4 errors_count={ext4_errors_count}"));
-            }
-            let ok = parsed.integrity_ok && out.status.success() && !remounted_ro && ext4_errors_count == 0;
+            // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
+            let ok = parsed.integrity_ok && out.status.success() && !remounted_ro;
             let out_msg = if ok {
                 if parsed.integrity_output.is_empty() {
                     "ok".to_string()
@@ -1715,9 +1944,11 @@ struct AgentArgs {
     block_name2: Option<String>,
     tools_mounted: bool,
     data2_mounted: bool,
+    data2_mount_err: Option<String>,
     node_id: Option<u8>,
     mount_ok: bool,
     mount_err: Option<String>,
+    rpc_timeout_ms: u64,
 }
 
 fn parse_args() -> AgentArgs {
@@ -1728,9 +1959,11 @@ fn parse_args() -> AgentArgs {
         block_name2: None,
         tools_mounted: false,
         data2_mounted: false,
+        data2_mount_err: None,
         node_id: None,
         mount_ok: true,
         mount_err: None,
+        rpc_timeout_ms: 8_000,
     };
 
     let args: Vec<String> = env::args().collect();
@@ -1761,6 +1994,11 @@ fn parse_args() -> AgentArgs {
                 out.data2_mounted = true;
                 i += 1;
             }
+            "--data2-mount-failed" if i + 1 < args.len() => {
+                out.data2_mounted = false;
+                out.data2_mount_err = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--node-id" if i + 1 < args.len() => {
                 out.node_id = args[i + 1].parse::<u8>().ok();
                 i += 2;
@@ -1768,6 +2006,12 @@ fn parse_args() -> AgentArgs {
             "--mount-failed" if i + 1 < args.len() => {
                 out.mount_ok = false;
                 out.mount_err = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rpc-timeout-ms" if i + 1 < args.len() => {
+                if let Ok(ms) = args[i + 1].parse::<u64>() {
+                    out.rpc_timeout_ms = ms.clamp(2_000, 120_000);
+                }
                 i += 2;
             }
             _ => {
@@ -1786,10 +2030,12 @@ fn main() {
     let block_name = cfg.block_name;
     let block_name2 = cfg.block_name2;
     let tools_mounted = cfg.tools_mounted;
-    let data2_mounted = cfg.data2_mounted;
+    let mut data2_mounted = cfg.data2_mounted;
+    let data2_mount_err = cfg.data2_mount_err;
     let node_id = cfg.node_id;
     let mount_ok = cfg.mount_ok;
     let mount_err = cfg.mount_err;
+    let child_timeout = Duration::from_millis(cfg.rpc_timeout_ms);
 
     let ctl_read = OpenOptions::new()
         .read(true)
@@ -1804,11 +2050,19 @@ fn main() {
         std::process::exit(1);
     });
 
-    let (remounted_ro, ext4_errors_count) = if mount_ok {
+    let (mut remounted_ro, mut ext4_errors_count) = if mount_ok {
         read_ext4_health(&data_dir, &block_name)
     } else {
         (false, 0)
     };
+    if data2_mounted {
+        if let Some(b2) = block_name2.as_deref() {
+            let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
+            remounted_ro |= ro2;
+            ext4_errors_count = ext4_errors_count.max(err2);
+        }
+    }
+    let data2_write_cache = block_name2.as_deref().map(read_write_cache);
 
     let ready = RpcResponse {
         id: 0,
@@ -1821,6 +2075,8 @@ fn main() {
             ext4_errors_count,
             tools_mounted,
             data2_mounted,
+            data2_mount_err: data2_mount_err.clone(),
+            data2_write_cache,
             node_id,
             sqlite_version: read_cmd_version(SQLITE_BIN),
             duckdb_version: read_cmd_version(DUCKDB_BIN),
@@ -1929,6 +2185,7 @@ fn main() {
                                 &synchronous,
                                 wal_autocheckpoint,
                                 bootstrap_durable,
+                                child_timeout,
                             ) {
                                 Ok((sess, actual_jm, actual_sync)) => {
                                     sqlite_sess = Some(sess);
@@ -2018,7 +2275,10 @@ fn main() {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
-                    handle_sqlite_verify(&data_dir, &db, &block_name)
+                    if let Some(mut old) = sqlite_sess.take() {
+                        old.close_graceful();
+                    }
+                    handle_sqlite_verify(&data_dir, &db, &block_name, child_timeout)
                 }
             }
             GuestRequest::DuckdbOpen {
@@ -2048,6 +2308,7 @@ fn main() {
                                 &fsync_mode,
                                 wal_autocheckpoint_entries,
                                 bootstrap_durable,
+                                child_timeout,
                             ) {
                                 Ok((sess, actual_fsync)) => {
                                     duckdb_sess = Some(sess);
@@ -2118,12 +2379,16 @@ fn main() {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
+                    if let Some(mut old) = duckdb_sess.take() {
+                        old.close_graceful();
+                    }
                     handle_duckdb_verify(
                         &data_dir,
                         &db,
                         run_checkpoint,
                         fsync_mode.as_deref(),
                         &block_name,
+                        child_timeout,
                     )
                 }
             }
@@ -2140,7 +2405,13 @@ fn main() {
                     if let Some(mut old) = pack_sess.take() {
                         old.close_graceful();
                     }
-                    match PersistentPackAdapter::open(&adapter, &data_dir, &config_json) {
+                    match PersistentPackAdapter::open(
+                        &adapter,
+                        &data_dir,
+                        &config_json,
+                        data2_mounted,
+                        child_timeout,
+                    ) {
                         Ok((sess, info)) => {
                             pack_sess = Some(sess);
                             GuestResponse::PackOpened { ok: true, info }
@@ -2186,35 +2457,65 @@ fn main() {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
+                    if let Some(mut old) = pack_sess.take() {
+                        old.close_graceful();
+                    }
                     handle_pack_verify(
                         &data_dir,
                         &adapter,
                         &config_json,
                         &block_name,
                         block_name2.as_deref(),
+                        data2_mounted,
+                        data2_mount_err.as_deref(),
+                        child_timeout,
                     )
                 }
             }
             GuestRequest::Exec { program, args } => {
-                match Command::new(&program).args(&args).output() {
+                let mut cmd = Command::new(&program);
+                cmd.args(&args);
+                match run_command_with_timeout(&mut cmd, None, child_timeout) {
                     Ok(out) => GuestResponse::ExecResult {
                         ok: out.status.success(),
                         exit_code: out.status.code().unwrap_or(-1),
                         stdout: String::from_utf8_lossy(&out.stdout).to_string(),
                         stderr: String::from_utf8_lossy(&out.stderr).to_string(),
                     },
-                    Err(e) => GuestResponse::Error {
+                    Err(OneshotErr::TimedOut) => GuestResponse::Error {
+                        ok: false,
+                        error: format!(
+                            "exec {program} timed out after {}ms",
+                            child_timeout.as_millis()
+                        ),
+                    },
+                    Err(OneshotErr::Spawn(e)) => GuestResponse::Error {
                         ok: false,
                         error: format!("exec {program} failed: {e}"),
+                    },
+                    Err(OneshotErr::Io(e)) => GuestResponse::Error {
+                        ok: false,
+                        error: format!("exec {program} I/O failed: {e}"),
                     },
                 }
             }
             GuestRequest::Fsck { device } => {
-                let target_dev = device.unwrap_or_else(|| format!("/dev/{block_name}"));
+                let primary_dev = format!("/dev/{block_name}");
+                let data2_dev = block_name2.as_deref().map(|b| format!("/dev/{b}"));
+                let target_dev = device.unwrap_or_else(|| primary_dev.clone());
                 if !target_dev.starts_with("/dev/") || target_dev.contains("..") {
                     GuestResponse::Error {
                         ok: false,
                         error: format!("invalid block device path for fsck: {target_dev:?}"),
+                    }
+                } else if target_dev != primary_dev
+                    && data2_dev.as_deref() != Some(target_dev.as_str())
+                {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: format!(
+                            "refusing to run e2fsck on unrecognized device {target_dev:?} (known: {primary_dev:?}, {data2_dev:?})"
+                        ),
                     }
                 } else {
                     if let Some(mut old) = sqlite_sess.take() {
@@ -2226,42 +2527,67 @@ fn main() {
                     if let Some(mut old) = pack_sess.take() {
                         old.close_graceful();
                     }
-                    let umount_ok = if mounted {
-                        match Command::new("/bin/umount").arg(&data_dir).status() {
-                            Ok(st) if st.success() => {
-                                mounted = false;
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        true
-                    };
-                    if !umount_ok {
-                        GuestResponse::Error {
-                            ok: false,
-                            error: "umount /mnt/data failed; refusing to run e2fsck on mounted fs"
-                                .to_string(),
-                        }
-                    } else {
-                        match Command::new("/sbin/e2fsck")
-                            .args(["-f", "-n", "--", &target_dev])
-                            .output()
-                        {
-                            Ok(out) => {
-                                let mut combined =
-                                    String::from_utf8_lossy(&out.stdout).to_string();
-                                combined.push_str(&String::from_utf8_lossy(&out.stderr));
-                                GuestResponse::FsckResult {
-                                    ok: out.status.success(),
-                                    exit_code: out.status.code().unwrap_or(-1),
-                                    output: combined,
+                    let umount_res: Result<(), String> = if target_dev == primary_dev {
+                        if mounted {
+                            match Command::new("/bin/umount").arg(&data_dir).status() {
+                                Ok(st) if st.success() => {
+                                    mounted = false;
+                                    Ok(())
                                 }
+                                _ => Err(
+                                    "umount /mnt/data failed; refusing to run e2fsck on mounted fs"
+                                        .to_string(),
+                                ),
                             }
-                            Err(e) => GuestResponse::Error {
-                                ok: false,
-                                error: format!("e2fsck spawn failed: {e}"),
-                            },
+                        } else {
+                            Ok(())
+                        }
+                    } else if data2_mounted {
+                        match Command::new("/bin/umount").arg("/mnt/data2").status() {
+                            Ok(st) if st.success() => {
+                                data2_mounted = false;
+                                Ok(())
+                            }
+                            _ => Err(
+                                "umount /mnt/data2 failed; refusing to run e2fsck on mounted fs"
+                                    .to_string(),
+                            ),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    match umount_res {
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                        Ok(()) => {
+                            let mut cmd = Command::new("/sbin/e2fsck");
+                            cmd.args(["-f", "-n", "--", &target_dev]);
+                            match run_command_with_timeout(&mut cmd, None, child_timeout) {
+                                Ok(out) => {
+                                    let mut combined =
+                                        String::from_utf8_lossy(&out.stdout).to_string();
+                                    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                                    GuestResponse::FsckResult {
+                                        ok: out.status.success(),
+                                        exit_code: out.status.code().unwrap_or(-1),
+                                        output: combined,
+                                    }
+                                }
+                                Err(OneshotErr::TimedOut) => GuestResponse::Error {
+                                    ok: false,
+                                    error: format!(
+                                        "e2fsck timed out after {}ms",
+                                        child_timeout.as_millis()
+                                    ),
+                                },
+                                Err(OneshotErr::Spawn(e)) => GuestResponse::Error {
+                                    ok: false,
+                                    error: format!("e2fsck spawn failed: {e}"),
+                                },
+                                Err(OneshotErr::Io(e)) => GuestResponse::Error {
+                                    ok: false,
+                                    error: format!("e2fsck I/O failed: {e}"),
+                                },
+                            }
                         }
                     }
                 }
@@ -2274,7 +2600,10 @@ fn main() {
                     }
                 } else {
                     let mut errors = Vec::new();
-                    let files_flushed = trigger_writeback_dir(&data_dir, &mut errors);
+                    let mut files_flushed = trigger_writeback_dir(&data_dir, &mut errors);
+                    if data2_mounted {
+                        files_flushed += trigger_writeback_dir(Path::new("/mnt/data2"), &mut errors);
+                    }
                     GuestResponse::WritebackDone {
                         ok: errors.is_empty(),
                         files_flushed,
@@ -2291,6 +2620,10 @@ fn main() {
                 }
                 if let Some(mut old) = pack_sess.take() {
                     old.close_graceful();
+                }
+                if data2_mounted {
+                    let _ = Command::new("/bin/umount").arg("/mnt/data2").status();
+                    data2_mounted = false;
                 }
                 if mounted {
                     let _ = Command::new("/bin/umount").arg(&data_dir).status();

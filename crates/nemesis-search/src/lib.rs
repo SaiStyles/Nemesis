@@ -1,4 +1,4 @@
-use nemesis_nbd::{CrashPolicy, PreFlushBarrier, Tear4kPattern, SECTOR_SIZE};
+use nemesis_nbd::{CrashPolicy, PreFlushBarrier, Tear4kPattern};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
@@ -32,6 +32,20 @@ pub enum FaultFamily {
 }
 
 impl FaultFamily {
+    /// Returns `false` for `Torn4k*` families on single-page (`Small`) barriers where
+    /// `keep_prob_pct=100` would produce a zero-fault `KeepAll` no-op.
+    pub fn is_applicable_to(self, class: BarrierClass) -> bool {
+        match self {
+            FaultFamily::Torn4kHead | FaultFamily::Torn4kTail | FaultFamily::Torn4kPrefix => {
+                matches!(
+                    class,
+                    BarrierClass::InPlaceMultiPage | BarrierClass::FreshMultiPage
+                )
+            }
+            FaultFamily::DropAll | FaultFamily::Reorder | FaultFamily::Torn512 => true,
+        }
+    }
+
     pub fn to_policy(self, seed_mix: u64) -> CrashPolicy {
         let p = 30 + ((seed_mix % 50) as u8);
         match self {
@@ -87,34 +101,68 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
     let mut inplace_sectors = 0usize;
     let mut total_sectors = 0usize;
     let mut hash: u64 = 0xcbf29ce484222325;
+    let mut has_inplace_multipage = false;
+    let mut has_any_multipage = false;
+    let mut has_any_inplace = false;
 
     let durable_secs = barrier.durable_before_flush.sectors();
     for op in &barrier.volatile_before_flush {
-        max_write_bytes = max_write_bytes.max(op.len);
-        total_write_bytes += op.len as u64;
-        let sc = op.sector_count();
-        total_sectors += sc;
+        // Inspect ACTUAL remaining sectors via `for_each_sector` (immune to stale `op.offset`/`op.len`
+        // after FUA `prune_range()`!) and evaluate multi-page & in-place properties PER-OP.
+        let mut op_sectors = 0usize;
+        let mut op_inplace = 0usize;
+        let mut op_pages = 0usize;
+        let mut prev_blk: Option<u64> = None;
+        let mut first_blk: Option<u64> = None;
 
-        // FNV-1a mix over (4K-block-aligned offset, len)
-        let blk = (op.offset / 4096) ^ ((op.len as u64) << 24);
-        hash ^= blk;
-        hash = hash.wrapping_mul(0x100000001b3);
+        op.for_each_sector(|sec, _| {
+            op_sectors += 1;
+            let blk = sec / 8;
+            if first_blk.is_none() {
+                first_blk = Some(blk);
+            }
+            if prev_blk != Some(blk) {
+                op_pages += 1;
+                prev_blk = Some(blk);
+            }
+            if durable_secs.contains_key(&sec) {
+                op_inplace += 1;
+            }
+        });
 
-        let start_sec = op.offset / (SECTOR_SIZE as u64);
-        for i in 0..(sc as u64) {
-            if durable_secs.contains_key(&(start_sec + i)) {
-                inplace_sectors += 1;
+        let op_bytes_u64 = (op_sectors as u64) * 512;
+        let op_bytes_u32 = u32::try_from(op_bytes_u64).unwrap_or(u32::MAX);
+        max_write_bytes = max_write_bytes.max(op_bytes_u32);
+        total_write_bytes += op_bytes_u64;
+        total_sectors += op_sectors;
+        inplace_sectors += op_inplace;
+
+        if op_pages > 1 {
+            has_any_multipage = true;
+            if op_inplace > 0 {
+                has_inplace_multipage = true;
             }
         }
+        if op_inplace > 0 {
+            has_any_inplace = true;
+        }
+
+        // FNV-1a mix over (actual first 4K block, actual remaining byte length)
+        let blk_key = first_blk.unwrap_or(0) ^ (op_bytes_u64 << 24);
+        hash ^= blk_key;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
 
-    let is_multipage = max_write_bytes > 4096;
-    let is_inplace = inplace_sectors > 0;
-    let class = match (is_inplace, is_multipage) {
-        (true, true) => BarrierClass::InPlaceMultiPage,
-        (false, true) => BarrierClass::FreshMultiPage,
-        (true, false) => BarrierClass::InPlaceSmall,
-        (false, false) => BarrierClass::FreshSmall,
+    // Per-op classification: InPlaceMultiPage requires an op that ITSELF spans >1 4KiB page
+    // AND overwrites already-durable sectors; MultiPage guarantees Torn4k* has a real multi-page target.
+    let class = if has_inplace_multipage {
+        BarrierClass::InPlaceMultiPage
+    } else if has_any_multipage {
+        BarrierClass::FreshMultiPage
+    } else if has_any_inplace {
+        BarrierClass::InPlaceSmall
+    } else {
+        BarrierClass::FreshSmall
     };
 
     // High structural prior for multi-page in-place overwrites (the #1 crash-corruption pattern!)
@@ -153,7 +201,9 @@ pub struct SearchSummary {
     pub arm_pulls: BTreeMap<String, u64>,
 }
 
-/// Deterministic UCB1 Guided Fault Optimizer with prior warm-starting & novelty tracking.
+/// Deterministic Bayesian-Warm-Started UCB1 Guided Fault Optimizer with novelty tracking.
+/// High-prior bug-finding arms can be exploited immediately without mandatory cold-start sweeps
+/// over low-yield arms, while finite sanitization + `f64::total_cmp` guarantee NaN-free determinism.
 pub struct Ucb1Scheduler<A: SearchArm> {
     arms: Vec<A>,
     stats: HashMap<A, ArmStats>,
@@ -163,11 +213,20 @@ pub struct Ucb1Scheduler<A: SearchArm> {
     bugs_found: u64,
 }
 
+fn sanitize_nonneg_finite(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        fallback
+    }
+}
+
 impl<A: SearchArm> Ucb1Scheduler<A> {
     pub fn new(arms_with_priors: Vec<(A, f64)>, exploration_c: f64) -> Self {
         let mut arms = Vec::with_capacity(arms_with_priors.len());
         let mut stats = HashMap::with_capacity(arms_with_priors.len());
-        for (arm, prior) in arms_with_priors {
+        for (arm, raw_prior) in arms_with_priors {
+            let prior = sanitize_nonneg_finite(raw_prior, 0.0);
             if let std::collections::hash_map::Entry::Vacant(e) = stats.entry(arm.clone()) {
                 arms.push(arm);
                 e.insert(ArmStats {
@@ -182,45 +241,34 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
             arms,
             stats,
             seen_novelties: BTreeSet::new(),
-            exploration_c,
+            exploration_c: sanitize_nonneg_finite(exploration_c, 1.414),
             total_pulls: 0,
             bugs_found: 0,
         }
     }
 
-    /// Select the highest-UCB1 arm from `available` (or across all arms if `available` is None).
-    /// Unpulled arms are ordered deterministically by descending structural prior (highest-risk first!).
+    /// Select the highest Bayesian-UCB1 arm from `available` (or across all arms if `available` is None).
+    /// Uses `(prior + total_reward) / (pulls + 1) + c * sqrt(ln(total_pulls + 2) / (pulls + 1))`
+    /// with deterministic `f64::total_cmp` and ascending `Ord` tie-breaking.
     pub fn select(&self, available: Option<&[A]>) -> Option<A> {
         let candidates: &[A] = available.unwrap_or(&self.arms);
         if candidates.is_empty() {
             return None;
         }
 
-        // First pick highest-prior unpulled arm deterministically
-        let mut best_unpulled: Option<(&A, f64)> = None;
-        for arm in candidates {
-            if let Some(st) = self.stats.get(arm) {
-                if st.pulls == 0
-                    && best_unpulled.is_none_or(|(b_arm, b_p)| {
-                        st.prior > b_p || (st.prior == b_p && arm < b_arm)
-                    })
-                {
-                    best_unpulled = Some((arm, st.prior));
-                }
-            }
-        }
-        if let Some((arm, _)) = best_unpulled {
-            return Some(arm.clone());
-        }
-
-        let ln_total = ((self.total_pulls.max(1)) as f64).ln();
+        let ln_total = ((self.total_pulls + 2) as f64).ln();
         let mut best: Option<(&A, f64)> = None;
         for arm in candidates {
             if let Some(st) = self.stats.get(arm) {
-                let mean = (st.total_reward + st.prior) / ((st.pulls + 1) as f64);
-                let bonus = self.exploration_c * (ln_total / (st.pulls as f64)).sqrt();
+                let denom = (st.pulls + 1) as f64;
+                let mean = (st.prior + st.total_reward) / denom;
+                let bonus = self.exploration_c * (ln_total / denom).sqrt();
                 let score = mean + bonus;
-                if best.is_none_or(|(b_arm, b_s)| score > b_s || (score == b_s && arm < b_arm)) {
+                if best.is_none_or(|(b_arm, b_s)| match score.total_cmp(&b_s) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => arm < b_arm,
+                    std::cmp::Ordering::Less => false,
+                }) {
                     best = Some((arm, score));
                 }
             }
@@ -229,6 +277,7 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
     }
 
     /// Record an execution outcome and return the computed reward.
+    /// Ignores unregistered arms so global counters never drift.
     pub fn observe(
         &mut self,
         arm: &A,
@@ -236,6 +285,9 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
         recovery_flushes: u64,
         bug_found: bool,
     ) -> f64 {
+        if !self.stats.contains_key(arm) {
+            return 0.0;
+        }
         let is_new = self.seen_novelties.insert(novelty_hash);
         let mut reward = 0.0;
         if is_new {
@@ -259,6 +311,15 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
         reward
     }
 
+    /// Record a zero-reward pull when a candidate snapshot deduplicates against an already-tested state,
+    /// preventing duplicate-producing arms from remaining stuck at `pulls == 0`.
+    pub fn observe_dedup(&mut self, arm: &A) {
+        if let Some(st) = self.stats.get_mut(arm) {
+            self.total_pulls += 1;
+            st.pulls += 1;
+        }
+    }
+
     pub fn summary(&self) -> SearchSummary
     where
         A: std::fmt::Debug,
@@ -278,9 +339,12 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
     }
 }
 
-/// Rank candidate `(barrier_index, features, fault_family)` tuples using structural priors
+/// Rank candidate `(barrier_class, fault_family)` tuples using structural priors
 /// so `Ucb1Scheduler` tests multi-page in-place overwrites with 4 KiB-atomic tears FIRST.
 pub fn prior_for_disk_arm(class: BarrierClass, fault: FaultFamily) -> f64 {
+    if !fault.is_applicable_to(class) {
+        return 0.0;
+    }
     let class_w = match class {
         BarrierClass::InPlaceMultiPage => 4.0,
         BarrierClass::InPlaceSmall => 2.2,
@@ -288,14 +352,8 @@ pub fn prior_for_disk_arm(class: BarrierClass, fault: FaultFamily) -> f64 {
         BarrierClass::FreshSmall => 0.8,
     };
     let fault_w = match fault {
-        FaultFamily::Torn4kHead | FaultFamily::Torn4kTail => match class {
-            BarrierClass::InPlaceMultiPage | BarrierClass::FreshMultiPage => 2.5,
-            _ => 0.2,
-        },
-        FaultFamily::Torn4kPrefix => match class {
-            BarrierClass::InPlaceMultiPage | BarrierClass::FreshMultiPage => 2.0,
-            _ => 0.2,
-        },
+        FaultFamily::Torn4kHead | FaultFamily::Torn4kTail => 2.5,
+        FaultFamily::Torn4kPrefix => 2.0,
         FaultFamily::DropAll => 1.8,
         FaultFamily::Reorder => 1.2,
         FaultFamily::Torn512 => 1.0,
@@ -306,35 +364,59 @@ pub fn prior_for_disk_arm(class: BarrierClass, fault: FaultFamily) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nemesis_nbd::{BaseDisk, BlockStore};
+    use nemesis_nbd::{BaseDisk, BlockStore, SECTOR_SIZE};
 
     #[test]
-    fn analyze_barrier_classifies_inplace_multipage_highest() {
+    fn analyze_barrier_classifies_per_op_and_respects_fua_pruning() {
         let base = BaseDisk::zeroed(128 * 4096).unwrap();
         let mut store = BlockStore::new(base).with_barrier_recording(true);
-        // Barrier 1: fresh 4K write
+        // Barrier 0: fresh 4K write at offset 0
         store.write(0, &vec![0x11; 4096], false).unwrap();
         store.flush();
-        // Barrier 2: fresh 16K write at offset 16384
+        // Barrier 1: fresh 16K write at offset 16384 + UNRELATED in-place 4K write at offset 0!
+        // MUST be FreshMultiPage (NOT false InPlaceMultiPage!).
         store.write(16384, &vec![0x22; 16384], false).unwrap();
+        store.write(0, &vec![0x12; 4096], false).unwrap();
         store.flush();
-        // Barrier 3: IN-PLACE 16K overwrite of offset 16384 (already durable!)
+        // Barrier 2: IN-PLACE 16K overwrite of offset 16384 (already durable!)
         store.write(16384, &vec![0x33; 16384], false).unwrap();
+        store.flush();
+        // Barrier 3: non-FUA 8K write spanning durable block 0 + fresh block 1, then FUA overwrites block 0
+        // leaving ONLY fresh block 1 (4K) in volatile -> MUST be FreshSmall, NOT InPlaceMultiPage!
+        store.write(0, &vec![0x44; 8192], false).unwrap();
+        store.write(0, &vec![0x55; 4096], true).unwrap();
+        assert_eq!(store.volatile_ops()[0].sector_count(), 8);
+        assert_eq!(store.volatile_ops()[0].sector_number_at(0), Some(8));
         store.flush();
 
         let f0 = analyze_barrier(&store.barriers()[0]);
         let f1 = analyze_barrier(&store.barriers()[1]);
         let f2 = analyze_barrier(&store.barriers()[2]);
+        let f3 = analyze_barrier(&store.barriers()[3]);
 
         assert_eq!(f0.class, BarrierClass::FreshSmall);
         assert_eq!(f1.class, BarrierClass::FreshMultiPage);
         assert_eq!(f2.class, BarrierClass::InPlaceMultiPage);
+        assert_eq!(f3.class, BarrierClass::FreshSmall);
+        assert_eq!(f3.inplace_sectors, 0);
+        assert_eq!(f3.max_write_bytes, 4096);
         assert!(f2.prior_score > f1.prior_score);
         assert!(f2.prior_score > f0.prior_score);
+        let _ = SECTOR_SIZE;
     }
 
     #[test]
-    fn ucb1_selects_highest_prior_first_and_converges_on_rewarded_arm() {
+    fn small_barriers_exclude_noop_torn4k_families() {
+        assert!(!FaultFamily::Torn4kHead.is_applicable_to(BarrierClass::InPlaceSmall));
+        assert!(!FaultFamily::Torn4kTail.is_applicable_to(BarrierClass::FreshSmall));
+        assert!(!FaultFamily::Torn4kPrefix.is_applicable_to(BarrierClass::InPlaceSmall));
+        assert!(FaultFamily::Torn4kHead.is_applicable_to(BarrierClass::InPlaceMultiPage));
+        assert!(FaultFamily::DropAll.is_applicable_to(BarrierClass::FreshSmall));
+        assert_eq!(prior_for_disk_arm(BarrierClass::InPlaceSmall, FaultFamily::Torn4kHead), 0.0);
+    }
+
+    #[test]
+    fn ucb1_exploits_bug_arm_immediately_handles_dedup_nan_and_unregistered() {
         let a_high = DiskFaultArm {
             barrier_class: BarrierClass::InPlaceMultiPage,
             fault_family: FaultFamily::Torn4kHead,
@@ -343,20 +425,38 @@ mod tests {
             barrier_class: BarrierClass::FreshSmall,
             fault_family: FaultFamily::Reorder,
         };
+        let a_nan = DiskFaultArm {
+            barrier_class: BarrierClass::FreshSmall,
+            fault_family: FaultFamily::DropAll,
+        };
+        let a_unreg = DiskFaultArm {
+            barrier_class: BarrierClass::InPlaceSmall,
+            fault_family: FaultFamily::Torn512,
+        };
         let mut sched = Ucb1Scheduler::new(
             vec![
+                (a_nan, f64::NAN),
                 (a_low, prior_for_disk_arm(a_low.barrier_class, a_low.fault_family)),
                 (a_high, prior_for_disk_arm(a_high.barrier_class, a_high.fault_family)),
             ],
-            1.414,
+            f64::NAN,
         );
-        // First pull MUST pick InPlaceMultiPage + Torn4kHead
+        // Unregistered arm must not mutate global counters
+        assert_eq!(sched.observe(&a_unreg, 999, 5, true), 0.0);
+        assert_eq!(sched.summary().total_pulls, 0);
+        assert_eq!(sched.summary().bugs_found, 0);
+
+        // First pull MUST pick highest-prior arm (immune to NaN prior!)
         assert_eq!(sched.select(None), Some(a_high));
+        // Bug found on pull #1 -> Bayesian warm-start IMMEDIATELY exploits a_high on pull #2
+        // without wasting cold-start pulls on a_low / a_nan!
         sched.observe(&a_high, 100, 3, true);
-        // Second pull explores unpulled arm
-        assert_eq!(sched.select(None), Some(a_low));
-        sched.observe(&a_low, 100, 0, false);
-        // Subsequent pulls strongly exploit the bug-finding arm!
         assert_eq!(sched.select(None), Some(a_high));
+
+        // Repeated dedup pulls decay an arm so other arms eventually get selected
+        for _ in 0..20 {
+            sched.observe_dedup(&a_high);
+        }
+        assert_eq!(sched.select(None), Some(a_low));
     }
 }

@@ -34,10 +34,50 @@ impl Default for ValkeyConfig {
 }
 
 fn parse_cfg(raw: &str) -> Result<ValkeyConfig, String> {
-    if raw.trim().is_empty() {
-        return Ok(ValkeyConfig::default());
+    let cfg: ValkeyConfig = if raw.trim().is_empty() {
+        ValkeyConfig::default()
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("invalid valkey config JSON: {e}"))?
+    };
+    match cfg.aof_fsync_mode.as_str() {
+        "always" | "everysec" | "no" => Ok(cfg),
+        other => Err(format!(
+            "invalid valkey aof_fsync_mode {other:?} (expected always|everysec|no)"
+        )),
     }
-    serde_json::from_str(raw).map_err(|e| format!("invalid valkey config JSON: {e}"))
+}
+
+fn reap_child_bounded(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ChildGuard(Option<Child>);
+impl ChildGuard {
+    fn new(c: Child) -> Self {
+        Self(Some(c))
+    }
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+    fn into_inner(mut self) -> Child {
+        self.0.take().expect("child already taken")
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -262,15 +302,9 @@ impl NemesisAdapter for ValkeyAdapter {
         let sock = PathBuf::from("/tmp/nemesis-valkey-open.sock");
         let log_path = PathBuf::from("/tmp/nemesis-valkey-open.log");
 
-        let mut child = spawn_valkey(&vk_dir, &sock, &log_path, &cfg)?;
-        let conn = match wait_ready(&mut child, &sock, &log_path) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
+        let mut child_guard = ChildGuard::new(spawn_valkey(&vk_dir, &sock, &log_path, &cfg)?);
+        let conn = wait_ready(child_guard.as_mut(), &sock, &log_path)?;
+        let child = child_guard.into_inner();
 
         if cfg.bootstrap_durable {
             for p in [
@@ -320,7 +354,17 @@ impl NemesisAdapter for ValkeyAdapter {
                 other => return Err(format!("DEL(MULTI) seq={seq} failed: {other:?}")),
             }
             match self.conn.cmd(&[b"EXEC"])? {
-                RespVal::Array(Some(arr)) if arr.len() == 2 => {}
+                RespVal::Array(Some(arr)) if arr.len() == 2 => {
+                    match (&arr[0], &arr[1]) {
+                        (RespVal::Simple(s), RespVal::Int(_)) if s == "OK" => {}
+                        _ => {
+                            return Err(format!(
+                                "EXEC seq={seq} inner command failed: {:?}",
+                                arr
+                            ));
+                        }
+                    }
+                }
                 other => return Err(format!("EXEC seq={seq} failed: {other:?}")),
             }
         } else {
@@ -345,8 +389,7 @@ impl NemesisAdapter for ValkeyAdapter {
 
     fn close(&mut self) {
         let _ = self.conn.cmd(&[b"SHUTDOWN", b"NOSAVE"]);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        reap_child_bounded(&mut self.child, Duration::from_millis(300));
         let _ = fs::remove_file(&self.sock);
     }
 
@@ -448,7 +491,7 @@ impl NemesisAdapter for ValkeyAdapter {
         }
 
         let _ = conn.cmd(&[b"SHUTDOWN", b"NOSAVE"]);
-        let _ = child.wait();
+        reap_child_bounded(&mut child, Duration::from_millis(500));
         let _ = fs::remove_file(&sock);
 
         if let Some(e) = err_msg {
@@ -466,6 +509,12 @@ impl NemesisAdapter for ValkeyAdapter {
                 error: None,
             }
         }
+    }
+}
+
+impl Drop for ValkeyAdapter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
