@@ -14,33 +14,41 @@ Include this context in each upstream report (or link back to it):
 
 ---
 
-## 0. Draft (Verify Against PR `#12816` Branch Before Posting) — Comment on `tursodatabase/turso#12816`
+## 0. Ready to Post (Before `2026-12-23` Stale Auto-Close) — Comment on `tursodatabase/turso#12816`
 
-> **Pre-post gate:** Verified live on stock `turso_core = "=0.8.4"` **without** PR `#12816` applied. Before posting on `#12816`, either rebuild `targets/turso-adapter` with `#12816` applied and re-run, or post strictly with the explicit `[reproduced on stock v0.8.4]` / `[code-reading, untested with #12816 applied]` qualifiers below.
+> **Verified live directly against PR `#12816` head commit `5cc25a381907` (`turso_core 0.9.0-pre.7`, default `PRAGMA data_sync_retry = OFF` at `core/database.rs:3092`)**, in addition to stock `v0.8.4`.
 
 **Target:** `https://github.com/tursodatabase/turso/pull/12816`
 
 ```markdown
-Sharing an empirical finding from testing stock `v0.8.4` (`turso_core`) under live block `EIO` fault injection (without PR #12816 applied), plus a code-reading follow-up note on Linux `fsyncgate` behavior during checkpoint retry.
+Sharing empirical results from testing PR #12816 directly (built from head commit `5cc25a381907` / `turso_core 0.9.0-pre.7`, with default `PRAGMA data_sync_retry = OFF`) under live Linux ext4 block `EIO` fault injection (QEMU `virtio-blk` over userspace NBD, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`, `DropAllUnflushed` VM hard-stop + fresh-VM reboot).
 
-### 1. Environment & Fault Model
-- Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`).
-- Stock `turso_core v0.8.4` (`turso.db` / `turso.db-wal`, `journal_mode=WAL, synchronous=FULL`, `checkpoint_every=2` issuing `PRAGMA wal_checkpoint(TRUNCATE)`, with default `wal_autocheckpoint` and harness-driven retry `retry_checkpoint_on_err=true` on checkpoint error).
-- Single 1-shot block `EIO` (`fail_write_at: 21`), followed by `DropAllUnflushed` VM hard-stop and fresh-VM recovery.
+### 1. Confirmed Fix: PR #12816 Fixes Single-Attempt Explicit `TRUNCATE` Checkpoints (`[reproduced]`)
+- With `wal_autocheckpoint=0`, `journal_mode=WAL`, `synchronous=FULL`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), and no retry (`retry_checkpoint_on_err=false`), sweeping single-shot block `EIO` across writes `10..=45` produces **`0/36` corruptions** on `5cc25a381907` (and `4/4` rows pass in the zero-`EIO` control). Moving `restart_log_after_checkpoint` into `CheckpointPhase::RestartLog` after `SyncDbFile` prevents single-shot WAL loss cleanly, so keeping #12816 open and merging it is definitely worthwhile.
 
-### 2. Empirical Finding on Stock `v0.8.4` (`[reproduced]`)
-1. The first `PRAGMA wal_checkpoint(TRUNCATE)` fails with `EIO`; on Linux ext4, the failed writeback leaves pages 2–5 of `turso.db` zeroed on disk while marking the page-cache folios clean and advancing the per-fd `errseq_t` cursor.
-2. When the harness immediately retries `PRAGMA wal_checkpoint(TRUNCATE)` (`retry_checkpoint_on_err=true`) on the same open fd, `fsync()` returns `0` (clean), `nbackfills` advances, and `turso.db-wal` is truncated to `0` bytes.
-3. Reopening `turso.db` in a fresh VM (after page-cache eviction / reboot) fails with `Corrupt database: Invalid page type: 0` (`4/4` acknowledged rows lost; `debugfs` confirms `turso.db-wal` = `0 B` and pages 2–5 of `turso.db` contain `0/4096` non-zero bytes).
+### 2. Follow-Up Bug Verified Live on `5cc25a381907` Even With Default `data_sync_retry=off` (`[reproduced]`)
+`core/database.rs:3092` defaults `data_sync_retry` to `false` (`OFF`), and `pager.rs:4925` / `connection.rs:2165` panic on `fsync` errors to prevent Linux `fsyncgate`. However, **`CheckpointPhase::SyncDbFile` (`core/storage/pager.rs:5482-5511`) does not check `data_sync_retry`**, which still allows Linux `fsyncgate` corruption on `5cc25a381907` in **two** live-reproduced scenarios:
 
-### 3. Follow-Up Code Reading (Fail-Stop on `fsync` `EIO`, by Analogy to PostgreSQL `data_sync_retry=off`) `[code-reading, untested with #12816 applied]`
-Ordering `restart_log` after `SyncDbFile` (as in PR #12816) prevents single-shot WAL truncation on the first `EIO`, which is why keeping #12816 open matters. By code reading on `main` (not yet executed against the #12816 branch), these 4 sync sites still do not poison/abort the database handle after an `fsync` `EIO` (the PostgreSQL `data_sync_retry=off` pattern), so a retry on the same fd could still observe `fsync() == 0` and truncate the WAL:
-1. `core/storage/pager.rs:5395-5424` (`SyncDbFile` during checkpoint)
-2. `core/storage/wal.rs:5673` (`SyncWal`)
-3. `core/storage/wal.rs:5995-6005` (post-`file.truncate(0)` WAL sync inside `truncate_log`)
-4. `core/mvcc/database/checkpoint.rs:3448-3480` (`CheckpointState::SyncDbFile` in MVCC checkpoint)
+#### A. Zero-retry corruption via `AutoCheckpoint` -> next normal `TRUNCATE` checkpoint (`[reproduced]`, no app retry!)
+- **Config:** `journal_mode=WAL`, `synchronous=FULL`, `wal_autocheckpoint=4`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), `retry_checkpoint_on_err=false`, default `data_sync_retry=off`, 4 × `4096 B` rows.
+- **What happens (1-shot `EIO` at NBD write `#17`, `0` dropped/torn sectors):**
+  1. `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) triggers a `Passive` checkpoint whose `CheckpointPhase::SyncDbFile` (`pager.rs:5482`) hits `EIO`. Linux ext4 marks dirty pages 2–4 clean in page cache while leaving their disk extents zeroed, and advances the per-fd `errseq_t` cursor.
+  2. Because `SyncDbFile` does not enforce `data_sync_retry=off`, it returns `Err(EIO)` — and **`AutoCheckpoint` (`pager.rs:3593-3597`) silently swallows it** (`tracing::debug!("auto-checkpoint failed: {err}")`) so the `COMMIT` returns `Ok`.
+  3. The very next normal `PRAGMA wal_checkpoint(TRUNCATE)` (no error retry by the caller) calls `fsync(turso.db)`, gets `0` (clean) from Linux, executes PR #12816's `RestartLog` + `TruncateWalFile`, and truncates `turso.db-wal` to `0 B`.
+  4. **Fresh-VM reboot forensics (`debugfs`):** `turso.db` = `28,672 B` (7 pages), `turso.db-wal` = `0 B`, pages `2, 3, 4` have **`0/4096` non-zero bytes**. Reopening fails with `Corrupt database: Invalid page type: 0` (`0/4` rows recovered). Reproduces deterministically in `829 ms` live / `415 ms` `--exact-disk`.
 
-Happy to share the 1.9 KB reproducer seed (`turso-0.8.4-checkpoint-fsyncgate-eio.seed`) or re-run directly against the #12816 branch.
+#### B. Explicit checkpoint retry produces BOTH full corruption AND silent value corruption passing `PRAGMA integrity_check` (`[reproduced]`)
+- **Config:** `wal_autocheckpoint=0`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), `retry_checkpoint_on_err=true`, default `data_sync_retry=off`, 4 × `4096 B` rows.
+  - **1-shot `EIO` at write `#21` (`836 ms` live / `418 ms` `--exact-disk`):** `turso.db-wal` truncated to `0 B`; pages `2, 3, 4, 5` of `turso.db` are `0/4096` non-zero -> `Corrupt database: Invalid page type: 0` (`0/4` rows).
+  - **1-shot `EIO` at write `#37` (`850 ms` live / `419 ms` `--exact-disk`):** `turso.db-wal` truncated to `0 B`; leaf B-tree page 2 is intact, while overflow pages `6` and `7` are **`0/4096` non-zero**. **`PRAGMA integrity_check` returns `ok` with zero errors**, yet `SELECT` silently returns corrupted/NUL-filled payloads for `k0003` and `k0004` (`2/4` rows silently corrupted).
+
+### 3. Sync Sites Still Bypassing `data_sync_retry=off` on `5cc25a381907`
+1. `core/storage/pager.rs:5482-5511` (`CheckpointPhase::SyncDbFile`) — **`[reproduced]` above** (also swallowed by `AutoCheckpoint` at `pager.rs:3593-3597`)
+2. `core/storage/wal.rs:5140-5144` (`CheckpointState::SyncWal`) — `[code-reading]`
+3. `core/storage/wal.rs:5444-5455` (post-`file.truncate(0)` WAL sync inside `truncate_log`) — `[code-reading]`
+4. `core/mvcc/database/checkpoint.rs:3394-3431` (`CheckpointState::SyncDbFile` in MVCC checkpoint) — `[code-reading]`
+
+Enforcing `data_sync_retry=off` inside checkpoint `fsync` completions (matching `pager.rs:4925` / `connection.rs:2165`) would close both the zero-retry `AutoCheckpoint` bypass and the silent overflow-page corruption on retry. Happy to share the `<2 KB` reproducer seeds if helpful!
 ```
 
 ---
