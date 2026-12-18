@@ -1,4 +1,4 @@
-# Nemesis Week-5 Hunt Report — True `-ENOSPC` (`FillDisk`), Cluster Barrier Actions, & 5 Previously Unfiled Production Zero-Days
+# Nemesis Week-5 Hunt Report — True `-ENOSPC` (`FillDisk`), Cluster Barrier Actions, & 4 Filed Production Zero-Days
 
 **Date:** `2026-12-18`  
 **Environment:** Linux x86_64 (`/dev/kvm` + deterministic `TCG -icount`), 100% rootless (zero `sudo`, zero Docker, zero host kernel modules).  
@@ -10,19 +10,18 @@
 
 In Week 5, Nemesis extended its fault engine with **true guest-side Linux `-ENOSPC` (`FillDisk` / `ReleaseDisk`)** via `fstatvfs` + block-size-aware `fallocate` with `fstat`/`ftruncate` overshoot reconciliation (covering UID-0 reserved blocks without remounting ext4 read-only and decoupling recovery space cleanup from pre-crash `NBD_CMD_FLUSH` barriers) plus atomic relative `PowerCutOnFlush` / `BlockAfterTcpPayload` cluster chaos actions.
 
-Running unmodified upstream Linux binaries (plus Prometheus's official Go `tsdb` module) inside Nemesis's rootless microVM caught **5 previously unfiled production durability and crash-consistency bugs**:
+Running unmodified upstream Linux binaries (plus Prometheus's official Go `tsdb` module) inside Nemesis's rootless microVM caught **4 previously unfiled production durability and crash-consistency bugs** (all filed upstream on `2026-12-18`):
 
-| # | Target (Version) | Upstream Issue Check (`2026-12-18`) | Fault Trigger (Zero Torn/Dropped Sectors!) | Impact | Negative Control (1:1, 0 FP) | Replay (Live KVM / `--exact-disk` KVM / TCG) | Reproducer (`<2.1 KB`) |
+| # | Target (Version) | Filed Upstream Issue | Fault Trigger (Zero Torn/Dropped Sectors!) | Impact | Negative Control (1:1, 0 FP) | Replay (Live KVM / `--exact-disk` KVM / TCG) | Reproducer (`<2.1 KB`) |
 |---|---|---|---|---|---|---|---|
-| 1 | **Qdrant `v1.20.4`** | `0` open/closed | 1-shot `EIO` (`write #179`) + abrupt crash (`SIGKILL` before segment flush, `KeepAllUnflushed`, `0` dropped/torn) | Silent permanent loss of **4/4** HTTP `200 OK` points (`0` warnings on boot) | **PASS** (`4/4`, `32 KiB`, `KeepAllUnflushed`, `1.41s`) | `--exact-disk` (`685ms` / `11.89s`)\* | [qdrant-1.20.4-wal-flush-offset-eio.seed](reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
-| 2 | **Prometheus TSDB `v3.17.0`** | `0` open/closed | 1-shot `EIO` (`write #16`) + clean `db.Close()` + `KeepAllUnflushed` (`0` dropped/torn) | Silent permanent loss of **3/5** committed series (`integrity_ok=true`, 0 warnings) | **PASS** (`5/5`, `0.84s`) | `--exact-disk` (`446ms` / `8.05s`)\* | [prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed](reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
-| 3 | **Garage `v2.6.0`** (S3 OSS) | `0` open/closed for `Persister` `O_TRUNC` (related `#1150`/`#1158` swallowed save errors) | **True `-ENOSPC`** (`FillDisk` + `ReleaseDisk`, zero `EIO`, clean `SIGTERM`, `KeepAllUnflushed`) | `cluster_layout` truncated to `4096 B` -> layout wiped to v0 -> **HTTP 500 `Layout not ready`** outage (**5/5** S3 objects inaccessible) | **PASS** (`5/5`, `2.95s`) | **`3.04s`** / `1.49s` / `12.03s` | [garage-2.6.0-persister-otrunc-enospc.seed](reproducers/garage-2.6.0-persister-otrunc-enospc.seed) |
-| 4 | **Meilisearch `v1.60.2`** | `0` open/closed | 1-shot `EIO` (`write #126`) + clean `SIGTERM` + `KeepAllUnflushed` (`0` dropped/torn) | `data.mdb` (`49,152 B`) left all-zeros on unwritten extent `(0-11[u])` -> **HTTP 500 `invalid_store_file`**, **4/4** docs lost | **PASS** (`4/4`, `1.32s`) | **`1.34s`** / `490ms` / `8.96s` | [meilisearch-1.60.2-compact-persist-before-fsync-eio.seed](reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
-| 5 | **Weaviate `v1.41.3`** | `0` open/closed | 1-shot `EIO` (`write #125`) + clean `SIGTERM` + `KeepAllUnflushed` (`0` dropped/torn) | `raft/snapshots/` empty + logs `1..6` compacted away -> permanent `raft.NewRaft()` panic (`log not found`), **5/5** collections inaccessible | **PASS** (`5/5`, `6.68s`) | **`5.74s`** / `712ms` / `14.49s` | [weaviate-1.41.3-raft-snapshot-defer-close-eio.seed](reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
+| 1 | **Qdrant `v1.20.4`** | [`qdrant/qdrant#12243`](https://github.com/qdrant/qdrant/issues/12243) | 1-shot `EIO` (`write #179`) + abrupt crash (`SIGKILL` before segment flush, `KeepAllUnflushed`, `0` dropped/torn) | Silent permanent loss of **4/4** HTTP `200 OK` points (`0` warnings on boot) | **PASS** (`4/4`, `32 KiB`, `KeepAllUnflushed`, `1.41s`) | `--exact-disk` (`685ms` / `11.89s`)\* | [qdrant-1.20.4-wal-flush-offset-eio.seed](reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
+| 2 | **Prometheus TSDB `v3.17.0`** | [`prometheus/prometheus#20932`](https://github.com/prometheus/prometheus/issues/20932) | 1-shot `EIO` (`write #16`) + clean `db.Close()` + `KeepAllUnflushed` (`0` dropped/torn) | Silent permanent loss of **3/5** committed series (`integrity_ok=true`, 0 warnings) | **PASS** (`5/5`, `0.84s`) | `--exact-disk` (`446ms` / `8.05s`)\* | [prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed](reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
+| 3 | **Meilisearch `v1.60.2`** | [`meilisearch/meilisearch#6813`](https://github.com/meilisearch/meilisearch/issues/6813) | 1-shot `EIO` (`write #126`) + clean `SIGTERM` + `KeepAllUnflushed` (`0` dropped/torn) | `data.mdb` (`49,152 B`) left all-zeros on unwritten extent `(0-11[u])` -> **HTTP 500 `invalid_store_file`**, **4/4** docs lost | **PASS** (`4/4`, `1.32s`) | **`1.34s`** / `490ms` / `8.96s` | [meilisearch-1.60.2-compact-persist-before-fsync-eio.seed](reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
+| 4 | **Weaviate `v1.41.3`** | [`weaviate/weaviate#14378`](https://github.com/weaviate/weaviate/issues/14378) | 1-shot `EIO` (`write #125`) + clean `SIGTERM` + `KeepAllUnflushed` (`0` dropped/torn) | `raft/snapshots/` empty + logs `1..6` compacted away -> permanent `raft.NewRaft()` panic (`log not found`), **5/5** collections inaccessible | **PASS** (`5/5`, `6.68s`) | **`5.74s`** / `712ms` / `14.49s` | [weaviate-1.41.3-raft-snapshot-defer-close-eio.seed](reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
 
-\*Qdrant (`create_collection` background threads) and Prometheus TSDB (background `wlog.WL` flush actor goroutine) exhibit ±1–2 block-write ordering variance during live KVM execution, so `--exact-disk` (replaying the committed `.cow.json` crashed ext4 image bit-for-bit) guarantees 100% single-run determinism. Garage, Meilisearch, and Weaviate reproduce 100% deterministically **both** live end-to-end (`nemesis replay <seed>`) and via `--exact-disk` (KVM & TCG).
+\*Qdrant (`create_collection` background threads) and Prometheus TSDB (background `wlog.WL` flush actor goroutine) exhibit ±1–2 block-write ordering variance during live KVM execution, so `--exact-disk` (replaying the committed `.cow.json` crashed ext4 image bit-for-bit) guarantees 100% single-run determinism. Meilisearch and Weaviate reproduce 100% deterministically **both** live end-to-end (`nemesis replay <seed>`) and via `--exact-disk` (KVM & TCG).
 
-Notice the cross-system pattern: **none of these 5 zero-days require torn writes or dropped sectors** (`KeepAllUnflushed`, `volatile_ops_dropped = 0`, `volatile_ops_torn = 0`). Four of the five (Prometheus TSDB, Garage, Meilisearch, Weaviate) reproduce even after a **clean graceful shutdown (`db.Close()` / `SIGTERM`)**, while Qdrant reproduces on an abrupt process crash / reboot (`SIGKILL` before background segment flush).
+Notice the cross-system pattern: **none of these 4 zero-days require torn writes or dropped sectors** (`KeepAllUnflushed`, `volatile_ops_dropped = 0`, `volatile_ops_torn = 0`). Three of the four (Prometheus TSDB, Meilisearch, Weaviate) reproduce even after a **clean graceful shutdown (`db.Close()` / `SIGTERM`)**, while Qdrant reproduces on an abrupt process crash / reboot (`SIGKILL` before background segment flush).
 
 ---
 
@@ -37,17 +36,20 @@ Notice the cross-system pattern: **none of these 5 zero-days require torn writes
    - Added atomic `NbdServerHandle::arm_relative_freeze_before_flush(rel_flushes)` (rejecting already-frozen NBD and parking frozen Unix streams until `shutdown()` so live guests never see synthetic pre-`SIGKILL` EOF/`-EIO`).
    - Added `ClusterFaultAction::{FillDisk, ReleaseDisk, PowerCutOnFlush, BlockAfterTcpPayload}` with upfront `validate_cluster_fault_schedule`, TCG timeout scaling, event-driven `wait_for_flush`, and automatic post-workload/restart disk release.
 3. **Hermetic SHA-256-Pinned Packs (`scripts/build-packs.sh` + `rust-toolchain.toml`):**
-   - Pinned `prometheus-tsdb` (atomic `.sha256`-stamped Go `1.27.5`), `garage` (`v2.6.0` static musl), `meilisearch` (`v1.60.2` paired with immutable SHA-256-pinned Debian 13 `libc6` + `libgcc-s1` `.deb`s extracted rootlessly via Python stdlib — zero host `.so` leakage!), and `weaviate` (`v1.41.3` static Go ELF64), plus portable multi-stream `.apk` extraction and repo-root `rust-toolchain.toml`.
+   - Pinned `prometheus-tsdb` (atomic `.sha256`-stamped Go `1.27.5`), `meilisearch` (`v1.60.2` paired with immutable SHA-256-pinned Debian 13 `libc6` + `libgcc-s1` `.deb`s extracted rootlessly via Python stdlib — zero host `.so` leakage!), and `weaviate` (`v1.41.3` static Go ELF64), plus portable multi-stream `.apk` extraction and repo-root `rust-toolchain.toml`.
 
 ---
 
 ## Forensic Evidence by Target
 
-### 1. Qdrant `v1.20.4` — `Segment::flush_async` Mutates `flush_offset` Before `view.flush()` (`4/4` Silent Loss)
+### 1. Qdrant `v1.20.4` — WAL `view.flush()` `EIO` Is Not Treated as Fatal for the Active Segment (`4/4` Silent Loss, [`#12243`](https://github.com/qdrant/qdrant/issues/12243))
 
-- **Upstream Location:** `lib/wal/src/segment.rs:451-489` (`Segment::flush_async`, specifically lines `461` and `478`).
-- **Root Cause:** `self.flush_offset = end` is updated **before** spawning the flush thread executing `view.restrict(start, end - start).and_then(|_| view.flush())` (`msync(MS_SYNC)`). When a single transient `EIO` (`write #179`) fails the writeback of Page 0 of WAL segment `open-1` during `k0001` Attempt #1, Linux marks the page-cache folio clean while leaving the underlying disk bytes `[248..4095]` stale/zeroed (`0` record-length header at byte `248`, last non-zero byte `247`). When the client retries `k0001` and inserts `k0002..k0004` (`?wait=true`), Qdrant appends them at offsets `33249`, `66177`, `99105`, `132033`, calls `view.restrict(start, end - start)` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping Page 0), and returns HTTP `200 OK` for all `4/4` points.
-- **Seed Config & Recovery Failure:** Seed uses `wal_capacity_mb: 1`, `indexing_threshold: 100000`, `flush_interval_sec: 5`, `on_disk_payload: true`, `payload_index: true`, `retry_on_err: true`, `32 KiB` payloads (keeping points in the WAL rather than an already-flushed on-disk segment). On abrupt crash / reboot (`SIGKILL` before segment flush, `KeepAllUnflushed`, `volatile_ops_kept = 14`, `0` dropped/torn sectors), `Wal::open()` encounters `len == 0` at byte `248` of `open-1`, treats it as clean end-of-WAL with **zero warnings or errors**, and permanently loses **`4/4` acknowledged points (`0/4` recovered)**.
+- **Upstream Locations:**
+  - `lib/collection/src/update_workers/update_worker.rs:358-365` (`?wait=true` calls synchronous `wal.blocking_lock().flush()`) and `:175-186` (returns error for the failed request and continues without poisoning/closing the active WAL segment).
+  - `lib/wal/src/segment.rs:421-448` (`Segment::flush`, calling `view.flush()?` / `msync(MS_SYNC)` at `:436`).
+  - `lib/wal/src/segment.rs:272-295` (`Segment::open`, CRC mismatch against `stored_crc == 0`, warning suppressed by `if stored_crc != 0` at `:286-287`).
+- **Root Cause:** When a single transient `EIO` (`write #179`) fails `view.flush()?` on Page 0 of WAL segment `open-1` during `k0001` Attempt #1, `update_worker.rs:175-184` returns an error for that request while leaving the active WAL segment open and writable. Meanwhile, Linux marks Page 0's folio clean while leaving disk bytes `[248..4095]` zeroed (written extent `(0):2117`, last non-zero byte `247`, `len == 0` and `stored_crc == 0` at byte `248`) and consumes `errseq_t`. When the client retries `k0001` and inserts `k0002..k0004` (`?wait=true`), Qdrant appends them at offsets `33176`, `66104`, `99032`, `131960` (`len = 32916`, stride `32928`), runs `Segment::flush()` (`msync(MS_SYNC)` over `[0, new_end)` which skips already-clean Page 0), and returns HTTP `200 OK` for all `4/4` points. *(Separate code-reading note: `Segment::flush_async()` at `lib/wal/src/segment.rs:451-489` also advances `self.flush_offset = end` at `:461,:478` before its spawned thread finishes `view.flush()`.)*
+- **Seed Config & Recovery Failure:** Seed uses `wal_capacity_mb: 1`, `indexing_threshold: 100000`, `flush_interval_sec: 5`, `on_disk_payload: true`, `payload_index: true`, `retry_on_err: true`, `32 KiB` payloads (keeping points in the WAL rather than an already-flushed on-disk segment). On abrupt crash / reboot (`SIGKILL` before segment flush, `KeepAllUnflushed`, `volatile_ops_kept = 14`, `0` dropped/torn sectors), `Segment::open()` reads `len == 0` at byte `248` of `open-1`, hits CRC mismatch against `stored_crc == 0`, suppresses the warning (`if stored_crc != 0`), and permanently loses **`4/4` acknowledged points (`0/4` recovered)**.
 - **Negative Control (1:1):** Exact same `config_json`, `32 KiB` payload size, and `KeepAllUnflushed` policy, zero `EIO` -> **PASS** (`4/4` recovered, `flushes=160, volatile=14`, `1.41s`).
 - **Reproduce:**
   ```bash
@@ -55,7 +57,7 @@ Notice the cross-system pattern: **none of these 5 zero-days require torn writes
   ./target/release/nemesis replay --exact-disk docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed
   ```
 
-### 2. Prometheus TSDB `v3.17.0` — `WL.Close()` Swallows `fsync` `EIO`, Promoting All-Zero Checkpoint & Deleting Source WAL (`3/5` Silent Loss)
+### 2. Prometheus TSDB `v3.17.0` — `WL.Close()` Swallows `fsync` `EIO`, Promoting All-Zero Checkpoint & Deleting Source WAL (`3/5` Silent Loss, [`#20932`](https://github.com/prometheus/prometheus/issues/20932))
 
 - **Upstream Locations:**
   - `tsdb/wlog/wlog.go:837-873` (`WL.Close`): calls `if err = w.fsync(w.segment); err != nil { w.logger.Error("sync previous segment", "err", err) }` and then unconditionally executes **`return nil`**.
@@ -72,26 +74,7 @@ Notice the cross-system pattern: **none of these 5 zero-days require torn writes
   ./target/release/nemesis replay --exact-disk docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed
   ```
 
-### 3. Garage `v2.6.0` — `Persister::save_async` `O_TRUNC` + Swallowed `-ENOSPC` Wipes `cluster_layout` to Version 0 (`HTTP 500` Outage)
-
-- **Upstream Locations:**
-  - `src/util/persister.rs:55-86` (`Persister::save` & `Persister::save_async` at lines `79-86`): overwrites `cluster_layout` (plus `data_layout`, `peer_list`, `scrub_info`, `lifecycle_worker_state`) directly via `OpenOptions::truncate(true)` / `tokio::fs::File::create()` (`O_TRUNC`), without temp file, `fsync`, or atomic `rename` — ignoring `metadata_fsync = true` and `data_fsync = true`.
-  - `src/rpc/layout/manager.rs:233-238` (`LayoutManager::save_cluster_layout`, introduced by PR `#1158` fixing `#1150`): logs `Failed to save cluster_layout` and **discards the `ENOSPC` error**, so `garage layout assign` and `garage layout apply --version 2` both return **exit code 0**.
-  - `src/rpc/layout/manager.rs:57-61` (`LayoutManager::new`): on next clean restart (even after freeing disk space and graceful `SIGTERM`), fails to decode the truncated file, logs at **`INFO`** level (`No valid previous cluster layout stored (...), starting fresh.`), and silently resets cluster layout to version `0`.
-- **Byte-Level `debugfs` Proof (`garage-2.6.0-persister-otrunc-enospc.seed.cow.json`):**
-  ```
-  Inode: 25 (/garage_meta/cluster_layout)  Size: 4096  Blockcount: 8  EXTENTS: (0):1937
-  ```
-  Ops `1..4` PUT `k0001..k0004`; `FillDisk` fills `/mnt/data` to `0` free bytes; op `5` applies a `>4096 B` layout v2 update (modeling multi-node `LayoutHistory` growth past 1 ext4 block — `O_TRUNC` truncates v1's `797 B` file, `write_all` hits `-ENOSPC` allocating block #2, CLI exits `0`), then PUTs `k0005` (`256 B`, succeeding inside pre-allocated LMDB space); `ReleaseDisk` frees space and Garage shuts down cleanly via `SIGTERM`. On restart, `garage_data` blobs remain on disk, but `cluster_layout` is wiped to version `0` and every S3 request returns HTTP `500 Internal Server Error` (`<Code>InternalError</Code><Message>Internal error: Layout not ready</Message>`), making all `5/5` acknowledged S3 objects inaccessible.
-- **Bonus Findings Observed Live:** On a fresh node with `metadata_fsync = true, data_fsync = true`, a sudden power-cut (`DropAllUnflushed`) also bricks Garage permanently via unfsynced `node_key` (`src/rpc/system.rs:235-247` `gen_node_key`, caller `:263`: `SIGABRT` `Corrupt node_key file`) and unfsynced `garage-marker` (`Mismatched content for marker file 'garage-marker' in data dir`).
-- **Negative Control (1:1):** Identical layout v2 tags + `metadata_fsync = true, data_fsync = true`, zero `-ENOSPC` -> **PASS** (`5/5` S3 objects recovered, `2.95s`).
-- **Reproduce (100% Live & Exact-Disk Deterministic):**
-  ```bash
-  ./scripts/build-packs.sh garage
-  ./target/release/nemesis replay docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed
-  ```
-
-### 4. Meilisearch `v1.60.2` — Compaction Calls `file.persist(src_path)` Before `file.sync_all()`, Replacing Live `data.mdb` With All-Zeros (`4/4` Docs Lost)
+### 3. Meilisearch `v1.60.2` — Compaction Calls `file.persist(src_path)` Before `file.sync_all()`, Replacing Live `data.mdb` With All-Zeros (`4/4` Docs Lost, [`#6813`](https://github.com/meilisearch/meilisearch/issues/6813))
 
 - **Upstream Locations:**
   - `crates/index-scheduler/src/scheduler/process_batch.rs:746-747` (`POST /indexes/:uid/compact`, stable GA endpoint): calls `file.persist(src_path)` (`rename("data.mdb.cpy", "data.mdb")`) **before** `file.sync_all()?` (and omits parent directory `fsync`).
@@ -116,7 +99,7 @@ Notice the cross-system pattern: **none of these 5 zero-days require torn writes
   ./target/release/nemesis replay docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed
   ```
 
-### 5. Weaviate `v1.41.3` — `fsmSnapshot.Persist` `defer sink.Close()` Discards `EIO`, Causing Raft Log Compaction With Zero Snapshots (`5/5` Collections Inaccessible)
+### 4. Weaviate `v1.41.3` — `fsmSnapshot.Persist` `defer sink.Close()` Discards `EIO`, Causing Raft Log Compaction With Zero Snapshots (`5/5` Collections Inaccessible, [`#14378`](https://github.com/weaviate/weaviate/issues/14378))
 
 - **Upstream Location:** `cluster/store_snapshot.go:40-48` (`fsmSnapshot.Persist`):
   ```go

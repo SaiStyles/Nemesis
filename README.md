@@ -121,22 +121,21 @@ cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-l
 
 # Offline linearizability history check and seed inspection
 ./target/release/nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed
-./target/release/nemesis inspect docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed
+./target/release/nemesis inspect docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed
 ```
 
 </details>
 
 ## Real bugs found
 
-Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 9 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 clean-restart durability bugs in Inngest `v1.57.0`.
+Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 8 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 clean-restart durability bugs in Inngest `v1.57.0`.
 
-| Target | What breaks | Replay (`--exact-disk` / live) | Reproducer |
+| Target | Upstream issue and root cause | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
-| **Qdrant `v1.20.4`** | New finding: WAL `view.flush()` `EIO` is not treated as fatal (and `flush_offset` advances early), silently losing 4/4 acknowledged points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
-| **Prometheus TSDB `v3.17.0`** | New finding: `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
-| **Garage `v2.6.0`** | New finding: `Persister::save_async` uses `O_TRUNC` without temp/rename/`fsync`, wiping `cluster_layout` to v0 on `-ENOSPC` (HTTP 500 outage) | `1.49 s` / `3.04 s` | [seed](docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed) |
-| **Meilisearch `v1.60.2`** | New finding: index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
-| **Weaviate `v1.41.3`** | New finding: `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
+| **Qdrant `v1.20.4`** | Reported ([`#12243`](https://github.com/qdrant/qdrant/issues/12243)): WAL `view.flush()` `EIO` is not treated as fatal for the active segment, silently losing 4/4 acknowledged `?wait=true` points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
+| **Prometheus TSDB `v3.17.0`** | Reported ([`#20932`](https://github.com/prometheus/prometheus/issues/20932)): `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
+| **Meilisearch `v1.60.2`** | Reported ([`#6813`](https://github.com/meilisearch/meilisearch/issues/6813)): index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
+| **Weaviate `v1.41.3`** | Reported ([`#14378`](https://github.com/weaviate/weaviate/issues/14378)): `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
 | **DuckDB `v2.0.1`** | Broken in `v2.0.1` ([`#27837`](https://github.com/duckdb/duckdb/issues/27837), fixed on `main`): in-place Block-0 overwrite corruption under 4 KiB torn writes | `494 ms` / `1.07 s` | [seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
 | **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
 | **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
@@ -145,8 +144,8 @@ Across more than 6,800 clean verification states on 16 databases and workflow en
 *\*Qdrant, Prometheus TSDB, and Valkey use background flush threads or forked rewrites whose block ordering can shift by 1 to 2 writes across live runs; `--exact-disk` replays the committed `.cow.json` crashed ext4 image deterministically. Build the pinned target packs once with `./scripts/build-packs.sh --all` to replay any pack seed locally.*
 
 Nemesis also reproduced two clean-restart durability bugs on the official **`inngest v1.57.0`** (`812aa64d1`, verified identical on `main`) release binary (full details in [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)):
-- Clean `SIGTERM` silently drops `HTTP 200 OK` events before SQLite persistence (confirms open [`inngest/inngest#5335`](https://github.com/inngest/inngest/issues/5335); `5/5` settled control passes).
-- Self-hosted `inngest start` never runs its advertised Redis snapshot backups (`singleNodeServiceOpts` is unassigned since PR `#2612`), permanently orphaning `step.sleep` runs and breaking idempotency across restarts.
+- Graceful `SIGTERM` (`exit 0`) silently drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (related data point on open [`inngest/inngest#5335`](https://github.com/inngest/inngest/issues/5335); `10/10` settled control passes).
+- Reported ([`inngest/inngest#5492`](https://github.com/inngest/inngest/issues/5492)): self-hosted `inngest start` without `--redis-uri` never snapshots its in-memory Redis (`singleNodeServiceOpts` has been unassigned since PR `#2612` / `v1.8.2`), dropping 10 s `step.sleep` runs and idempotency keys across clean `SIGTERM` restarts.
 
 ## Architecture
 
@@ -165,8 +164,8 @@ Nemesis also reproduced two clean-restart durability bugs on the official **`inn
 
 ## Documentation
 
-- Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Garage / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
-- Upstream disclosure drafts (including Inngest `v1.57.0`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
+- Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
+- Posted upstream disclosures (including Inngest `#5492` & `#5335`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
 - Workspace context map: [CONTEXT.md](CONTEXT.md)
 
 ## License

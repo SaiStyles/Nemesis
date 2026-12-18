@@ -1,6 +1,18 @@
-# Upstream Disclosure Drafts (Week 5)
+# Upstream Disclosures (Filed 2026-12-18)
 
-Sections 0–6 below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Section 7 documents live-reproduced findings on the official `inngest v1.57.0` release binary (QEMU/NBD `5/5` event loss for §7a and host-side A/B reproduction for §7b), cross-checked against upstream `main`. Every claim is explicitly separated into **`[reproduced]`** (observed live) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
+All GitHub issues and PR comments below have been posted upstream and verified against exact release tags, raw source line numbers, byte-level `debugfs` dumps, and matched zero-fault controls.
+
+| Target | Posted Upstream Link |
+|---|---|
+| Turso PR `#12816` (`5cc25a38`) | https://github.com/tursodatabase/turso/pull/12816 |
+| Qdrant `v1.20.4` | https://github.com/qdrant/qdrant/issues/12243 |
+| Prometheus TSDB `v3.17.0` | https://github.com/prometheus/prometheus/issues/20932 |
+| Meilisearch `v1.60.2` | https://github.com/meilisearch/meilisearch/issues/6813 |
+| Weaviate `v1.41.3` | https://github.com/weaviate/weaviate/issues/14378 |
+| Valkey `9.2.2` | https://github.com/valkey-io/valkey/issues/1148 |
+| Tantivy `v0.27.0` | https://github.com/quickwit-oss/tantivy/issues/3276 |
+| Inngest `v1.57.0` (`#5335` comment) | https://github.com/inngest/inngest/issues/5335 |
+| Inngest `v1.57.0` (Redis snapshots) | https://github.com/inngest/inngest/issues/5492 |
 
 ## Shared Test Environment, Fault Model & Reproducibility
 
@@ -14,7 +26,7 @@ Include this context in each upstream report (or link back to it):
 
 ---
 
-## 0. Ready to Post (Before `2026-12-23` Stale Auto-Close) — Comment on `tursodatabase/turso#12816`
+## 0. Posted Comment — `tursodatabase/turso#12816`
 
 > **Verified live directly against PR `#12816` head commit `5cc25a381907` (`turso_core 0.9.0-pre.7`, default `PRAGMA data_sync_retry = OFF` at `core/database.rs:3092`)**, in addition to stock `v0.8.4`.
 
@@ -40,76 +52,32 @@ While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed t
 
 ---
 
-## 1. New Issue — `qdrant/qdrant` (`v1.20.4`)
+## 1. Posted Issue — `qdrant/qdrant#12243` (`v1.20.4`)
 
-**Title:** `WAL view.flush() EIO is not treated as fatal (and flush_offset advances early), causing silent data loss on subsequent writes`
+**URL:** https://github.com/qdrant/qdrant/issues/12243  
+**Title:** `WAL view.flush() EIO is not treated as fatal for the active segment, causing silent data loss on subsequent ?wait=true writes`
 
 ````markdown
 ### Summary
-In `lib/wal/src/segment.rs:451-489` (`Segment::flush_async`, `v1.20.4`), Qdrant spawns a flush thread executing `view.restrict(start, end - start).and_then(|_| view.flush())` (`msync(MS_SYNC)`) and advances `self.flush_offset = end` at lines `461` and `478` **before** `view.flush()` succeeds:
+On `?wait=true` writes, `lib/collection/src/update_workers/update_worker.rs:358-365` calls `wal.blocking_lock().flush()` -> `SerdeWal::flush` (`lib/shard/src/wal.rs:254`) -> `Wal::flush_open_segment` (`lib/wal/src/lib.rs:310`) -> `Segment::flush` (`lib/wal/src/segment.rs:421-448`), which executes `view.flush()?` (`msync(MS_SYNC)` at line `436`).
 
-```rust
-let mut view = unsafe { self.mmap.clone() };
-self.flush_offset = end;
-...
-thread::spawn(move || {
-    trace!("{log_msg}");
-    view.restrict(start, end - start).and_then(|_| view.flush())
-})
-```
-*(By contrast, synchronous `Segment::flush()` at lines `421-448` updates `self.flush_offset = end` only after `view.flush()?` succeeds — though neither path poisons the active WAL segment after a failed writeback.)*
+If a transient block `EIO` fails `view.flush()?` on Page 0 of `open-1`:
+1. `update_worker.rs:175-184` returns an error for that request (`"Can't flush WAL before operation ..."`), keeps the worker running, and leaves the active WAL segment open and writable.
+2. Linux marks Page 0's folio clean while leaving disk bytes `[248..4095]` zeroed (written extent `(0):2117`, last non-zero byte `247`, `len == 0` and `stored_crc == 0` at offset `248`) and consumes `errseq_t`.
+3. On subsequent retries and `?wait=true` upserts, `Segment::append()` writes new entries at offsets `33176, 66104, 99032, 131960` (`len = 32916`, stride `32928`, after attempt #1 in `[248, 33176)`). `Segment::flush()` runs `msync(MS_SYNC)` over `[flush_offset=248, new_end)` (rounded down by `memmap2` to `[0, new_end)`), skips already-clean Page 0, returns `Ok(())`, and Qdrant acknowledges **HTTP `200 OK`** for all `4/4` points.
+4. On fresh-VM reboot before the next `flush_interval_sec` (5 s) segment flush — even with `KeepAllUnflushed` (0 dropped or torn sectors) — `Segment::open()` (`lib/wal/src/segment.rs:272-295`) reads `len == 0` at byte `248`, hits CRC mismatch against `stored_crc == 0`, suppresses the warning (`if stored_crc != 0` at `:286-287`), and silently loses `4/4` points.
 
-When a transient block `EIO` causes `view.flush()` to fail on an early page (Page 0 of `open-1`), **two things happen**:
-1. Linux marks the failed page-cache folio clean while leaving the underlying allocated disk bytes `[248..4095]` stale/zeroed (`0` record-length header at byte `248` on disk), so even a later `msync()` over the same page cannot repair the zeroed disk bytes.
-2. Qdrant does not poison/fail the active WAL segment (and `self.flush_offset` has already moved past Page 0), so subsequent client retries and new upserts (`?wait=true`) keep appending past `flush_offset`, call `view.flush()` only on `[self.flush_offset, new_end)`, and return **HTTP `200 OK`** for all subsequent points.
+*(Separate code-reading note: `Segment::flush_async()` at `lib/wal/src/segment.rs:451-489` also advances `self.flush_offset = end` at `:461,:478` before the spawned thread finishes `view.flush()`. Related open PRs: #12233, #11333.)*
 
-If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte `248` of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
-
-### Environment & Reproduction (`[reproduced]` on Official `qdrant-v1.20.4-x86_64-unknown-linux-musl`)
-- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
-- **Generated `config.yaml`:**
-  ```yaml
-  log_level: WARN
-  storage:
-    storage_path: /mnt/data/qdrant_storage
-    snapshots_path: /mnt/data/qdrant_snapshots
-    on_disk_payload: true
-    wal:
-      wal_capacity_mb: 1
-      wal_segments_ahead: 0
-    performance:
-      max_search_threads: 1
-      max_optimization_threads: 1
-      async_scorer: false
-    optimizers:
-      default_segment_number: 2
-      indexing_threshold_kb: 100000
-      flush_interval_sec: 5
-  service:
-    host: 127.0.0.1
-    http_port: 6333
-    grpc_port: null
-    enable_tls: false
-  telemetry_disabled: true
-  ```
-  *(High `indexing_threshold_kb` / `flush_interval_sec` keeps writes in the WAL rather than an already-flushed segment; `payload_index: true`, `?wait=true` upserts with `32 KiB` payloads.)*
-- **Fault sequence:** Single 1-shot `EIO` on Page 0 writeback of `open-1` during upsert #1 (`k0001`, which returned an error), followed by a harness-driven client retry of `k0001` after `50 ms` (`retry_on_err: true`) and upserts `k0002..k0004` (all returning HTTP `200 OK`), then VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors) and fresh-VM reboot.
-- **Forensics (`debugfs` on `open-1`):**
-  - Last non-zero byte of Page 0 is at offset `247`; bytes `[248..4095]` of Page 0 are all `0x00` (`len == 0` at record header offset `248`).
-  - Points `k0001..k0004` sit intact on disk at offsets `33249`, `66177`, `99105`, `132033`.
-  - On fresh-VM reboot, Qdrant logs no WAL corruption warning and returns **`0/4` points**.
-- **Control check (1:1 matched `config.yaml`, `32 KiB` payloads, `KeepAllUnflushed`, zero `EIO`):** `4/4` points recovered (`flushes=160, volatile=14, 0 dropped/torn, 1,405 ms`).
-- **Replay note:** Because Qdrant spawns background collection/WAL threads, live NBD write-count replay can vary by ±1–2 blocks across runs; `--exact-disk` deterministically replays recovery from the recorded `.cow.json` crashed ext4 image in `685 ms` (`qdrant-1.20.4-wal-flush-offset-eio.seed`, `1,912 B`).
-
-### Suggested Fix (Sketch)
-1. **Treat a WAL `view.flush()` error as fatal for the active segment (primary fix):** Because Linux marks a page-cache folio clean after a failed `msync()` writeback while disk bytes remain stale/zeroed, simply re-calling `msync()` on the same range later is a no-op and cannot repair the zeroed page on disk. A failed WAL flush must poison/fail the active WAL segment (or re-dirty / rotate to a new segment after flushing in-memory state) rather than continuing to append and acknowledge HTTP `200 OK` writes past a zeroed page.
-2. **Do not advance `self.flush_offset` before `view.flush()` succeeds:** Return `(end, Result<()>)` from the `JoinHandle` (or update an `Arc<AtomicUsize>` inside the spawned thread only after `view.flush()` returns `Ok(())`) so `self.flush_offset` never claims unflushed bytes were synced.
+- **Control check:** 1:1 matched config, `32 KiB` payloads, `KeepAllUnflushed`, no `EIO` -> `4/4` points recovered cleanly.
+- **Reproducer seed:** `docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed` (`--exact-disk` replays in `685 ms`).
 ````
 
 ---
 
-## 2. New Issue — `prometheus/prometheus` (`v3.17.0`)
+## 2. Posted Issue — `prometheus/prometheus#20932` (`v3.17.0`)
 
+**URL:** https://github.com/prometheus/prometheus/issues/20932  
 **Title:** `tsdb/wlog: WL.Close() swallows fsync EIO and returns nil, promoting an all-zero checkpoint and deleting source WAL segments`
 
 ````markdown
@@ -153,51 +121,9 @@ Propagate both `w.fsync(w.segment)` and `w.segment.Close()` errors from `WL.Clos
 
 ---
 
-## 3. New Issue — `Deuxfleurs/garage` (`v2.6.0`, Gitea)
+## 3. Posted Issue — `meilisearch/meilisearch#6813` (`v1.60.2`)
 
-**Title:** `Persister::save / save_async uses O_TRUNC without temp-file/fsync/rename, wiping cluster_layout to version 0 on ENOSPC`
-
-````markdown
-### Summary
-In Garage `v2.6.0`, `src/util/persister.rs:55-86` (`Persister::save` at lines `55-67` and `Persister::save_async` at lines `79-86`) overwrites critical metadata files (`cluster_layout`, `data_layout`, `peer_list`, `scrub_info`, `lifecycle_worker_state`) **in place** using `OpenOptions::truncate(true)` / `tokio::fs::File::create()` (`O_TRUNC`), without writing to a temporary file, calling `sync_all()`, or atomically renaming — even when `metadata_fsync = true` and `data_fsync = true` are set.
-
-Combined with:
-1. `src/rpc/layout/manager.rs:233-238` (`LayoutManager::save_cluster_layout`, introduced in `#1158` fixing `#1150`), which logs and discards the write error (so `garage layout assign` and `garage layout apply` both exit `0`!), and
-2. `src/rpc/layout/manager.rs:57-61` (`LayoutManager::new`), which treats a decode error on `cluster_layout` as `INFO: No valid previous cluster layout stored (...), starting fresh.` and resets the layout to version `0`,
-
-a temporary `-ENOSPC` during a layout update that grows past an allocated block permanently destroys `cluster_layout` even under a graceful `SIGTERM` shutdown with **no lost or torn sectors** (`KeepAllUnflushed`), once the node is restarted after freeing disk space.
-
-### Environment & Reproduction (`[reproduced]` on Official `garage v2.6.0` Static Musl Binary)
-- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
-- **Exact sequence (`garage-2.6.0-persister-otrunc-enospc.seed`, `1,951 B`, reproduces in `3.04 s` live / `1.49 s` `--exact-disk`):**
-  1. Configure `metadata_fsync = true`, `data_fsync = true`, `db_engine = "lmdb"`, `replication_factor = 1`.
-  2. Apply layout v1 (`cluster_layout` = `797 B`), create bucket `nemesis`, and PUT 4 objects (`k0001..k0004`, HTTP `200 OK`).
-  3. Fill `/mnt/data` to `0` free bytes (`fallocate`, true Linux `-ENOSPC`, `fill_disk_after_op: 4`).
-  4. Run a layout v2 update (`garage layout assign` + `garage layout apply --version 2`) whose encoded `LayoutHistory` exceeds 1 ext4 4 KiB block (`>4096 B`), constructed in this 1-node test using synthetic node tags (`layout_v2_tag_bytes: 5000`). *(`[analysis]` Multi-node production clusters cross `4 KiB` naturally as `LayoutHistory` grows across nodes/versions, and `<4 KiB` layouts are also exposed to truncation if a crash occurs between `O_TRUNC` and `write_all` or if another writer claims the freed block.)*
-     - `File::create` (`O_TRUNC`) truncates the healthy `797 B` `cluster_layout`.
-     - `write_all` writes `4096 B` and fails with `ENOSPC` allocating block #2.
-     - `save_cluster_layout` swallows the error; both CLI commands exit `0`.
-  5. PUT a 5th small object (`k0005`, `256 B`), which succeeds HTTP `200 OK` inside pre-allocated LMDB space (`5/5` acknowledged), then gracefully stop Garage (`SIGTERM`) **while `/mnt/data` is still full**.
-  6. Free the fill file (`release_disk_before_crash: true`), perform VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors), and restart Garage in a fresh VM:
-     - `debugfs` confirms `/garage_meta/cluster_layout` is truncated at exactly `4096 B` (1 extent).
-     - Garage logs:
-       - `ERROR garage_util::persister: Unable to decode persisted data file /mnt/data/garage_meta/cluster_layout`
-       - `INFO garage_rpc::layout::manager: No valid previous cluster layout stored (...), starting fresh.`
-     - `garage layout show` reports `No nodes currently have a role in the cluster.`
-     - While underlying `garage_data` blobs remain on disk, every S3 request returns **HTTP 500 `Internal error: Layout not ready`**, rendering all `5/5` acknowledged S3 objects inaccessible.
-- **Control check (identical `layout_v2_tag_bytes: 5000`, zero `-ENOSPC`):** `5/5` S3 objects recovered cleanly.
-
-*(Related `[reproduced]` observation under sudden power-cut `DropAllUnflushed` on a freshly initialized node with `metadata_fsync = true, data_fsync = true`: `node_key` (`src/rpc/system.rs:235-247`, caller `:263`) and `garage-marker` are also written without `fsync`, causing boot failure with `Corrupt node_key file` / `Mismatched content for marker file 'garage-marker' in data dir`.)*
-
-### Suggested Fix (Sketch)
-1. In `Persister::save` and `Persister::save_async`, write to a sibling temporary file (`<file>.tmp`), call `file.sync_all()` when `metadata_fsync` is enabled, atomically `rename()` over `self.path`, and `sync_all()` the parent directory.
-2. Propagate `save_cluster_layout()` errors instead of silently returning success on layout mutations, and refuse to silently reset to an empty version-0 layout when a non-empty `cluster_layout` file exists on disk but fails decoding.
-````
-
----
-
-## 4. New Issue — `meilisearch/meilisearch` (`v1.60.2`)
-
+**URL:** https://github.com/meilisearch/meilisearch/issues/6813  
 **Title:** `Index compaction (POST /indexes/:uid/compact) calls file.persist(src_path) before file.sync_all(), leaving data.mdb all-zeros on transient EIO`
 
 ````markdown
@@ -236,8 +162,9 @@ match file.persist(src_path) {
 
 ---
 
-## 5. New Issue — `weaviate/weaviate` (`v1.41.3`)
+## 4. Posted Issue — `weaviate/weaviate#14378` (`v1.41.3`)
 
+**URL:** https://github.com/weaviate/weaviate/issues/14378  
 **Title:** `cluster: fsmSnapshot.Persist ignores sink.Close() errors and omits sink.Cancel(), causing Raft log compaction with empty snapshots/ and permanent boot panic (log not found)`
 
 ````markdown
@@ -305,15 +232,15 @@ if rn := st.raft.Load(); rn != nil {
 
 ---
 
-## 6. Follow-Up Reproducer Comments on Existing Open Issues
+## 5. Posted Reproducer Comments on Existing Open Issues
 
-### `valkey-io/valkey#1148`
+### `valkey-io/valkey#1148` (https://github.com/valkey-io/valkey/issues/1148)
 
 ````markdown
 Confirmed still reproducible on Alpine `valkey-9.2.2-r0.apk` (`valkey-server 9.2.2`, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`) with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `1.8 KB` (`1,805 B`) rootless reproducer (`docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed`) whose `--exact-disk` recovery replay reproduces deterministically in `411 ms` (live replay is timing-sensitive due to `BGREWRITEAOF` fork scheduling).
 ````
 
-### `quickwit-oss/tantivy#3276`
+### `quickwit-oss/tantivy#3276` (https://github.com/quickwit-oss/tantivy/issues/3276)
 
 ````markdown
 Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.
@@ -321,71 +248,31 @@ Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`,
 
 ---
 
-## 7. AI/Workflow Infra Disclosures — `inngest/inngest` (`v1.57.0`, commit `812aa64d1`)
+## 6. AI/Workflow Infra Disclosures — `inngest/inngest` (`v1.57.0`, commit `812aa64d1`)
 
-All findings below were verified against the official `inngest_1.57.0_linux_amd64.tar.gz` release binary (`v1.57.0`, commit `812aa64d1`) and cross-checked against upstream `main`. Section 7a was reproduced both inside our rootless QEMU/NBD ext4 guest (`5/5` lost + `5/5` settled control) and directly on the Linux host (`10/10` lost); Section 7b was reproduced via direct host-side A/B runs against the official `v1.57.0` binary.
+### 6a. Posted Comment on Open Issue `inngest/inngest#5335`
 
-### 7a. Follow-Up Comment on Open Issue `inngest/inngest#5335`
-
-**Target:** `https://github.com/inngest/inngest/issues/5335`
+**URL:** https://github.com/inngest/inngest/issues/5335
 
 ````markdown
-Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`) under clean `SIGTERM` graceful shutdown (no crashes, no disk faults):
+Related data point on `inngest v1.57.0` (`812aa64d1`, verified identical on `main`): graceful `SIGTERM` (`exit 0`) silently drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (`pkg/cuedefs/config/config.cue:57-59` defaults eventstream to in-memory; `runner.go:199` calls `broker.SubscribeN(..., 1000)` at `pkg/pubsub/broker.go:96-192`).
 
-### Root Cause (`[reproduced]` + source verified)
-1. **HTTP `200 OK` is returned before SQLite/DB persistence:** `/e/:eventKey` acknowledges `HTTP 200 OK` as soon as the event is published to the in-memory `mempubsub` broker, before the async subscriber executes `InsertEvent()`.
-2. **Shutdown cancels in-flight handlers and does not drain `mempubsub`:** In `pkg/pubsub/broker.go:151-192` (`broker.Subscribe`):
-   - Each received message spawns a goroutine (`wg.Add(1)` at `:151`) and passes the **same parent `ctx`** into `run(ctx, *m)` at `:169`.
-   - When `SIGTERM` cancels `ctx`, in-flight `InsertEvent(ctx, ...)` calls are immediately cancelled, queued `mempubsub` messages are never drained, and `Subscribe` returns `nil` at `:188` without calling `wg.Wait()` (note the comment at `:147` says `"Break out of the loop and wait for all existing functions to complete."`).
-   - *(Secondary observation, `[reproduced]` under `-ENOSPC` / `[code-reading]` at `pkg/pubsub/broker.go:169-179`: when `run(ctx, *m)` returns an error — e.g. SQLite `ENOSPC` / DB failure — the error is never logged, only silently NACKed in memory, and lost on shutdown.)*
-
-### Reproduction (`[reproduced]` on Official `inngest v1.57.0`)
-- **Command:** `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir <dir> --event-key <key> --signing-key <key>`
-- **QEMU/NBD guest run (`wait_persisted_ms: 0`, `KeepAllUnflushed`):** Send 5 events (`POST /e/<key>` -> all `5/5` return `HTTP 200 OK`), immediately send clean `SIGTERM` (exits `0`), reboot into a fresh VM, query `GET /v1/events`: **`0/5` acknowledged events exist** (`main.db` `events` table has `0` rows).
-- **Standalone Linux host check:** Same binary/flags on local `/tmp` SQLite dir sending 10 events -> immediate `SIGTERM` -> restart -> **`0/10` events recovered**.
-- **Settled control (QEMU/NBD guest, waiting for `GET /v1/events` persistence before `SIGTERM`):** **`5/5` events recovered cleanly** (0 false positives).
-
-### Suggested Fix (Sketch)
-1. Pass a bounded shutdown-drain context (detached from the incoming-receive cancellation `ctx`, e.g. `context.WithoutCancel(ctx)` with a graceful shutdown timeout) to `run(...)` in `pkg/pubsub/broker.go:169`, drain buffered `mempubsub` items before stopping, and call `wg.Wait()` before returning from `Subscribe`.
-2. Log `err` when `run(...)` fails in `pkg/pubsub/broker.go:169-179` so `-ENOSPC` / DB write failures are observable.
-3. For strong durability on `/e/:eventKey`, persist events synchronously before returning `HTTP 200 OK` (or expose a synchronous-ingest option).
+- **Immediate `SIGTERM`:** `10/10` events acknowledged `HTTP 200 OK`, clean `SIGTERM` (`exit 0`, logs: `10` `publishing event`, `0` `received event`) -> `0/10` recovered on restart.
+- **Settled control:** Waiting until `GET /v1/events` sees all 10 events (`257 ms`) before `SIGTERM` -> `10/10` recovered cleanly (~200-300 ms shutdown loss window).
+- **Code-reading notes (`pkg/pubsub/broker.go:169-188`):** passes cancelled parent `ctx` to `run(ctx, *m)`, omits `wg.Wait()` before returning `nil`, and NACKs `run(...)` errors without logging.
 ````
 
-### 7b. New Issue — `inngest/inngest` (`v1.57.0` / `main`)
+### 6b. Posted Issue — `inngest/inngest#5492` (`v1.57.0` / `main`)
 
-**Title:** `Self-hosted 'inngest start' never runs advertised in-memory Redis snapshot backups (singleNodeServiceOpts is always nil since PR #2612), permanently losing step.sleep runs and breaking idempotency on clean SIGTERM`
+**URL:** https://github.com/inngest/inngest/issues/5492  
+**Title:** ``inngest start` without `--redis-uri` never snapshots its in-memory Redis, so a restart drops sleeping runs and idempotency keys`
 
 ````markdown
-### Summary
-`inngest start --help` explicitly documents self-contained in-memory Redis durability via periodic snapshot backups:
+Both `inngest start --help` and https://www.inngest.com/docs/self-hosting advertise periodic + shutdown Redis snapshots to SQLite when running without `--redis-uri`, yet `singleNodeServiceOpts` (`pkg/devserver/service.go:129`) is never assigned anywhere in the codebase (regressed in #2612 / `bcf64bbf`, shipped in `v1.8.2`, still `nil` on `v1.57.0` and `main`).
 
-```text
---redis-uri string  Redis server URI for external queue and run state. Defaults to self-contained, in-memory Redis server with periodic snapshot backups.
-```
-
-However, **`singleNodeServiceOpts` (`pkg/devserver/service.go:129`) is never assigned anywhere in the codebase** (regressed in PR `#2612` / `v1.9.0`, verified still `nil` on both `v1.57.0` commit `812aa64d1` and `main`). As a result:
-- `HasRedisSnapshotsEnabled()` (`pkg/devserver/service.go:267-269`) unconditionally returns `false`.
-- Neither periodic snapshots (`service.go:279-285`) nor shutdown snapshots in `Stop()` (`service.go:257-262`) ever run.
-- Every clean `SIGTERM` restart of a default self-hosted `inngest start` instance wipes all in-memory `miniredis` state (scheduled `step.sleep` queue entries, in-flight run state, and idempotency keys).
-
-Additionally, even if `singleNodeServiceOpts` is re-wired (`[code-reading]`):
-- `inMemoryRedisClients()` (`pkg/devserver/redis.go:87-120`) creates **separate** `miniredis` servers for `sharded`, `unsharded`, `connect`, and `realtime`.
-- `devserver.redisClient` is wired solely to `p.Clients.unsharded` (`pkg/devserver/service.go:85`), so `exportRedisSnapshot()` (`pkg/devserver/service.go:472-520`) only snapshots `unsharded` and would miss `p.Clients.sharded` (`FunctionRunStateClient`, which stores memoized step results and run state).
-
-### Live Reproduction (`[reproduced]` via Host-Side A/B on Official `inngest v1.57.0`)
-Running `inngest start --no-ui --host 127.0.0.1 --port 18293 --sqlite-dir <dir> --event-key <32-hex> --signing-key <32-hex>` on Linux with a minimal local HTTP SDK callback registered via `POST /fn/register` defining two functions:
-- `idemp-charge`: `idempotency: "event.data.order_id"` on `billing/charge`
-- `sleep-wf`: on `agent/run`, returns HTTP `206` `[{"id":"wait-step","op":"Sleep","name":"2s","opts":{"duration":"2s"}}]` on first call and records completion when invoked with `wait-step` in `steps`
-
-Sequence:
-1. Send `billing/charge` twice with `order_id="ORD-999"` before restart -> pre-restart deduplication works (`idemp-charge` executes **1** time).
-2. Send `agent/run` (`WF-1`) -> first step executes and schedules the `2s` sleep (`sleep(0.8s)`).
-3. Send clean `SIGTERM` to `inngest start`, wait for exit, and restart `inngest start` pointing to the same `--sqlite-dir`.
-4. Send `billing/charge` again with the **same** `order_id="ORD-999"` and wait `3s`:
-   - **Broken `idempotency`:** `idemp-charge` executes a **second time** for `ORD-999`.
-   - **Orphaned `Sleep`:** `sleep-wf` never resumes after the `2s` sleep (`completed_sleep_wf` never fires).
-
-### Suggested Fix (Sketch)
-1. Either restore `SingleNodeServiceOpts` initialization (with a non-nil `PersistenceInterval` and `snapshotLock`) when `inngest start` runs without `--redis-uri` — AND extend `exportRedisSnapshot` / restore to cover **both** `p.Clients.unsharded` and `p.Clients.sharded` (or unify them onto one `miniredis` instance in single-node mode) —
-2. Or, if embedded Redis persistence is intentionally deprecated in favor of external `--redis-uri`, update `inngest start --help` and log a prominent startup warning that queue/sleep/idempotency state is ephemeral without `--redis-uri` (and remove the dead `singleNodeServiceOpts` / `exportRedisSnapshot` code).
+- `HasRedisSnapshotsEnabled()` (`service.go:267-269`) always returns `false`, skipping startup `importRedisSnapshot()` (`:185-186`), periodic snapshots (`:279-285`), and shutdown `Stop()` snapshots (`:257-262`).
+- Even if re-wired, `exportRedisSnapshot()` (`service.go:472-607`) reads only `p.Clients.unsharded` (`service.go:85`) and misses `p.Clients.sharded` (`FunctionRunStateClient` at `pkg/devserver/redis.go:239`).
+- **Live A/B reproduction (`inngest v1.57.0`, hand-written Python HTTP SDK emulator, `idempotency: "event.data.order_id"`, `10s` `Sleep` step, `13.5s` wait):**
+  - No-restart control: `idemp` executes `1` time for 3 duplicate `ORD-999` events; `sleep-wf` resumes cleanly at `t = 10.46s`.
+  - Clean `SIGTERM` restart at `0.8s` (`exit 0`): `idemp` executes `2` times for `ORD-999` (`t = 0.45s`, `t = 2.37s`), and `sleep-wf` never resumes (`0` completions over `13.5s`).
 ````
