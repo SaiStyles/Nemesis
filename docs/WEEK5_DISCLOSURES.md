@@ -4,14 +4,14 @@ All GitHub issues and PR comments below have been posted upstream and verified a
 
 | Target | Posted Upstream Link |
 |---|---|
-| Turso PR `#12816` (`5cc25a38`) | https://github.com/tursodatabase/turso/pull/12816 |
+| Turso PR `#12816` (`5cc25a38`) | https://github.com/tursodatabase/turso/pull/12816#issuecomment-7847357473 |
 | Qdrant `v1.20.4` | https://github.com/qdrant/qdrant/issues/12243 |
 | Prometheus TSDB `v3.17.0` | https://github.com/prometheus/prometheus/issues/20932 |
 | Meilisearch `v1.60.2` | https://github.com/meilisearch/meilisearch/issues/6813 |
 | Weaviate `v1.41.3` | https://github.com/weaviate/weaviate/issues/14378 |
-| Valkey `9.2.2` | https://github.com/valkey-io/valkey/issues/1148 |
-| Tantivy `v0.27.0` | https://github.com/quickwit-oss/tantivy/issues/3276 |
-| Inngest `v1.57.0` (`#5335` comment) | https://github.com/inngest/inngest/issues/5335 |
+| Valkey `9.2.2` | https://github.com/valkey-io/valkey/issues/1148#issuecomment-7849223894 |
+| Tantivy `v0.27.0` | https://github.com/quickwit-oss/tantivy/issues/3276#issuecomment-7849263344 |
+| Inngest `v1.57.0` (`#5335` comment) | https://github.com/inngest/inngest/issues/5335#issuecomment-7849360810 |
 | Inngest `v1.57.0` (Redis snapshots) | https://github.com/inngest/inngest/issues/5492 |
 
 ## Shared Test Environment, Fault Model & Reproducibility
@@ -30,7 +30,7 @@ Include this context in each upstream report (or link back to it):
 
 > **Verified live directly against PR `#12816` head commit `5cc25a381907` (`turso_core 0.9.0-pre.7`, default `PRAGMA data_sync_retry = OFF` at `core/database.rs:3092`)**, in addition to stock `v0.8.4`.
 
-**Target:** `https://github.com/tursodatabase/turso/pull/12816`
+**URL:** https://github.com/tursodatabase/turso/pull/12816#issuecomment-7847357473
 
 ````markdown
 Sharing empirical results from testing PR #12816 directly (built from head commit `5cc25a381907` / `turso_core 0.9.0-pre.7`, with default `PRAGMA data_sync_retry = OFF`) under live Linux ext4 block `EIO` fault injection (QEMU `virtio-blk` over userspace NBD, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`, `DropAllUnflushed` VM hard-stop + fresh-VM reboot).
@@ -234,13 +234,13 @@ if rn := st.raft.Load(); rn != nil {
 
 ## 5. Posted Reproducer Comments on Existing Open Issues
 
-### `valkey-io/valkey#1148` (https://github.com/valkey-io/valkey/issues/1148)
+### `valkey-io/valkey#1148` (https://github.com/valkey-io/valkey/issues/1148#issuecomment-7849223894)
 
 ````markdown
 Confirmed still reproducible on Alpine `valkey-9.2.2-r0.apk` (`valkey-server 9.2.2`, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`) with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `1.8 KB` (`1,805 B`) rootless reproducer (`docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed`) whose `--exact-disk` recovery replay reproduces deterministically in `411 ms` (live replay is timing-sensitive due to `BGREWRITEAOF` fork scheduling).
 ````
 
-### `quickwit-oss/tantivy#3276` (https://github.com/quickwit-oss/tantivy/issues/3276)
+### `quickwit-oss/tantivy#3276` (https://github.com/quickwit-oss/tantivy/issues/3276#issuecomment-7849263344)
 
 ````markdown
 Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.
@@ -252,7 +252,7 @@ Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`,
 
 ### 6a. Posted Comment on Open Issue `inngest/inngest#5335`
 
-**URL:** https://github.com/inngest/inngest/issues/5335
+**URL:** https://github.com/inngest/inngest/issues/5335#issuecomment-7849360810
 
 ````markdown
 Related data point on `inngest v1.57.0` (`812aa64d1`, verified identical on `main`): graceful `SIGTERM` (`exit 0`) silently drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (`pkg/cuedefs/config/config.cue:57-59` defaults eventstream to in-memory; `runner.go:199` calls `broker.SubscribeN(..., 1000)` at `pkg/pubsub/broker.go:96-192`).
