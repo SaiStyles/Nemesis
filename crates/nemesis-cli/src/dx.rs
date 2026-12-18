@@ -252,6 +252,32 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         },
     });
 
+    // 3b. OCI container & DB sidecar runtime assets (mkfs.erofs + 256m ext4)
+    let oci_files = [
+        ("guest/base-ext4-256m.img", cache_dir.join("guest/base-ext4-256m.img")),
+        ("host-tools/bin/mkfs.erofs", cache_dir.join("host-tools/bin/mkfs.erofs")),
+    ];
+    let mut oci_missing = Vec::new();
+    for (label, path) in &oci_files {
+        if !path.is_file() {
+            oci_missing.push(*label);
+        }
+    }
+    checks.push(DoctorCheck {
+        name: "oci-runtime".into(),
+        ok: oci_missing.is_empty(),
+        detail: if oci_missing.is_empty() {
+            "pinned mkfs.erofs + base-ext4-256m.img ready (rootless Python/Node/Postgres containers enabled)".into()
+        } else {
+            format!("missing: {}", oci_missing.join(", "))
+        },
+        fix: if oci_missing.is_empty() {
+            None
+        } else {
+            Some("Run `./scripts/build-guest.sh` to stage pinned mkfs.erofs and 256 MiB ext4 base disk".into())
+        },
+    });
+
     // 4. Temp dir writable check
     let tmp_dir = std::env::temp_dir();
     let probe = tmp_dir.join(format!("nemesis-doctor-probe-{}", std::process::id()));
@@ -349,8 +375,36 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
     Ok(healthy)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedStack {
+    ExistingDockerfile,
+    Python,
+    Node,
+    Rust,
+    Go,
+    GenericPack,
+}
+
+fn detect_project_stack(dir: &Path) -> DetectedStack {
+    if dir.join("Dockerfile").is_file() {
+        DetectedStack::ExistingDockerfile
+    } else if dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file() {
+        DetectedStack::Python
+    } else if dir.join("package.json").is_file() {
+        DetectedStack::Node
+    } else if dir.join("Cargo.toml").is_file() {
+        DetectedStack::Rust
+    } else if dir.join("go.mod").is_file() {
+        DetectedStack::Go
+    } else {
+        DetectedStack::GenericPack
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_init(
     http: bool,
+    container: bool,
     name: &str,
     binary: Option<&Path>,
     port: u16,
@@ -376,7 +430,112 @@ pub fn run_init(
     }
 
     let name_lit = serde_json::to_string(name)?;
-    let toml_content = if http {
+    let detected = if container {
+        if out_dir.join("Dockerfile").is_file() {
+            DetectedStack::ExistingDockerfile
+        } else if out_dir.join("package.json").is_file() {
+            DetectedStack::Node
+        } else {
+            DetectedStack::Python
+        }
+    } else if !http && binary.is_none() {
+        detect_project_stack(out_dir)
+    } else {
+        DetectedStack::GenericPack
+    };
+
+    let use_container = container
+        || (!http
+            && binary.is_none()
+            && matches!(
+                detected,
+                DetectedStack::ExistingDockerfile | DetectedStack::Python | DetectedStack::Node
+            ));
+
+    let mut generated_dockerfile: Option<std::path::PathBuf> = None;
+    let toml_content = if use_container {
+        let dockerfile_flag = if detected == DetectedStack::ExistingDockerfile {
+            "Dockerfile".to_string()
+        } else {
+            let nem_dir = out_dir.join(".nemesis");
+            fs::create_dir_all(&nem_dir)?;
+            let df_path = nem_dir.join("Dockerfile");
+            if !df_path.exists() || force {
+                let df_body = match detected {
+                    DetectedStack::Node => format!(
+                        "FROM node:22-alpine\n\
+                         WORKDIR /app\n\
+                         COPY package*.json ./\n\
+                         RUN npm ci --omit=dev || npm install --omit=dev\n\
+                         COPY . .\n\
+                         VOLUME [\"/app/data\"]\n\
+                         EXPOSE {port}\n\
+                         CMD [\"node\", \"server.js\"]\n"
+                    ),
+                    _ => format!(
+                        "FROM python:3.12-alpine\n\
+                         WORKDIR /app\n\
+                         COPY . .\n\
+                         RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi\n\
+                         VOLUME [\"/app/data\"]\n\
+                         EXPOSE {port}\n\
+                         CMD [\"python3\", \"app.py\"]\n"
+                    ),
+                };
+                fs::write(&df_path, df_body)?;
+                generated_dockerfile = Some(df_path);
+            }
+            ".nemesis/Dockerfile".to_string()
+        };
+        let _ = dockerfile_flag;
+        format!(
+            r#"# Nemesis Rootless Container Crash-Consistency PR Merge Gate (<5 min setup, zero SDKs)
+# Build & test locally (zero sudo, zero Docker daemon needed inside Nemesis):
+#   docker build --platform linux/amd64 -t {name}:nemesis .
+#   docker save {name}:nemesis -o .nemesis-app.tar
+#   nemesis gate nemesis.toml --accel auto
+# Tip: Or stream without saving a .tar: `docker save {name}:nemesis | nemesis oci-import --name {name}` and set `image = "oci:{name}"`.
+
+[service]
+name = {name_lit}
+image = ".nemesis-app.tar"
+port = {port}
+health = "GET /healthz"
+data_mounts = ["/app/data"]
+memory_mb = 512
+
+# Optional: uncomment to run a real Postgres 18 sidecar inside the same microVM pod:
+# [[service.sidecars]]
+# name = "postgres"
+# image = "oci:postgres18"
+# env = {{ POSTGRES_PASSWORD = "dev", POSTGRES_HOST_AUTH_METHOD = "trust" }}
+# args = ["postgres", "-c", "shared_buffers=32MB", "-c", "max_wal_size=32MB", "-c", "wal_init_zero=off", "-c", "wal_recycle=off", "-c", "dynamic_shared_memory_type=mmap"]
+# ready_cmd = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+
+[workload]
+ops = 8
+
+[workload.webhook]
+mutate = "POST /v1/webhooks"
+idempotency_header = "Idempotency-Key"
+body = '{{"event_id":"{{{{event_id}}}}","seq":{{{{seq}}}}}}'
+list = "GET /v1/events"
+match_field = "event_id"
+check_fields = ["seq"]
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+enospc = false
+branches_per_barrier = 2
+
+[oracle]
+# Optional: uncomment if your container writes SQLite under /app/data/
+# sqlite_integrity_check = "/app/data/events.db"
+"#
+        )
+    } else if http {
         let bin_str = binary
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "./target/x86_64-unknown-linux-musl/release/app".to_string());
@@ -415,6 +574,41 @@ branches_per_barrier = 2
 # sqlite_integrity_check = "/mnt/data/app.db"
 "#
         )
+    } else if matches!(detected, DetectedStack::Rust | DetectedStack::Go) {
+        let default_bin = if detected == DetectedStack::Go {
+            format!("./{name}")
+        } else {
+            format!("./target/x86_64-unknown-linux-musl/release/{name}")
+        };
+        let bin_lit = serde_json::to_string(&default_bin)?;
+        format!(
+            r#"# Nemesis Zero-Adapter Static Binary Crash-Consistency PR Gate ({detected:?} detected)
+[service]
+name = {name_lit}
+binary = {bin_lit}
+args = ["--addr", "0.0.0.0:{port}", "--data-dir", "/mnt/data"]
+port = {port}
+health = "GET /healthz"
+memory_mb = 256
+
+[workload]
+ops = 8
+
+[workload.webhook]
+mutate = "POST /v1/webhooks"
+idempotency_header = "Idempotency-Key"
+body = '{{"event_id":"{{{{event_id}}}}","seq":{{{{seq}}}}}}'
+list = "GET /v1/events"
+match_field = "event_id"
+check_fields = ["seq"]
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+branches_per_barrier = 2
+"#
+        )
     } else {
         format!(
             r#"# Nemesis GenericPack Crash-Consistency PR Merge Gate
@@ -443,10 +637,48 @@ nested_crash = false
 
     fs::write(&toml_path, toml_content)?;
 
-    let wf_content = r#"name: Nemesis Crash-Consistency Gate
+    let wf_content = if use_container {
+        let df_arg = if detected == DetectedStack::ExistingDockerfile {
+            String::new()
+        } else {
+            " -f .nemesis/Dockerfile".to_string()
+        };
+        format!(
+            r#"name: Nemesis Crash-Consistency Gate
 on:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  nemesis-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image (linux/amd64)
+        run: |
+          docker build --platform linux/amd64{df_arg} -t {name}:nemesis .
+          docker save {name}:nemesis -o .nemesis-app.tar
+      - name: Run Nemesis Deterministic Crash-Consistency Gate
+        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+        with:
+          config: nemesis.toml
+          accel: auto
+          comment-pr: "true"
+"#
+        )
+    } else {
+        r#"name: Nemesis Crash-Consistency Gate
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   nemesis-gate:
@@ -454,18 +686,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Nemesis Deterministic Merge Gate
-        # For external repos, replace `./nemesis-action` with `<owner>/nemesis/nemesis-action@<commit-sha>`.
+        # For external repos, use `SaiStyles/Nemesis/nemesis-action@v0.1.0`.
         uses: ./nemesis-action
         with:
           config: nemesis.toml
           accel: auto
-"#;
+"#
+        .to_string()
+    };
     if !wf_path.exists() || force {
         fs::create_dir_all(&wf_dir)?;
         fs::write(&wf_path, wf_content)?;
     }
 
+    println!("[INIT] Detected stack: {detected:?}");
     println!("[INIT] Created {}", toml_path.display());
+    if let Some(df) = generated_dockerfile {
+        println!("[INIT] Created {}", df.display());
+    }
     println!("[INIT] Created {}", wf_path.display());
     println!("Next: run `nemesis gate {} --accel auto`", toml_path.display());
     Ok(())
@@ -473,6 +711,18 @@ jobs:
 
 pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) -> String {
     let mut md = String::new();
+    let safe_marker: String = report
+        .service_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    md.push_str(&format!("<!-- nemesis-pr-gate:v1:{safe_marker} -->\n"));
     if report.passed {
         md.push_str(&format!(
             "## Nemesis Gate: PASSED (`{}`)\n\n",
@@ -493,7 +743,7 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
     md.push_str(&format!("| Config | `{}` |\n", config_path.display()));
     md.push_str(&format!("| Accelerator | `{:?}` |\n", report.accel));
     md.push_str(&format!(
-        "| Live Transfers | `{}` attempted (`{}` committed) |\n",
+        "| Live Operations | `{}` attempted (`{}` committed) |\n",
         report.live_transfers_attempted, report.live_transfers_committed
     ));
     md.push_str(&format!(
@@ -514,8 +764,45 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
     }
     if let Some(seed) = &report.saved_seed {
         md.push_str("### 1-Command Local Replay\n\n```bash\n");
-        md.push_str(&format!("nemesis replay {seed}\n"));
-        md.push_str("```\n");
+        md.push_str(&format!("nemesis replay {seed} --exact-disk   # <1.5s deterministic repro\n"));
+        md.push_str(&format!("nemesis replay {seed}                # full end-to-end replay\n"));
+        md.push_str("```\n\n");
+
+        let primary_kind = report
+            .violations
+            .first()
+            .map(|v| format!("{:?}", v.kind))
+            .unwrap_or_else(|| "unknown".to_string());
+        let agent_ctx = serde_json::json!({
+            "schema": "nemesis_agent_context_v1",
+            "service": report.service_name,
+            "config": config_path.display().to_string(),
+            "violation_kind": primary_kind,
+            "seed_path": seed,
+            "repro_cmd": format!("nemesis replay {seed} --exact-disk"),
+            "verify_fix_binary_cmd": format!("nemesis replay {seed} --binary <patched-binary>"),
+            "verify_fix_image_cmd": format!("nemesis replay {seed} --image <patched-app.tar>"),
+            "full_gate_cmd": format!("nemesis gate {} --accel auto", config_path.display()),
+        });
+        md.push_str("<details>\n<summary>AI Agent Repair Instructions (Claude Code / Codex / Devin)</summary>\n\n```json\n");
+        if let Ok(pretty) = serde_json::to_string_pretty(&agent_ctx) {
+            md.push_str(&pretty);
+            md.push('\n');
+        }
+        md.push_str("```\n\n");
+        md.push_str("1. Reproduce the failure locally (`exit 0` confirms exact reproduction):\n");
+        md.push_str(&format!("   `nemesis replay {seed} --exact-disk`\n"));
+        md.push_str("2. Inspect the recorded fault schedule & NBD barriers:\n");
+        md.push_str(&format!("   `nemesis inspect {seed}`\n"));
+        md.push_str("3. Patch the bug, rebuild your binary or container tarball, and verify the fix end-to-end (`exit 0` = fixed, `exit 2` = still buggy; do **not** pass `--exact-disk` when verifying a write-path fix):\n");
+        md.push_str(&format!(
+            "   `nemesis replay {seed} --binary <patched-binary>` (or `--image <patched-app.tar>`)\n"
+        ));
+        md.push_str(&format!(
+            "4. Run the full PR gate (`nemesis gate {} --accel auto`) and push.\n",
+            config_path.display()
+        ));
+        md.push_str("</details>\n");
     }
     md
 }
@@ -532,6 +819,17 @@ pub fn render_pack_gate_markdown(
     bug_seed: Option<&str>,
 ) -> String {
     let mut md = String::new();
+    let safe_marker: String = target_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    md.push_str(&format!("<!-- nemesis-pr-gate:v1:{safe_marker} -->\n"));
     let status = if passed {
         "PASSED"
     } else {
@@ -557,6 +855,7 @@ pub fn render_pack_gate_markdown(
     }
     if let Some(seed) = bug_seed {
         md.push_str("### 1-Command Local Replay\n\n```bash\n");
+        md.push_str(&format!("nemesis replay {seed} --exact-disk\n"));
         md.push_str(&format!("nemesis replay {seed}\n"));
         md.push_str("```\n");
     }

@@ -1,4 +1,5 @@
 mod client_ops;
+mod container;
 
 use nemesis_protocol::{
     CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
@@ -2350,6 +2351,7 @@ struct AgentArgs {
     mount_ok: bool,
     mount_err: Option<String>,
     rpc_timeout_ms: u64,
+    container_disks: BTreeMap<String, String>,
 }
 
 fn parse_args() -> AgentArgs {
@@ -2365,6 +2367,7 @@ fn parse_args() -> AgentArgs {
         mount_ok: true,
         mount_err: None,
         rpc_timeout_ms: 8_000,
+        container_disks: BTreeMap::new(),
     };
 
     let args: Vec<String> = env::args().collect();
@@ -2415,6 +2418,17 @@ fn parse_args() -> AgentArgs {
                 }
                 i += 2;
             }
+            "--container-disks" if i + 1 < args.len() => {
+                for pair in args[i + 1].split(',') {
+                    if let Some((slot, dev)) = pair.split_once('=') {
+                        if !slot.is_empty() && dev.starts_with("/dev/vd") {
+                            out.container_disks
+                                .insert(slot.to_string(), dev.to_string());
+                        }
+                    }
+                }
+                i += 2;
+            }
             _ => {
                 i += 1;
             }
@@ -2451,6 +2465,7 @@ fn run_agent() -> i32 {
     let mount_ok = cfg.mount_ok;
     let mount_err = cfg.mount_err;
     let child_timeout = Duration::from_millis(cfg.rpc_timeout_ms);
+    let container_disks = cfg.container_disks;
 
     let ctl_read = match OpenOptions::new().read(true).write(true).open(&ctl_path) {
         Ok(f) => f,
@@ -2498,6 +2513,7 @@ fn run_agent() -> i32 {
             node_id,
             sqlite_version: read_cmd_version(SQLITE_BIN),
             duckdb_version: read_cmd_version(DUCKDB_BIN),
+            container_disks: container_disks.clone(),
             uptime_ms: start.elapsed().as_millis() as u64,
         }),
     };
@@ -2515,6 +2531,7 @@ fn run_agent() -> i32 {
     let mut duckdb_sess: Option<PersistentSqlCli> = None;
     let mut pack_sess: Option<PersistentPackAdapter> = None;
     let mut services: Vec<client_ops::ManagedService> = Vec::new();
+    let mut containers: Vec<container::ManagedContainer> = Vec::new();
     let client_pool = Arc::new(client_ops::ClientWorkerPool::new());
     let mut mounted = mount_ok;
     let mut line = String::new();
@@ -3043,6 +3060,9 @@ fn run_agent() -> i32 {
                     for mut svc in services.drain(..).rev() {
                         svc.stop_graceful();
                     }
+                    for mut ctr in containers.drain(..).rev() {
+                        ctr.stop_graceful();
+                    }
                     client_pool.shutdown_all(true);
                     let umount_res: Result<(), String> = if target_dev == primary_dev {
                         if mounted {
@@ -3145,10 +3165,57 @@ fn run_agent() -> i32 {
                     }
                 }
             }
+            GuestRequest::ContainerStart { spec } => {
+                if !mounted {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: "data filesystem is not mounted".to_string(),
+                    }
+                } else {
+                    cleanup_enospc_filler_if_present(&data_dir);
+                    match container::ManagedContainer::start(&spec, &container_disks, &data_dir) {
+                        Ok((ctr, pid, info)) => {
+                            containers.push(ctr);
+                            GuestResponse::ServiceStarted {
+                                ok: true,
+                                pid,
+                                info,
+                            }
+                        }
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                    }
+                }
+            }
+            GuestRequest::ContainerExec {
+                name,
+                argv,
+                timeout_ms,
+            } => {
+                if let Some(ctr) = containers.iter().rev().find(|c| c.name == name) {
+                    let to = Duration::from_millis(timeout_ms.clamp(200, 120_000));
+                    match ctr.exec(&argv, to) {
+                        Ok((exit_code, stdout, stderr)) => GuestResponse::ContainerExecResult {
+                            ok: exit_code == 0,
+                            exit_code,
+                            stdout,
+                            stderr,
+                        },
+                        Err(error) => GuestResponse::Error { ok: false, error },
+                    }
+                } else {
+                    GuestResponse::Error {
+                        ok: false,
+                        error: format!("container {name:?} is not running"),
+                    }
+                }
+            }
             GuestRequest::ServiceStop => {
-                let stopped = services.len();
+                let stopped = services.len() + containers.len();
                 for mut svc in services.drain(..).rev() {
                     svc.stop_graceful();
+                }
+                for mut ctr in containers.drain(..).rev() {
+                    ctr.stop_graceful();
                 }
                 GuestResponse::ServiceStopped { ok: true, stopped }
             }
@@ -3226,6 +3293,9 @@ fn run_agent() -> i32 {
                 }
                 for mut svc in services.drain(..).rev() {
                     svc.stop_graceful();
+                }
+                for mut ctr in containers.drain(..).rev() {
+                    ctr.stop_graceful();
                 }
                 client_pool.shutdown_all(true);
                 if data2_mounted {

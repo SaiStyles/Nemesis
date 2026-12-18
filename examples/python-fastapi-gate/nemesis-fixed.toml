@@ -1,0 +1,32 @@
+# Nemesis OCI Container Gate — Fixed Python 3.12 + SQLite WAL Webhook Service
+# Expect: EXIT 0 (0 false positives across power-cut, 4K torn writes, -ENOSPC, network blackholes & post-crash retries)
+
+[service]
+name = "python-webhook-fixed"
+image = "oci:python-webhook-fixed"
+port = 8080
+health = "GET /healthz"
+data_mounts = ["/app/data"]
+memory_mb = 512
+
+[workload]
+ops = 8
+
+[workload.webhook]
+mutate = "POST /v1/webhooks"
+idempotency_header = "Idempotency-Key"
+body = '{"event_id":"{{event_id}}","seq":{{seq}}}'
+list = "GET /v1/events"
+match_field = "event_id"
+check_fields = ["seq"]
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+enospc = true
+enospc_leave_bytes = 4096
+branches_per_barrier = 2
+
+[oracle]
+sqlite_integrity_check = "/app/data/events.db"

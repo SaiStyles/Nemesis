@@ -105,7 +105,7 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
     let mut has_any_multipage = false;
     let mut has_any_inplace = false;
 
-    let durable_secs = barrier.durable_before_flush.sectors();
+    let durable_snap = &barrier.durable_before_flush;
     for op in &barrier.volatile_before_flush {
         // Inspect ACTUAL remaining sectors via `for_each_sector` (immune to stale `op.offset`/`op.len`
         // after FUA `prune_range()`!) and evaluate multi-page & in-place properties PER-OP.
@@ -125,7 +125,10 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
                 op_pages += 1;
                 prev_blk = Some(blk);
             }
-            if durable_secs.get(&sec).is_some_and(|dur| dur.seq < op.op_seq) {
+            if durable_snap
+                .get_sector(sec)
+                .is_some_and(|dur| dur.seq < op.op_seq)
+            {
                 op_inplace += 1;
             }
         });

@@ -1,0 +1,147 @@
+name: Nemesis Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install build & archive tools (zstd, qemu)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd qemu-system-x86
+
+      - name: Enable /dev/kvm permissions (if available)
+        run: |
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Locked Clippy & Unit Tests
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Build static x86_64-unknown-linux-musl nemesis CLI
+        run: |
+          export CARGO_INCREMENTAL=0
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin nemesis
+          strip target/x86_64-unknown-linux-musl/release/nemesis || true
+
+      - name: Build reproducible guest-core assets (excluding 84 MiB DuckDB pack)
+        run: |
+          ./scripts/build-guest.sh
+          # Also build sparse 256 MiB ext4 base disk if not already created by build-guest.sh
+          if [ ! -f .nemesis-cache/base-ext4-256m.img ]; then
+            ./scripts/build-packs.sh etcd-cluster >/dev/null || true
+          fi
+
+      - name: Package release tarballs & SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DIST="$PWD/dist"
+          STAGE="$(mktemp -d /tmp/nemesis-release-XXXXXX)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$DIST" "$STAGE/bin" "$STAGE/guest-core/guest" "$STAGE/guest-core/host-tools"
+
+          cp target/x86_64-unknown-linux-musl/release/nemesis "$STAGE/bin/nemesis"
+          chmod 0755 "$STAGE/bin/nemesis"
+          tar --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
+            -C "$STAGE/bin" -cf - nemesis | zstd -19 -T0 -o "$DIST/nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
+
+          cp .nemesis-cache/guest/vmlinuz-virt "$STAGE/guest-core/guest/"
+          cp .nemesis-cache/guest/initramfs.cpio "$STAGE/guest-core/guest/"
+          cp .nemesis-cache/guest/base-ext4-32m.img "$STAGE/guest-core/guest/"
+          if [ -f .nemesis-cache/guest/base-ext4-256m.img ]; then
+            cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
+          elif [ -f .nemesis-cache/base-ext4-256m.img ]; then
+            cp --sparse=always .nemesis-cache/base-ext4-256m.img "$STAGE/guest-core/base-ext4-256m.img"
+          fi
+          cp -a .nemesis-cache/host-tools/. "$STAGE/guest-core/host-tools/"
+          tar --sparse --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
+            -C "$STAGE/guest-core" -cf - . | zstd -19 -T0 -o "$DIST/nemesis-guest-core-${TAG}.tar.zst"
+
+          cat > "$DIST/install.sh" <<'INSTALL_EOF'
+          #!/usr/bin/env bash
+          # Nemesis rootless installer (Linux x86_64 static musl binary + guest-core assets)
+          set -euo pipefail
+          REPO="${NEMESIS_REPO:-SaiStyles/Nemesis}"
+          TAG="${NEMESIS_VERSION:-latest}"
+          BIN_DIR="${NEMESIS_BIN_DIR:-$HOME/.local/bin}"
+          CACHE_DIR="${NEMESIS_CACHE_DIR:-$HOME/.nemesis-cache}"
+          mkdir -p "$BIN_DIR" "$CACHE_DIR"
+          TMP="$(mktemp -d /tmp/nemesis-install-XXXXXX)"
+          trap 'rm -rf "$TMP"' EXIT
+          if [ "$TAG" = "latest" ]; then
+            BASE_URL="https://github.com/${REPO}/releases/latest/download"
+            curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
+            CLI_TAR="$(awk '/nemesis-.*-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
+            GUEST_TAR="$(awk '/nemesis-guest-core-.*\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
+          else
+            BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+            curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
+            CLI_TAR="nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
+            GUEST_TAR="nemesis-guest-core-${TAG}.tar.zst"
+          fi
+          curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$TMP/${CLI_TAR}"
+          curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$TMP/${GUEST_TAR}"
+          (cd "$TMP" && grep -E "(${CLI_TAR}|${GUEST_TAR})$" SHA256SUMS.txt | sha256sum -c -)
+          tar --zstd -xf "$TMP/${CLI_TAR}" -C "$BIN_DIR"
+          chmod 0755 "$BIN_DIR/nemesis"
+          tar --zstd -xf "$TMP/${GUEST_TAR}" -C "$CACHE_DIR"
+          echo "Installed nemesis -> $BIN_DIR/nemesis"
+          echo "Installed guest-core -> $CACHE_DIR"
+          echo "Run: NEMESIS_CACHE_DIR=$CACHE_DIR $BIN_DIR/nemesis doctor"
+          INSTALL_EOF
+          chmod 0755 "$DIST/install.sh"
+
+          (cd "$DIST" && sha256sum \
+            "nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst" \
+            "nemesis-guest-core-${TAG}.tar.zst" \
+            "install.sh" > SHA256SUMS.txt)
+          ls -lh "$DIST"
+          cat "$DIST/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/nemesis-*-x86_64-unknown-linux-musl.tar.zst
+            dist/nemesis-guest-core-*.tar.zst
+            dist/install.sh
+            dist/SHA256SUMS.txt

@@ -1751,7 +1751,7 @@ async fn execute_cluster_fault_action(
                 if let Some(nbd) = srv.nbd.as_ref() {
                     let _ = nbd.arm_relative_freeze_before_flush(*relative_flushes)?;
                     let base_ms = (*timeout_ms).clamp(200, 15_000);
-                    let wait_ms = if matches!(accel, VmAccel::TcgIcount) {
+                    let wait_ms = if accel.is_tcg() {
                         base_ms.saturating_mul(3)
                     } else {
                         base_ms

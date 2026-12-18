@@ -26,8 +26,13 @@ jobs:
           components: clippy
           targets: x86_64-unknown-linux-musl
 
-      - name: Install QEMU x86_64
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
+      - name: Install QEMU x86_64 & unlock /dev/kvm (if present)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 zstd
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || sudo chmod 0666 /dev/kvm || true
+          fi
 
       - name: Cache Cargo, download artifacts & ledger target
         uses: actions/cache@v4

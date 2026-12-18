@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = { workspace = true }
 nemesis-nbd = { path = "../nemesis-nbd" }
 nemesis-net = { path = "../nemesis-net" }
+nemesis-protocol = { path = "../nemesis-protocol" }
 nemesis-search = { path = "../nemesis-search" }
 nemesis-vm = { path = "../nemesis-vm" }
 rand = { workspace = true }

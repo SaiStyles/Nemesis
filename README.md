@@ -1,12 +1,12 @@
 # Nemesis
 
-**Open-Core, Local-First, 100% Rootless Deterministic Crash-Consistency, Chaos-Replay & AI-Agent PR Verification Engine for Unmodified Linux Binaries.**
+**Open-Core, Local-First, 100% Rootless Deterministic Crash-Consistency, Chaos-Replay & AI-Agent PR Verification Engine for Unmodified Linux Binaries & OCI Containers.**
 
-- **Zero `sudo`, zero Docker, zero host kernel patches, zero host `/dev/nbd0`.**
-- Runs unmodified Linux databases, storage engines, and stateful backends inside fast **~305–390 ms KVM `microvm`** guests (or deterministic single-vCPU `TCG -icount` fallback for free GitHub Actions `ubuntu-latest`) backed by a custom async Rust **NBD server over a local Unix socket**.
+- **Zero `sudo`, zero Docker daemon inside Nemesis, zero host kernel patches, zero host `/dev/nbd0`.**
+- Runs unmodified Linux databases, static binaries, and **standard OCI/Docker containers (`python:3.12`, `node:22`, `postgres:18`, etc.)** inside fast **~305–390 ms KVM `microvm`** guests (or `TcgFast` / deterministic `TcgIcount` fallback on non-KVM CI) backed by a custom async Rust **NBD server over a local Unix socket**.
 - Captures **100% of `mmap(MAP_SHARED)` dirty flushes, `ext4` journal writes, and `fsync`/`fdatasync` (`NBD_CMD_FLUSH` / `NBD_CMD_FLAG_FUA`) barriers** as exact 512-byte sector operations, with strictly 4 KiB-page-atomic `TornWrite4K`, live `EIO`/`ENOSPC` block fault injection, and true guest-side ext4 `-ENOSPC` (`--fill-disk-after-op` / `FillDisk` + `ReleaseDisk`).
+- **5-Minute Python/Node/Postgres AI-PR Merge Gate (`nemesis init`, `nemesis oci-import`, `[workload.webhook]`, `[[service.sidecars]]`, `nemesis replay --image`):** rootlessly converts any `docker save` / `oci-archive` into deterministic LZ4 EROFS, boots multi-container pods (e.g. Node 22 + official Postgres 18 with auto-bound `PGDATA`), posts sticky PR comments with structured AI-agent repair instructions, and lets coding agents verify fixes locally in one command (`nemesis replay bug.seed --image fixed.tar`).
 - **Parallel KVM NBD-Barrier CoW Sweeps (`--jobs N`), UCB1 Guided Fault Search (`nemesis search`), Recursive Nested Recovery Crashes (`--nested-crash`), and Rootless Multi-Node Distributed Chaos (`nemesis cluster` + Wing-Gong/Porcupine Linearizability Oracle).**
-- **Zero-Adapter HTTP Service Merge Gate (`[service]` in `nemesis.toml`), `nemesis doctor`, `nemesis init`, `nemesis pack`, and GitHub Action (`nemesis-action/`):** test any unmodified Linux binary or HTTP API PR in CI (`$GITHUB_STEP_SUMMARY`) with `<5 KB` 1-command reproducible `.seed` artifacts (`nemesis replay bug.seed` in `<1.5s`).
 
 ## Real Upstream Crash-Consistency Reproducers Caught Automatically
 
@@ -54,15 +54,21 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release --bin nemesis
 # 7. Boot a live 3-node rootless KVM cluster on nemesis-net (~360ms boot, asymmetric partition, duplication, dual power-cut reboot)
 ./target/release/nemesis net-smoke
 
-# 8. Check host & ELF64 musl compatibility or scaffold a zero-adapter HTTP gate in 1 command
+# 8. Check host environment or auto-scaffold nemesis.toml + GitHub Actions PR gate (auto-detects Dockerfile, Python, Node, Rust, Go)
 ./target/release/nemesis doctor
-./target/release/nemesis init --http --name my-ledger --binary ./target/x86_64-unknown-linux-musl/release/my-ledger --port 8080
+./target/release/nemesis init
 
-# 9. Run the Zero-Adapter HTTP Payment Ledger AI-PR Merge Gate (unmodified binary, 28-line nemesis.toml)
+# 9. Rootless OCI container & multi-container Pod PR gates (Python 3.12 + SQLite WAL, Node 22 + official Postgres 18)
+docker save my-app:latest | ./target/release/nemesis oci-import --name my-app
+./target/release/nemesis gate examples/python-fastapi-gate/nemesis-buggy-sync-off.toml --accel auto   # exits 2 + <5 KB seed (secrets redacted)
+./target/release/nemesis replay bug.seed --image oci:python-webhook-fixed                              # exits 0: [FIX VERIFIED]
+./target/release/nemesis gate examples/node-postgres-gate/nemesis-fixed.toml --accel auto              # exits 0 (Node 22 + PG18 Pod in ~11s KVM)
+
+# 10. Zero-Adapter HTTP Payment Ledger AI-PR Merge Gate (unmodified static binary, 28-line nemesis.toml)
 ./target/release/nemesis gate examples/ai-pr-ledger-gate/http-ledger/nemesis-pr-double-charge.toml --accel auto   # exits 2 + <5 KB bug.seed
 ./target/release/nemesis gate examples/ai-pr-ledger-gate/http-ledger/nemesis-fixed.toml --accel auto             # exits 0
 
-# 10. Run a live 3-node rootless KVM distributed cluster chaos trial + offline Porcupine history check
+# 11. Run a live 3-node rootless KVM distributed cluster chaos trial + offline Porcupine history check
 ./target/release/nemesis cluster --tools-img .nemesis-cache/packs/etcd-cluster.img --data-disk-img .nemesis-cache/base-ext4-256m.img --preset split-brain --cas-pct 20 --run-pack-verify
 ./target/release/nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed
 ./target/release/nemesis inspect docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed
@@ -72,15 +78,16 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release --bin nemesis
 
 | Crate / Dir | Layer | Responsibility |
 |---|---|---|
-| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v7 protocol shared by host & guest (including true guest `-ENOSPC` `FillDisk`/`ReleaseDisk`) |
-| `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, CoW 512B store, `TornWrite4K`, dynamic live `EIO`/`ENOSPC` fault schedule, `PreFlushBarrier` recorder |
+| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v8 protocol shared by host & guest (`ContainerStart`/`ContainerExec`, true guest `-ENOSPC` `FillDisk`/`ReleaseDisk`) |
+| `crates/nemesis-oci` | OCI | Rootless `docker-archive`/`oci-archive` (file or stdin) -> deterministic LZ4 EROFS converter (`mkfs.erofs --tar=f`), zero host extraction, `$PGDATA`/volume inference |
+| `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, 32 KiB `Arc`-chunked CoW 512B store, `TornWrite4K`, dynamic live `EIO`/`ENOSPC` fault schedule, `PreFlushBarrier` recorder |
 | `crates/nemesis-net` | Layer 2 | Rootless async Rust L2 Ethernet switch over Unix sockets (QEMU `-netdev stream` 4B-BE framing), asymmetric partitions, per-link impairments, duplication, jitter |
-| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM` + `TCG -icount shift=2,align=off,sleep=on`) launcher, `id`-demuxed `MultiplexedVm`, tools & `data2` disks, `virtio-net-device`, `SIGKILL` power-cut |
-| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` guest control daemon (`PersistentSqlCli`, `PersistentPackAdapter`, `ManagedService`, built-in `@http`, `ClientWorkerPool`, ext4 health) |
+| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM`, `TcgFast`, `TcgIcount`) launcher, `virtio-rng`, `serial=nemesis-c0..c3` container disks, `id`-demuxed `MultiplexedVm`, `SIGKILL` power-cut |
+| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` daemon (`CLONE_NEWNS|CLONE_NEWPID` EROFS+tmpfs+overlayfs container pods + `setns` exec, `ManagedService`, built-in `@http`, ext4 health) |
 | `crates/nemesis-search` | Layer 3 | UCB1 Guided Fault Optimizer (`BarrierClass` structural priors + novelty/violation rewards) |
-| `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, Wing-Gong/Porcupine linearizability & Conservation/Idempotency oracles, `nemesis cluster`, zero-adapter `[service]` HTTP gate, parallel sweeps, `ddmin` shrinker |
-| `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `search`, `cluster`, `pack`, `gate`, `doctor`, `init`, `net-smoke`, `replay`, `inspect`) |
-| `nemesis-action/` & `examples/` | CI Gate | Composite GitHub Action (`auto` KVM/TCG detection + `$GITHUB_STEP_SUMMARY`) + zero-adapter HTTP Payment Ledger AI-PR merge gate |
+| `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, Porcupine linearizability, Conservation/Idempotency ledger & 0-FP generic webhook oracles, `nemesis cluster`, OCI Pod HTTP gate, `ddmin` shrinker |
+| `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `search`, `cluster`, `pack`, `oci-import`, `gate`, `doctor`, `init`, `net-smoke`, `replay [--binary|--image]`, `inspect`) |
+| `nemesis-action/` & `examples/` | CI Gate | Composite GitHub Action (`/dev/kvm` unlock, prebuilt musl+guest download, sticky PR comment bot) + Python+SQLite, Node+Postgres 18, and Rust Ledger PR gates |
 
 ## License
 

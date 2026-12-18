@@ -102,7 +102,7 @@ pub struct CowDiskPatch {
 impl CowDiskPatch {
     pub fn from_snapshot(snap: &DurableSnapshot) -> Result<Self> {
         let mut raw = Vec::with_capacity(snap.dirty_sector_count() * (8 + SECTOR_SIZE));
-        for (&sector, dur) in snap.sectors() {
+        for (sector, dur) in snap.iter_sectors() {
             raw.extend_from_slice(&sector.to_le_bytes());
             raw.extend_from_slice(&dur.data);
         }

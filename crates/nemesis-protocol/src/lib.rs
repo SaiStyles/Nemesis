@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +128,19 @@ pub enum GuestRequest {
         #[serde(default = "default_service_ready_timeout_ms")]
         ready_timeout_ms: u64,
     },
-    /// Stop all running managed services cleanly (SIGTERM -> SIGKILL pgroup).
+    /// Start an OCI container from an attached read-only EROFS block disk (`nemesis-c0..c3`)
+    /// inside an isolated `CLONE_NEWNS | CLONE_NEWPID` overlayfs + bind-mounted NBD `/mnt/data` sandbox.
+    ContainerStart {
+        spec: ContainerSpec,
+    },
+    /// Execute a short-lived command inside a running container's mount & PID namespace (e.g. `pg_isready`).
+    ContainerExec {
+        name: String,
+        argv: Vec<String>,
+        #[serde(default = "default_client_op_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Stop all running managed services and containers cleanly (SIGTERM -> SIGKILL).
     ServiceStop,
     /// Execute a concurrent client operation on a bounded worker slot (`0..8`) without blocking `ctl`.
     /// `adapter = "@http"` invokes the built-in zero-dep HTTP/1.1 client; otherwise spawns `/mnt/tools/<adapter> client`.
@@ -165,6 +177,50 @@ fn default_client_op_timeout_ms() -> u64 {
     4_000
 }
 
+fn default_upper_tmpfs_mb() -> u32 {
+    128
+}
+
+fn default_container_ready_timeout_ms() -> u64 {
+    25_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerVolumeMount {
+    /// Subdirectory under `/mnt/data` backing this container volume on the tortured NBD ext4 disk.
+    pub host_subdir: String,
+    /// Absolute mount path inside the container rootfs (e.g. `/var/lib/postgresql`, `/app/data`).
+    pub container_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub name: String,
+    /// Block disk slot name reported in `ReadyInfo.container_disks` (e.g. `"c0"`, `"c1"`).
+    pub disk_slot: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub volume_mounts: Vec<ContainerVolumeMount>,
+    #[serde(default)]
+    pub pod_hosts: Vec<String>,
+    #[serde(default = "default_upper_tmpfs_mb")]
+    pub upper_tmpfs_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_tcp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_http_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_cmd: Option<Vec<String>>,
+    #[serde(default = "default_container_ready_timeout_ms")]
+    pub ready_timeout_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadyInfo {
     pub protocol_version: u32,
@@ -186,6 +242,8 @@ pub struct ReadyInfo {
     pub sqlite_version: Option<String>,
     #[serde(default)]
     pub duckdb_version: Option<String>,
+    #[serde(default)]
+    pub container_disks: BTreeMap<String, String>,
     pub uptime_ms: u64,
 }
 
@@ -292,6 +350,12 @@ pub enum GuestResponse {
     ServiceStopped {
         ok: bool,
         stopped: usize,
+    },
+    ContainerExecResult {
+        ok: bool,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
     },
     ClientOpResult {
         ok: bool,

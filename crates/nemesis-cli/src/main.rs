@@ -103,6 +103,7 @@ enum AccelArg {
     Auto,
     Kvm,
     Tcg,
+    TcgFast,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -113,6 +114,8 @@ enum ReplayAccelArg {
     Kvm,
     /// Force deterministic single-vCPU TCG icount.
     Tcg,
+    /// Force multi-threaded TCG (faster non-KVM replay for heavy containers).
+    TcgFast,
     /// Strictly use whatever `crash.accel` was recorded inside bug.seed.
     Seed,
 }
@@ -123,6 +126,7 @@ impl ReplayAccelArg {
             ReplayAccelArg::Auto => Some(AccelArg::Auto.into()),
             ReplayAccelArg::Kvm => Some(VmAccel::Kvm),
             ReplayAccelArg::Tcg => Some(VmAccel::TcgIcount),
+            ReplayAccelArg::TcgFast => Some(VmAccel::TcgFast),
             ReplayAccelArg::Seed => None,
         }
     }
@@ -148,8 +152,45 @@ impl From<AccelArg> for VmAccel {
             }
             AccelArg::Kvm => VmAccel::Kvm,
             AccelArg::Tcg => VmAccel::TcgIcount,
+            AccelArg::TcgFast => VmAccel::TcgFast,
         }
     }
+}
+
+/// Gate-mode accelerator resolver: uses KVM when available, else `TcgFast` (2.1x faster on non-KVM CI)
+/// unless the user explicitly asked for deterministic `--accel tcg`.
+fn resolve_gate_accel(a: AccelArg) -> VmAccel {
+    match a {
+        AccelArg::Auto => {
+            if detect_kvm_available() {
+                VmAccel::Kvm
+            } else {
+                VmAccel::TcgFast
+            }
+        }
+        other => other.into(),
+    }
+}
+
+fn read_available_ram_mb() -> Option<usize> {
+    let raw = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn cap_jobs_by_available_ram(requested: usize, memory_mb: u32) -> usize {
+    let Some(avail_mb) = read_available_ram_mb() else {
+        return requested.max(1);
+    };
+    let per_vm = (memory_mb as usize).saturating_add(256).max(256);
+    let headroom = 2048usize;
+    let safe_max = avail_mb.saturating_sub(headroom) / per_vm;
+    requested.min(safe_max.max(1)).max(1)
 }
 
 fn default_parallel_jobs() -> usize {
@@ -557,6 +598,14 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: ReplayAccelArg,
 
+        /// Verify-fix mode (HTTP seeds): replace the recorded service binary with a patched binary (`exit 0` = fix verified, `exit 2` = bug still reproduces)
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        /// Verify-fix mode (HTTP OCI container seeds): replace the recorded container tarball with a patched tarball (`exit 0` = fix verified, `exit 2` = bug still reproduces)
+        #[arg(long)]
+        image: Option<PathBuf>,
+
         #[arg(long)]
         json: bool,
     },
@@ -578,6 +627,23 @@ enum Commands {
 
         #[arg(long)]
         size_mb: Option<u64>,
+    },
+
+    /// Rootlessly convert a `docker save` or `oci-archive` tarball (file or stdin) into a deterministic cached EROFS image
+    OciImport {
+        /// Path to `.tar` OCI/Docker archive; omit or pass `-` to stream directly from stdin (`docker save app | nemesis oci-import`)
+        input: Option<PathBuf>,
+
+        /// Save a lightweight tag pointer in `.nemesis-cache/oci/tags/<name>.json` (usable via `image = "oci:<name>"` in nemesis.toml)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Optional path to write a tiny `.oci.json` pointer file
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run a zero-config CI/PR verification gate from `nemesis.toml` (supports both `[service]` HTTP mode and `[target]` packs; auto-detects KVM vs TCG)
@@ -685,11 +751,15 @@ enum Commands {
         json: bool,
     },
 
-    /// Scaffold a minimal `nemesis.toml` and `.github/workflows/nemesis-gate.yml` in <5 minutes
+    /// Scaffold a minimal `nemesis.toml` and `.github/workflows/nemesis-gate.yml` in <5 minutes (auto-detects Dockerfile, Python, Node, Rust, Go)
     Init {
-        /// Generate Zero-Adapter HTTP Service (`[service]`) config instead of `[target]` pack config
+        /// Generate Zero-Adapter HTTP static-binary ledger (`[service]`) config
         #[arg(long)]
         http: bool,
+
+        /// Force OCI container (`[service]` + `[workload.webhook]`) config
+        #[arg(long)]
+        container: bool,
 
         #[arg(long, default_value = "my-backend")]
         name: String,
@@ -899,20 +969,47 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 "=== Nemesis HTTP Service Seed ({size_bytes} bytes, schema v{}) ===",
                 seed.schema_version
             );
-            println!("Service:          {} (program={}, port={})", seed.service.name, seed.service.program, seed.service.port);
-            println!("Tools Image:      {}", seed.service.tools_img);
             println!(
-                "Workload:         ops={} accounts={} initial_balance={} seed={}",
-                seed.workload.ops,
-                seed.workload.accounts.len(),
-                seed.workload.initial_balance,
-                seed.workload.workload_seed
+                "Service:          {} (program={}, port={}, mem={}MiB)",
+                seed.service.name, seed.service.program, seed.service.port, seed.service.memory_mb
             );
+            if let Some(erofs) = &seed.service.erofs_img {
+                println!(
+                    "Container EROFS:  {} (mounts={:?})",
+                    erofs, seed.service.data_mounts
+                );
+            } else {
+                println!("Tools Image:      {}", seed.service.tools_img);
+            }
+            if !seed.service.sidecars.is_empty() {
+                let sc_names: Vec<&str> = seed
+                    .service
+                    .sidecars
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect();
+                println!("Sidecars:         {:?}", sc_names);
+            }
+            if let Some(wh) = &seed.webhook {
+                println!(
+                    "Webhook Workload: ops={} mutate={:?} list={:?} match_field={:?}",
+                    seed.workload.ops, wh.mutate, wh.list, wh.match_field
+                );
+            } else {
+                println!(
+                    "Workload:         ops={} accounts={} initial_balance={} seed={}",
+                    seed.workload.ops,
+                    seed.workload.accounts.len(),
+                    seed.workload.initial_balance,
+                    seed.workload.workload_seed
+                );
+            }
             println!(
-                "Faults:           power_cut={} network_chaos={} torn_4k={} branches={} base_seed={}",
+                "Faults:           power_cut={} network_chaos={} torn_4k={} enospc={} branches={} base_seed={}",
                 seed.faults.power_cut,
                 seed.faults.network_chaos,
                 seed.faults.torn_4k,
+                seed.faults.enospc,
                 seed.faults.branches_per_barrier,
                 seed.faults.base_seed
             );
@@ -928,7 +1025,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 println!("Post-Crash Retry: {rk}");
             }
             if let Some(cow) = &seed.exact_disk_patch_file {
-                println!("Exact Disk Patch: {cow} ({} attempts)", seed.exact_disk_attempts.len());
+                let n_att = if !seed.exact_disk_webhook_attempts.is_empty() {
+                    seed.exact_disk_webhook_attempts.len()
+                } else {
+                    seed.exact_disk_attempts.len()
+                };
+                println!("Exact Disk Patch: {cow} ({n_att} attempts)");
             }
             return Ok(());
         }
@@ -1786,8 +1888,19 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             check_history,
             retries,
             accel,
+            binary,
+            image,
             json,
         } => {
+            if binary.is_some() && image.is_some() {
+                bail!("--binary and --image are mutually exclusive on `nemesis replay`");
+            }
+            if (binary.is_some() || image.is_some()) && exact_disk {
+                bail!("--binary/--image verify-fix mode cannot be combined with --exact-disk (exact-disk replays the old crashed disk instead of testing your patched write path)");
+            }
+            if (binary.is_some() || image.is_some()) && check_history {
+                bail!("--binary/--image cannot be combined with --check-history");
+            }
             if check_history {
                 if exact_disk {
                     bail!("--check-history is an offline zero-VM check and cannot be combined with --exact-disk");
@@ -1886,17 +1999,82 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             if kind_tag.as_deref() == Some("http_service_seed") {
-                let res = replay_http_service_seed(
+                let verify_fix_mode = binary.is_some() || image.is_some();
+                let mut tmp_override_dir: Option<PathBuf> = None;
+                let service_override = if let Some(bin_path) = &binary {
+                    let parsed: nemesis_oracle::HttpServiceSeed =
+                        serde_json::from_str(&raw_seed).with_context(|| {
+                            format!("failed to parse http_service_seed {}", seed_file.display())
+                        })?;
+                    dx::assert_binary_microvm_compatible(bin_path)?;
+                    let tmp_dir = std::env::temp_dir().join(format!(
+                        "nemesis-replay-override-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    fs::create_dir_all(&tmp_dir)?;
+                    let tools_out = tmp_dir.join("override.tools.img");
+                    let (tp, sha, _) =
+                        pack::build_single_binary_pack(&cache_dir, bin_path, &tools_out, None)?;
+                    tmp_override_dir = Some(tmp_dir);
+                    let mut svc = parsed.service;
+                    svc.tools_img = tp.to_string_lossy().into_owned();
+                    svc.tools_sha256 = Some(sha);
+                    svc.program = "bin/app".to_string();
+                    Some(svc)
+                } else if let Some(img_path) = &image {
+                    let parsed: nemesis_oracle::HttpServiceSeed =
+                        serde_json::from_str(&raw_seed).with_context(|| {
+                            format!("failed to parse http_service_seed {}", seed_file.display())
+                        })?;
+                    let img_spec = img_path.to_string_lossy();
+                    let imported = pack::resolve_oci_spec(&cache_dir, None, &img_spec)?;
+                    let mut svc = parsed.service;
+                    if svc.erofs_img.is_none() {
+                        bail!(
+                            "--image override requires an OCI container http_service_seed (recorded seed uses tools_img, use --binary instead)"
+                        );
+                    }
+                    svc.erofs_img = Some(imported.erofs_path.to_string_lossy().into_owned());
+                    svc.erofs_sha256 = Some(imported.erofs_sha256);
+                    // Preserve recorded program/args/env/data_mounts/sidecars so verify-fix runs the
+                    // exact same workload & sidecars against the patched container filesystem.
+                    Some(svc)
+                } else {
+                    None
+                };
+
+                let res_out = replay_http_service_seed(
                     &assets,
                     &Arc::new(base_disk),
                     &seed_file,
                     exact_disk,
                     accel.to_override(),
-                    None,
+                    service_override,
                 )
-                .await?;
+                .await;
+                if let Some(d) = tmp_override_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                let res = res_out?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if verify_fix_mode {
+                    let tag = if !res.reproduced_failure {
+                        "FIX VERIFIED"
+                    } else {
+                        "STILL BUGGY"
+                    };
+                    println!(
+                        "[{tag}] kind=http_service_seed verify_fix=true wall={}ms kinds_match={}",
+                        res.wall_ms, res.kinds_match
+                    );
+                    for v in &res.violations {
+                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    }
                 } else {
                     let tag = if res.reproduced_failure && res.kinds_match {
                         "REPRODUCED"
@@ -1911,10 +2089,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }
                 }
+                if verify_fix_mode {
+                    return Ok(if !res.reproduced_failure {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    });
+                }
                 if !res.reproduced_failure || !res.kinds_match {
                     bail!("HTTP service replay did not reproduce recorded failure kinds");
                 }
                 return Ok(ExitCode::SUCCESS);
+            }
+
+            if binary.is_some() || image.is_some() {
+                bail!(
+                    "--binary/--image verify-fix override is only supported for http_service_seed files ({})",
+                    seed_file.display()
+                );
             }
 
             if let Some(other) = kind_tag.as_deref() {
@@ -1985,6 +2177,53 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::OciImport {
+            input,
+            name,
+            out,
+            json,
+        } => {
+            let imported = match input.as_deref() {
+                None => {
+                    let stdin = std::io::stdin();
+                    nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
+                }
+                Some(p) if p.as_os_str() == "-" => {
+                    let stdin = std::io::stdin();
+                    nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
+                }
+                Some(p) => nemesis_oci::import_oci_tar_file(&cache_dir, p)?,
+            };
+            if let Some(tag) = &name {
+                nemesis_oci::save_oci_tag(&cache_dir, tag, &imported)?;
+            }
+            if let Some(ptr_out) = &out {
+                if let Some(parent) = ptr_out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(ptr_out, serde_json::to_string_pretty(&imported)?)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&imported)?);
+            } else {
+                let hit = if imported.cache_hit { "CACHE HIT" } else { "IMPORTED" };
+                let tag_suffix = name
+                    .as_deref()
+                    .map(|t| format!(" tag=oci:{t}"))
+                    .unwrap_or_default();
+                println!(
+                    "[OCI {hit}] digest={} erofs={} sha256={} volumes={:?}{tag_suffix}",
+                    &imported.digest[..12],
+                    imported.erofs_path.display(),
+                    &imported.erofs_sha256[..16],
+                    imported.meta.inferred_data_mounts()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Gate {
             config_file,
             accel,
@@ -2031,9 +2270,64 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     cfg_toml.faults.branches_per_barrier > 0,
                     "[faults].branches_per_barrier must be >= 1"
                 );
+                let gate_accel = resolve_gate_accel(accel);
                 let tools_out = work_out.join(format!("{}.tools.img", svc_toml.name));
-                let (tools_path, tools_sha, program) = match (&svc_toml.binary, &svc_toml.pack_dir) {
-                    (Some(bin_rel), None) => {
+
+                let mut resolved_sidecars = Vec::with_capacity(svc_toml.sidecars.len());
+                let mut needs_large_disk = false;
+                for sc in &svc_toml.sidecars {
+                    if pack::is_db_sidecar(sc) {
+                        needs_large_disk = true;
+                    }
+                    if let Some(sc_img_spec) = &sc.image {
+                        let imported = pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), sc_img_spec)
+                            .with_context(|| {
+                                format!("failed resolving OCI image for sidecar {:?}", sc.name)
+                            })?;
+                        let merged = pack::merge_oci_container_config(
+                            &imported,
+                            if sc.program.is_empty() {
+                                None
+                            } else {
+                                Some(sc.program.as_str())
+                            },
+                            &sc.args,
+                            &sc.env,
+                            if sc.working_dir.is_empty() {
+                                None
+                            } else {
+                                Some(sc.working_dir.as_str())
+                            },
+                            if sc.user.is_empty() {
+                                None
+                            } else {
+                                Some(sc.user.as_str())
+                            },
+                            &sc.data_mounts,
+                        )?;
+                        resolved_sidecars.push(nemesis_oracle::HttpSidecarSpec {
+                            name: sc.name.clone(),
+                            program: merged.program,
+                            args: merged.args,
+                            env: merged.env,
+                            ready_tcp: sc.ready_tcp.clone(),
+                            image: sc.image.clone(),
+                            erofs_img: Some(merged.erofs_img),
+                            erofs_sha256: Some(merged.erofs_sha256),
+                            working_dir: merged.working_dir,
+                            user: merged.user,
+                            data_mounts: merged.data_mounts,
+                            ready_cmd: sc.ready_cmd.clone(),
+                            ready_timeout_ms: sc.ready_timeout_ms,
+                        });
+                    } else {
+                        resolved_sidecars.push(sc.clone());
+                    }
+                }
+
+                let mut is_container_service = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
+                let service_spec = match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
+                    (Some(bin_rel), None, None) => {
                         let bin_path = resolve_confined_rel_path(cfg_dir, bin_rel)?;
                         dx::assert_binary_microvm_compatible(&bin_path)?;
                         let (tp, sha, _) = pack::build_single_binary_pack(
@@ -2042,16 +2336,45 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             &tools_out,
                             svc_toml.size_mb,
                         )?;
-                        (tp, sha, "bin/app".to_string())
+                        let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                            1024
+                        } else if is_container_service {
+                            512
+                        } else {
+                            256
+                        });
+                        HttpServiceSpec {
+                            name: svc_toml.name.clone(),
+                            tools_img: tp.to_string_lossy().into_owned(),
+                            tools_sha256: Some(sha),
+                            program: "bin/app".to_string(),
+                            args: svc_toml.args,
+                            env: svc_toml.env,
+                            port: svc_toml.port,
+                            health: svc_toml.health,
+                            memory_mb: mem_mb,
+                            sidecars: resolved_sidecars,
+                            erofs_img: None,
+                            erofs_sha256: None,
+                            working_dir: String::new(),
+                            user: String::new(),
+                            data_mounts: Vec::new(),
+                            ready_cmd: svc_toml.ready_cmd,
+                            ready_timeout_ms: svc_toml.ready_timeout_ms,
+                        }
                     }
-                    (None, Some(dir_rel)) => {
+                    (None, Some(dir_rel), None) => {
                         let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
-                        let prog_host = resolve_confined_rel_path(&pack_src, &svc_toml.program)?;
+                        let prog_str = svc_toml
+                            .program
+                            .clone()
+                            .unwrap_or_else(|| "bin/app".to_string());
+                        let prog_host = resolve_confined_rel_path(&pack_src, &prog_str)?;
                         if prog_host.is_file() {
                             dx::assert_binary_microvm_compatible(&prog_host)?;
                         }
-                        for sc in &svc_toml.sidecars {
-                            if !sc.program.starts_with('/') {
+                        for sc in &resolved_sidecars {
+                            if sc.erofs_img.is_none() && !sc.program.starts_with('/') {
                                 let sc_host = resolve_confined_rel_path(&pack_src, &sc.program)?;
                                 if sc_host.is_file() {
                                     dx::assert_binary_microvm_compatible(&sc_host)?;
@@ -2064,34 +2387,98 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             &tools_out,
                             svc_toml.size_mb,
                         )?;
-                        (tp, sha, svc_toml.program.clone())
+                        let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                            1024
+                        } else if is_container_service {
+                            512
+                        } else {
+                            256
+                        });
+                        HttpServiceSpec {
+                            name: svc_toml.name.clone(),
+                            tools_img: tp.to_string_lossy().into_owned(),
+                            tools_sha256: Some(sha),
+                            program: prog_str,
+                            args: svc_toml.args,
+                            env: svc_toml.env,
+                            port: svc_toml.port,
+                            health: svc_toml.health,
+                            memory_mb: mem_mb,
+                            sidecars: resolved_sidecars,
+                            erofs_img: None,
+                            erofs_sha256: None,
+                            working_dir: String::new(),
+                            user: String::new(),
+                            data_mounts: Vec::new(),
+                            ready_cmd: svc_toml.ready_cmd,
+                            ready_timeout_ms: svc_toml.ready_timeout_ms,
+                        }
                     }
-                    _ => bail!("[service] must set exactly one of `binary` or `pack_dir`"),
+                    (None, None, Some(img_spec)) => {
+                        is_container_service = true;
+                        let imported = pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), img_spec)
+                            .with_context(|| {
+                                format!("failed resolving OCI image for [service] {:?}", svc_toml.name)
+                            })?;
+                        let merged = pack::merge_oci_container_config(
+                            &imported,
+                            svc_toml.program.as_deref(),
+                            &svc_toml.args,
+                            &svc_toml.env,
+                            svc_toml.working_dir.as_deref(),
+                            svc_toml.user.as_deref(),
+                            &svc_toml.data_mounts,
+                        )?;
+                        let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                            1024
+                        } else {
+                            512
+                        });
+                        HttpServiceSpec {
+                            name: svc_toml.name.clone(),
+                            tools_img: String::new(),
+                            tools_sha256: None,
+                            program: merged.program,
+                            args: merged.args,
+                            env: merged.env,
+                            port: svc_toml.port,
+                            health: svc_toml.health,
+                            memory_mb: mem_mb,
+                            sidecars: resolved_sidecars,
+                            erofs_img: Some(merged.erofs_img),
+                            erofs_sha256: Some(merged.erofs_sha256),
+                            working_dir: merged.working_dir,
+                            user: merged.user,
+                            data_mounts: merged.data_mounts,
+                            ready_cmd: svc_toml.ready_cmd,
+                            ready_timeout_ms: svc_toml.ready_timeout_ms,
+                        }
+                    }
+                    _ => bail!("[service] must set exactly one of `binary`, `pack_dir`, or `image`"),
+                };
+                let _ = is_container_service;
+
+                // Auto-select 256 MiB ext4 base disk when a DB sidecar (e.g. Postgres 18) is configured.
+                let svc_base_disk = if needs_large_disk {
+                    let p256 = assets.base_ext4_256m().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "database sidecar requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
+                        )
+                    })?;
+                    Arc::new(BaseDisk::from_file(&p256)?)
+                } else {
+                    Arc::new(base_disk)
                 };
 
-                let service_spec = HttpServiceSpec {
-                    name: svc_toml.name.clone(),
-                    tools_img: tools_path.to_string_lossy().into_owned(),
-                    tools_sha256: Some(tools_sha),
-                    program,
-                    args: svc_toml.args,
-                    env: svc_toml.env,
-                    port: svc_toml.port,
-                    health: svc_toml.health,
-                    memory_mb: svc_toml.memory_mb,
-                    sidecars: svc_toml.sidecars,
-                };
-
-                let base_arc = Arc::new(base_disk);
-                // Replay any checked-in HTTP regression seeds against the PR's newly packed binary!
+                // Replay any checked-in HTTP regression seeds against the PR's newly packed binary/container!
                 for reg_rel in &cfg_toml.regressions {
                     let reg_path = resolve_confined_rel_path(cfg_dir, reg_rel)?;
                     let res = replay_http_service_seed(
                         &assets,
-                        &base_arc,
+                        &svc_base_disk,
                         &reg_path,
                         false,
-                        Some(resolved_accel),
+                        Some(gate_accel),
                         Some(service_spec.clone()),
                     )
                     .await
@@ -2103,7 +2490,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             let md = dx::render_pack_gate_markdown(
                                 &svc_toml.name,
                                 false,
-                                &format!("{resolved_accel:?}"),
+                                &format!("{gate_accel:?}"),
                                 0,
                                 1,
                                 res.wall_ms,
@@ -2125,6 +2512,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                 }
 
+                let desired_jobs = jobs.unwrap_or_else(|| {
+                    let d = default_parallel_jobs();
+                    if matches!(gate_accel, VmAccel::TcgIcount | VmAccel::TcgFast) {
+                        d.min(2)
+                    } else {
+                        d
+                    }
+                });
+                let safe_jobs = cap_jobs_by_available_ram(desired_jobs, service_spec.memory_mb);
+
                 let gate_cfg = HttpGateConfig {
                     service: service_spec,
                     workload: HttpLedgerWorkloadSpec {
@@ -2135,21 +2532,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         workload_seed: cfg_toml.workload.workload_seed,
                         http: cfg_toml.workload.http,
                     },
+                    webhook: cfg_toml.workload.webhook,
                     faults: cfg_toml.faults,
                     sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
-                    accel: resolved_accel,
-                    jobs: jobs.unwrap_or_else(|| {
-                        let d = default_parallel_jobs();
-                        if matches!(resolved_accel, VmAccel::TcgIcount) {
-                            d.min(2)
-                        } else {
-                            d
-                        }
-                    }),
+                    accel: gate_accel,
+                    jobs: safe_jobs,
                     out_dir: Some(work_out),
                 };
 
-                let report = run_http_service_gate(&assets, &base_arc, &gate_cfg).await?;
+                let report = run_http_service_gate(&assets, &svc_base_disk, &gate_cfg).await?;
                 if let Some(md_path) = markdown {
                     let md = dx::render_http_gate_markdown(&report, &config_file);
                     fs::write(&md_path, md)?;
@@ -2461,7 +2852,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     server_nodes: (1..=nodes).collect(),
                     client_node: 10,
                     server_memory_mb,
-                    client_memory_mb: 128,
+                    client_memory_mb: 192,
                 },
                 target: ClusterTargetSpec {
                     name,
@@ -2536,13 +2927,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Init {
             http,
+            container,
             name,
             binary,
             port,
             dir,
             force,
         } => {
-            dx::run_init(http, &name, binary.as_deref(), port, &dir, force)?;
+            dx::run_init(http, container, &name, binary.as_deref(), port, &dir, force)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::NetSmoke { accel, seed, json } => {

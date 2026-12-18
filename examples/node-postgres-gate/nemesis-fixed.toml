@@ -1,0 +1,46 @@
+# Nemesis Multi-Container Pod Gate — Fixed Node.js 22 + Official Postgres 18 Sidecar
+# Boots ONE rootless microVM pod running official `postgres:18-alpine` (PGDATA auto-bound to NBD ext4!)
+# + `node:22-alpine` talking over pod localhost (`postgres:5432`).
+# Expect: EXIT 0 (0 false positives across NBD power-cut + PG18 WAL crash recovery + post-crash retries)
+
+[service]
+name = "node-pg-fixed"
+image = "oci:node-pg-fixed"
+port = 8080
+health = "GET /healthz"
+memory_mb = 1024
+
+[[service.sidecars]]
+name = "postgres"
+image = "oci:postgres18"
+args = [
+  "postgres",
+  "-c", "shared_buffers=32MB",
+  "-c", "max_wal_size=32MB",
+  "-c", "wal_init_zero=off",
+  "-c", "wal_recycle=off",
+  "-c", "dynamic_shared_memory_type=mmap",
+]
+ready_cmd = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+ready_timeout_ms = 60000
+
+[service.sidecars.env]
+POSTGRES_PASSWORD = "dev"
+POSTGRES_HOST_AUTH_METHOD = "trust"
+
+[workload]
+ops = 6
+
+[workload.webhook]
+mutate = "POST /v1/webhooks"
+idempotency_header = "Idempotency-Key"
+body = '{"event_id":"{{event_id}}","seq":{{seq}}}'
+list = "GET /v1/events"
+match_field = "event_id"
+check_fields = ["seq"]
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+branches_per_barrier = 1

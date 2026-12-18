@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
+use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
 use nemesis_oracle::{
-    compute_file_sha256, HttpEndpointsSpec, HttpFaultsSpec, HttpSidecarSpec,
+    compute_file_sha256, resolve_confined_rel_path, HttpEndpointsSpec, HttpFaultsSpec,
+    HttpSidecarSpec, HttpWebhookWorkloadSpec,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
@@ -80,18 +82,32 @@ pub struct TomlService {
     /// Optional multi-file directory packed into `/mnt/tools/`.
     #[serde(default)]
     pub pack_dir: Option<String>,
-    /// Relative binary path inside `/mnt/tools/` when `pack_dir` is used (default `bin/app`).
-    #[serde(default = "default_service_program")]
-    pub program: String,
+    /// Optional OCI / Docker container image (`./path/to/app.tar`, `oci:<tag>`, or `sha256:<hex>`).
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Relative binary path inside `/mnt/tools/` (for `pack_dir`, default `bin/app`) or argv[0] override (for `image`).
+    #[serde(default)]
+    pub program: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub data_mounts: Vec<String>,
+    #[serde(default)]
+    pub ready_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
     pub port: u16,
     #[serde(default = "default_health")]
     pub health: String,
-    #[serde(default = "default_mem_mb")]
-    pub memory_mb: u32,
+    /// Guest RAM in MiB. If omitted: auto-defaults to 256 (binary/pack), 512 (single container), 1024 (with DB sidecar).
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
     #[serde(default)]
     pub size_mb: Option<u64>,
     #[serde(default)]
@@ -102,10 +118,6 @@ pub struct TomlService {
 pub struct TomlOracle {
     #[serde(default)]
     pub sqlite_integrity_check: Option<String>,
-}
-
-fn default_service_program() -> String {
-    "bin/app".to_string()
 }
 
 fn default_health() -> String {
@@ -147,6 +159,9 @@ pub struct TomlWorkload {
     pub min_balance: i64,
     #[serde(default)]
     pub http: HttpEndpointsSpec,
+    /// Optional generic idempotent webhook / CRUD durability workload (`[workload.webhook]`).
+    #[serde(default)]
+    pub webhook: Option<HttpWebhookWorkloadSpec>,
 }
 
 fn default_accounts() -> Vec<String> {
@@ -173,6 +188,7 @@ impl Default for TomlWorkload {
             initial_balance: default_initial_balance(),
             min_balance: 0,
             http: HttpEndpointsSpec::default(),
+            webhook: None,
         }
     }
 }
@@ -473,6 +489,201 @@ fn escape_debugfs_path(p: &str) -> Result<String> {
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     compute_file_sha256(path)
+}
+
+/// Resolve an OCI image specifier (`sha256:<hex>`, `oci:<tag>`, `.oci.json`, or a `.tar` archive path)
+/// into a cached `.erofs` image + parsed OCI runtime metadata.
+pub fn resolve_oci_spec(
+    cache_dir: &Path,
+    cfg_dir: Option<&Path>,
+    image_spec: &str,
+) -> Result<ImportedOciImage> {
+    let trimmed = image_spec.trim();
+    if trimmed.is_empty() {
+        bail!("empty OCI image specifier");
+    }
+    if let Some(hex) = trimmed.strip_prefix("sha256:") {
+        return load_cached_oci_image(cache_dir, hex);
+    }
+    if let Some(tag) = trimmed.strip_prefix("oci:") {
+        return load_oci_tag(cache_dir, tag);
+    }
+    let resolved_path = match cfg_dir {
+        Some(base) => resolve_confined_rel_path(base, trimmed)?,
+        None => PathBuf::from(trimmed),
+    };
+    if resolved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".oci.json"))
+    {
+        let raw = fs::read_to_string(&resolved_path).with_context(|| {
+            format!("failed reading OCI pointer {}", resolved_path.display())
+        })?;
+        let val: serde_json::Value = serde_json::from_str(&raw)?;
+        let digest = val
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "corrupt OCI pointer {}: missing `digest`",
+                    resolved_path.display()
+                )
+            })?;
+        return load_cached_oci_image(cache_dir, digest);
+    }
+    import_oci_tar_file(cache_dir, &resolved_path)
+}
+
+#[derive(Debug, Clone)]
+pub struct MergedContainerConfig {
+    pub erofs_img: String,
+    pub erofs_sha256: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub working_dir: String,
+    pub user: String,
+    pub data_mounts: Vec<String>,
+}
+
+fn normalize_mount_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim().split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Merge OCI `Config.{Entrypoint, Cmd, Env, User, WorkingDir, Volumes}` with explicit `nemesis.toml` overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_oci_container_config(
+    imported: &ImportedOciImage,
+    toml_program: Option<&str>,
+    toml_args: &[String],
+    toml_env: &BTreeMap<String, String>,
+    toml_working_dir: Option<&str>,
+    toml_user: Option<&str>,
+    toml_data_mounts: &[String],
+) -> Result<MergedContainerConfig> {
+    // 1. Merge Env (OCI defaults first, explicit TOML overrides win).
+    let mut env = BTreeMap::new();
+    for kv in &imported.meta.env {
+        if let Some((k, v)) = kv.split_once('=') {
+            env.insert(k.to_string(), v.to_string());
+        }
+    }
+    for (k, v) in toml_env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    // 2. Merge Entrypoint + Cmd + TOML overrides (Docker `run` semantics).
+    let (program, args) = if let Some(prog) = toml_program.filter(|s| !s.trim().is_empty()) {
+        (prog.to_string(), toml_args.to_vec())
+    } else if !toml_args.is_empty() {
+        if !imported.meta.entrypoint.is_empty() {
+            let mut full = imported.meta.entrypoint.clone();
+            full.extend(toml_args.iter().cloned());
+            (full[0].clone(), full[1..].to_vec())
+        } else {
+            (toml_args[0].clone(), toml_args[1..].to_vec())
+        }
+    } else {
+        let mut full = imported.meta.entrypoint.clone();
+        full.extend(imported.meta.cmd.iter().cloned());
+        if full.is_empty() {
+            bail!(
+                "OCI image {} has no Entrypoint or Cmd; specify `program` or `args` in nemesis.toml",
+                imported.digest
+            );
+        }
+        (full[0].clone(), full[1..].to_vec())
+    };
+
+    // 3. Working dir & User.
+    let working_dir = toml_working_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            let wd = imported.meta.working_dir.trim();
+            if wd.is_empty() {
+                None
+            } else {
+                Some(wd.to_string())
+            }
+        })
+        .unwrap_or_else(|| "/".to_string());
+
+    let user = toml_user
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| imported.meta.user.clone());
+
+    // 4. Deduplicated data mounts = OCI Volumes + $PGDATA (from image OR overridden env) + explicit TOML data_mounts.
+    let mut raw_mounts = BTreeSet::new();
+    for m in imported.meta.inferred_data_mounts() {
+        raw_mounts.insert(m);
+    }
+    if let Some(pgdata) = env.get("PGDATA") {
+        let norm = normalize_mount_path(pgdata);
+        if !norm.is_empty() && norm != "/" {
+            raw_mounts.insert(norm);
+        }
+    }
+    for m in toml_data_mounts {
+        let norm = normalize_mount_path(m);
+        if !norm.is_empty() && norm != "/" {
+            raw_mounts.insert(norm);
+        }
+    }
+    let ordered: Vec<String> = raw_mounts.into_iter().collect();
+    let mut data_mounts: Vec<String> = Vec::new();
+    for p in ordered {
+        let covered = data_mounts.iter().any(|parent| {
+            p == *parent
+                || (p.starts_with(parent.as_str())
+                    && p.as_bytes().get(parent.len()) == Some(&b'/'))
+        });
+        if !covered {
+            data_mounts.push(p);
+        }
+    }
+
+    Ok(MergedContainerConfig {
+        erofs_img: imported.erofs_path.to_string_lossy().into_owned(),
+        erofs_sha256: imported.erofs_sha256.clone(),
+        program,
+        args,
+        env,
+        working_dir,
+        user,
+        data_mounts,
+    })
+}
+
+/// Heuristic to identify heavy DB sidecars (Postgres, Mongo, Qdrant, MySQL, ClickHouse) so Nemesis
+/// auto-selects `base-ext4-256m.img` and `1024 MiB` guest RAM when not explicitly configured.
+pub fn is_db_sidecar(sc: &HttpSidecarSpec) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        sc.name.to_ascii_lowercase(),
+        sc.image.as_deref().unwrap_or("").to_ascii_lowercase(),
+        sc.program.to_ascii_lowercase()
+    );
+    ["postgres", "mongo", "qdrant", "mysql", "mariadb", "clickhouse"]
+        .iter()
+        .any(|kw| hay.contains(kw))
 }
 
 /// Build a 100% rootless, cross-host byte-reproducible read-only ext4 `tools.img` from `src_dir`

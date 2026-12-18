@@ -6,6 +6,7 @@ pub mod linearizability;
 pub mod oracle;
 pub mod schema;
 pub mod shrink;
+pub mod webhook;
 
 pub use cluster::{
     check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed, run_cluster_trial,
@@ -42,3 +43,7 @@ pub use schema::{
     RunReport, SweepSummary, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
 };
 pub use shrink::{shrink_crash, ShrinkReport};
+pub use webhook::{
+    evaluate_webhook_oracle, parse_webhook_list_json, HttpWebhookWorkloadSpec, WebhookAttempt,
+    WebhookListObservation, WebhookOracleVerdict, WebhookOutcome,
+};

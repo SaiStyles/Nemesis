@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
-    DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, PackVerifyResult,
-    ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    ContainerSpec, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
+    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -78,8 +78,17 @@ async fn read_line_capped<R: AsyncBufRead + Unpin>(
 pub enum VmAccel {
     /// Fast hardware-accelerated KVM microvm (~300ms boot).
     Kvm,
+    /// Multi-threaded TCG (`-accel tcg,thread=multi -smp 2`, no `-icount`) — ~2.1x faster than TcgIcount for non-KVM gate sweeps.
+    TcgFast,
     /// Deterministic single-vCPU TCG with fixed icount shift=2 & pinned VM RTC (no /dev/kvm required).
     TcgIcount,
+}
+
+impl VmAccel {
+    #[inline]
+    pub fn is_tcg(self) -> bool {
+        matches!(self, VmAccel::TcgFast | VmAccel::TcgIcount)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +108,20 @@ impl GuestAssets {
             base_ext4: guest.join("base-ext4-32m.img"),
             tools_duckdb: guest.join("tools-duckdb.img"),
         }
+    }
+
+    /// Locate the deterministic 256 MiB ext4 base disk (used for Postgres / heavy DB sidecar pods).
+    pub fn base_ext4_256m(&self) -> Option<PathBuf> {
+        let guest_dir = self.base_ext4.parent()?;
+        let in_guest = guest_dir.join("base-ext4-256m.img");
+        if in_guest.is_file() {
+            return Some(in_guest);
+        }
+        let in_cache = guest_dir.parent()?.join("base-ext4-256m.img");
+        if in_cache.is_file() {
+            return Some(in_cache);
+        }
+        None
     }
 
     pub fn validate_duckdb(&self) -> Result<()> {
@@ -152,6 +175,8 @@ pub struct VmConfig {
     pub memory_mb: u32,
     /// Optional read-only ext4 tools disk attached with `serial=nemesis-tools` -> `/mnt/tools`.
     pub tools_disk: Option<PathBuf>,
+    /// Optional read-only EROFS OCI container disks (`serial=nemesis-c0`..`nemesis-c3`, max 4 within QEMU microvm 8-slot virtio-mmio limit).
+    pub container_disks: Vec<PathBuf>,
     /// Optional virtual NIC connected to a `nemesis-net` userspace L2 switch.
     pub net: Option<VmNetConfig>,
     pub boot_timeout: Duration,
@@ -164,11 +189,13 @@ impl VmConfig {
     pub fn new(assets: GuestAssets, nbd_socket: PathBuf, work_dir: &Path, accel: VmAccel) -> Self {
         let boot_timeout = match accel {
             VmAccel::Kvm => Duration::from_secs(12),
-            VmAccel::TcgIcount => Duration::from_secs(45),
+            VmAccel::TcgFast => Duration::from_secs(45),
+            VmAccel::TcgIcount => Duration::from_secs(60),
         };
         let rpc_timeout = match accel {
-            VmAccel::Kvm => Duration::from_secs(10),
-            VmAccel::TcgIcount => Duration::from_secs(30),
+            VmAccel::Kvm => Duration::from_secs(15),
+            VmAccel::TcgFast => Duration::from_secs(45),
+            VmAccel::TcgIcount => Duration::from_secs(60),
         };
         Self {
             qemu_bin: PathBuf::from("qemu-system-x86_64"),
@@ -181,6 +208,7 @@ impl VmConfig {
             accel,
             memory_mb: 256,
             tools_disk: None,
+            container_disks: Vec::new(),
             net: None,
             boot_timeout,
             rpc_timeout,
@@ -355,19 +383,39 @@ impl RunningVm {
             });
         }
 
+        // Enforce QEMU microvm (acpi=off) live-verified hard limit of 8 virtio-mmio slots:
+        // 1=disk0(NBD), 2=virtio-serial, 3=virtio-rng + optional tools, data2, net, container_disks.
+        let virtio_slots = 3
+            + usize::from(cfg.tools_disk.is_some())
+            + usize::from(cfg.extra_nbd_socket.is_some())
+            + usize::from(cfg.net.is_some())
+            + cfg.container_disks.len();
+        if virtio_slots > 8 {
+            bail!(
+                "QEMU microvm supports at most 8 virtio-mmio devices (requested {virtio_slots}: {} container disks + base devices)",
+                cfg.container_disks.len()
+            );
+        }
+
         let machine_arg = match cfg.accel {
             VmAccel::Kvm => {
                 "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=off,pit=off,auto-kernel-cmdline=on,accel=kvm"
             }
-            VmAccel::TcgIcount => {
+            VmAccel::TcgFast | VmAccel::TcgIcount => {
                 "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=on,pit=on,auto-kernel-cmdline=on"
             }
         };
 
         cmd.arg("-M").arg(machine_arg);
-        match cfg.accel {
+        let smp_str = match cfg.accel {
             VmAccel::Kvm => {
                 cmd.arg("-cpu").arg("host");
+                "1"
+            }
+            VmAccel::TcgFast => {
+                cmd.arg("-accel").arg("tcg,thread=multi");
+                cmd.arg("-cpu").arg("max");
+                "2"
             }
             VmAccel::TcgIcount => {
                 cmd.arg("-accel").arg("tcg,thread=single");
@@ -376,8 +424,9 @@ impl RunningVm {
                 cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
                 cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
                 cmd.arg("-cpu").arg("max,rdrand=off");
+                "1"
             }
-        }
+        };
 
         // JSON -blockdev avoids QemuOpts comma ambiguity entirely.
         let blockdev_json = serde_json::json!({
@@ -418,14 +467,23 @@ impl RunningVm {
         if cfg.extra_nbd_socket.is_some() {
             append_cmdline.push_str(" nemesis.expect_data2=1");
         }
+        if !cfg.container_disks.is_empty() {
+            append_cmdline.push_str(&format!(
+                " nemesis.expect_containers={}",
+                cfg.container_disks.len()
+            ));
+        }
         if let Some(net) = &cfg.net {
             append_cmdline.push_str(&format!(" nemesis.node_id={}", net.node_id));
         }
 
+        // Enforce a 192 MiB floor so Linux 7.x `do_populate_rootfs` never OOMs unpacking our
+        // ~21 MiB uncompressed initramfs (KVM demand-pages unused RAM, so host RSS delta is ~0).
+        let effective_mem_mb = cfg.memory_mb.max(192);
         cmd.arg("-m")
-            .arg(format!("{}M", cfg.memory_mb))
+            .arg(format!("{effective_mem_mb}M"))
             .arg("-smp")
-            .arg("1")
+            .arg(smp_str)
             .arg("-display")
             .arg("none")
             .arg("-monitor")
@@ -508,7 +566,33 @@ impl RunningVm {
                 .arg(&dev_arg);
         }
 
-        cmd.arg("-chardev")
+        for (idx, cpath) in cfg.container_disks.iter().enumerate() {
+            let cstr = cpath
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 container_disk path"))?;
+            let node_name = format!("ctr{idx}");
+            let c_blockdev = serde_json::json!({
+                "driver": "raw",
+                "node-name": node_name,
+                "read-only": true,
+                "file": {
+                    "driver": "file",
+                    "filename": cstr,
+                    "locking": "off"
+                }
+            })
+            .to_string();
+            cmd.arg("-blockdev")
+                .arg(&c_blockdev)
+                .arg("-device")
+                .arg(format!(
+                    "virtio-blk-device,drive={node_name},serial=nemesis-c{idx}"
+                ));
+        }
+
+        cmd.arg("-device")
+            .arg("virtio-rng-device")
+            .arg("-chardev")
             .arg(&chardev_arg)
             .arg("-device")
             .arg("virtio-serial-device")
@@ -712,6 +796,15 @@ impl RunningVm {
     }
 
     pub async fn call(&mut self, req: GuestRequest) -> Result<GuestResponse> {
+        let timeout = self.rpc_timeout;
+        self.call_with_timeout(req, timeout).await
+    }
+
+    pub async fn call_with_timeout(
+        &mut self,
+        req: GuestRequest,
+        call_timeout: Duration,
+    ) -> Result<GuestResponse> {
         if self.stream_poisoned {
             bail!("virtio-serial control stream was poisoned by a prior cancelled/timed-out RPC");
         }
@@ -730,7 +823,7 @@ impl RunningVm {
             completed: false,
         };
 
-        let deadline = tokio::time::Instant::now() + self.rpc_timeout;
+        let deadline = tokio::time::Instant::now() + call_timeout;
         let writer = self
             .writer
             .as_mut()
@@ -758,7 +851,7 @@ impl RunningVm {
             Ok(rpc_resp.payload)
         })
         .await
-        .with_context(|| format!("RPC id={req_id} timed out after {:?}", self.rpc_timeout))??;
+        .with_context(|| format!("RPC id={req_id} timed out after {:?}", call_timeout))??;
 
         guard.completed = true;
         Ok(resp)
@@ -1081,15 +1174,21 @@ impl RunningVm {
         ready_http_path: Option<String>,
         ready_timeout_ms: u64,
     ) -> Result<(u32, String)> {
+        let host_timeout = self
+            .rpc_timeout
+            .max(Duration::from_millis(ready_timeout_ms.saturating_add(5_000)));
         let resp = self
-            .call(GuestRequest::ServiceStart {
-                program: program.to_string(),
-                args,
-                env,
-                ready_tcp,
-                ready_http_path,
-                ready_timeout_ms,
-            })
+            .call_with_timeout(
+                GuestRequest::ServiceStart {
+                    program: program.to_string(),
+                    args,
+                    env,
+                    ready_tcp,
+                    ready_http_path,
+                    ready_timeout_ms,
+                },
+                host_timeout,
+            )
             .await?;
         match resp {
             GuestResponse::ServiceStarted {
@@ -1099,6 +1198,58 @@ impl RunningVm {
             } => Ok((pid, info)),
             GuestResponse::Error { error, .. } => bail!("service_start({program}) failed: {error}"),
             other => bail!("unexpected service_start response: {other:?}"),
+        }
+    }
+
+    pub async fn container_start(&mut self, spec: ContainerSpec) -> Result<(u32, String)> {
+        let name = spec.name.clone();
+        let host_timeout = self
+            .rpc_timeout
+            .max(Duration::from_millis(spec.ready_timeout_ms.saturating_add(5_000)));
+        let resp = self
+            .call_with_timeout(GuestRequest::ContainerStart { spec }, host_timeout)
+            .await?;
+        match resp {
+            GuestResponse::ServiceStarted {
+                ok: true,
+                pid,
+                info,
+            } => Ok((pid, info)),
+            GuestResponse::Error { error, .. } => {
+                bail!("container_start({name}) failed: {error}")
+            }
+            other => bail!("unexpected container_start response: {other:?}"),
+        }
+    }
+
+    pub async fn container_exec(
+        &mut self,
+        name: &str,
+        argv: Vec<String>,
+        timeout_ms: u64,
+    ) -> Result<(i32, String, String)> {
+        let host_timeout = self
+            .rpc_timeout
+            .max(Duration::from_millis(timeout_ms.saturating_add(5_000)));
+        let resp = self
+            .call_with_timeout(
+                GuestRequest::ContainerExec {
+                    name: name.to_string(),
+                    argv,
+                    timeout_ms,
+                },
+                host_timeout,
+            )
+            .await?;
+        match resp {
+            GuestResponse::ContainerExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } => Ok((exit_code, stdout, stderr)),
+            GuestResponse::Error { error, .. } => bail!("container_exec({name}) failed: {error}"),
+            other => bail!("unexpected container_exec response: {other:?}"),
         }
     }
 
@@ -1131,13 +1282,19 @@ impl RunningVm {
         op_json: &str,
         timeout_ms: u64,
     ) -> Result<ClientOpOutcome> {
+        let host_timeout = self
+            .rpc_timeout
+            .max(Duration::from_millis(timeout_ms.saturating_add(5_000)));
         let resp = self
-            .call(GuestRequest::ClientOp {
-                worker_id,
-                adapter: adapter.to_string(),
-                op_json: op_json.to_string(),
-                timeout_ms,
-            })
+            .call_with_timeout(
+                GuestRequest::ClientOp {
+                    worker_id,
+                    adapter: adapter.to_string(),
+                    op_json: op_json.to_string(),
+                    timeout_ms,
+                },
+                host_timeout,
+            )
             .await?;
         match resp {
             GuestResponse::ClientOpResult {
@@ -1273,7 +1430,7 @@ impl RunningVm {
             if let Some(mut child) = self.child.take() {
                 let wait_secs = match self.accel {
                     VmAccel::Kvm => 3,
-                    VmAccel::TcgIcount => 15,
+                    VmAccel::TcgFast | VmAccel::TcgIcount => 15,
                 };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
                 let _ = timeout_at(deadline, child.wait()).await;
@@ -1534,7 +1691,7 @@ impl MultiplexedVm {
     pub async fn shutdown_graceful(&self) -> Result<()> {
         let (rpc_secs, wait_secs) = match self.accel {
             VmAccel::Kvm => (2, 3),
-            VmAccel::TcgIcount => (15, 15),
+            VmAccel::TcgFast | VmAccel::TcgIcount => (15, 15),
         };
         let _ = self
             .call(GuestRequest::Shutdown, Duration::from_secs(rpc_secs))

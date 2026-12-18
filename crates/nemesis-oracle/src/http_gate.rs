@@ -17,12 +17,17 @@ use crate::ledger::{
 };
 use crate::oracle::{Violation, ViolationKind};
 use crate::schema::SCHEMA_VERSION;
+use crate::webhook::{
+    evaluate_webhook_oracle, parse_webhook_list_json, HttpWebhookWorkloadSpec, WebhookAttempt,
+    WebhookListObservation, WebhookOutcome,
+};
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot, NbdServerHandle,
     NbdServerOptions, Tear4kPattern,
 };
 use nemesis_net::{NetSwitchConfig, NetSwitchHandle};
+use nemesis_protocol::{ContainerSpec, ContainerVolumeMount};
 use nemesis_vm::{ClientOpOutcome, GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,6 +98,7 @@ fn default_branches() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpSidecarSpec {
     pub name: String,
+    #[serde(default)]
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -100,15 +106,36 @@ pub struct HttpSidecarSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_tcp: Option<String>,
+    /// Optional container tarball path (resolved to `erofs_img` by CLI before running the gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Read-only EROFS image path for OCI container sidecars (attached as `nemesis-c*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_img: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_sha256: Option<String>,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub data_mounts: Vec<String>,
+    /// Optional readiness command executed inside the sidecar container (e.g. `["pg_isready", "-h", "127.0.0.1", "-p", "5432"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_cmd: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpServiceSpec {
     pub name: String,
+    #[serde(default)]
     pub tools_img: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_sha256: Option<String>,
-    /// Binary path inside `/mnt/tools/` (e.g. `bin/app`) or absolute guest path.
+    /// Binary path inside `/mnt/tools/` (e.g. `bin/app`), or argv[0] when `erofs_img` is set.
+    #[serde(default)]
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -121,6 +148,27 @@ pub struct HttpServiceSpec {
     pub memory_mb: u32,
     #[serde(default)]
     pub sidecars: Vec<HttpSidecarSpec>,
+    /// Optional read-only EROFS image path for OCI container apps (attached as `nemesis-c*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_img: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_sha256: Option<String>,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub data_mounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_cmd: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_ms: Option<u64>,
+}
+
+impl HttpServiceSpec {
+    pub fn has_containers(&self) -> bool {
+        self.erofs_img.is_some() || self.sidecars.iter().any(|s| s.erofs_img.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,10 +244,18 @@ pub struct HttpFaultsSpec {
     pub network_chaos: bool,
     #[serde(default = "default_true")]
     pub torn_4k: bool,
+    #[serde(default)]
+    pub enospc: bool,
+    #[serde(default = "default_enospc_leave_bytes")]
+    pub enospc_leave_bytes: u64,
     #[serde(default = "default_branches")]
     pub branches_per_barrier: usize,
     #[serde(default = "default_base_seed")]
     pub base_seed: u64,
+}
+
+fn default_enospc_leave_bytes() -> u64 {
+    4096
 }
 
 fn default_base_seed() -> u64 {
@@ -212,6 +268,8 @@ impl Default for HttpFaultsSpec {
             power_cut: true,
             network_chaos: true,
             torn_4k: true,
+            enospc: false,
+            enospc_leave_bytes: 4096,
             branches_per_barrier: 2,
             base_seed: 4000,
         }
@@ -222,6 +280,8 @@ impl Default for HttpFaultsSpec {
 pub struct HttpGateConfig {
     pub service: HttpServiceSpec,
     pub workload: HttpLedgerWorkloadSpec,
+    /// When `Some(...)`, runs the unified 0-FP idempotent webhook / CRUD gate instead of the Payment Ledger gate.
+    pub webhook: Option<HttpWebhookWorkloadSpec>,
     pub faults: HttpFaultsSpec,
     pub sqlite_integrity_check: Option<String>,
     pub accel: VmAccel,
@@ -246,6 +306,8 @@ pub struct HttpServiceSeed {
     pub nemesis_version: String,
     pub service: HttpServiceSpec,
     pub workload: HttpLedgerWorkloadSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<HttpWebhookWorkloadSpec>,
     pub faults: HttpFaultsSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_integrity_check: Option<String>,
@@ -260,6 +322,8 @@ pub struct HttpServiceSeed {
     /// runs the full ledger oracle on the crashed disk without needing Boot 1!
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact_disk_attempts: Vec<TransferAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_disk_webhook_attempts: Vec<WebhookAttempt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +451,11 @@ fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
         Some(200..=299) => TransferOutcome::Committed {
             tx_id: extract_tx_id(&att.body),
         },
+        // 408 Request Timeout, 429 Too Many Requests, 499 Client Closed Request can occur
+        // after server commit or on overload — classify Indeterminate (0..=1) to prevent FPs!
+        Some(408 | 429 | 499) => TransferOutcome::Indeterminate {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
         Some(400..=499) => TransferOutcome::Rejected {
             reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
         },
@@ -399,30 +468,357 @@ fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
     }
 }
 
-async fn start_service_stack(vm: &mut RunningVm, svc: &HttpServiceSpec) -> Result<()> {
+fn classify_webhook_attempt(att: &GuestHttpAttempt) -> WebhookOutcome {
+    if att.timed_out || att.error.is_some() {
+        return WebhookOutcome::Indeterminate {
+            reason: att
+                .error
+                .clone()
+                .unwrap_or_else(|| "HTTP timeout".to_string()),
+        };
+    }
+    match att.status {
+        Some(200..=299) => WebhookOutcome::Committed,
+        Some(408 | 429 | 499) => WebhookOutcome::Indeterminate {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(400..=499) => WebhookOutcome::Rejected {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(code) => WebhookOutcome::Indeterminate {
+            reason: format!("HTTP {code}: {}", att.body.trim()),
+        },
+        None => WebhookOutcome::Indeterminate {
+            reason: "no HTTP status".to_string(),
+        },
+    }
+}
+
+fn sanitize_vol_prefix(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        s.push_str("svc");
+    }
+    s
+}
+
+fn build_container_volume_mounts(svc_name: &str, data_mounts: &[String]) -> Vec<ContainerVolumeMount> {
+    let prefix = sanitize_vol_prefix(svc_name);
+    let mut mounts = Vec::new();
+    let mut has_mnt_data = false;
+    for (idx, raw) in data_mounts.iter().enumerate() {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            continue;
+        }
+        let cpath = if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        if cpath == "/mnt/data" {
+            has_mnt_data = true;
+        }
+        mounts.push(ContainerVolumeMount {
+            host_subdir: format!("vol-{prefix}-{idx}"),
+            container_path: cpath,
+        });
+    }
+    if !has_mnt_data {
+        mounts.push(ContainerVolumeMount {
+            host_subdir: format!("vol-{prefix}-data"),
+            container_path: "/mnt/data".to_string(),
+        });
+    }
+    mounts
+}
+
+fn translate_sqlite_path_for_guest(db_path: &str, svc: &HttpServiceSpec) -> String {
+    let trimmed = db_path.trim();
+    if svc.erofs_img.is_some() {
+        let mounts = build_container_volume_mounts(&svc.name, &svc.data_mounts);
+        for m in &mounts {
+            if let Some(rest) = trimmed.strip_prefix(&m.container_path) {
+                let rel = rest.trim_start_matches('/');
+                if !rel.is_empty() {
+                    return format!("{}/{rel}", m.host_subdir);
+                }
+            }
+        }
+    }
+    trimmed
+        .strip_prefix("/mnt/data/")
+        .unwrap_or(trimmed)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+struct ResolvedServiceDisks {
+    tools_disk: Option<PathBuf>,
+    tools_sha256: String,
+    container_disks: Vec<PathBuf>,
+    sidecar_slots: Vec<Option<String>>,
+    app_slot: Option<String>,
+}
+
+fn resolve_and_verify_service_disks(
+    svc: &HttpServiceSpec,
+    base_dir: Option<&Path>,
+    verify_sha: bool,
+) -> Result<ResolvedServiceDisks> {
+    let resolve_p = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() || p.is_file() {
+            p
+        } else if let Some(dir) = base_dir {
+            dir.join(p)
+        } else {
+            p
+        }
+    };
+
+    let (tools_disk, tools_sha256) = if !svc.tools_img.trim().is_empty() {
+        let tp = resolve_p(&svc.tools_img);
+        if !tp.is_file() {
+            bail!("missing service tools_img at {}", tp.display());
+        }
+        let sha = compute_file_sha256(&tp)?;
+        if verify_sha {
+            if let Some(expected) = &svc.tools_sha256 {
+                anyhow::ensure!(
+                    &sha == expected,
+                    "tools_sha256 mismatch for {}: expected {expected}, got {sha}",
+                    tp.display()
+                );
+            }
+        }
+        (Some(tp), sha)
+    } else {
+        (None, String::new())
+    };
+
+    let mut container_disks = Vec::new();
+    let mut sidecar_slots = Vec::with_capacity(svc.sidecars.len());
     for sc in &svc.sidecars {
+        if let Some(erofs_raw) = &sc.erofs_img {
+            let ep = resolve_p(erofs_raw);
+            if !ep.is_file() {
+                bail!(
+                    "missing sidecar {:?} container EROFS image at {}",
+                    sc.name,
+                    ep.display()
+                );
+            }
+            let sha = compute_file_sha256(&ep)?;
+            if verify_sha {
+                if let Some(expected) = &sc.erofs_sha256 {
+                    anyhow::ensure!(
+                        &sha == expected,
+                        "erofs_sha256 mismatch for sidecar {:?} ({}): expected {expected}, got {sha}",
+                        sc.name,
+                        ep.display()
+                    );
+                }
+            }
+            let slot = format!("c{}", container_disks.len());
+            container_disks.push(ep);
+            sidecar_slots.push(Some(slot));
+        } else {
+            sidecar_slots.push(None);
+        }
+    }
+
+    let app_slot = if let Some(erofs_raw) = &svc.erofs_img {
+        let ep = resolve_p(erofs_raw);
+        if !ep.is_file() {
+            bail!(
+                "missing service {:?} container EROFS image at {}",
+                svc.name,
+                ep.display()
+            );
+        }
+        let sha = compute_file_sha256(&ep)?;
+        if verify_sha {
+            if let Some(expected) = &svc.erofs_sha256 {
+                anyhow::ensure!(
+                    &sha == expected,
+                    "erofs_sha256 mismatch for service {:?} ({}): expected {expected}, got {sha}",
+                    svc.name,
+                    ep.display()
+                );
+            }
+        }
+        let slot = format!("c{}", container_disks.len());
+        container_disks.push(ep);
+        Some(slot)
+    } else {
+        None
+    };
+
+    anyhow::ensure!(
+        tools_disk.is_some() || app_slot.is_some(),
+        "HTTP service {:?} must specify either tools_img (binary/pack) or erofs_img (OCI container)",
+        svc.name
+    );
+
+    Ok(ResolvedServiceDisks {
+        tools_disk,
+        tools_sha256,
+        container_disks,
+        sidecar_slots,
+        app_slot,
+    })
+}
+
+fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in env {
+        let ku = k.to_ascii_uppercase();
+        let is_external_secret = ku.contains("API_KEY")
+            || ku.contains("SECRET")
+            || ku.contains("TOKEN")
+            || ku.contains("PRIVATE_KEY")
+            || ku.contains("BEARER")
+            || ku.starts_with("AWS_")
+            || ku.starts_with("OPENAI_")
+            || ku.starts_with("ANTHROPIC_")
+            || ku.starts_with("GITHUB_")
+            || ku.starts_with("JWT_");
+        let is_long_password = (ku.contains("PASSWORD") || ku.contains("PASSWD") || ku.contains("AUTH"))
+            && v.len() > 16;
+        if is_external_secret || is_long_password {
+            out.insert(k.clone(), "<REDACTED>".to_string());
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn redact_service_for_seed(svc: &HttpServiceSpec) -> HttpServiceSpec {
+    let mut copy = svc.clone();
+    copy.env = redact_env_map(&copy.env);
+    for sc in &mut copy.sidecars {
+        sc.env = redact_env_map(&sc.env);
+    }
+    copy
+}
+
+fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
+    let mut hosts = vec![svc.name.clone()];
+    for sc in &svc.sidecars {
+        if !sc.name.is_empty() && !hosts.contains(&sc.name) {
+            hosts.push(sc.name.clone());
+        }
+    }
+    hosts
+}
+
+async fn start_service_stack(
+    vm: &mut RunningVm,
+    svc: &HttpServiceSpec,
+    disks: &ResolvedServiceDisks,
+    accel: VmAccel,
+    probe_net_ip: bool,
+) -> Result<()> {
+    let pod_hosts = build_pod_hosts(svc);
+    let upper_mb = (svc.memory_mb / 4).clamp(32, 128);
+    let default_sidecar_ms = if accel.is_tcg() { 60_000 } else { 20_000 };
+    let default_app_ms = if accel.is_tcg() { 45_000 } else { 15_000 };
+
+    for (idx, sc) in svc.sidecars.iter().enumerate() {
+        let ready_ms = sc.ready_timeout_ms.unwrap_or(default_sidecar_ms);
+        if let Some(slot) = &disks.sidecar_slots[idx] {
+            let mut argv = Vec::new();
+            if !sc.program.is_empty() {
+                argv.push(sc.program.clone());
+            }
+            argv.extend(sc.args.iter().cloned());
+            let spec = ContainerSpec {
+                name: sc.name.clone(),
+                disk_slot: slot.clone(),
+                argv,
+                env: sc.env.clone(),
+                working_dir: sc.working_dir.clone(),
+                user: sc.user.clone(),
+                volume_mounts: build_container_volume_mounts(&sc.name, &sc.data_mounts),
+                pod_hosts: pod_hosts.clone(),
+                upper_tmpfs_mb: upper_mb,
+                ready_tcp: sc.ready_tcp.clone(),
+                ready_http_path: None,
+                ready_cmd: sc.ready_cmd.clone(),
+                ready_timeout_ms: ready_ms,
+            };
+            vm.container_start(spec)
+                .await
+                .with_context(|| format!("failed to start container sidecar {}", sc.name))?;
+        } else {
+            vm.service_start(
+                &sc.program,
+                sc.args.clone(),
+                sc.env.clone(),
+                sc.ready_tcp.clone(),
+                None,
+                ready_ms,
+            )
+            .await
+            .with_context(|| format!("failed to start sidecar {}", sc.name))?;
+        }
+    }
+
+    let (_, health_path) = parse_method_path(&svc.health)?;
+    let probe_host = if probe_net_ip { "10.77.0.1" } else { "127.0.0.1" };
+    let ready_addr = format!("{probe_host}:{}", svc.port);
+    let app_ready_ms = svc.ready_timeout_ms.unwrap_or(default_app_ms);
+
+    let res = if let Some(slot) = &disks.app_slot {
+        let mut argv = Vec::new();
+        if !svc.program.is_empty() {
+            argv.push(svc.program.clone());
+        }
+        argv.extend(svc.args.iter().cloned());
+        let spec = ContainerSpec {
+            name: svc.name.clone(),
+            disk_slot: slot.clone(),
+            argv,
+            env: svc.env.clone(),
+            working_dir: svc.working_dir.clone(),
+            user: svc.user.clone(),
+            volume_mounts: build_container_volume_mounts(&svc.name, &svc.data_mounts),
+            pod_hosts,
+            upper_tmpfs_mb: upper_mb,
+            ready_tcp: Some(ready_addr.clone()),
+            ready_http_path: Some(health_path),
+            ready_cmd: svc.ready_cmd.clone(),
+            ready_timeout_ms: app_ready_ms,
+        };
+        vm.container_start(spec).await
+    } else {
         vm.service_start(
-            &sc.program,
-            sc.args.clone(),
-            sc.env.clone(),
-            sc.ready_tcp.clone(),
-            None,
-            10_000,
+            &svc.program,
+            svc.args.clone(),
+            svc.env.clone(),
+            Some(ready_addr.clone()),
+            Some(health_path),
+            app_ready_ms,
         )
         .await
-        .with_context(|| format!("failed to start sidecar {}", sc.name))?;
-    }
-    let (_, health_path) = parse_method_path(&svc.health)?;
-    vm.service_start(
-        &svc.program,
-        svc.args.clone(),
-        svc.env.clone(),
-        Some(format!("127.0.0.1:{}", svc.port)),
-        Some(health_path),
-        12_000,
-    )
-    .await
-    .with_context(|| format!("failed to start HTTP service {}", svc.name))?;
+    };
+    res.with_context(|| {
+        format!(
+            "failed to start HTTP service {} (ready_addr={ready_addr}; ensure your app binds 0.0.0.0:{})",
+            svc.name, svc.port
+        )
+    })?;
     Ok(())
 }
 
@@ -580,25 +976,20 @@ fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>>
     Ok(out)
 }
 
-/// Execute the full Zero-Adapter HTTP Service / Payment Ledger Merge Gate.
+/// Execute the full Zero-Adapter HTTP Service Merge Gate (supports both Payment Ledger
+/// `[workload.http]` and unified Idempotent Webhook/CRUD `[workload.webhook]`, on static/musl
+/// binaries OR rootless OCI container pods!).
 pub async fn run_http_service_gate(
     assets: &GuestAssets,
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
 ) -> Result<HttpGateReport> {
+    if let Some(wh) = &cfg.webhook {
+        return run_webhook_http_gate(assets, base_disk, cfg, wh).await;
+    }
     assets.validate()?;
-    let tools_path = PathBuf::from(&cfg.service.tools_img);
-    if !tools_path.is_file() {
-        bail!("missing service tools_img at {}", tools_path.display());
-    }
-    let tools_sha256 = compute_file_sha256(&tools_path)?;
-    if let Some(expected) = &cfg.service.tools_sha256 {
-        anyhow::ensure!(
-            &tools_sha256 == expected,
-            "tools_sha256 mismatch for {}: expected {expected}, got {tools_sha256}",
-            tools_path.display()
-        );
-    }
+    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
+    let tools_sha256 = resolved_disks.tools_sha256.clone();
     let transfers = plan_transfers(&cfg.workload)?;
     let ledger_spec = LedgerSpec {
         initial_balances: cfg
@@ -615,7 +1006,7 @@ pub async fn run_http_service_gate(
     let work_root = tmp.path().to_path_buf();
 
     // Use 2-VM nemesis-net topology on KVM (true L2 asymmetric response blackhole!),
-    // or lean 1-VM loopback mode on TCG so free GitHub Actions runs finish in <14s.
+    // or lean 1-VM loopback mode on TCG so non-KVM CI runs finish fast.
     let use_two_vm_net = cfg.accel == VmAccel::Kvm && cfg.faults.network_chaos;
     let sw = if use_two_vm_net {
         Some(
@@ -633,8 +1024,8 @@ pub async fn run_http_service_gate(
     let srv_dir = work_root.join("srv1");
     std::fs::create_dir_all(&srv_dir)?;
     let srv_nbd_sock = srv_dir.join("nbd.sock");
-    let srv_store =
-        BlockStore::new(base_disk.as_ref().clone()).with_barrier_recording(cfg.faults.power_cut);
+    // Defer barrier recording until AFTER startup + seeding to avoid cloning initdb sectors!
+    let srv_store = BlockStore::new(base_disk.as_ref().clone()).with_barrier_recording(false);
     let srv_nbd = NbdServerHandle::start(
         srv_nbd_sock.clone(),
         srv_store,
@@ -644,7 +1035,8 @@ pub async fn run_http_service_gate(
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
-    srv_vm_cfg.tools_disk = Some(tools_path.clone());
+    srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
+    srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
     if let Some(s) = sw.as_ref() {
         srv_vm_cfg.net = Some(VmNetConfig {
             node_id: 1,
@@ -726,9 +1118,10 @@ pub async fn run_http_service_gate(
 
     let live_res: Result<()> = async {
         // Start unmodified HTTP service + optional sidecars on Server VM 1.
-        start_service_stack(&mut srv_vm, &cfg.service).await?;
+        start_service_stack(&mut srv_vm, &cfg.service, &resolved_disks, cfg.accel, use_two_vm_net)
+            .await?;
 
-        // Seed initial accounts cleanly before recording workload barriers.
+        // Seed initial accounts cleanly before enabling NBD barrier recording.
         let (seed_method, seed_path) = parse_method_path(&cfg.workload.http.seed)?;
         let seed_url = format!("{base_url}{seed_path}");
         for acct in &cfg.workload.accounts {
@@ -750,6 +1143,9 @@ pub async fn run_http_service_gate(
         }
 
         post_seed_flush_epoch = srv_nbd.flushes_seen();
+        if cfg.faults.power_cut {
+            srv_nbd.set_barrier_recording(true);
+        }
 
         // Execute transfers with network chaos (TCP-payload response blackhole + retry,
         // concurrent duplicate storm) and record flush-epoch progress per transfer.
@@ -1033,6 +1429,7 @@ pub async fn run_http_service_gate(
             None,
             None,
             &attempts,
+            &[],
             attempts.len(),
             live_committed,
             0,
@@ -1078,7 +1475,7 @@ pub async fn run_http_service_gate(
         .filter(|b| b.flush_epoch_after > post_seed_flush_epoch)
         .collect();
 
-    let max_barriers = if cfg.accel == VmAccel::TcgIcount {
+    let max_barriers = if cfg.accel.is_tcg() {
         2usize
     } else {
         12usize
@@ -1106,7 +1503,7 @@ pub async fn run_http_service_gate(
             }
         }
 
-        let policies: Vec<CrashPolicy> = if cfg.accel == VmAccel::TcgIcount {
+        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() {
             vec![CrashPolicy::DropAllUnflushed]
         } else {
             let mut ps = vec![CrashPolicy::DropAllUnflushed];
@@ -1178,13 +1575,14 @@ pub async fn run_http_service_gate(
         });
 
     let total_candidates = candidates.len();
-    let jobs = if cfg.accel == VmAccel::TcgIcount {
+    let jobs = if cfg.accel.is_tcg() {
         1
     } else {
         cfg.jobs.max(1)
     };
     let sem = Arc::new(Semaphore::new(jobs));
     let mut join_set = JoinSet::new();
+    let disks_arc = Arc::new(resolved_disks);
 
     for (idx, cand) in candidates.into_iter().enumerate() {
         let permit = Arc::clone(&sem).acquire_owned().await?;
@@ -1192,7 +1590,7 @@ pub async fn run_http_service_gate(
         let svc_c = cfg.service.clone();
         let wl_c = cfg.workload.clone();
         let lspec_c = ledger_spec.clone();
-        let tools_c = tools_path.clone();
+        let disks_c = Arc::clone(&disks_arc);
         let sq_check_c = cfg.sqlite_integrity_check.clone();
         let accel_c = cfg.accel;
         let retry_tx_c = if cand.do_post_crash_retry {
@@ -1214,7 +1612,7 @@ pub async fn run_http_service_gate(
                 &svc_c,
                 &wl_c,
                 &lspec_c,
-                &tools_c,
+                &disks_c,
                 sq_check_c.as_deref(),
                 accel_c,
                 &work_dir,
@@ -1270,7 +1668,11 @@ pub async fn run_http_service_gate(
     }
 
     if let Some((cand, retry_key, viols)) = first_fail {
-        let patch = CowDiskPatch::from_snapshot(&cand.snapshot)?;
+        let patch = if cand.snapshot.dirty_sector_count() <= 150_000 {
+            Some(CowDiskPatch::from_snapshot(&cand.snapshot)?)
+        } else {
+            None
+        };
         return finalize_http_failure(
             cfg,
             base_disk,
@@ -1278,9 +1680,10 @@ pub async fn run_http_service_gate(
             viols,
             &cand.label,
             Some(cand.flush_num),
-            Some(patch),
+            patch,
             retry_key,
             &cand.attempts_at_cut,
+            &[],
             attempts.len(),
             live_committed,
             evaluated,
@@ -1339,7 +1742,7 @@ async fn evaluate_http_recovery_candidate(
     svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
     ledger_spec: &LedgerSpec,
-    tools_path: &Path,
+    disks: &ResolvedServiceDisks,
     sqlite_integrity_check: Option<&str>,
     accel: VmAccel,
     work_dir: &Path,
@@ -1355,7 +1758,8 @@ async fn evaluate_http_recovery_candidate(
 
     let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
     vm_cfg.memory_mb = svc.memory_mb;
-    vm_cfg.tools_disk = Some(tools_path.to_path_buf());
+    vm_cfg.tools_disk = disks.tools_disk.clone();
+    vm_cfg.container_disks = disks.container_disks.clone();
     vm_cfg.require_mount_ok = false;
 
     let mut vm = match RunningVm::boot(vm_cfg).await {
@@ -1388,38 +1792,9 @@ async fn evaluate_http_recovery_candidate(
             return Ok(());
         }
 
-        // Optional SQLite integrity_check before restarting service (preserving subpaths under /mnt/data!).
-        if let Some(db_path) = sqlite_integrity_check {
-            let db_rel = db_path
-                .strip_prefix("/mnt/data/")
-                .unwrap_or(db_path)
-                .trim_start_matches('/');
-            match vm.sqlite_verify(db_rel).await {
-                Ok(sv) => {
-                    if !sv.db_exists || !sv.integrity_ok || sv.remounted_ro || sv.ext4_errors_count > 0
-                    {
-                        violations.push(Violation {
-                            kind: ViolationKind::IntegrityCorruption,
-                            message: format!(
-                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} remounted_ro={} ext4_errs={}",
-                                sv.db_exists, sv.integrity_output, sv.remounted_ro, sv.ext4_errors_count
-                            ),
-                        });
-                    }
-                }
-                Err(e) => {
-                    violations.push(Violation {
-                        kind: ViolationKind::IntegrityCorruption,
-                        message: format!(
-                            "sqlite_verify RPC failed for {db_rel:?} at {phase}: {e:#}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        // Restart unmodified HTTP service on crashed disk!
-        if let Err(e) = start_service_stack(&mut vm, svc).await {
+        // Restart unmodified HTTP service / container pod on crashed disk BEFORE sqlite_verify
+        // so UID-0 sqlite3 never creates root:root `-shm` files before non-root containers start!
+        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false).await {
             violations.push(Violation {
                 kind: ViolationKind::RecoveryHealthViolation,
                 message: format!("HTTP service failed to restart at {phase}: {e:#}"),
@@ -1518,6 +1893,38 @@ async fn evaluate_http_recovery_candidate(
             }
         }
 
+        // Stop service cleanly before optional SQLite integrity_check so UID-0 sqlite3
+        // never races live connections or leaves root:root `-shm` files for non-root containers!
+        let _ = vm.service_stop().await;
+        if let Some(db_path) = sqlite_integrity_check {
+            let db_rel = translate_sqlite_path_for_guest(db_path, svc);
+            match vm.sqlite_verify(&db_rel).await {
+                Ok(sv) => {
+                    if !sv.db_exists
+                        || !sv.integrity_ok
+                        || sv.remounted_ro
+                        || sv.ext4_errors_count > 0
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::IntegrityCorruption,
+                            message: format!(
+                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} remounted_ro={} ext4_errs={}",
+                                sv.db_exists, sv.integrity_output, sv.remounted_ro, sv.ext4_errors_count
+                            ),
+                        });
+                    }
+                }
+                Err(e) => {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "sqlite_verify RPC failed for {db_rel:?} at {phase}: {e:#}"
+                        ),
+                    });
+                }
+            }
+        }
+
         match vm.ext4_health().await {
             Ok((ro, errs)) => {
                 if ro || errs > 0 {
@@ -1562,6 +1969,7 @@ fn finalize_http_failure(
     cow_patch: Option<CowDiskPatch>,
     post_crash_replay_key: Option<String>,
     cut_attempts: &[TransferAttempt],
+    cut_webhook_attempts: &[WebhookAttempt],
     live_attempted: usize,
     live_committed: usize,
     evaluated: usize,
@@ -1594,10 +2002,17 @@ fn finalize_http_failure(
         } else {
             None
         };
-        let mut svc_spec = cfg.service.clone();
-        svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+        let mut svc_spec = redact_service_for_seed(&cfg.service);
+        if !tools_sha256.is_empty() {
+            svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+        }
         let exact_disk_attempts = if patch_file.is_some() {
             cut_attempts.to_vec()
+        } else {
+            Vec::new()
+        };
+        let exact_disk_webhook_attempts = if patch_file.is_some() {
+            cut_webhook_attempts.to_vec()
         } else {
             Vec::new()
         };
@@ -1607,6 +2022,7 @@ fn finalize_http_failure(
             nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
             service: svc_spec,
             workload: cfg.workload.clone(),
+            webhook: cfg.webhook.clone(),
             faults: cfg.faults.clone(),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
             accel: cfg.accel,
@@ -1615,6 +2031,7 @@ fn finalize_http_failure(
             post_crash_replay_key,
             exact_disk_patch_file: patch_file,
             exact_disk_attempts,
+            exact_disk_webhook_attempts,
         };
         let pretty = serde_json::to_string_pretty(&seed)?;
         let encoded = if pretty.len() <= 4800 {
@@ -1666,85 +2083,109 @@ pub async fn replay_http_service_seed(
         seed.schema_version,
         SCHEMA_VERSION
     );
-    if !seed.base_disk_sha256.is_empty() && base_disk.sha256() != seed.base_disk_sha256 {
-        bail!(
-            "base disk SHA-256 mismatch: http_service_seed expects {}, local base disk is {}",
-            seed.base_disk_sha256,
-            base_disk.sha256()
-        );
-    }
+
+    // Auto-select 256 MiB ext4 base disk if the seed was recorded on it!
+    let effective_base_disk = if !seed.base_disk_sha256.is_empty()
+        && base_disk.sha256() != seed.base_disk_sha256
+    {
+        if let Some(p256) = assets.base_ext4_256m() {
+            let d256 = Arc::new(BaseDisk::from_file(&p256)?);
+            if d256.sha256() == seed.base_disk_sha256 {
+                d256
+            } else {
+                bail!(
+                    "base disk SHA-256 mismatch: http_service_seed expects {}, local base disks are {} (32m) and {} (256m)",
+                    seed.base_disk_sha256,
+                    base_disk.sha256(),
+                    d256.sha256()
+                );
+            }
+        } else {
+            bail!(
+                "base disk SHA-256 mismatch: http_service_seed expects {}, local base disk is {}",
+                seed.base_disk_sha256,
+                base_disk.sha256()
+            );
+        }
+    } else {
+        Arc::clone(base_disk)
+    };
+
     let accel = accel_override.unwrap_or(seed.accel);
     let has_override = service_override.is_some();
     let mut service = service_override.unwrap_or_else(|| seed.service.clone());
-    let resolved_img = {
-        let p = PathBuf::from(&service.tools_img);
-        if p.is_absolute() || p.is_file() {
-            p
-        } else {
-            seed_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(p)
-        }
-    };
-    if !resolved_img.is_file() {
-        bail!("missing HTTP service tools_img at {}", resolved_img.display());
+    let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+    let resolved_disks = resolve_and_verify_service_disks(&service, Some(seed_dir), !has_override)?;
+    if let Some(tp) = &resolved_disks.tools_disk {
+        service.tools_img = tp.display().to_string();
     }
-    if !has_override {
-        if let Some(expected_sha) = &service.tools_sha256 {
-            let actual_sha = compute_file_sha256(&resolved_img)?;
-            anyhow::ensure!(
-                &actual_sha == expected_sha,
-                "tools_sha256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
-                resolved_img.display()
-            );
-        }
-    }
-    service.tools_img = resolved_img.display().to_string();
 
     let start = Instant::now();
     if exact_disk {
         let patch_rel = seed.exact_disk_patch_file.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
-                "HTTP seed {} was caught live (no exact_disk_patch_file); replay without --exact-disk",
+                "HTTP seed {} has no exact_disk_patch_file (live-only or oversized DB disk); replay without --exact-disk",
                 seed_path.display()
             )
         })?;
-        let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
         let patch_path = resolve_confined_rel_path(seed_dir, patch_rel)?;
         let patch: CowDiskPatch = serde_json::from_str(&std::fs::read_to_string(&patch_path)?)?;
-        let snap = patch.apply_to_base(base_disk.as_ref().clone())?;
-        let ledger_spec = LedgerSpec {
-            initial_balances: seed
-                .workload
-                .accounts
-                .iter()
-                .map(|a| (a.clone(), seed.workload.initial_balance))
-                .collect(),
-            min_balance: seed.workload.min_balance,
-        };
-        let retry_tx = seed.post_crash_replay_key.as_deref().and_then(|rk| {
-            plan_transfers(&seed.workload)
-                .ok()?
-                .into_iter()
-                .find(|t| t.key == rk)
-        });
+        let snap = patch.apply_to_base(effective_base_disk.as_ref().clone())?;
         let tmp = TempDirGuard::new("nemesis-http-exact")?;
-        let (viols, _budget_exceeded) = evaluate_http_recovery_candidate(
-            assets,
-            &service,
-            &seed.workload,
-            &ledger_spec,
-            &resolved_img,
-            seed.sqlite_integrity_check.as_deref(),
-            accel,
-            tmp.path(),
-            snap,
-            seed.exact_disk_attempts.clone(),
-            retry_tx.as_ref(),
-            &seed.expected_failure.phase,
-        )
-        .await?;
+        let viols = if let Some(wh) = &seed.webhook {
+            let retry_evt = seed.post_crash_replay_key.as_deref().and_then(|rk| {
+                plan_webhook_events(seed.workload.ops, wh)
+                    .into_iter()
+                    .find(|e| e.event_id == rk)
+            });
+            let (v, _) = evaluate_webhook_recovery_candidate(
+                assets,
+                &service,
+                wh,
+                &resolved_disks,
+                seed.sqlite_integrity_check.as_deref(),
+                accel,
+                tmp.path(),
+                snap,
+                seed.exact_disk_webhook_attempts.clone(),
+                retry_evt.as_ref(),
+                &seed.expected_failure.phase,
+            )
+            .await?;
+            v
+        } else {
+            let ledger_spec = LedgerSpec {
+                initial_balances: seed
+                    .workload
+                    .accounts
+                    .iter()
+                    .map(|a| (a.clone(), seed.workload.initial_balance))
+                    .collect(),
+                min_balance: seed.workload.min_balance,
+            };
+            let retry_tx = seed.post_crash_replay_key.as_deref().and_then(|rk| {
+                plan_transfers(&seed.workload)
+                    .ok()?
+                    .into_iter()
+                    .find(|t| t.key == rk)
+            });
+            let (v, _) = evaluate_http_recovery_candidate(
+                assets,
+                &service,
+                &seed.workload,
+                &ledger_spec,
+                &resolved_disks,
+                seed.sqlite_integrity_check.as_deref(),
+                accel,
+                tmp.path(),
+                snap,
+                seed.exact_disk_attempts.clone(),
+                retry_tx.as_ref(),
+                &seed.expected_failure.phase,
+            )
+            .await?;
+            v
+        };
         let reproduced = !viols.is_empty();
         let mut kinds: Vec<ViolationKind> = viols.iter().map(|v| v.kind).collect();
         kinds.sort();
@@ -1761,13 +2202,14 @@ pub async fn replay_http_service_seed(
     let cfg = HttpGateConfig {
         service,
         workload: seed.workload,
+        webhook: seed.webhook,
         faults: seed.faults,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
-        jobs: 4,
+        jobs: 2,
         out_dir: None,
     };
-    let report = run_http_service_gate(assets, base_disk, &cfg).await?;
+    let report = run_http_service_gate(assets, &effective_base_disk, &cfg).await?;
     let actual_kinds = report
         .failure_signature
         .as_ref()
@@ -1781,6 +2223,1030 @@ pub async fn replay_http_service_seed(
         wall_ms: start.elapsed().as_millis() as u64,
         violations: report.violations,
     })
+}
+
+// ============================================================================
+// Unified Generic Idempotent Webhook / CRUD Gate (`[workload.webhook]`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct PlannedWebhookEvent {
+    event_id: String,
+    seq: u64,
+    body: String,
+    expected_fields: BTreeMap<String, serde_json::Value>,
+}
+
+fn plan_webhook_events(ops: usize, wh: &HttpWebhookWorkloadSpec) -> Vec<PlannedWebhookEvent> {
+    let mut out = Vec::with_capacity(ops);
+    for i in 0..ops {
+        let seq = (i as u64) + 1;
+        let event_id = format!("evt-{seq:04}");
+        let body = render_template(
+            &wh.body,
+            &[
+                ("event_id", event_id.clone()),
+                ("key", event_id.clone()),
+                ("idempotency_key", event_id.clone()),
+                ("seq", seq.to_string()),
+            ],
+        );
+        let mut expected_fields = BTreeMap::new();
+        if !wh.check_fields.is_empty() {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&body) {
+                for f in &wh.check_fields {
+                    if let Some(v) = map.get(f) {
+                        expected_fields.insert(f.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        out.push(PlannedWebhookEvent {
+            event_id,
+            seq,
+            body,
+            expected_fields,
+        });
+    }
+    out
+}
+
+async fn query_webhook_observation(
+    caller_vm: &mut RunningVm,
+    base_url: &str,
+    wh: &HttpWebhookWorkloadSpec,
+    event_ids: &[String],
+) -> Result<WebhookListObservation> {
+    if let Some(list_ep) = &wh.list {
+        let (method, path) = parse_method_path(list_ep)?;
+        let url = format!("{base_url}{path}");
+        let (out, parsed) =
+            send_http_via_vm(caller_vm, &method, &url, &BTreeMap::new(), "", 1, 5_000).await?;
+        let resp = parsed.ok_or_else(|| {
+            anyhow::anyhow!(
+                "webhook list GET {url} failed (ok={} timed_out={} err={:?})",
+                out.ok,
+                out.timed_out,
+                out.error
+            )
+        })?;
+        if !matches!(resp.status, Some(200..=299)) {
+            bail!(
+                "webhook list {url} returned non-2xx {:?}: {}",
+                resp.status,
+                resp.body.trim()
+            );
+        }
+        return parse_webhook_list_json(&resp.body, &wh.list_path, &wh.match_field);
+    }
+
+    if let Some(lookup_tpl) = &wh.lookup {
+        let (method, path_tpl) = parse_method_path(lookup_tpl)?;
+        let mut items_by_key: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for eid in event_ids {
+            let path = render_template(
+                &path_tpl,
+                &[
+                    ("event_id", eid.clone()),
+                    ("key", eid.clone()),
+                    ("idempotency_key", eid.clone()),
+                ],
+            );
+            let url = format!("{base_url}{path}");
+            let (out, parsed) =
+                send_http_via_vm(caller_vm, &method, &url, &BTreeMap::new(), "", 1, 4_000).await?;
+            let resp = parsed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "webhook lookup {url} failed (ok={} timed_out={} err={:?})",
+                    out.ok,
+                    out.timed_out,
+                    out.error
+                )
+            })?;
+            match resp.status {
+                Some(200..=299) => {
+                    let val = serde_json::from_str::<serde_json::Value>(&resp.body)
+                        .unwrap_or_else(|_| serde_json::json!({ &wh.match_field: eid }));
+                    items_by_key.entry(eid.clone()).or_default().push(val);
+                }
+                Some(404) => {}
+                other => {
+                    bail!(
+                        "webhook lookup {url} returned unexpected status {other:?}: {}",
+                        resp.body.trim()
+                    );
+                }
+            }
+        }
+        return Ok(WebhookListObservation {
+            items_by_key,
+            truncated: false,
+        });
+    }
+
+    bail!("[workload.webhook] must configure at least one of `list` or `lookup`")
+}
+
+fn canonical_webhook_attempts_digest(cut_attempts: &[WebhookAttempt]) -> String {
+    let mut h = Sha256::new();
+    for a in cut_attempts {
+        let tag = match &a.outcome {
+            WebhookOutcome::Committed => "C",
+            WebhookOutcome::Rejected { .. } => "R",
+            WebhookOutcome::Indeterminate { .. } => "I",
+        };
+        h.update(format!("{}:{}:{}|", a.event_id, a.seq, tag).as_bytes());
+    }
+    let bytes = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &bytes[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+async fn run_webhook_http_gate(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &HttpGateConfig,
+    wh: &HttpWebhookWorkloadSpec,
+) -> Result<HttpGateReport> {
+    assets.validate()?;
+    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
+    let tools_sha256 = resolved_disks.tools_sha256.clone();
+    let events = plan_webhook_events(cfg.workload.ops.max(1), wh);
+    let can_test_idempotency = wh.idempotent
+        && (!wh.idempotency_header.trim().is_empty()
+            || wh.body.contains("{{event_id}}")
+            || wh.body.contains("{{idempotency_key}}"));
+
+    let start = Instant::now();
+    let tmp = TempDirGuard::new("nemesis-webhook-gate")?;
+    let work_root = tmp.path().to_path_buf();
+
+    let use_two_vm_net = cfg.accel == VmAccel::Kvm && cfg.faults.network_chaos;
+    let sw = if use_two_vm_net {
+        Some(
+            NetSwitchHandle::start(NetSwitchConfig {
+                nodes: vec![1, 10],
+                socket_dir: work_root.join("net"),
+                seed: cfg.faults.base_seed,
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let srv_dir = work_root.join("srv1");
+    std::fs::create_dir_all(&srv_dir)?;
+    let srv_nbd_sock = srv_dir.join("nbd.sock");
+    let srv_store = BlockStore::new(base_disk.as_ref().clone()).with_barrier_recording(false);
+    let srv_nbd = NbdServerHandle::start(
+        srv_nbd_sock.clone(),
+        srv_store,
+        NbdServerOptions::default(),
+    )
+    .await?;
+
+    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    srv_vm_cfg.memory_mb = cfg.service.memory_mb;
+    srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
+    srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
+    if let Some(s) = sw.as_ref() {
+        srv_vm_cfg.net = Some(VmNetConfig {
+            node_id: 1,
+            socket: s.socket_path(1).unwrap().to_path_buf(),
+            mac: NetSwitchHandle::mac_for_node(1),
+        });
+    }
+
+    let (mut srv_vm, mut client_vm_opt, client_nbd_opt) = if let Some(s) = sw.as_ref() {
+        let cli_dir = work_root.join("cli10");
+        std::fs::create_dir_all(&cli_dir)?;
+        let cli_nbd_sock = cli_dir.join("nbd.sock");
+        let cli_nbd = NbdServerHandle::start(
+            cli_nbd_sock.clone(),
+            BlockStore::new(base_disk.as_ref().clone()),
+            NbdServerOptions::default(),
+        )
+        .await?;
+        let mut cli_vm_cfg = VmConfig::new(assets.clone(), cli_nbd_sock, &cli_dir, cfg.accel);
+        cli_vm_cfg.memory_mb = 128;
+        cli_vm_cfg.net = Some(VmNetConfig {
+            node_id: 10,
+            socket: s.socket_path(10).unwrap().to_path_buf(),
+            mac: NetSwitchHandle::mac_for_node(10),
+        });
+        let (srv_res, cli_res) = tokio::join!(RunningVm::boot(srv_vm_cfg), RunningVm::boot(cli_vm_cfg));
+        match (srv_res, cli_res) {
+            (Ok(sv), Ok(cv)) => (sv, Some(cv), Some(cli_nbd)),
+            (Ok(sv), Err(e)) => {
+                let _ = sv.kill_hard().await;
+                let _ = srv_nbd.shutdown().await;
+                let _ = cli_nbd.shutdown().await;
+                if let Some(sw_h) = sw {
+                    sw_h.shutdown().await;
+                }
+                return Err(e).context("failed booting webhook client microVM");
+            }
+            (Err(e), Ok(cv)) => {
+                let _ = cv.kill_hard().await;
+                let _ = srv_nbd.shutdown().await;
+                let _ = cli_nbd.shutdown().await;
+                if let Some(sw_h) = sw {
+                    sw_h.shutdown().await;
+                }
+                return Err(e).context("failed booting webhook server microVM");
+            }
+            (Err(e), Err(_)) => {
+                let _ = srv_nbd.shutdown().await;
+                let _ = cli_nbd.shutdown().await;
+                if let Some(sw_h) = sw {
+                    sw_h.shutdown().await;
+                }
+                return Err(e).context("failed booting webhook microVMs");
+            }
+        }
+    } else {
+        match RunningVm::boot(srv_vm_cfg).await {
+            Ok(sv) => (sv, None, None),
+            Err(e) => {
+                let _ = srv_nbd.shutdown().await;
+                return Err(e).context("failed booting webhook server microVM");
+            }
+        }
+    };
+
+    let base_url = if client_vm_opt.is_some() {
+        format!("http://10.77.0.1:{}", cfg.service.port)
+    } else {
+        format!("http://127.0.0.1:{}", cfg.service.port)
+    };
+
+    let mut attempts: Vec<WebhookAttempt> = Vec::new();
+    let mut op_flush_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
+    let mut post_init_flush_epoch = 0u64;
+    let mut writes_before_workload = 0u64;
+    let mut writes_after_workload = 0u64;
+    let mut live_violations = Vec::new();
+    let mut live_inconclusive = false;
+
+    let live_res: Result<()> = async {
+        start_service_stack(
+            &mut srv_vm,
+            &cfg.service,
+            &resolved_disks,
+            cfg.accel,
+            use_two_vm_net,
+        )
+        .await?;
+
+        post_init_flush_epoch = srv_nbd.flushes_seen();
+        writes_before_workload = srv_nbd.writes_seen();
+        if cfg.faults.power_cut {
+            srv_nbd.set_barrier_recording(true);
+        }
+
+        let (mut_method, mut_path) = parse_method_path(&wh.mutate)?;
+        let mut_url = format!("{base_url}{mut_path}");
+        let mut attempt_seq = 1u64;
+
+        for (idx, ev) in events.iter().enumerate() {
+            let mut headers = BTreeMap::new();
+            headers.insert("Content-Type".to_string(), "application/json".to_string());
+            if !wh.idempotency_header.trim().is_empty() {
+                headers.insert(wh.idempotency_header.clone(), ev.event_id.clone());
+            }
+
+            // Optional true guest `-ENOSPC` injection on the penultimate event (when ops >= 3).
+            let do_enospc = cfg.faults.enospc && events.len() >= 3 && idx + 1 == events.len();
+            if do_enospc {
+                let _ = srv_vm.fill_disk(cfg.faults.enospc_leave_bytes).await;
+            }
+
+            let att_before = attempts.len();
+            let flush_before = srv_nbd.flushes_seen();
+
+            let do_blackhole =
+                !do_enospc && can_test_idempotency && cfg.faults.network_chaos && idx == 1;
+            let do_concurrent_dup =
+                !do_enospc && can_test_idempotency && cfg.faults.network_chaos && idx == 2;
+
+            if do_blackhole {
+                if let Some(s) = sw.as_ref() {
+                    s.block_after_tcp_payload(10, 1, 1, 10);
+                    let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+                    let (_, r1) = send_http_via_vm(
+                        caller,
+                        &mut_method,
+                        &mut_url,
+                        &headers,
+                        &ev.body,
+                        1,
+                        900,
+                    )
+                    .await?;
+                    let out1 = r1
+                        .and_then(|r| r.attempts.into_iter().next())
+                        .map(|a| classify_webhook_attempt(&a))
+                        .unwrap_or(WebhookOutcome::Indeterminate {
+                            reason: "response blackhole timeout".to_string(),
+                        });
+                    attempts.push(WebhookAttempt {
+                        attempt_id: attempt_seq,
+                        event_id: ev.event_id.clone(),
+                        seq: ev.seq,
+                        expected_fields: ev.expected_fields.clone(),
+                        outcome: out1,
+                    });
+                    attempt_seq += 1;
+                    s.heal_all();
+                    let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+                    let (_, r2) = send_http_via_vm(
+                        caller,
+                        &mut_method,
+                        &mut_url,
+                        &headers,
+                        &ev.body,
+                        1,
+                        5_000,
+                    )
+                    .await?;
+                    let out2 = r2
+                        .and_then(|r| r.attempts.into_iter().next())
+                        .map(|a| classify_webhook_attempt(&a))
+                        .unwrap_or(WebhookOutcome::Indeterminate {
+                            reason: "blackhole retry failed".to_string(),
+                        });
+                    attempts.push(WebhookAttempt {
+                        attempt_id: attempt_seq,
+                        event_id: ev.event_id.clone(),
+                        seq: ev.seq,
+                        expected_fields: ev.expected_fields.clone(),
+                        outcome: out2,
+                    });
+                    attempt_seq += 1;
+                } else {
+                    for _ in 0..2 {
+                        let (_, r) = send_http_via_vm(
+                            &mut srv_vm,
+                            &mut_method,
+                            &mut_url,
+                            &headers,
+                            &ev.body,
+                            1,
+                            5_000,
+                        )
+                        .await?;
+                        let out = r
+                            .and_then(|resp| resp.attempts.into_iter().next())
+                            .map(|a| classify_webhook_attempt(&a))
+                            .unwrap_or(WebhookOutcome::Indeterminate {
+                                reason: "loopback retry failed".to_string(),
+                            });
+                        attempts.push(WebhookAttempt {
+                            attempt_id: attempt_seq,
+                            event_id: ev.event_id.clone(),
+                            seq: ev.seq,
+                            expected_fields: ev.expected_fields.clone(),
+                            outcome: out,
+                        });
+                        attempt_seq += 1;
+                    }
+                }
+            } else if do_concurrent_dup {
+                if let Some(s) = sw.as_ref() {
+                    s.set_duplicate_pct(15);
+                }
+                let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+                let (_, r) = send_http_via_vm(
+                    caller,
+                    &mut_method,
+                    &mut_url,
+                    &headers,
+                    &ev.body,
+                    3,
+                    5_000,
+                )
+                .await?;
+                if let Some(s) = sw.as_ref() {
+                    s.heal_all();
+                }
+                let sub_atts = r.map(|resp| resp.attempts).unwrap_or_default();
+                if sub_atts.is_empty() {
+                    attempts.push(WebhookAttempt {
+                        attempt_id: attempt_seq,
+                        event_id: ev.event_id.clone(),
+                        seq: ev.seq,
+                        expected_fields: ev.expected_fields.clone(),
+                        outcome: WebhookOutcome::Indeterminate {
+                            reason: "concurrent dup storm failed".to_string(),
+                        },
+                    });
+                    attempt_seq += 1;
+                } else {
+                    for a in sub_atts {
+                        attempts.push(WebhookAttempt {
+                            attempt_id: attempt_seq,
+                            event_id: ev.event_id.clone(),
+                            seq: ev.seq,
+                            expected_fields: ev.expected_fields.clone(),
+                            outcome: classify_webhook_attempt(&a),
+                        });
+                        attempt_seq += 1;
+                    }
+                }
+            } else {
+                let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+                let (_, r) = send_http_via_vm(
+                    caller,
+                    &mut_method,
+                    &mut_url,
+                    &headers,
+                    &ev.body,
+                    1,
+                    5_000,
+                )
+                .await?;
+                let out = r
+                    .and_then(|resp| resp.attempts.into_iter().next())
+                    .map(|a| classify_webhook_attempt(&a))
+                    .unwrap_or(WebhookOutcome::Indeterminate {
+                        reason: "webhook HTTP call failed".to_string(),
+                    });
+                attempts.push(WebhookAttempt {
+                    attempt_id: attempt_seq,
+                    event_id: ev.event_id.clone(),
+                    seq: ev.seq,
+                    expected_fields: ev.expected_fields.clone(),
+                    outcome: out,
+                });
+                attempt_seq += 1;
+            }
+
+            if do_enospc {
+                let _ = srv_vm.release_disk().await;
+            }
+
+            let flush_after = srv_nbd.flushes_seen();
+            op_flush_milestones.push((flush_before, flush_after, att_before, attempts.len()));
+        }
+
+        let all_ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
+        let obs_res = {
+            let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+            query_webhook_observation(caller, &base_url, wh, &all_ids).await
+        };
+        match obs_res {
+            Ok(obs) => {
+                let verdict =
+                    evaluate_webhook_oracle(&attempts, &obs, &wh.check_fields, wh.idempotent, "live");
+                live_inconclusive |= verdict.inconclusive;
+                live_violations.extend(verdict.violations);
+            }
+            Err(e) => {
+                live_violations.push(Violation {
+                    kind: ViolationKind::RecoveryHealthViolation,
+                    message: format!("live webhook observation failed: {e:#}"),
+                });
+            }
+        }
+
+        let _ = srv_vm.trigger_writeback().await;
+        writes_after_workload = srv_nbd.writes_seen();
+        Ok(())
+    }
+    .await;
+
+    srv_nbd.freeze();
+    if let Some(cv) = client_vm_opt.take() {
+        let _ = cv.kill_hard().await;
+    }
+    if let Some(cn) = client_nbd_opt {
+        let _ = cn.shutdown().await;
+    }
+    let _ = srv_vm.kill_hard().await;
+    let srv_store_res = srv_nbd.shutdown().await;
+    if let Some(sw_h) = sw {
+        sw_h.shutdown().await;
+    }
+    live_res?;
+    let srv_store = srv_store_res?;
+
+    let live_committed = attempts
+        .iter()
+        .filter(|a| matches!(a.outcome, WebhookOutcome::Committed))
+        .map(|a| a.event_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    // Zero-Write Blindspot Guard: if the app acknowledged >=1 write yet wrote 0 blocks to NBD ext4,
+    // fail loudly instead of giving a false green (catches apps writing SQLite/state into volatile tmpfs!).
+    if live_committed > 0
+        && writes_after_workload == writes_before_workload
+        && live_violations.is_empty()
+    {
+        live_violations.push(Violation {
+            kind: ViolationKind::RecoveryHealthViolation,
+            message: format!(
+                "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`!)"
+            ),
+        });
+    }
+
+    if !live_violations.is_empty() {
+        return finalize_http_failure(
+            cfg,
+            base_disk,
+            &tools_sha256,
+            live_violations,
+            "live_network",
+            None,
+            None,
+            None,
+            &[],
+            &attempts,
+            attempts.len(),
+            live_committed,
+            0,
+            0,
+            srv_store.barriers().len(),
+            start,
+        );
+    }
+
+    if !cfg.faults.power_cut {
+        return Ok(HttpGateReport {
+            passed: !live_inconclusive,
+            budget_exceeded: live_inconclusive,
+            service_name: cfg.service.name.clone(),
+            accel: cfg.accel,
+            live_transfers_attempted: attempts.len(),
+            live_transfers_committed: live_committed,
+            crash_states_evaluated: 0,
+            crash_states_failed: 0,
+            barriers_captured: srv_store.barriers().len(),
+            wall_ms: start.elapsed().as_millis() as u64,
+            violations: Vec::new(),
+            failure_signature: None,
+            saved_seed: None,
+        });
+    }
+
+    struct WebhookCrashCandidate {
+        label: String,
+        flush_num: u64,
+        snapshot: DurableSnapshot,
+        attempts_at_cut: Vec<WebhookAttempt>,
+        do_post_crash_retry: bool,
+    }
+
+    let mut candidates: Vec<WebhookCrashCandidate> = Vec::new();
+    let mut seen_disks: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let post_init_barriers: Vec<_> = srv_store
+        .barriers()
+        .iter()
+        .filter(|b| b.flush_epoch_after > post_init_flush_epoch)
+        .collect();
+
+    let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
+    let selected_indices = select_evenly_spaced(post_init_barriers.len(), max_barriers);
+
+    for (b_order, &b_idx) in selected_indices.iter().enumerate() {
+        let bar = post_init_barriers[b_idx];
+        let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
+        let mut cut_attempts = Vec::new();
+        for &(f_before, f_after, a_before, a_after) in &op_flush_milestones {
+            if f_after <= flush_before_bar {
+                cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+            } else if f_before <= flush_before_bar {
+                for a in &attempts[a_before..a_after] {
+                    let mut c = a.clone();
+                    c.outcome = WebhookOutcome::Indeterminate {
+                        reason: format!("in-flight at NBD flush barrier #{}", bar.flush_epoch_after),
+                    };
+                    cut_attempts.push(c);
+                }
+            }
+        }
+
+        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() {
+            vec![CrashPolicy::DropAllUnflushed]
+        } else {
+            let mut ps = vec![CrashPolicy::DropAllUnflushed];
+            if cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k {
+                ps.push(CrashPolicy::TornWrite4K {
+                    keep_prob_pct: 60,
+                    tear_prob_pct: 70,
+                    pattern: Tear4kPattern::Random,
+                });
+            }
+            ps
+        };
+
+        for (p_idx, policy) in policies.iter().enumerate() {
+            let seed = cfg.faults.base_seed ^ ((b_order as u64) << 16) ^ (p_idx as u64);
+            let outcome = apply_crash(
+                &bar.durable_before_flush,
+                &bar.volatile_before_flush,
+                policy,
+                seed,
+            );
+            let sha = outcome.post_crash_disk_sha256;
+            let digest = canonical_webhook_attempts_digest(&cut_attempts);
+            if seen_disks.insert((sha, digest)) {
+                candidates.push(WebhookCrashCandidate {
+                    label: format!("barrier_flush_{}", bar.flush_epoch_after),
+                    flush_num: bar.flush_epoch_after,
+                    snapshot: outcome.snapshot,
+                    attempts_at_cut: cut_attempts.clone(),
+                    do_post_crash_retry: false,
+                });
+            }
+        }
+    }
+
+    let final_outcome = apply_crash(
+        srv_store.durable_snapshot(),
+        srv_store.volatile_ops(),
+        &CrashPolicy::DropAllUnflushed,
+        cfg.faults.base_seed ^ 0xF1FA1,
+    );
+    candidates.push(WebhookCrashCandidate {
+        label: "post_workload_cut".to_string(),
+        flush_num: srv_store.metrics().flushes + 1,
+        snapshot: final_outcome.snapshot,
+        attempts_at_cut: attempts.clone(),
+        do_post_crash_retry: can_test_idempotency,
+    });
+
+    let last_committed_evt: Option<PlannedWebhookEvent> = events
+        .iter()
+        .rev()
+        .find(|ev| {
+            attempts
+                .iter()
+                .any(|a| a.event_id == ev.event_id && matches!(a.outcome, WebhookOutcome::Committed))
+        })
+        .cloned();
+
+    let total_candidates = candidates.len();
+    let jobs = if cfg.accel.is_tcg() {
+        1
+    } else {
+        cfg.jobs.max(1)
+    };
+    let sem = Arc::new(Semaphore::new(jobs));
+    let mut join_set = JoinSet::new();
+    let disks_arc = Arc::new(resolved_disks);
+
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let permit = Arc::clone(&sem).acquire_owned().await?;
+        let assets_c = assets.clone();
+        let svc_c = cfg.service.clone();
+        let wh_c = wh.clone();
+        let disks_c = Arc::clone(&disks_arc);
+        let sq_check_c = cfg.sqlite_integrity_check.clone();
+        let accel_c = cfg.accel;
+        let retry_c = if cand.do_post_crash_retry {
+            last_committed_evt.clone()
+        } else {
+            None
+        };
+        let work_dir = work_root.join(format!("rec-{idx}"));
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let res = evaluate_webhook_recovery_candidate(
+                &assets_c,
+                &svc_c,
+                &wh_c,
+                &disks_c,
+                sq_check_c.as_deref(),
+                accel_c,
+                &work_dir,
+                cand.snapshot.clone(),
+                cand.attempts_at_cut.clone(),
+                retry_c.as_ref(),
+                &cand.label,
+            )
+            .await;
+            (idx, cand, retry_c.map(|e| e.event_id), res)
+        });
+    }
+
+    type WhSlot = (WebhookCrashCandidate, Option<String>, Vec<Violation>, bool);
+    let mut ordered: Vec<Option<WhSlot>> = (0..total_candidates).map(|_| None).collect();
+    let mut worker_err = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, cand, retry_key, Ok((viols, inconc)))) => {
+                ordered[idx] = Some((cand, retry_key, viols, inconc));
+            }
+            Ok((_, _, _, Err(e))) => {
+                worker_err = Some(e);
+                join_set.shutdown().await;
+                break;
+            }
+            Err(e) => {
+                worker_err = Some(anyhow::anyhow!("webhook recovery worker panicked: {e}"));
+                join_set.shutdown().await;
+                break;
+            }
+        }
+    }
+    if let Some(e) = worker_err {
+        return Err(e);
+    }
+
+    let mut evaluated = 0usize;
+    let mut failed = 0usize;
+    let mut any_inconc = live_inconclusive;
+    let mut first_fail: Option<(WebhookCrashCandidate, Option<String>, Vec<Violation>)> = None;
+
+    for (cand, retry_key, viols, inconc) in ordered.into_iter().flatten() {
+        evaluated += 1;
+        any_inconc |= inconc;
+        if !viols.is_empty() {
+            failed += 1;
+            if first_fail.is_none() {
+                first_fail = Some((cand, retry_key, viols));
+            }
+        }
+    }
+
+    if let Some((cand, retry_key, viols)) = first_fail {
+        let patch = if cand.snapshot.dirty_sector_count() <= 150_000 {
+            Some(CowDiskPatch::from_snapshot(&cand.snapshot)?)
+        } else {
+            None
+        };
+        return finalize_http_failure(
+            cfg,
+            base_disk,
+            &tools_sha256,
+            viols,
+            &cand.label,
+            Some(cand.flush_num),
+            patch,
+            retry_key,
+            &[],
+            &cand.attempts_at_cut,
+            attempts.len(),
+            live_committed,
+            evaluated,
+            failed,
+            srv_store.barriers().len(),
+            start,
+        );
+    }
+
+    Ok(HttpGateReport {
+        passed: !any_inconc,
+        budget_exceeded: any_inconc,
+        service_name: cfg.service.name.clone(),
+        accel: cfg.accel,
+        live_transfers_attempted: attempts.len(),
+        live_transfers_committed: live_committed,
+        crash_states_evaluated: evaluated,
+        crash_states_failed: failed,
+        barriers_captured: srv_store.barriers().len(),
+        wall_ms: start.elapsed().as_millis() as u64,
+        violations: Vec::new(),
+        failure_signature: None,
+        saved_seed: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_webhook_recovery_candidate(
+    assets: &GuestAssets,
+    svc: &HttpServiceSpec,
+    wh: &HttpWebhookWorkloadSpec,
+    disks: &ResolvedServiceDisks,
+    sqlite_integrity_check: Option<&str>,
+    accel: VmAccel,
+    work_dir: &Path,
+    crashed_snapshot: DurableSnapshot,
+    mut cut_attempts: Vec<WebhookAttempt>,
+    post_crash_retry_evt: Option<&PlannedWebhookEvent>,
+    phase: &str,
+) -> Result<(Vec<Violation>, bool)> {
+    std::fs::create_dir_all(work_dir)?;
+    let nbd_sock = work_dir.join("nbd.sock");
+    let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot());
+    let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
+
+    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    vm_cfg.memory_mb = svc.memory_mb;
+    vm_cfg.tools_disk = disks.tools_disk.clone();
+    vm_cfg.container_disks = disks.container_disks.clone();
+    vm_cfg.require_mount_ok = false;
+
+    let mut vm = match RunningVm::boot(vm_cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = nbd.shutdown().await;
+            return Ok((
+                vec![Violation {
+                    kind: ViolationKind::RecoveryHealthViolation,
+                    message: format!("recovery VM failed to boot at {phase}: {e:#}"),
+                }],
+                false,
+            ));
+        }
+    };
+
+    let mut violations = Vec::new();
+    let mut inconclusive = false;
+
+    let body_res: Result<()> = async {
+        let ready = vm.ready_info().clone();
+        if !ready.mount_ok {
+            violations.push(Violation {
+                kind: ViolationKind::MountFailure,
+                message: format!(
+                    "ext4 mount failed after power-cut at {phase}: {:?}",
+                    ready.mount_err
+                ),
+            });
+            return Ok(());
+        }
+
+        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false).await {
+            violations.push(Violation {
+                kind: ViolationKind::RecoveryHealthViolation,
+                message: format!("HTTP service failed to restart at {phase}: {e:#}"),
+            });
+            return Ok(());
+        }
+
+        let base_url = format!("http://127.0.0.1:{}", svc.port);
+        let ids: Vec<String> = cut_attempts
+            .iter()
+            .map(|a| a.event_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        match query_webhook_observation(&mut vm, &base_url, wh, &ids).await {
+            Ok(obs) => {
+                let v = evaluate_webhook_oracle(
+                    &cut_attempts,
+                    &obs,
+                    &wh.check_fields,
+                    wh.idempotent,
+                    phase,
+                );
+                inconclusive |= v.inconclusive;
+                violations.extend(v.violations);
+            }
+            Err(e) => {
+                violations.push(Violation {
+                    kind: ViolationKind::RecoveryHealthViolation,
+                    message: format!("post-crash webhook observation failed at {phase}: {e:#}"),
+                });
+            }
+        }
+
+        // Post-crash reboot redelivery killer (catches in-memory dict/Set/LRU idempotency caches!).
+        if violations.is_empty() {
+            if let Some(ev) = post_crash_retry_evt {
+                let (mut_method, mut_path) = parse_method_path(&wh.mutate)?;
+                let mut_url = format!("{base_url}{mut_path}");
+                let mut headers = BTreeMap::new();
+                headers.insert("Content-Type".to_string(), "application/json".to_string());
+                if !wh.idempotency_header.trim().is_empty() {
+                    headers.insert(wh.idempotency_header.clone(), ev.event_id.clone());
+                }
+                let (_, r) = send_http_via_vm(
+                    &mut vm,
+                    &mut_method,
+                    &mut_url,
+                    &headers,
+                    &ev.body,
+                    1,
+                    5_000,
+                )
+                .await?;
+                let retry_att = r.and_then(|resp| resp.attempts.into_iter().next());
+                if let Some(att) = &retry_att {
+                    if let Some(code) = att.status {
+                        if !wh.duplicate_statuses.contains(&code) {
+                            violations.push(Violation {
+                                kind: ViolationKind::IdempotencyViolation,
+                                message: format!(
+                                    "post-crash redelivery of {:?} returned HTTP {code} (allowed duplicate_statuses={:?}): {}",
+                                    ev.event_id,
+                                    wh.duplicate_statuses,
+                                    att.body.trim()
+                                ),
+                            });
+                        }
+                    }
+                }
+                let out = retry_att
+                    .as_ref()
+                    .map(classify_webhook_attempt)
+                    .unwrap_or(WebhookOutcome::Indeterminate {
+                        reason: "post-crash retry failed".to_string(),
+                    });
+                cut_attempts.push(WebhookAttempt {
+                    attempt_id: (cut_attempts.len() as u64) + 1000,
+                    event_id: ev.event_id.clone(),
+                    seq: ev.seq,
+                    expected_fields: ev.expected_fields.clone(),
+                    outcome: out,
+                });
+
+                match query_webhook_observation(&mut vm, &base_url, wh, &ids).await {
+                    Ok(obs2) => {
+                        let v2 = evaluate_webhook_oracle(
+                            &cut_attempts,
+                            &obs2,
+                            &wh.check_fields,
+                            wh.idempotent,
+                            "post_crash_retry",
+                        );
+                        inconclusive |= v2.inconclusive;
+                        violations.extend(v2.violations);
+                    }
+                    Err(e) => {
+                        violations.push(Violation {
+                            kind: ViolationKind::RecoveryHealthViolation,
+                            message: format!("post-crash-retry webhook observation failed: {e:#}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Stop containers cleanly BEFORE sqlite_verify (non-root safe!).
+        let _ = vm.service_stop().await;
+        if let Some(db_path) = sqlite_integrity_check {
+            let db_rel = translate_sqlite_path_for_guest(db_path, svc);
+            match vm.sqlite_verify(&db_rel).await {
+                Ok(sv) => {
+                    if !sv.db_exists
+                        || !sv.integrity_ok
+                        || sv.remounted_ro
+                        || sv.ext4_errors_count > 0
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::IntegrityCorruption,
+                            message: format!(
+                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} remounted_ro={} ext4_errs={}",
+                                sv.db_exists, sv.integrity_output, sv.remounted_ro, sv.ext4_errors_count
+                            ),
+                        });
+                    }
+                }
+                Err(e) => {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "sqlite_verify RPC failed for {db_rel:?} at {phase}: {e:#}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        match vm.ext4_health().await {
+            Ok((ro, errs)) => {
+                if ro || errs > 0 {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "ext4 health degraded at {phase}: remounted_ro={ro}, ext4_errors_count={errs}"
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                violations.push(Violation {
+                    kind: ViolationKind::RecoveryHealthViolation,
+                    message: format!("ext4_health RPC failed at {phase}: {e:#}"),
+                });
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    if body_res.is_err() || !violations.is_empty() {
+        let _ = vm.kill_hard().await;
+    } else {
+        let _ = vm.shutdown_graceful().await;
+    }
+    let _ = nbd.shutdown().await;
+    body_res?;
+    Ok((violations, inconclusive))
 }
 
 fn select_evenly_spaced(len: usize, max_count: usize) -> Vec<usize> {

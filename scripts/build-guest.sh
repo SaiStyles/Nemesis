@@ -49,6 +49,9 @@ ARTIFACTS=(
   "main/x86_64/libuuid-2.42.4-r3.apk|d1a8276a8f57514f5a35dc8fca7b6ecea109ce5f6e228ebd6278eca5aa8ec561"
   "main/x86_64/libgcc-15.2.0-r9.apk|fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16"
   "main/x86_64/libstdc++-15.2.0-r9.apk|f4929ec367086be137ccf13149faae1675e3a6d5affaa9ed3bb21d8202c3f37f"
+  "community/x86_64/erofs-utils-1.9.4-r1.apk|0bc80820a2aa2bf4d87906df1c4a067cfbf4820215f84f05262dbd12613dc363"
+  "main/x86_64/lz4-libs-1.10.0-r1.apk|fa9a17f0881ea53b8023db58ecfead825a425422649e159dde078c4a0c34b37d"
+  "main/x86_64/zlib-1.4-r0.apk|c81f2e580754a6bebb9b3a17034082d35cfa275723d5a27c47e8bfdfab18aca7"
 )
 
 verify_sha256() {
@@ -65,7 +68,7 @@ verify_sha256() {
   fi
 }
 
-echo "[1/6] Fetching and verifying 15 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
+echo "[1/6] Fetching and verifying 18 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
 for item in "${ARTIFACTS[@]}"; do
   rel="${item%%|*}"
   expected="${item##*|}"
@@ -101,7 +104,7 @@ if [[ ! -x "$AGENT_BIN" ]]; then
   exit 1
 fi
 
-echo "[3/6] Extracting Alpine minirootfs, kernel, 8 decompressed .ko modules, sqlite, e2fsprogs, libstdc++..."
+echo "[3/6] Extracting Alpine minirootfs, kernel, 12 decompressed .ko modules, sqlite, e2fsprogs, libstdc++..."
 rm -rf "$WORK_DIR" "$CACHE_DIR/work-kernel"
 mkdir -p "$WORK_DIR" "$CACHE_DIR/work-kernel"
 
@@ -144,6 +147,10 @@ MODULES=(
   "fs/mbcache.ko.gz"
   "fs/jbd2/jbd2.ko.gz"
   "fs/ext4/ext4.ko.gz"
+  "drivers/char/hw_random/rng-core.ko.gz"
+  "drivers/char/hw_random/virtio-rng.ko.gz"
+  "fs/erofs/erofs.ko.gz"
+  "fs/overlayfs/overlay.ko.gz"
   "net/core/failover.ko.gz"
   "drivers/net/net_failover.ko.gz"
   "drivers/net/virtio_net.ko.gz"
@@ -172,7 +179,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
-for m in virtio_blk crc16 mbcache jbd2 ext4; do
+for m in virtio_blk crc16 mbcache jbd2 ext4 rng-core virtio-rng erofs overlay; do
   if ! insmod "/lib/modules/nemesis/$m.ko"; then
     echo "NEMESIS_INIT_FATAL: insmod $m.ko failed"
     reboot -f
@@ -181,11 +188,13 @@ for m in virtio_blk crc16 mbcache jbd2 ext4; do
 done
 
 # Discover data disk (serial=nemesis-data), optional 2nd data disk (serial=nemesis-data2),
-# and optional read-only tools disk (serial=nemesis-tools) dynamically via /sys/block/vd*/serial
-# so virtio-mmio slot order can NEVER swap vda/vdb/vdc!
+# optional read-only tools disk (serial=nemesis-tools), and optional OCI container EROFS disks
+# (serial=nemesis-c0..nemesis-c3) dynamically via /sys/block/vd*/serial
+# so virtio-mmio slot order can NEVER swap devices!
 CMDLINE=" $(cat /proc/cmdline 2>/dev/null || true) "
 EXPECT_TOOLS=0
 EXPECT_DATA2=0
+EXPECT_CONTAINERS=0
 NODE_ID=""
 RPC_TIMEOUT_MS=""
 case "$CMDLINE" in
@@ -198,6 +207,7 @@ for tok in $CMDLINE; do
   case "$tok" in
     nemesis.node_id=*) NODE_ID="${tok#nemesis.node_id=}" ;;
     nemesis.rpc_timeout_ms=*) RPC_TIMEOUT_MS="${tok#nemesis.rpc_timeout_ms=}" ;;
+    nemesis.expect_containers=*) EXPECT_CONTAINERS="${tok#nemesis.expect_containers=}" ;;
   esac
 done
 
@@ -244,8 +254,12 @@ DATA_NAME=""
 DATA2_DEV=""
 DATA2_NAME=""
 TOOLS_DEV=""
+CONTAINER_DISKS=""
+CONTAINER_COUNT=0
 i=0
 while [ "$i" -lt 1000 ]; do
+  CONTAINER_DISKS=""
+  CONTAINER_COUNT=0
   for d in /sys/block/vd*; do
     [ -r "$d/serial" ] || continue
     ser="$(cat "$d/serial" 2>/dev/null || true)"
@@ -258,11 +272,26 @@ while [ "$i" -lt 1000 ]; do
       DATA2_NAME="$bname"
     elif [ "$ser" = "nemesis-tools" ] && [ -b "/dev/$bname" ]; then
       TOOLS_DEV="/dev/$bname"
+    else
+      case "$ser" in
+        nemesis-c[0-9])
+          if [ -b "/dev/$bname" ]; then
+            cname="${ser#nemesis-}"
+            if [ -z "$CONTAINER_DISKS" ]; then
+              CONTAINER_DISKS="${cname}=/dev/${bname}"
+            else
+              CONTAINER_DISKS="${CONTAINER_DISKS},${cname}=/dev/${bname}"
+            fi
+            CONTAINER_COUNT=$((CONTAINER_COUNT + 1))
+          fi
+          ;;
+      esac
     fi
   done
   if [ -n "$DATA_DEV" ] \
     && { [ "$EXPECT_TOOLS" -eq 0 ] || [ -n "$TOOLS_DEV" ]; } \
-    && { [ "$EXPECT_DATA2" -eq 0 ] || [ -n "$DATA2_DEV" ]; }; then
+    && { [ "$EXPECT_DATA2" -eq 0 ] || [ -n "$DATA2_DEV" ]; } \
+    && [ "$CONTAINER_COUNT" -ge "$EXPECT_CONTAINERS" ]; then
     break
   fi
   usleep 5000 2>/dev/null || sleep 1
@@ -280,6 +309,11 @@ if [ "$EXPECT_TOOLS" -eq 1 ] && [ -z "$TOOLS_DEV" ]; then
 fi
 if [ "$EXPECT_DATA2" -eq 1 ] && [ -z "$DATA2_DEV" ]; then
   echo "NEMESIS_INIT_FATAL: expected 2nd data disk serial=nemesis-data2 did not appear within 5s"
+  reboot -f
+  exit 1
+fi
+if [ "$CONTAINER_COUNT" -lt "$EXPECT_CONTAINERS" ]; then
+  echo "NEMESIS_INIT_FATAL: expected $EXPECT_CONTAINERS container disks (nemesis-c*), found $CONTAINER_COUNT"
   reboot -f
   exit 1
 fi
@@ -328,6 +362,9 @@ fi
 if [ -n "$RPC_TIMEOUT_MS" ]; then
   set -- "$@" --rpc-timeout-ms "$RPC_TIMEOUT_MS"
 fi
+if [ -n "$CONTAINER_DISKS" ]; then
+  set -- "$@" --container-disks "$CONTAINER_DISKS"
+fi
 if [ -n "$DATA2_DEV" ]; then
   set -- "$@" --block-name2 "$DATA2_NAME"
   DATA2_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA2_DEV" /mnt/data2 2>&1)"
@@ -359,12 +396,19 @@ chmod 0755 "$WORK_DIR/init"
 
 rm -rf "$WORK_DIR/usr/share/man" "$WORK_DIR/usr/share/doc" "$WORK_DIR/var/cache/apk" "$CACHE_DIR/work-kernel"
 
-# Extract pinned musl debugfs for deterministic UID/GID/ctime normalization (host-tools only, not initramfs)
+# Extract pinned musl debugfs + mkfs.erofs + lz4/zlib runtime libs (host-tools only, not initramfs)
 DEBUGFS_STAGE="$CACHE_DIR/work-debugfs"
 rm -rf "$DEBUGFS_STAGE"
 mkdir -p "$DEBUGFS_STAGE"
 tar --warning=no-unknown-keyword -ixzf "$DL_DIR/e2fsprogs-extra-1.47.4-r0.apk" -C "$DEBUGFS_STAGE" usr/sbin/debugfs
 DEBUGFS_BIN="$DEBUGFS_STAGE/usr/sbin/debugfs"
+
+EROFS_STAGE="$CACHE_DIR/work-erofs-tools"
+rm -rf "$EROFS_STAGE"
+mkdir -p "$EROFS_STAGE"
+extract_apk "$DL_DIR/erofs-utils-1.9.4-r1.apk" "$EROFS_STAGE"
+extract_apk "$DL_DIR/lz4-libs-1.10.0-r1.apk" "$EROFS_STAGE"
+extract_apk "$DL_DIR/zlib-1.4-r0.apk" "$EROFS_STAGE"
 
 run_pinned_mke2fs() {
   MKE2FS_CONFIG="$WORK_DIR/etc/mke2fs.conf" \
@@ -425,6 +469,19 @@ run_pinned_mke2fs \
 mv "$BASE_TMP" "$BASE_IMG"
 rm -rf "$EMPTY_DIR"
 
+# Also create deterministic 256 MiB sparse ext4 base disk (identical UUID/hash_seed to build-packs.sh, ~6 MiB on disk)
+BASE256_IMG="$OUT_DIR/base-ext4-256m.img"
+BASE256_TMP="$OUT_DIR/base-ext4-256m.img.tmp"
+rm -f "$BASE256_TMP"
+truncate -s 256M "$BASE256_TMP"
+run_pinned_mke2fs \
+  -t ext4 -b 4096 \
+  -O has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
+  -E "lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=11111111-2222-4333-8444-555555555556,root_owner=0:0" \
+  -U "11111111-2222-4333-8444-555555555557" \
+  -F -q "$BASE256_TMP"
+mv "$BASE256_TMP" "$BASE256_IMG"
+
 echo "[5/6] Creating deterministic read-only DuckDB v2.0.1 tools disk (tools-duckdb.img)..."
 DUCK_STAGE="$CACHE_DIR/work-tools-duckdb"
 rm -rf "$DUCK_STAGE"
@@ -447,19 +504,23 @@ normalize_ext4_tree "$TOOLS_TMP" "$DUCK_STAGE"
 mv "$TOOLS_TMP" "$TOOLS_IMG"
 rm -rf "$DUCK_STAGE"
 
-# Atomically stage pinned Alpine mke2fs + debugfs 1.47.4 + musl loader into .nemesis-cache/host-tools for `nemesis pack`
+# Atomically stage pinned Alpine mke2fs + debugfs 1.47.4 + mkfs.erofs 1.9.4 + musl loader into .nemesis-cache/host-tools
 HOST_TOOLS="$CACHE_DIR/host-tools"
 HOST_TOOLS_TMP="$CACHE_DIR/host-tools.tmp.$$"
 HOST_TOOLS_OLD="$CACHE_DIR/host-tools.old.$$"
 rm -rf "$HOST_TOOLS_TMP" "$HOST_TOOLS_OLD"
-mkdir -p "$HOST_TOOLS_TMP/lib" "$HOST_TOOLS_TMP/sbin" "$HOST_TOOLS_TMP/etc"
+mkdir -p "$HOST_TOOLS_TMP/lib" "$HOST_TOOLS_TMP/sbin" "$HOST_TOOLS_TMP/bin" "$HOST_TOOLS_TMP/etc"
 cp -a "$WORK_DIR/lib/ld-musl-x86_64.so.1" "$HOST_TOOLS_TMP/lib/"
 cp -a "$WORK_DIR/lib"/lib*.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
 cp -a "$WORK_DIR/usr/lib"/lib*.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
+cp -a "$EROFS_STAGE/usr/lib"/liblz4.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
+cp -a "$EROFS_STAGE/usr/lib"/libz.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
+cp -a "$EROFS_STAGE/lib"/libz.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
 cp -a "$WORK_DIR/sbin/mke2fs" "$HOST_TOOLS_TMP/sbin/"
 cp -a "$DEBUGFS_BIN" "$HOST_TOOLS_TMP/sbin/debugfs"
+cp -a "$EROFS_STAGE/usr/bin/mkfs.erofs" "$HOST_TOOLS_TMP/bin/mkfs.erofs"
 cp -a "$WORK_DIR/etc/mke2fs.conf" "$HOST_TOOLS_TMP/etc/"
-rm -rf "$DEBUGFS_STAGE"
+rm -rf "$DEBUGFS_STAGE" "$EROFS_STAGE"
 if [[ -e "$HOST_TOOLS" ]]; then
   mv "$HOST_TOOLS" "$HOST_TOOLS_OLD"
 fi

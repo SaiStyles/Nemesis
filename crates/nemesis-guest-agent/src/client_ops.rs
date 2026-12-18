@@ -204,7 +204,7 @@ impl Drop for ManagedService {
     }
 }
 
-fn read_log_tail(path: &Path) -> String {
+pub(crate) fn read_log_tail(path: &Path) -> String {
     let Ok(mut f) = File::open(path) else {
         return String::new();
     };
@@ -218,7 +218,7 @@ fn read_log_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-fn probe_tcp(addr_str: &str, timeout: Duration) -> bool {
+pub(crate) fn probe_tcp(addr_str: &str, timeout: Duration) -> bool {
     let Ok(mut addrs) = addr_str.to_socket_addrs() else {
         return false;
     };
@@ -254,12 +254,12 @@ fn default_one() -> usize {
 }
 
 #[derive(Debug, Serialize)]
-struct SingleHttpResult {
-    status: Option<u16>,
-    body: String,
-    timed_out: bool,
+pub(crate) struct SingleHttpResult {
+    pub(crate) status: Option<u16>,
+    pub(crate) body: String,
+    pub(crate) timed_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 fn has_ctl_or_crlf(s: &str) -> bool {
@@ -333,7 +333,7 @@ fn is_timeout_err(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
 }
 
-fn single_http_request(
+pub(crate) fn single_http_request(
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,

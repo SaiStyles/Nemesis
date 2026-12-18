@@ -224,6 +224,15 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    /// Enable or disable pre-flush barrier recording on the live `BlockStore`
+    /// (deferred until after DB `initdb`/migrations/seeding to keep barriers lean and avoid OOM).
+    pub fn set_barrier_recording(&self, enabled: bool) {
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            guard.store.set_barrier_recording(enabled);
+        }
+    }
+
     /// Dynamically arm, replace, or clear the live `EIO`/`ENOSPC` fault schedule on a running NBD server.
     pub fn set_fault_schedule(&self, schedule: Option<NbdFaultSchedule>) -> Result<()> {
         if let Some(fs) = &schedule {

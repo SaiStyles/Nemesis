@@ -1,5 +1,5 @@
 name: "Nemesis Crash-Consistency Gate"
-description: "Rootless deterministic crash-consistency and chaos-replay PR merge gate for unmodified Linux binaries."
+description: "Rootless deterministic crash-consistency and chaos-replay PR merge gate for unmodified Linux binaries & containers."
 branding:
   icon: "shield"
   color: "red"
@@ -22,9 +22,21 @@ inputs:
     required: false
     default: "nemesis-gate-out"
   nemesis-bin:
-    description: "Optional path to prebuilt nemesis binary (defaults to building from this action's repo)"
+    description: "Optional path to prebuilt nemesis binary (skips release download and source build)"
     required: false
     default: ""
+  version:
+    description: "Release tag to download prebuilt static binary + guest-core (e.g. 'v0.1.0' or 'latest' for ~10s zero-Rust CI), or 'source' to build locally"
+    required: false
+    default: "source"
+  release-repo:
+    description: "GitHub owner/repo hosting Nemesis release assets"
+    required: false
+    default: "SaiStyles/Nemesis"
+  comment:
+    description: "Post sticky PR comment on pull_request events ('auto', 'true', or 'false'; uses GITHUB_TOKEN with fork-safe fallback)"
+    required: false
+    default: "auto"
 
 outputs:
   exit-code:
@@ -37,49 +49,92 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Detect KVM & QEMU availability
+    - name: Detect KVM & QEMU availability (unlocking /dev/kvm on ubuntu-latest)
       shell: bash
       run: |
         set -euo pipefail
-        # Note: apt-get is only for installing the host QEMU package on bare GitHub runners;
-        # Nemesis itself executes 100% rootlessly (zero sudo, zero Docker, zero /dev/nbd0).
+        # Note: apt-get/udev is only for host QEMU + runner /dev/kvm group permission on GitHub-hosted runners;
+        # Nemesis itself executes 100% rootlessly (zero sudo, zero Docker daemon, zero /dev/nbd0).
         if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 zstd
+        fi
+        # Standard GitHub-hosted x64 ubuntu-latest runners ship /dev/kvm as root:kvm 0660 without runner in kvm group.
+        # Applying GitHub's documented 99-kvm4all.rules unlocks 20x KVM hardware acceleration immediately.
+        if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+          if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || sudo chmod 0666 /dev/kvm || true
+          fi
         fi
         if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-          echo "Nemesis runner mode: KVM hardware-accelerated parallel NBD-barrier sweep"
+          echo "Nemesis runner mode: KVM hardware-accelerated parallel NBD-barrier sweep (~20x faster)"
         else
-          echo "Nemesis runner mode: TCG deterministic icount (no /dev/kvm R/W access)"
+          echo "Nemesis runner mode: TCG fallback (no /dev/kvm R/W access)"
         fi
 
-    - name: Build Nemesis CLI & reproducible guest assets (if missing)
+    - name: Provision Nemesis CLI & reproducible guest assets (~10s prebuilt or source fallback)
       id: build
       shell: bash
       env:
         ACTION_ROOT: ${{ github.action_path }}/..
         INPUT_NEMESIS_BIN: ${{ inputs.nemesis-bin }}
         INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_RELEASE_REPO: ${{ inputs.release-repo }}
       run: |
         set -euo pipefail
+        mkdir -p "$INPUT_CACHE_DIR"
         BIN_PATH="$INPUT_NEMESIS_BIN"
-        if [ -z "$BIN_PATH" ]; then
-          BIN_PATH="$ACTION_ROOT/target/release/nemesis"
-        fi
-        if [ ! -x "$BIN_PATH" ]; then
-          cargo build --locked --release --manifest-path "$ACTION_ROOT/Cargo.toml" --bin nemesis
-        fi
-        # Ensure all 6 required guest + pinned host-tools assets exist under INPUT_CACHE_DIR
-        if [ ! -f "$INPUT_CACHE_DIR/guest/vmlinuz-virt" ] \
-          || [ ! -f "$INPUT_CACHE_DIR/guest/initramfs.cpio" ] \
-          || [ ! -f "$INPUT_CACHE_DIR/guest/base-ext4-32m.img" ] \
-          || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
-          || [ ! -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
-          || [ ! -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]; then
-          if command -v rustup >/dev/null 2>&1; then
-            rustup target add x86_64-unknown-linux-musl
+
+        have_guest_core() {
+          [ -f "$INPUT_CACHE_DIR/guest/vmlinuz-virt" ] \
+            && [ -f "$INPUT_CACHE_DIR/guest/initramfs.cpio" ] \
+            && [ -f "$INPUT_CACHE_DIR/guest/base-ext4-32m.img" ] \
+            && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
+            && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
+            && [ -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]
+        }
+
+        if [ -z "$BIN_PATH" ] && [ "$INPUT_VERSION" != "source" ]; then
+          BIN_PATH="$INPUT_CACHE_DIR/bin/nemesis"
+          if [ ! -x "$BIN_PATH" ] || ! have_guest_core; then
+            DL_TMP="$(mktemp -d /tmp/nemesis-release-dl-XXXXXX)"
+            trap 'rm -rf "$DL_TMP"' EXIT
+            if [ "$INPUT_VERSION" = "latest" ]; then
+              BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/latest/download"
+              curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
+              CLI_TAR="$(awk '/nemesis-.*-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
+              GUEST_TAR="$(awk '/nemesis-guest-core-.*\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
+            else
+              BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/download/${INPUT_VERSION}"
+              curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
+              CLI_TAR="nemesis-${INPUT_VERSION}-x86_64-unknown-linux-musl.tar.zst"
+              GUEST_TAR="nemesis-guest-core-${INPUT_VERSION}.tar.zst"
+            fi
+            curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$DL_TMP/${CLI_TAR}"
+            curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$DL_TMP/${GUEST_TAR}"
+            (cd "$DL_TMP" && grep -E "(${CLI_TAR}|${GUEST_TAR})$" SHA256SUMS.txt | sha256sum -c -)
+            mkdir -p "$INPUT_CACHE_DIR/bin"
+            tar --zstd -xf "$DL_TMP/${CLI_TAR}" -C "$INPUT_CACHE_DIR/bin"
+            chmod 0755 "$BIN_PATH"
+            tar --zstd -xf "$DL_TMP/${GUEST_TAR}" -C "$INPUT_CACHE_DIR"
+            echo "Provisioned prebuilt Nemesis (${INPUT_VERSION}) + guest-core in zero-Rust mode."
           fi
-          NEMESIS_CACHE_DIR="$INPUT_CACHE_DIR" "$ACTION_ROOT/scripts/build-guest.sh"
+        else
+          if [ -z "$BIN_PATH" ]; then
+            BIN_PATH="$ACTION_ROOT/target/release/nemesis"
+          fi
+          if [ ! -x "$BIN_PATH" ]; then
+            cargo build --locked --release --manifest-path "$ACTION_ROOT/Cargo.toml" --bin nemesis
+          fi
+          if ! have_guest_core; then
+            if command -v rustup >/dev/null 2>&1; then
+              rustup target add x86_64-unknown-linux-musl
+            fi
+            NEMESIS_CACHE_DIR="$INPUT_CACHE_DIR" "$ACTION_ROOT/scripts/build-guest.sh"
+          fi
         fi
+
         {
           echo "resolved_bin<<NEMESIS_EOF_BIN"
           printf '%s\n' "$BIN_PATH"
@@ -95,14 +150,21 @@ runs:
         INPUT_ACCEL: ${{ inputs.accel }}
         INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set +e
+        mkdir -p "$INPUT_OUT_DIR"
         "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" gate "$INPUT_CONFIG" \
           --accel "$INPUT_ACCEL" \
           --out-dir "$INPUT_OUT_DIR" \
           --markdown "$INPUT_OUT_DIR/summary.md"
         RC=$?
         set -e
+
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ]; then
           cat "$INPUT_OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
         fi
@@ -114,6 +176,30 @@ runs:
             echo "NEMESIS_EOF_SEED"
           } >> "$GITHUB_OUTPUT"
         fi
+
+        # Sticky PR comment (pure GITHUB_TOKEN + gh api, fork-safe 403 warning fallback — never overrides gate RC)
+        SHOULD_COMMENT=0
+        if [ "$INPUT_COMMENT" = "true" ] || { [ "$INPUT_COMMENT" = "auto" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; }; then
+          SHOULD_COMMENT=1
+        fi
+        if [ "$SHOULD_COMMENT" -eq 1 ] && [ -n "${PR_NUMBER:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ] && command -v gh >/dev/null 2>&1; then
+          MARKER="$(grep -m1 '^<!-- nemesis-pr-gate:v1:' "$INPUT_OUT_DIR/summary.md" || true)"
+          if [ -z "$MARKER" ]; then
+            MARKER="<!-- nemesis-pr-gate:v1:default -->"
+          fi
+          EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
+              -F "body=@${INPUT_OUT_DIR}/summary.md" >/dev/null 2>&1 \
+              || echo "::warning::Nemesis sticky PR comment update skipped (missing pull-requests: write or fork PR token)."
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              -F "body=@${INPUT_OUT_DIR}/summary.md" >/dev/null 2>&1 \
+              || echo "::warning::Nemesis sticky PR comment post skipped (missing pull-requests: write or fork PR token)."
+          fi
+        fi
+
         exit "${RC}"
 
     - name: Upload <5 KB bug.seed reproducer artifact on violation

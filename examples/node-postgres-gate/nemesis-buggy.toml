@@ -1,0 +1,45 @@
+# Nemesis Multi-Container Pod Gate — Buggy Node.js 22 (`Set()` idempotency) + Official Postgres 18 Sidecar
+# Expect: EXIT 2 (IdempotencyViolation on post-crash webhook redelivery) + <5 KB bug.seed!
+# Verify-fix: `nemesis replay bug.seed --image oci:node-pg-fixed` -> EXIT 0 ([FIX VERIFIED])!
+
+[service]
+name = "node-pg-buggy"
+image = "oci:node-pg-buggy"
+port = 8080
+health = "GET /healthz"
+memory_mb = 1024
+
+[[service.sidecars]]
+name = "postgres"
+image = "oci:postgres18"
+args = [
+  "postgres",
+  "-c", "shared_buffers=32MB",
+  "-c", "max_wal_size=32MB",
+  "-c", "wal_init_zero=off",
+  "-c", "wal_recycle=off",
+  "-c", "dynamic_shared_memory_type=mmap",
+]
+ready_cmd = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+ready_timeout_ms = 60000
+
+[service.sidecars.env]
+POSTGRES_PASSWORD = "dev"
+POSTGRES_HOST_AUTH_METHOD = "trust"
+
+[workload]
+ops = 6
+
+[workload.webhook]
+mutate = "POST /v1/webhooks"
+idempotency_header = "Idempotency-Key"
+body = '{"event_id":"{{event_id}}","seq":{{seq}}}'
+list = "GET /v1/events"
+match_field = "event_id"
+check_fields = ["seq"]
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+branches_per_barrier = 1
