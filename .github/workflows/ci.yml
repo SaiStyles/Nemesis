@@ -8,43 +8,76 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nemesis-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-test-and-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain & musl target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: clippy
           targets: x86_64-unknown-linux-musl
 
       - name: Install QEMU x86_64
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
 
-      - name: Cache Cargo & Nemesis guest assets
+      - name: Cache Cargo, download artifacts & ledger target
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-            .nemesis-cache
-          key: nemesis-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'scripts/build-guest.sh') }}
+            .nemesis-cache/dl
+            examples/ai-pr-ledger-gate/http-ledger/ledger-api/target
+          key: nemesis-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'scripts/build-guest.sh', 'examples/ai-pr-ledger-gate/http-ledger/ledger-api/Cargo.lock') }}
+          restore-keys: |
+            nemesis-${{ runner.os }}-
 
-      - name: Clippy & Workspace Unit Tests
+      - name: Locked Clippy (-D warnings) & Workspace Unit Tests
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path targets/rust-adapters/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path examples/ai-pr-ledger-gate/http-ledger/ledger-api/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --workspace
 
-      - name: Build Nemesis CLI & Guest Image
+      - name: Build Nemesis CLI & Reproducible Guest Assets
         run: |
-          cargo build --release --bin nemesis
+          cargo build --locked --release --bin nemesis
           ./scripts/build-guest.sh
+          ./target/release/nemesis doctor
 
-      - name: Dogfood AI-PR Ledger Gate (expect buggy=exit 2, fixed=exit 0)
+      - name: Validate All Committed Reproducer Seeds & Offline Linearizability Oracle
         run: |
+          set -euo pipefail
+          for s in docs/reproducers/*.seed; do
+            ./target/release/nemesis inspect "$s" >/dev/null
+          done
+          set +e
+          ./target/release/nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed
+          HIST_RC=$?
+          set -e
+          test "${HIST_RC}" -eq 2
+
+      - name: Real Upstream DuckDB Exact-Disk Replay & True -ENOSPC 0-FP Control
+        run: |
+          set -euo pipefail
+          ./target/release/nemesis replay --exact-disk --accel auto docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed
+          ./target/release/nemesis run --target sqlite-wal-full --bootstrap-durable \
+            --ops 4 --fill-disk-after-op 2 --fill-disk-leave-bytes 4096 \
+            --release-disk-before-crash --seed 42 --accel auto
+
+      - name: Dogfood Legacy AI-PR Ledger Gate (Buggy PR -> exit 2 + <5 KB bug.seed)
+        run: |
+          set -euo pipefail
           set +e
           ./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-buggy.toml --accel auto --out-dir /tmp/ci-gate-buggy
           BUGGY_RC=$?
@@ -52,5 +85,76 @@ jobs:
           echo "Buggy PR gate exit code: ${BUGGY_RC}"
           test "${BUGGY_RC}" -eq 2
           test -f /tmp/ci-gate-buggy/bug.seed
+          test "$(wc -c < /tmp/ci-gate-buggy/bug.seed)" -lt 5120
 
-          ./target/release/nemesis gate examples/ai-pr-ledger-gate/nemesis-fixed.toml --accel auto --out-dir /tmp/ci-gate-fixed
+      - name: Dogfood Composite GitHub Action (./nemesis-action on Fixed PR -> exit 0)
+        uses: ./nemesis-action
+        with:
+          config: examples/ai-pr-ledger-gate/nemesis-fixed.toml
+          accel: auto
+          nemesis-bin: ./target/release/nemesis
+          out-dir: /tmp/ci-action-fixed
+
+      - name: Dogfood Zero-Adapter HTTP Payment Ledger Gate (Unit Pass -> Nemesis Catches Bug -> Fixed Passes)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release \
+            --manifest-path examples/ai-pr-ledger-gate/http-ledger/ledger-api/Cargo.toml \
+            --target x86_64-unknown-linux-musl
+          ./examples/ai-pr-ledger-gate/http-ledger/test-unit.sh
+
+          WORK="$(mktemp -d /tmp/ci-http-gate-XXXXXX)"
+          trap 'rm -rf "$WORK"' EXIT
+          cp examples/ai-pr-ledger-gate/http-ledger/ledger-api/target/x86_64-unknown-linux-musl/release/ledger-api "$WORK/ledger-api"
+
+          cat > "$WORK/ci-http-buggy.toml" <<'EOF'
+          [service]
+          name = "ci-payment-ledger-sync-off"
+          binary = "ledger-api"
+          args = ["--addr", "0.0.0.0:8080", "--db", "/mnt/data/ledger.redb", "--bug", "sync-off"]
+          port = 8080
+          health = "GET /healthz"
+          memory_mb = 256
+
+          [workload]
+          ops = 2
+          accounts = ["acct_alice", "acct_bob"]
+          initial_balance = 10000
+
+          [workload.http]
+          seed = "POST /v1/accounts"
+          transfer = "POST /v1/transfers"
+          transfer_body = '{"from":"{{from}}","to":"{{to}}","amount":{{amount}}}'
+          idempotency_header = "Idempotency-Key"
+          balances = "GET /v1/accounts"
+          transfer_lookup = "GET /v1/transfers/{{idempotency_key}}"
+
+          [faults]
+          power_cut = true
+          network_chaos = false
+          torn_4k = false
+          branches_per_barrier = 1
+          EOF
+
+          sed 's/--bug", "sync-off/--bug", "none/; s/ci-payment-ledger-sync-off/ci-payment-ledger-fixed/' \
+            "$WORK/ci-http-buggy.toml" > "$WORK/ci-http-fixed.toml"
+
+          set +e
+          ./target/release/nemesis gate "$WORK/ci-http-buggy.toml" --accel auto --jobs 1 --out-dir "$WORK/out-buggy"
+          HTTP_BUG_RC=$?
+          set -e
+          echo "HTTP buggy PR gate exit code: ${HTTP_BUG_RC}"
+          test "${HTTP_BUG_RC}" -eq 2
+          test -f "$WORK/out-buggy/bug.seed"
+          test "$(wc -c < "$WORK/out-buggy/bug.seed")" -lt 5120
+
+          ./target/release/nemesis gate "$WORK/ci-http-fixed.toml" --accel auto --jobs 1 --out-dir "$WORK/out-fixed"
+
+      - name: Verify Zero Leaked QEMU Processes & Temp Dirs
+        run: |
+          set -euo pipefail
+          MY_UID="$(id -u)"
+          LEAKED_QEMU="$(ps -eo uid=,args= | awk -v u="$MY_UID" '$1 == u && $0 ~ /[q]emu-system-x86_64.*nemesis-/' || true)"
+          test -z "$LEAKED_QEMU"
+          LEAKED_TMP="$(find /tmp -maxdepth 1 -user "$MY_UID" -name 'nemesis-*' 2>/dev/null | wc -l)"
+          test "$LEAKED_TMP" -eq 0

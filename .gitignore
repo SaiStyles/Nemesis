@@ -8,6 +8,8 @@ examples/**/target
 /*.cow
 /*.zst
 /runs
+/dumps
 /tmp
+/NEMESIS_BLUEPRINT.md
 **/*.rs.bk
 .DS_Store
