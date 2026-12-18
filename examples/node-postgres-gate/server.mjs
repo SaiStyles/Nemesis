@@ -20,7 +20,8 @@ class MinimalPgClient {
     this.pending = null;
   }
 
-  _reset(err) {
+  _reset(err, sourceSock = null) {
+    if (sourceSock && this.sock !== sourceSock) return;
     if (this.sock) {
       try {
         this.sock.destroy();
@@ -31,7 +32,8 @@ class MinimalPgClient {
     if (this.pending) {
       const p = this.pending;
       this.pending = null;
-      p.reject(err || new Error("postgres connection closed"));
+      const finalErr = p.errMsg ? new Error(p.errMsg) : (err || new Error("postgres connection closed"));
+      p.reject(finalErr);
     }
   }
 
@@ -44,6 +46,7 @@ class MinimalPgClient {
       this.pending = { resolve, reject, rows: [], errMsg: null };
 
       sock.on("connect", () => {
+        if (this.sock !== sock) return;
         const kv = Buffer.from(`user\0${PGUSER}\0database\0${PGDATABASE}\0\0`, "utf8");
         const msg = Buffer.alloc(8 + kv.length);
         msg.writeInt32BE(8 + kv.length, 0);
@@ -52,31 +55,61 @@ class MinimalPgClient {
         sock.write(msg);
       });
 
-      sock.on("data", (chunk) => this._onData(chunk));
-      sock.on("error", (err) => this._reset(err));
-      sock.on("close", () => this._reset(new Error("postgres socket closed")));
+      sock.on("data", (chunk) => {
+        if (this.sock !== sock) return;
+        this._onData(chunk, sock);
+      });
+      sock.on("error", (err) => this._reset(err, sock));
+      sock.on("close", () => this._reset(new Error("postgres socket closed"), sock));
     });
   }
 
-  _onData(chunk) {
+  _onData(chunk, sock) {
+    if (this.sock !== sock) return;
     this.buf = Buffer.concat([this.buf, chunk]);
     while (this.buf.length >= 5) {
       const msgType = String.fromCharCode(this.buf[0]);
       const msgLen = this.buf.readInt32BE(1);
-      if (msgLen < 4 || this.buf.length < 1 + msgLen) break;
+      if (msgLen < 4) {
+        this._reset(new Error(`invalid postgres frame length: ${msgLen}`), sock);
+        return;
+      }
+      if (this.buf.length < 1 + msgLen) break;
       const body = this.buf.subarray(5, 1 + msgLen);
       this.buf = this.buf.subarray(1 + msgLen);
 
-      if (msgType === "D" && this.pending) {
+      if (msgType === "R") {
+        if (body.length < 4) {
+          this._reset(new Error("truncated postgres auth frame"), sock);
+          return;
+        }
+        const authCode = body.readInt32BE(0);
+        if (authCode !== 0) {
+          this._reset(new Error(`unsupported postgres auth method ${authCode} (expected trust)`), sock);
+          return;
+        }
+      } else if (msgType === "D" && this.pending) {
+        if (body.length < 2) {
+          this._reset(new Error("truncated postgres DataRow header"), sock);
+          return;
+        }
         const ncols = body.readInt16BE(0);
         const row = [];
         let off = 2;
         for (let i = 0; i < ncols; i++) {
+          if (off + 4 > body.length) {
+            this._reset(new Error("truncated postgres DataRow column length"), sock);
+            return;
+          }
           const flen = body.readInt32BE(off);
           off += 4;
           if (flen === -1) {
             row.push(null);
           } else {
+            if (flen < 0 || off + flen > body.length) {
+              this._reset(new Error("truncated postgres DataRow column payload"), sock);
+              return;
+            }
             row.push(body.subarray(off, off + flen).toString("utf8"));
             off += flen;
           }
@@ -127,7 +160,11 @@ class MinimalPgClient {
 const pg = new MinimalPgClient();
 
 function sqlStr(val) {
-  return "'" + String(val).replace(/'/g, "''") + "'";
+  const s = String(val);
+  if (s.includes("\0")) {
+    throw new Error("NUL byte not allowed in SQL string literal");
+  }
+  return "'" + s.replace(/'/g, "''") + "'";
 }
 
 async function initSchema() {
@@ -190,8 +227,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const eventId = req.headers["idempotency-key"] || data.event_id;
-      if (typeof eventId !== "string" || !eventId) {
-        sendJson(res, 400, { error: "missing event_id" });
+      if (typeof eventId !== "string" || !eventId || eventId.includes("\0")) {
+        sendJson(res, 400, { error: "missing or invalid event_id" });
         return;
       }
       const seq = Number.isFinite(Number(data.seq)) ? Math.trunc(Number(data.seq)) : 0;

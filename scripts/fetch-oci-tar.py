@@ -5,11 +5,8 @@ Uses ONLY Python 3 standard library (no docker daemon, no sudo, no pip deps).
 Produces 100% spec-compliant, deterministic `oci-archive` tarballs consumable by
 `nemesis oci-import` and `nemesis gate`.
 
-Subcommands:
-  pull        Pull a pinned linux/amd64 image from an OCI v2 registry (default: mirror.gcr.io)
-              into an `oci-archive` tarball with full SHA-256 verification on every blob.
-  overlay-app Append a deterministic app layer onto an existing `oci-archive` tarball
-              and update OCI config (Cmd, WorkingDir, Volumes, ExposedPorts, Env).
+Hardened against tar-slip, multi-arch pin bypass, cross-origin Bearer token leaks,
+insecure redirect schemes, and nullable OCI JSON maps.
 """
 
 import argparse
@@ -20,7 +17,6 @@ import json
 import os
 import re
 import stat
-import sys
 import tarfile
 import tempfile
 import urllib.error
@@ -28,6 +24,7 @@ import urllib.parse
 import urllib.request
 
 OCI_EPOCH = 1765929600
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 MANIFEST_ACCEPT = ", ".join(
     [
@@ -37,6 +34,44 @@ MANIFEST_ACCEPT = ", ".join(
         "application/vnd.docker.distribution.manifest.v2+json",
     ]
 )
+
+
+def validate_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        raise ValueError(
+            f"Invalid or unsafe OCI digest {digest!r} (expected sha256:<64-lowercase-hex>)"
+        )
+    return digest
+
+
+def digest_hex(digest: str) -> str:
+    return validate_digest(digest).split(":", 1)[1]
+
+
+class SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce https:// redirects and strip Authorization header on cross-origin redirects
+    (prevents Bearer token leakage and fixes HTTP 400 on pre-signed S3/GCS/R2 blob URLs)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        parsed_old = urllib.parse.urlparse(req.full_url)
+        parsed_new = urllib.parse.urlparse(abs_url)
+        if parsed_new.scheme.lower() != "https":
+            raise urllib.error.URLError(
+                f"Refusing non-HTTPS redirect from {req.full_url} to {abs_url}"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, abs_url)
+        if new_req is not None and parsed_new.netloc.lower() != parsed_old.netloc.lower():
+            for h in list(new_req.headers.keys()):
+                if h.lower() == "authorization":
+                    del new_req.headers[h]
+            for h in list(new_req.unredirected_hdrs.keys()):
+                if h.lower() == "authorization":
+                    del new_req.unredirected_hdrs[h]
+        return new_req
+
+
+HTTPS_OPENER = urllib.request.build_opener(SafeHttpsRedirectHandler())
 
 
 def parse_bearer_challenge(header_val: str):
@@ -52,6 +87,9 @@ def fetch_bearer_token(params: dict) -> str:
     realm = params.get("realm")
     if not realm:
         raise RuntimeError(f"WWW-Authenticate missing realm: {params}")
+    parsed = urllib.parse.urlparse(realm)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise RuntimeError(f"Refusing non-HTTPS bearer auth realm: {realm!r}")
     query = {}
     if "service" in params:
         query["service"] = params["service"]
@@ -62,11 +100,11 @@ def fetch_bearer_token(params: dict) -> str:
         sep = "&" if "?" in realm else "?"
         url = f"{realm}{sep}{urllib.parse.urlencode(query)}"
     req = urllib.request.Request(url, headers={"User-Agent": "nemesis-oci-fetch/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with HTTPS_OPENER.open(req, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     tok = data.get("token") or data.get("access_token")
     if not tok:
-        raise RuntimeError(f"Token endpoint returned no token: {data.keys()}")
+        raise RuntimeError(f"Token endpoint returned no token: {list(data.keys())}")
     return tok
 
 
@@ -83,7 +121,7 @@ class RegistryClient:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers)
         try:
-            return urllib.request.urlopen(req, timeout=120)
+            return HTTPS_OPENER.open(req, timeout=120)
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 chal = e.headers.get("WWW-Authenticate", "")
@@ -92,7 +130,7 @@ class RegistryClient:
                     self.token = fetch_bearer_token(params)
                     headers["Authorization"] = f"Bearer {self.token}"
                     req2 = urllib.request.Request(url, headers=headers)
-                    return urllib.request.urlopen(req2, timeout=120)
+                    return HTTPS_OPENER.open(req2, timeout=120)
             raise
 
     def get_bytes(self, path: str, accept: str = None):
@@ -101,10 +139,8 @@ class RegistryClient:
             return resp.read(), resp.headers.get("Content-Type", "")
 
     def download_blob_to_file(self, repo: str, digest: str, dst_path: str):
-        if not digest.startswith("sha256:"):
-            raise ValueError(f"Unsupported digest: {digest}")
-        expected_hex = digest.split(":", 1)[1].lower()
-        url = f"https://{self.registry}/v2/{repo}/blobs/{digest}"
+        expected_hex = digest_hex(digest)
+        url = f"https://{self.registry}/v2/{repo}/blobs/sha256:{expected_hex}"
         h = hashlib.sha256()
         total = 0
         with self._open(url) as resp, open(dst_path, "wb") as out:
@@ -119,7 +155,7 @@ class RegistryClient:
         if actual_hex != expected_hex:
             os.remove(dst_path)
             raise RuntimeError(
-                f"SHA-256 mismatch downloading {repo}@{digest}: got {actual_hex}"
+                f"SHA-256 mismatch downloading {repo}@sha256:{expected_hex}: got {actual_hex}"
             )
         return total
 
@@ -150,17 +186,36 @@ def add_file_to_tar(tf: tarfile.TarFile, arcname: str, src_path: str):
         tf.addfile(ti, f)
 
 
+def is_attestation_manifest(desc: dict) -> bool:
+    ann = desc.get("annotations") or {}
+    if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+        return True
+    plat = desc.get("platform") or {}
+    return plat.get("os") == "unknown" or plat.get("architecture") == "unknown"
+
+
 def cmd_pull(args):
     out_path = os.path.abspath(args.out)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    if args.pin_digest:
+        validate_digest(args.pin_digest)
 
-    # Fast cache check: if file exists and pin digest matches its index.json manifest digest, skip!
+    # Strict cache check verifying repo + reference + exact pinned digest (manifest OR index digest).
     if os.path.isfile(out_path) and not args.force:
         try:
             with tarfile.open(out_path, "r") as tf:
                 idx = json.loads(tf.extractfile("index.json").read().decode("utf-8"))
-                cur_digest = idx["manifests"][0]["digest"]
-                if not args.pin_digest or cur_digest == args.pin_digest:
+                m0 = idx["manifests"][0]
+                cur_digest = m0["digest"]
+                ann = m0.get("annotations") or {}
+                idx_digest = ann.get("nemesis.index_digest")
+                cached_repo = ann.get("nemesis.repo")
+                cached_ref = ann.get("nemesis.reference")
+                if args.pin_digest:
+                    if cur_digest == args.pin_digest or idx_digest == args.pin_digest:
+                        print(f"[CACHE HIT] {out_path} ({args.pin_digest})")
+                        return
+                elif cached_repo == f"{args.registry}/{args.repo}" and cached_ref == args.reference:
                     print(f"[CACHE HIT] {out_path} ({cur_digest})")
                     return
         except Exception:
@@ -172,12 +227,23 @@ def cmd_pull(args):
     raw_manifest, ctype = client.get_bytes(
         f"/v2/{args.repo}/manifests/{ref}", accept=MANIFEST_ACCEPT
     )
-    doc = json.loads(raw_manifest.decode("utf-8"))
+    top_digest = "sha256:" + hashlib.sha256(raw_manifest).hexdigest()
+    # ALWAYS verify --pin-digest BEFORE branching on multi-arch index vs single-arch manifest!
+    if args.pin_digest and top_digest != args.pin_digest:
+        raise RuntimeError(
+            f"Pinned digest mismatch for {args.repo}:{ref}: expected {args.pin_digest}, got {top_digest}"
+        )
 
-    # If multi-arch index / manifest list, resolve linux/amd64 manifest.
+    doc = json.loads(raw_manifest.decode("utf-8"))
+    index_digest = None
+
+    # If multi-arch index / manifest list, resolve linux/amd64 manifest (skipping attestation manifests).
     if "manifests" in doc:
+        index_digest = top_digest
         chosen = None
         for m in doc["manifests"]:
+            if is_attestation_manifest(m):
+                continue
             plat = m.get("platform") or {}
             if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
                 chosen = m
@@ -186,7 +252,7 @@ def cmd_pull(args):
             raise RuntimeError(
                 f"No linux/amd64 manifest found in index for {args.repo}:{ref}"
             )
-        chosen_digest = chosen["digest"]
+        chosen_digest = validate_digest(chosen["digest"])
         raw_manifest, ctype = client.get_bytes(
             f"/v2/{args.repo}/manifests/{chosen_digest}", accept=MANIFEST_ACCEPT
         )
@@ -198,17 +264,13 @@ def cmd_pull(args):
         doc = json.loads(raw_manifest.decode("utf-8"))
         manifest_digest = chosen_digest
     else:
-        manifest_digest = "sha256:" + hashlib.sha256(raw_manifest).hexdigest()
-        if args.pin_digest and manifest_digest != args.pin_digest:
-            raise RuntimeError(
-                f"Pinned manifest digest mismatch: expected {args.pin_digest}, got {manifest_digest}"
-            )
+        manifest_digest = top_digest
 
     manifest_media = doc.get(
         "mediaType",
         ctype.split(";")[0].strip() or "application/vnd.oci.image.manifest.v1+json",
     )
-    cfg_digest = doc["config"]["digest"]
+    cfg_digest = validate_digest(doc["config"]["digest"])
     layers = doc["layers"]
 
     with tempfile.TemporaryDirectory(prefix="nemesis-oci-pull-") as tmpdir:
@@ -224,13 +286,19 @@ def cmd_pull(args):
         layer_files = []
         total_bytes = cfg_size
         for idx_i, layer in enumerate(layers):
-            ld = layer["digest"]
+            ld = validate_digest(layer["digest"])
             lf = os.path.join(tmpdir, f"layer-{idx_i}.blob")
             sz = client.download_blob_to_file(args.repo, ld, lf)
             total_bytes += sz
             layer_files.append((ld, lf))
 
         oci_layout = json.dumps({"imageLayoutVersion": "1.0.0"}).encode("utf-8")
+        annotations = {
+            "nemesis.repo": f"{args.registry}/{args.repo}",
+            "nemesis.reference": args.reference,
+        }
+        if index_digest:
+            annotations["nemesis.index_digest"] = index_digest
         index_doc = {
             "schemaVersion": 2,
             "manifests": [
@@ -239,10 +307,11 @@ def cmd_pull(args):
                     "digest": manifest_digest,
                     "size": len(raw_manifest),
                     "platform": {"os": "linux", "architecture": "amd64"},
+                    "annotations": annotations,
                 }
             ],
         }
-        index_bytes = json.dumps(index_doc, indent=2).encode("utf-8")
+        index_bytes = json.dumps(index_doc, indent=2, sort_keys=True).encode("utf-8")
 
         tmp_out = out_path + f".tmp.{os.getpid()}"
         try:
@@ -251,12 +320,12 @@ def cmd_pull(args):
                 add_bytes_to_tar(tf, "index.json", index_bytes)
                 add_bytes_to_tar(
                     tf,
-                    f"blobs/sha256/{manifest_digest.split(':', 1)[1]}",
+                    f"blobs/sha256/{digest_hex(manifest_digest)}",
                     raw_manifest,
                 )
                 add_file_to_tar(
                     tf,
-                    f"blobs/sha256/{cfg_digest.split(':', 1)[1]}",
+                    f"blobs/sha256/{digest_hex(cfg_digest)}",
                     cfg_file,
                 )
                 seen_digests = {manifest_digest, cfg_digest}
@@ -264,7 +333,7 @@ def cmd_pull(args):
                     if ld in seen_digests:
                         continue
                     seen_digests.add(ld)
-                    add_file_to_tar(tf, f"blobs/sha256/{ld.split(':', 1)[1]}", lf)
+                    add_file_to_tar(tf, f"blobs/sha256/{digest_hex(ld)}", lf)
             os.replace(tmp_out, out_path)
         finally:
             if os.path.exists(tmp_out):
@@ -275,11 +344,19 @@ def cmd_pull(args):
     )
 
 
+def sanitize_container_arcpath(raw_path: str) -> str:
+    if "\x00" in raw_path:
+        raise ValueError(f"NUL byte in container path {raw_path!r}")
+    parts = [p for p in raw_path.strip().lstrip("/").split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Unsafe or empty container path {raw_path!r}")
+    return "/".join(parts)
+
+
 def build_app_layer_tar(src_dir: str, dest_dir: str, extra_files: list):
     """Build deterministic uncompressed tar bytes + gzipped tar bytes + (diff_id, compressed_digest)."""
     raw_buf = io.BytesIO()
-    norm_dest = dest_dir.strip("/")
-
+    norm_dest = sanitize_container_arcpath(dest_dir) if dest_dir and dest_dir.strip("/") else ""
     added_dirs = set()
 
     def ensure_dir(tf: tarfile.TarFile, rel_dir: str):
@@ -319,7 +396,18 @@ def build_app_layer_tar(src_dir: str, dest_dir: str, extra_files: list):
                     host_f = os.path.join(root, fn)
                     arc = f"{container_dir}/{fn}" if container_dir else fn
                     st = os.lstat(host_f)
-                    if stat.S_ISREG(st.st_mode):
+                    if stat.S_ISLNK(st.st_mode):
+                        ti = tarfile.TarInfo(name=arc)
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = os.readlink(host_f)
+                        ti.mode = 0o777
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.mtime = OCI_EPOCH
+                        tf.addfile(ti)
+                    elif stat.S_ISREG(st.st_mode):
                         with open(host_f, "rb") as f:
                             data = f.read()
                         ti = tarfile.TarInfo(name=arc)
@@ -332,8 +420,10 @@ def build_app_layer_tar(src_dir: str, dest_dir: str, extra_files: list):
                         ti.mtime = OCI_EPOCH
                         tf.addfile(ti, io.BytesIO(data))
         for spec in extra_files:
+            if ":" not in spec:
+                raise ValueError(f"--file expects HOST:CONTAINER, got {spec!r}")
             host_f, container_p = spec.split(":", 1)
-            arc = container_p.lstrip("/")
+            arc = sanitize_container_arcpath(container_p)
             parent = os.path.dirname(arc)
             if parent:
                 ensure_dir(tf, parent)
@@ -363,6 +453,24 @@ def build_app_layer_tar(src_dir: str, dest_dir: str, extra_files: list):
     return diff_id, gz_digest, gz_bytes
 
 
+def extract_verified_member(tf: tarfile.TarFile, member_path: str, expected_digest: str = None) -> bytes:
+    try:
+        f = tf.extractfile(member_path)
+    except KeyError as e:
+        raise RuntimeError(f"Base OCI archive missing member {member_path!r}") from e
+    if f is None:
+        raise RuntimeError(f"Base OCI archive member {member_path!r} is not a regular file")
+    data = f.read()
+    if expected_digest:
+        exp_hex = digest_hex(expected_digest)
+        act_hex = hashlib.sha256(data).hexdigest()
+        if act_hex != exp_hex:
+            raise RuntimeError(
+                f"SHA-256 mismatch on base archive member {member_path!r}: expected {exp_hex}, got {act_hex}"
+            )
+    return data
+
+
 def cmd_overlay_app(args):
     base_tar = os.path.abspath(args.base)
     out_path = os.path.abspath(args.out)
@@ -375,33 +483,45 @@ def cmd_overlay_app(args):
     with tempfile.TemporaryDirectory(prefix="nemesis-oci-overlay-") as tmpdir:
         blobs = {}
         with tarfile.open(base_tar, "r") as tf:
-            idx_doc = json.loads(tf.extractfile("index.json").read().decode("utf-8"))
-            orig_manifest_digest = idx_doc["manifests"][0]["digest"]
-            orig_manifest_path = (
-                f"blobs/sha256/{orig_manifest_digest.split(':', 1)[1]}"
-            )
+            idx_bytes = extract_verified_member(tf, "index.json")
+            idx_doc = json.loads(idx_bytes.decode("utf-8"))
+            orig_manifest_digest = validate_digest(idx_doc["manifests"][0]["digest"])
+            orig_manifest_path = f"blobs/sha256/{digest_hex(orig_manifest_digest)}"
             manifest_doc = json.loads(
-                tf.extractfile(orig_manifest_path).read().decode("utf-8")
+                extract_verified_member(tf, orig_manifest_path, orig_manifest_digest).decode("utf-8")
             )
-            orig_cfg_digest = manifest_doc["config"]["digest"]
-            orig_cfg_path = f"blobs/sha256/{orig_cfg_digest.split(':', 1)[1]}"
-            cfg_doc = json.loads(tf.extractfile(orig_cfg_path).read().decode("utf-8"))
+            orig_cfg_digest = validate_digest(manifest_doc["config"]["digest"])
+            orig_cfg_path = f"blobs/sha256/{digest_hex(orig_cfg_digest)}"
+            cfg_doc = json.loads(
+                extract_verified_member(tf, orig_cfg_path, orig_cfg_digest).decode("utf-8")
+            )
 
             for layer in manifest_doc["layers"]:
-                ld = layer["digest"]
-                lp = f"blobs/sha256/{ld.split(':', 1)[1]}"
+                ld = validate_digest(layer["digest"])
+                lhex = digest_hex(ld)
+                lp = f"blobs/sha256/{lhex}"
                 if ld not in blobs:
-                    dst = os.path.join(tmpdir, ld.split(":", 1)[1])
-                    with tf.extractfile(lp) as src_f, open(dst, "wb") as out_f:
+                    dst = os.path.join(tmpdir, lhex)
+                    h = hashlib.sha256()
+                    src_f = tf.extractfile(lp)
+                    if src_f is None:
+                        raise RuntimeError(f"Base OCI archive missing layer blob {lp!r}")
+                    with src_f, open(dst, "wb") as out_f:
                         while True:
                             chunk = src_f.read(256 * 1024)
                             if not chunk:
                                 break
+                            h.update(chunk)
                             out_f.write(chunk)
+                    if h.hexdigest() != lhex:
+                        raise RuntimeError(
+                            f"SHA-256 mismatch on base layer {lp!r}: got {h.hexdigest()}"
+                        )
                     blobs[ld] = dst
 
-        # Update OCI Config
-        cfg = cfg_doc.setdefault("config", {})
+        # Update OCI Config (null-safe against Go/BuildKit `"Volumes": null`!)
+        cfg = cfg_doc.get("config") or {}
+        cfg_doc["config"] = cfg
         if args.workdir:
             cfg["WorkingDir"] = args.workdir
         if args.entrypoint is not None:
@@ -409,9 +529,10 @@ def cmd_overlay_app(args):
         if args.cmd is not None:
             cfg["Cmd"] = json.loads(args.cmd)
         if args.volume:
-            vols = cfg.setdefault("Volumes", {})
+            vols = cfg.get("Volumes") or {}
             for v in args.volume:
                 vols[v] = {}
+            cfg["Volumes"] = vols
         if args.env:
             env_list = list(cfg.get("Env") or [])
             for kv in args.env:
@@ -420,12 +541,16 @@ def cmd_overlay_app(args):
                 env_list.append(kv)
             cfg["Env"] = env_list
         if args.port:
-            ports = cfg.setdefault("ExposedPorts", {})
+            ports = cfg.get("ExposedPorts") or {}
             for p in args.port:
                 ports[f"{p}/tcp"] = {}
+            cfg["ExposedPorts"] = ports
 
-        rootfs = cfg_doc.setdefault("rootfs", {"type": "layers", "diff_ids": []})
-        rootfs.setdefault("diff_ids", []).append(diff_id)
+        rootfs = cfg_doc.get("rootfs") or {"type": "layers", "diff_ids": []}
+        diff_ids = list(rootfs.get("diff_ids") or [])
+        diff_ids.append(diff_id)
+        rootfs["diff_ids"] = diff_ids
+        cfg_doc["rootfs"] = rootfs
 
         new_cfg_bytes = json.dumps(cfg_doc, sort_keys=True).encode("utf-8")
         new_cfg_digest = "sha256:" + hashlib.sha256(new_cfg_bytes).hexdigest()
@@ -472,22 +597,22 @@ def cmd_overlay_app(args):
                 add_bytes_to_tar(tf, "index.json", new_index_bytes)
                 add_bytes_to_tar(
                     tf,
-                    f"blobs/sha256/{new_manifest_digest.split(':', 1)[1]}",
+                    f"blobs/sha256/{digest_hex(new_manifest_digest)}",
                     new_manifest_bytes,
                 )
                 add_bytes_to_tar(
                     tf,
-                    f"blobs/sha256/{new_cfg_digest.split(':', 1)[1]}",
+                    f"blobs/sha256/{digest_hex(new_cfg_digest)}",
                     new_cfg_bytes,
                 )
                 for ld in sorted(blobs.keys()):
                     add_file_to_tar(
-                        tf, f"blobs/sha256/{ld.split(':', 1)[1]}", blobs[ld]
+                        tf, f"blobs/sha256/{digest_hex(ld)}", blobs[ld]
                     )
                 if layer_digest not in blobs:
                     add_bytes_to_tar(
                         tf,
-                        f"blobs/sha256/{layer_digest.split(':', 1)[1]}",
+                        f"blobs/sha256/{digest_hex(layer_digest)}",
                         layer_gz,
                     )
             os.replace(tmp_out, out_path)
@@ -508,7 +633,7 @@ def main():
     p_pull.add_argument("--registry", default="mirror.gcr.io")
     p_pull.add_argument("--repo", required=True, help="e.g. library/python")
     p_pull.add_argument("--reference", default="latest", help="tag or digest")
-    p_pull.add_argument("--pin-digest", default=None, help="expected manifest sha256:...")
+    p_pull.add_argument("--pin-digest", default=None, help="expected manifest or index sha256:...")
     p_pull.add_argument("--out", required=True)
     p_pull.add_argument("--force", action="store_true")
     p_pull.set_defaults(func=cmd_pull)

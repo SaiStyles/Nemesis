@@ -477,7 +477,7 @@ truncate -s 256M "$BASE256_TMP"
 run_pinned_mke2fs \
   -t ext4 -b 4096 \
   -O has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
-  -E "lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=11111111-2222-4333-8444-555555555556,root_owner=0:0" \
+  -E "lazy_itable_init=0,lazy_journal_init=0,nodiscard,no_copy_xattrs,hash_seed=11111111-2222-4333-8444-555555555556,root_owner=0:0" \
   -U "11111111-2222-4333-8444-555555555557" \
   -F -q "$BASE256_TMP"
 mv "$BASE256_TMP" "$BASE256_IMG"
@@ -537,9 +537,9 @@ mv "$OUT_DIR/initramfs.cpio.tmp" "$OUT_DIR/initramfs.cpio"
 rm -rf "$WORK_DIR"
 
 echo "=== Guest Build Complete ==="
-ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img" "$OUT_DIR/tools-duckdb.img"
+ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img" "$OUT_DIR/base-ext4-256m.img" "$OUT_DIR/tools-duckdb.img"
 (
   cd "$OUT_DIR"
-  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img tools-duckdb.img > manifest.sha256
+  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img base-ext4-256m.img tools-duckdb.img > manifest.sha256
   cat manifest.sha256
 )

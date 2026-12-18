@@ -530,7 +530,21 @@ pub fn resolve_oci_spec(
                     resolved_path.display()
                 )
             })?;
-        return load_cached_oci_image(cache_dir, digest);
+        let expected_erofs_sha = val
+            .get("erofs_sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let imported = load_cached_oci_image(cache_dir, digest)?;
+        if let Some(expected) = expected_erofs_sha {
+            anyhow::ensure!(
+                imported.erofs_sha256 == expected,
+                "OCI pointer {} erofs_sha256 mismatch: pointer expects {}, cached image is {}",
+                resolved_path.display(),
+                expected,
+                imported.erofs_sha256
+            );
+        }
+        return Ok(imported);
     }
     import_oci_tar_file(cache_dir, &resolved_path)
 }
@@ -684,6 +698,42 @@ pub fn is_db_sidecar(sc: &HttpSidecarSpec) -> bool {
     ["postgres", "mongo", "qdrant", "mysql", "mariadb", "clickhouse"]
         .iter()
         .any(|kw| hay.contains(kw))
+}
+
+/// Post-merge OCI container DB detector: inspects merged `program`, `args`, AND OCI `env` keys
+/// (`PGDATA`, `POSTGRES_*`, `MYSQL_*`, `MARIADB_*`, `MONGO_*`, `CLICKHOUSE_*`, `QDRANT_*`) so
+/// digest-pinned images (`image = "sha256:..."`) still auto-size to 256 MiB ext4 + 1024 MiB RAM!
+pub fn is_db_container_merged(
+    name: &str,
+    image: Option<&str>,
+    merged: &MergedContainerConfig,
+) -> bool {
+    let mut hay = format!(
+        "{} {} {}",
+        name.to_ascii_lowercase(),
+        image.unwrap_or("").to_ascii_lowercase(),
+        merged.program.to_ascii_lowercase()
+    );
+    for a in &merged.args {
+        hay.push(' ');
+        hay.push_str(&a.to_ascii_lowercase());
+    }
+    if ["postgres", "mongo", "qdrant", "mysql", "mariadb", "clickhouse"]
+        .iter()
+        .any(|kw| hay.contains(kw))
+    {
+        return true;
+    }
+    merged.env.keys().any(|k| {
+        let ku = k.to_ascii_uppercase();
+        ku == "PGDATA"
+            || ku.starts_with("POSTGRES_")
+            || ku.starts_with("MYSQL_")
+            || ku.starts_with("MARIADB_")
+            || ku.starts_with("MONGO_")
+            || ku.starts_with("CLICKHOUSE_")
+            || ku.starts_with("QDRANT_")
+    })
 }
 
 /// Build a 100% rootless, cross-host byte-reproducible read-only ext4 `tools.img` from `src_dir`

@@ -55,6 +55,8 @@ pub enum GuestRequest {
     },
     SqliteVerify {
         db: String,
+        #[serde(default)]
+        integrity_only: bool,
     },
     DuckdbOpen {
         db: String,

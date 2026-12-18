@@ -10,3 +10,22 @@ Demonstrates Nemesis running a **multi-container microVM Pod** (100% rootless, z
   ```bash
   nemesis replay bug.seed --image oci:node-pg-fixed   # exit 0: [FIX VERIFIED]
   ```
+
+## Run 100% Rootless Without Docker (from `examples/node-postgres-gate/`)
+```bash
+../../scripts/fetch-oci-tar.py pull --repo library/node --reference 22-alpine --out ../../.nemesis-cache/dl/node-22-alpine.oci.tar
+../../scripts/fetch-oci-tar.py pull --repo library/postgres --reference 18-alpine --out ../../.nemesis-cache/dl/postgres-18-alpine.oci.tar
+../../scripts/fetch-oci-tar.py overlay-app --base ../../.nemesis-cache/dl/node-22-alpine.oci.tar \
+  --file server.mjs:/app/server.mjs --workdir /app --port 8080 \
+  --cmd '["node", "/app/server.mjs"]' --out ../../.nemesis-cache/dl/node-pg-fixed.oci.tar
+../../scripts/fetch-oci-tar.py overlay-app --base ../../.nemesis-cache/dl/node-22-alpine.oci.tar \
+  --file server_buggy_mem_idemp.mjs:/app/server.mjs --workdir /app --port 8080 \
+  --cmd '["node", "/app/server.mjs"]' --out ../../.nemesis-cache/dl/node-pg-buggy.oci.tar
+
+nemesis --cache-dir ../../.nemesis-cache oci-import ../../.nemesis-cache/dl/postgres-18-alpine.oci.tar --name postgres18
+nemesis --cache-dir ../../.nemesis-cache oci-import ../../.nemesis-cache/dl/node-pg-fixed.oci.tar --name node-pg-fixed
+nemesis --cache-dir ../../.nemesis-cache oci-import ../../.nemesis-cache/dl/node-pg-buggy.oci.tar --name node-pg-buggy
+
+nemesis --cache-dir ../../.nemesis-cache gate nemesis-fixed.toml --accel auto
+nemesis --cache-dir ../../.nemesis-cache gate nemesis-buggy.toml --accel auto
+```

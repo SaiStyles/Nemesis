@@ -20,18 +20,22 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: clippy
-          targets: x86_64-unknown-linux-musl
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target x86_64-unknown-linux-musl
+          rustup default 1.100.1
 
       - name: Install QEMU x86_64 & unlock /dev/kvm (if present)
         run: |
+          set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 zstd
           if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || sudo chmod 0666 /dev/kvm || true
+            if [ -d /etc/udev/rules.d ] && command -v udevadm >/dev/null 2>&1; then
+              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+              sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm && sudo udevadm settle --timeout=5 || sudo chmod 0666 /dev/kvm || true
+            else
+              sudo chmod 0666 /dev/kvm || true
+            fi
           fi
 
       - name: Cache Cargo, download artifacts & ledger target
@@ -54,11 +58,51 @@ jobs:
           cargo clippy --locked --manifest-path examples/ai-pr-ledger-gate/http-ledger/ledger-api/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --workspace
 
-      - name: Build Nemesis CLI & Reproducible Guest Assets
+      - name: Build Nemesis CLI (Host + Pure-Rust Static MUSL) & Reproducible Guest Assets
         run: |
+          set -euo pipefail
           cargo build --locked --release --bin nemesis
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin nemesis
+          if readelf -l target/x86_64-unknown-linux-musl/release/nemesis | grep -q 'INTERP'; then
+            echo "FAIL: musl nemesis binary unexpectedly has PT_INTERP!"
+            exit 1
+          fi
           ./scripts/build-guest.sh
-          ./target/release/nemesis doctor
+          ./target/release/nemesis doctor --binary target/x86_64-unknown-linux-musl/release/nemesis
+          ./examples/python-fastapi-gate/test-unit.sh
+
+      - name: Validate Action/Workflow YAML & `nemesis init` Schema Parity
+        run: |
+          set -euo pipefail
+          WORK_INIT="$(mktemp -d /tmp/ci-init-XXXXXX)"
+          trap 'rm -rf "$WORK_INIT"' EXIT
+          mkdir -p "$WORK_INIT/py" "$WORK_INIT/rust"
+          touch "$WORK_INIT/py/requirements.txt" "$WORK_INIT/rust/Cargo.toml"
+          ./target/release/nemesis init --dir "$WORK_INIT/py" --name py-app >/dev/null
+          ./target/release/nemesis init --dir "$WORK_INIT/rust" --name rs-app >/dev/null
+          python3 - "$WORK_INIT" <<'PY'
+          import sys, yaml
+          work = sys.argv[1]
+          for path in [".github/workflows/ci.yml", ".github/workflows/release.yml", "nemesis-action/action.yml"]:
+              with open(path, "r", encoding="utf-8") as f:
+                  doc = yaml.safe_load(f)
+              assert isinstance(doc, dict) and doc, f"invalid YAML: {path}"
+          with open("nemesis-action/action.yml", "r", encoding="utf-8") as f:
+              allowed_inputs = set((yaml.safe_load(f).get("inputs") or {}).keys())
+          for sub in ("py", "rust"):
+              wf_path = f"{work}/{sub}/.github/workflows/nemesis-gate.yml"
+              with open(wf_path, "r", encoding="utf-8") as f:
+                  wf = yaml.safe_load(f)
+              steps = wf["jobs"]["nemesis-gate"]["steps"]
+              nem_steps = [s for s in steps if "nemesis-action" in str(s.get("uses", ""))]
+              assert nem_steps, f"missing nemesis-action step in {wf_path}"
+              for s in nem_steps:
+                  uses = s["uses"]
+                  assert uses.startswith("SaiStyles/Nemesis/nemesis-action@"), f"bad external uses: {uses}"
+                  bad = set((s.get("with") or {}).keys()) - allowed_inputs
+                  assert not bad, f"unknown action inputs in {wf_path}: {bad} (allowed={allowed_inputs})"
+          print("[OK] Action YAML and nemesis init workflow schemas verified.")
+          PY
 
       - name: Validate All Committed Reproducer Seeds & Offline Linearizability Oracle
         run: |

@@ -21,31 +21,49 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release version
+      - name: Determine & validate release version
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected semver like v0.1.0)"
+            exit 1
+          fi
+          {
+            echo "tag<<NEMESIS_EOF_TAG"
+            printf '%s\n' "$TAG"
+            echo "NEMESIS_EOF_TAG"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: clippy
-          targets: x86_64-unknown-linux-musl
+      - name: Install pinned Rust 1.100.1 + x86_64-unknown-linux-musl target
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target x86_64-unknown-linux-musl
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
 
-      - name: Install build & archive tools (zstd, qemu)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd qemu-system-x86
+      - name: Install archive & QEMU tools (zstd, qemu)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd qemu-system-x86
 
       - name: Enable /dev/kvm permissions (if available)
         run: |
+          set -euo pipefail
           if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+            if [ -d /etc/udev/rules.d ] && command -v udevadm >/dev/null 2>&1; then
+              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+              sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm && sudo udevadm settle --timeout=5 || sudo chmod 0666 /dev/kvm || true
+            else
+              sudo chmod 0666 /dev/kvm || true
+            fi
           fi
 
       - name: Locked Clippy & Unit Tests
@@ -53,19 +71,38 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
 
-      - name: Build static x86_64-unknown-linux-musl nemesis CLI
+      - name: Build pure-Rust static x86_64-unknown-linux-musl nemesis CLI
         run: |
+          set -euo pipefail
           export CARGO_INCREMENTAL=0
           cargo build --locked --release --target x86_64-unknown-linux-musl --bin nemesis
           strip target/x86_64-unknown-linux-musl/release/nemesis || true
+          # Verify true static ELF64 linkage (zero glibc dependency!)
+          ./target/x86_64-unknown-linux-musl/release/nemesis --version
+          if readelf -l target/x86_64-unknown-linux-musl/release/nemesis | grep -q 'INTERP'; then
+            echo "::error::Expected static musl ELF binary, found dynamic PT_INTERP!"
+            readelf -l target/x86_64-unknown-linux-musl/release/nemesis
+            exit 1
+          fi
 
       - name: Build reproducible guest-core assets (excluding 84 MiB DuckDB pack)
         run: |
+          set -euo pipefail
           ./scripts/build-guest.sh
-          # Also build sparse 256 MiB ext4 base disk if not already created by build-guest.sh
-          if [ ! -f .nemesis-cache/base-ext4-256m.img ]; then
-            ./scripts/build-packs.sh etcd-cluster >/dev/null || true
-          fi
+          for req in \
+            .nemesis-cache/guest/vmlinuz-virt \
+            .nemesis-cache/guest/initramfs.cpio \
+            .nemesis-cache/guest/base-ext4-32m.img \
+            .nemesis-cache/guest/base-ext4-256m.img \
+            .nemesis-cache/host-tools/sbin/mke2fs \
+            .nemesis-cache/host-tools/sbin/debugfs \
+            .nemesis-cache/host-tools/bin/mkfs.erofs \
+            .nemesis-cache/host-tools/lib/ld-musl-x86_64.so.1; do
+            if [ ! -f "$req" ]; then
+              echo "::error::Missing required guest-core asset: $req"
+              exit 1
+            fi
+          done
 
       - name: Package release tarballs & SHA256SUMS.txt
         env:
@@ -85,11 +122,7 @@ jobs:
           cp .nemesis-cache/guest/vmlinuz-virt "$STAGE/guest-core/guest/"
           cp .nemesis-cache/guest/initramfs.cpio "$STAGE/guest-core/guest/"
           cp .nemesis-cache/guest/base-ext4-32m.img "$STAGE/guest-core/guest/"
-          if [ -f .nemesis-cache/guest/base-ext4-256m.img ]; then
-            cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
-          elif [ -f .nemesis-cache/base-ext4-256m.img ]; then
-            cp --sparse=always .nemesis-cache/base-ext4-256m.img "$STAGE/guest-core/base-ext4-256m.img"
-          fi
+          cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
           cp -a .nemesis-cache/host-tools/. "$STAGE/guest-core/host-tools/"
           tar --sparse --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
             -C "$STAGE/guest-core" -cf - . | zstd -19 -T0 -o "$DIST/nemesis-guest-core-${TAG}.tar.zst"
@@ -108,23 +141,36 @@ jobs:
           if [ "$TAG" = "latest" ]; then
             BASE_URL="https://github.com/${REPO}/releases/latest/download"
             curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
-            CLI_TAR="$(awk '/nemesis-.*-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
-            GUEST_TAR="$(awk '/nemesis-guest-core-.*\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
+            CLI_TAR="$(awk '$2 ~ /^nemesis-[A-Za-z0-9._-]+-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
+            GUEST_TAR="$(awk '$2 ~ /^nemesis-guest-core-[A-Za-z0-9._-]+\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
           else
             BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
             curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
             CLI_TAR="nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
             GUEST_TAR="nemesis-guest-core-${TAG}.tar.zst"
           fi
+          if [ -z "$CLI_TAR" ] || [ -z "$GUEST_TAR" ] || [[ "$CLI_TAR" == */* ]] || [[ "$GUEST_TAR" == */* ]]; then
+            echo "ERROR: Invalid archive filenames in SHA256SUMS.txt" >&2
+            exit 1
+          fi
           curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$TMP/${CLI_TAR}"
           curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$TMP/${GUEST_TAR}"
-          (cd "$TMP" && grep -E "(${CLI_TAR}|${GUEST_TAR})$" SHA256SUMS.txt | sha256sum -c -)
+          (
+            cd "$TMP"
+            MATCHED="$(awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt)"
+            if [ "$(printf '%s\n' "$MATCHED" | grep -c .)" -ne 2 ]; then
+              echo "ERROR: Expected exactly 2 checksum entries for $CLI_TAR and $GUEST_TAR" >&2
+              exit 1
+            fi
+            printf '%s\n' "$MATCHED" | sha256sum -c -
+          )
           tar --zstd -xf "$TMP/${CLI_TAR}" -C "$BIN_DIR"
           chmod 0755 "$BIN_DIR/nemesis"
           tar --zstd -xf "$TMP/${GUEST_TAR}" -C "$CACHE_DIR"
+          printf '%s\n' "$TAG" > "$CACHE_DIR/.nemesis-release-version"
           echo "Installed nemesis -> $BIN_DIR/nemesis"
-          echo "Installed guest-core -> $CACHE_DIR"
-          echo "Run: NEMESIS_CACHE_DIR=$CACHE_DIR $BIN_DIR/nemesis doctor"
+          echo "Installed guest-core -> $CACHE_DIR (auto-discovered by nemesis)"
+          echo "Run: $BIN_DIR/nemesis doctor"
           INSTALL_EOF
           chmod 0755 "$DIST/install.sh"
 

@@ -324,6 +324,20 @@ impl RunningVm {
                 );
             }
         }
+        if cfg.container_disks.len() > 4 {
+            bail!(
+                "at most 4 OCI container disks (c0..c3) are supported per microVM pod (requested {})",
+                cfg.container_disks.len()
+            );
+        }
+        for (idx, cpath) in cfg.container_disks.iter().enumerate() {
+            if !cpath.is_file() {
+                bail!(
+                    "missing container_disk c{idx} EROFS image at {} — re-import via `nemesis oci-import`",
+                    cpath.display()
+                );
+            }
+        }
         if let Some(net) = &cfg.net {
             if !(1..=254).contains(&net.node_id) {
                 bail!(
@@ -384,8 +398,11 @@ impl RunningVm {
         }
 
         // Enforce QEMU microvm (acpi=off) live-verified hard limit of 8 virtio-mmio slots:
-        // 1=disk0(NBD), 2=virtio-serial, 3=virtio-rng + optional tools, data2, net, container_disks.
-        let virtio_slots = 3
+        // 1=disk0(NBD), 2=virtio-serial + optional virtio-rng (omitted in TcgIcount for determinism!),
+        // tools, data2, net, container_disks.
+        let attach_virtio_rng = !matches!(cfg.accel, VmAccel::TcgIcount);
+        let virtio_slots = 2
+            + usize::from(attach_virtio_rng)
             + usize::from(cfg.tools_disk.is_some())
             + usize::from(cfg.extra_nbd_socket.is_some())
             + usize::from(cfg.net.is_some())
@@ -590,9 +607,12 @@ impl RunningVm {
                 ));
         }
 
-        cmd.arg("-device")
-            .arg("virtio-rng-device")
-            .arg("-chardev")
+        // Attach virtio-rng only under KVM / TcgFast; omit under TcgIcount so host OS entropy
+        // NEVER leaks into deterministic `-icount` / `rdrand=off` replays!
+        if attach_virtio_rng {
+            cmd.arg("-device").arg("virtio-rng-device");
+        }
+        cmd.arg("-chardev")
             .arg(&chardev_arg)
             .arg("-device")
             .arg("virtio-serial-device")
@@ -722,6 +742,17 @@ impl RunningVm {
         if cfg.tools_disk.is_some() && !ready.tools_mounted {
             kill_and_reap(&mut child).await;
             bail!("guest failed to mount attached read-only tools_disk at /mnt/tools");
+        }
+
+        for idx in 0..cfg.container_disks.len() {
+            let expected_slot = format!("c{idx}");
+            if !ready.container_disks.contains_key(&expected_slot) {
+                kill_and_reap(&mut child).await;
+                bail!(
+                    "guest failed to discover attached container disk slot {expected_slot:?} (guest reported: {:?})",
+                    ready.container_disks
+                );
+            }
         }
 
         if let Some(net) = &cfg.net {
@@ -941,8 +972,23 @@ impl RunningVm {
     }
 
     pub async fn sqlite_verify(&mut self, db: &str) -> Result<SqliteVerifyResult> {
+        self.sqlite_verify_mode(db, false).await
+    }
+
+    pub async fn sqlite_verify_integrity_only(&mut self, db: &str) -> Result<SqliteVerifyResult> {
+        self.sqlite_verify_mode(db, true).await
+    }
+
+    async fn sqlite_verify_mode(
+        &mut self,
+        db: &str,
+        integrity_only: bool,
+    ) -> Result<SqliteVerifyResult> {
         let resp = self
-            .call(GuestRequest::SqliteVerify { db: db.to_string() })
+            .call(GuestRequest::SqliteVerify {
+                db: db.to_string(),
+                integrity_only,
+            })
             .await?;
         match resp {
             GuestResponse::SqliteState(state) => Ok(state),
@@ -1205,7 +1251,7 @@ impl RunningVm {
         let name = spec.name.clone();
         let host_timeout = self
             .rpc_timeout
-            .max(Duration::from_millis(spec.ready_timeout_ms.saturating_add(5_000)));
+            .max(Duration::from_millis(spec.ready_timeout_ms.saturating_add(12_000)));
         let resp = self
             .call_with_timeout(GuestRequest::ContainerStart { spec }, host_timeout)
             .await?;

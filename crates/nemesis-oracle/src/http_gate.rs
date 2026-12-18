@@ -18,8 +18,8 @@ use crate::ledger::{
 use crate::oracle::{Violation, ViolationKind};
 use crate::schema::SCHEMA_VERSION;
 use crate::webhook::{
-    evaluate_webhook_oracle, parse_webhook_list_json, HttpWebhookWorkloadSpec, WebhookAttempt,
-    WebhookListObservation, WebhookOutcome,
+    evaluate_webhook_oracle, json_get_path, parse_webhook_list_json, HttpWebhookWorkloadSpec,
+    WebhookAttempt, WebhookListObservation, WebhookOutcome,
 };
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
@@ -343,14 +343,49 @@ pub struct HttpGateReport {
     pub failure_signature: Option<HttpFailureSignature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_seed: Option<String>,
+    #[serde(default)]
+    pub has_exact_disk_patch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpReplayResult {
     pub reproduced_failure: bool,
     pub kinds_match: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
     pub wall_ms: u64,
     pub violations: Vec<Violation>,
+}
+
+/// Cap parallel microVM job count using `min(/proc/meminfo MemAvailable, cgroup v2 available RAM)`
+/// so containerized CI pods and laptops never hit OOM-kill / swap thrash.
+pub fn cap_jobs_for_memory(requested: usize, memory_mb: u32) -> usize {
+    let meminfo_mb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|raw| {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    });
+    let cgroup_mb = (|| -> Option<usize> {
+        let max_raw = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+        let max_bytes: usize = max_raw.trim().parse().ok()?;
+        let cur_raw = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok()?;
+        let cur_bytes: usize = cur_raw.trim().parse().ok()?;
+        Some(max_bytes.saturating_sub(cur_bytes) / (1024 * 1024))
+    })();
+    let avail_mb = match (meminfo_mb, cgroup_mb) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return requested.max(1),
+    };
+    let per_vm = (memory_mb as usize).saturating_add(256).max(256);
+    let headroom = 1536usize;
+    let safe_max = avail_mb.saturating_sub(headroom) / per_vm;
+    requested.min(safe_max.max(1)).max(1)
 }
 
 fn parse_method_path(spec: &str) -> Result<(String, String)> {
@@ -494,6 +529,22 @@ fn classify_webhook_attempt(att: &GuestHttpAttempt) -> WebhookOutcome {
     }
 }
 
+/// On an explicit retry after a blackhole or duplicate attempt, a `duplicate_statuses` hit
+/// (such as `409 Conflict`) confirms the logical event WAS committed!
+fn classify_webhook_retry_attempt(
+    att: &GuestHttpAttempt,
+    duplicate_statuses: &[u16],
+) -> WebhookOutcome {
+    if !att.timed_out && att.error.is_none() {
+        if let Some(code) = att.status {
+            if duplicate_statuses.contains(&code) {
+                return WebhookOutcome::Committed;
+            }
+        }
+    }
+    classify_webhook_attempt(att)
+}
+
 fn sanitize_vol_prefix(name: &str) -> String {
     let mut s: String = name
         .chars()
@@ -542,22 +593,56 @@ fn build_container_volume_mounts(svc_name: &str, data_mounts: &[String]) -> Vec<
     mounts
 }
 
+fn normalize_container_abs_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim().split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Translate a container/service `sqlite_integrity_check` path into its guest `/mnt/data/` relative path
+/// using longest-prefix matching with strict `/` path boundaries across BOTH main service & sidecars.
 fn translate_sqlite_path_for_guest(db_path: &str, svc: &HttpServiceSpec) -> String {
-    let trimmed = db_path.trim();
-    if svc.erofs_img.is_some() {
-        let mounts = build_container_volume_mounts(&svc.name, &svc.data_mounts);
-        for m in &mounts {
-            if let Some(rest) = trimmed.strip_prefix(&m.container_path) {
-                let rel = rest.trim_start_matches('/');
-                if !rel.is_empty() {
-                    return format!("{}/{rel}", m.host_subdir);
+    let norm = normalize_container_abs_path(db_path);
+    let mut best: Option<(usize, String)> = None;
+
+    let mut check_mounts = |mounts: Vec<ContainerVolumeMount>| {
+        for m in mounts {
+            let mp = normalize_container_abs_path(&m.container_path);
+            let prefix_with_slash = format!("{mp}/");
+            if let Some(rel) = norm.strip_prefix(&prefix_with_slash) {
+                if !rel.is_empty() && best.as_ref().is_none_or(|(len, _)| mp.len() > *len) {
+                    best = Some((mp.len(), format!("{}/{rel}", m.host_subdir)));
                 }
             }
         }
+    };
+
+    if svc.erofs_img.is_some() {
+        check_mounts(build_container_volume_mounts(&svc.name, &svc.data_mounts));
     }
-    trimmed
-        .strip_prefix("/mnt/data/")
-        .unwrap_or(trimmed)
+    for sc in &svc.sidecars {
+        if sc.erofs_img.is_some() {
+            check_mounts(build_container_volume_mounts(&sc.name, &sc.data_mounts));
+        }
+    }
+    if let Some((_, translated)) = best {
+        return translated;
+    }
+    norm.strip_prefix("/mnt/data/")
+        .unwrap_or(&norm)
         .trim_start_matches('/')
         .to_string()
 }
@@ -679,36 +764,354 @@ fn resolve_and_verify_service_disks(
     })
 }
 
+fn is_safe_dev_fixture_value(val: &str) -> bool {
+    matches!(
+        val.trim(),
+        "" | "dev" | "trust" | "postgres" | "test" | "local" | "localhost" | "password"
+    )
+}
+
+fn looks_like_secret_value(val: &str) -> bool {
+    let v = val.trim();
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "AKIA",
+        "ASIA",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "eyJ",
+        "-----BEGIN",
+        "Bearer ",
+        "Basic ",
+    ];
+    PREFIXES.iter().any(|p| v.starts_with(p))
+}
+
+/// Scrub embedded URI credentials (`scheme://user:password@host` -> `scheme://user:<REDACTED>@host`).
+fn redact_uri_userinfo(val: &str) -> String {
+    let Some(scheme_pos) = val.find("://") else {
+        return val.to_string();
+    };
+    let after_scheme = scheme_pos + 3;
+    let rest = &val[after_scheme..];
+    // Find authority terminator (`/`, `?`, `#`) so we only inspect authority userinfo.
+    let auth_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return val.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    let Some(colon_pos) = userinfo.find(':') else {
+        return val.to_string();
+    };
+    let pass = &userinfo[colon_pos + 1..];
+    if is_safe_dev_fixture_value(pass) {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 12);
+    out.push_str(&val[..after_scheme + colon_pos + 1]);
+    out.push_str("<REDACTED>");
+    out.push_str(&rest[at_pos..]);
+    out
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let ku = key.to_ascii_uppercase();
+    // Explicitly exempt known non-secret config names (e.g. `POSTGRES_HOST_AUTH_METHOD=trust`, `KEY_SPACE`)
+    if ku == "POSTGRES_HOST_AUTH_METHOD" {
+        return false;
+    }
+    let tokens: Vec<&str> = ku
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sensitive_token = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "SECRET"
+                | "TOKEN"
+                | "PASSWORD"
+                | "PASSWD"
+                | "PASS"
+                | "PWD"
+                | "PGPASSWORD"
+                | "APIKEY"
+                | "KEY"
+                | "PRIVATE"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "CRED"
+                | "AUTH"
+                | "BEARER"
+                | "SIGNING"
+                | "CERT"
+                | "DSN"
+        )
+    });
+    sensitive_token
+        || ku.contains("API_KEY")
+        || ku.contains("SECRET")
+        || ku.contains("TOKEN")
+        || ku.contains("PASSWORD")
+        || ku.contains("PASSWD")
+        || ku.contains("PRIVATE_KEY")
+        || ku.contains("BEARER")
+        || ku.starts_with("AWS_")
+        || ku.starts_with("OPENAI_")
+        || ku.starts_with("ANTHROPIC_")
+        || ku.starts_with("STRIPE_")
+        || ku.starts_with("GITHUB_")
+        || ku.starts_with("JWT_")
+}
+
 fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in env {
-        let ku = k.to_ascii_uppercase();
-        let is_external_secret = ku.contains("API_KEY")
-            || ku.contains("SECRET")
-            || ku.contains("TOKEN")
-            || ku.contains("PRIVATE_KEY")
-            || ku.contains("BEARER")
-            || ku.starts_with("AWS_")
-            || ku.starts_with("OPENAI_")
-            || ku.starts_with("ANTHROPIC_")
-            || ku.starts_with("GITHUB_")
-            || ku.starts_with("JWT_");
-        let is_long_password = (ku.contains("PASSWORD") || ku.contains("PASSWD") || ku.contains("AUTH"))
-            && v.len() > 16;
-        if is_external_secret || is_long_password {
-            out.insert(k.clone(), "<REDACTED>".to_string());
-        } else {
-            out.insert(k.clone(), v.clone());
+        // First scrub URI userinfo (e.g. `DATABASE_URL=postgres://admin:secret@db/prod`).
+        let uri_scrubbed = redact_uri_userinfo(v);
+        if uri_scrubbed != *v {
+            out.insert(k.clone(), uri_scrubbed);
+            continue;
         }
+        if looks_like_secret_value(v) {
+            out.insert(k.clone(), "<REDACTED>".to_string());
+            continue;
+        }
+        if is_sensitive_key_name(k) && !is_safe_dev_fixture_value(v) {
+            out.insert(k.clone(), "<REDACTED>".to_string());
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
     }
     out
+}
+
+fn redact_args_vec(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            redact_next = false;
+            if is_safe_dev_fixture_value(arg) {
+                out.push(arg.clone());
+            } else {
+                out.push("<REDACTED>".to_string());
+            }
+            continue;
+        }
+        let uri_scrubbed = redact_uri_userinfo(arg);
+        if uri_scrubbed != *arg {
+            out.push(uri_scrubbed);
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if is_sensitive_key_name(flag) || looks_like_secret_value(val) {
+                if is_safe_dev_fixture_value(val) {
+                    out.push(arg.clone());
+                } else {
+                    out.push(format!("{flag}=<REDACTED>"));
+                }
+                continue;
+            }
+        }
+        if arg.starts_with('-') && is_sensitive_key_name(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if looks_like_secret_value(arg) {
+            out.push("<REDACTED>".to_string());
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn replace_unquoted_json_templates(src: &str) -> (String, Vec<(String, String)>) {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut replacements = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel_end) = src[i + 2..].find("}}") {
+                let end = i + 2 + rel_end + 2;
+                let orig = src[i..end].to_string();
+                let idx = replacements.len();
+                let quoted_token = format!("\"__NEMESIS_TPL_{idx}__\"");
+                out.push_str(&quoted_token);
+                replacements.push((quoted_token, orig));
+                i = end;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, replacements)
+}
+
+fn redact_query_string_secrets(path_or_url: &str) -> String {
+    let uri_scrubbed = redact_uri_userinfo(path_or_url);
+    let Some((prefix, query)) = uri_scrubbed.split_once('?') else {
+        return uri_scrubbed;
+    };
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !v.contains("{{")
+                && ((is_sensitive_key_name(k) && !is_safe_dev_fixture_value(v))
+                    || looks_like_secret_value(v))
+            {
+                parts.push(format!("{k}=<REDACTED>"));
+                continue;
+            }
+        }
+        parts.push(pair.to_string());
+    }
+    format!("{prefix}?{}", parts.join("&"))
+}
+
+fn redact_raw_text_secrets(raw: &str) -> String {
+    // Fallback scrubber for non-JSON payloads: redact tokens starting with known secret prefixes
+    // or embedded URI userinfo while preserving `{{...}}` template placeholders.
+    let mut out = String::with_capacity(raw.len());
+    let mut token = String::new();
+    let flush_token = |tok: &mut String, dst: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        if tok.contains("{{") {
+            dst.push_str(&redact_uri_userinfo(tok));
+        } else {
+            let uri = redact_uri_userinfo(tok);
+            if uri != *tok {
+                dst.push_str(&uri);
+            } else if looks_like_secret_value(tok) {
+                dst.push_str("<REDACTED>");
+            } else {
+                dst.push_str(tok);
+            }
+        }
+        tok.clear();
+    };
+    for ch in raw.chars() {
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '&') {
+            flush_token(&mut token, &mut out);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush_token(&mut token, &mut out);
+    out
+}
+
+fn redact_json_secrets(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_key_name(k) {
+                    if let Some(s) = v.as_str() {
+                        if !s.contains("{{")
+                            && !s.starts_with("__NEMESIS_TPL_")
+                            && !is_safe_dev_fixture_value(s)
+                        {
+                            *v = serde_json::Value::String("<REDACTED>".to_string());
+                            continue;
+                        }
+                    }
+                }
+                redact_json_secrets(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_secrets(item);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let uri_scrubbed = redact_uri_userinfo(s);
+            if uri_scrubbed != *s {
+                *s = uri_scrubbed;
+            } else if !s.contains("{{")
+                && !s.starts_with("__NEMESIS_TPL_")
+                && looks_like_secret_value(s)
+            {
+                *s = "<REDACTED>".to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec) -> HttpWebhookWorkloadSpec {
+    let mut copy = wh.clone();
+    copy.mutate = redact_query_string_secrets(&copy.mutate);
+    if let Some(l) = &copy.list {
+        copy.list = Some(redact_query_string_secrets(l));
+    }
+    if let Some(l) = &copy.lookup {
+        copy.lookup = Some(redact_query_string_secrets(l));
+    }
+    let (prepped, replacements) = replace_unquoted_json_templates(&copy.body);
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&prepped) {
+        redact_json_secrets(&mut parsed);
+        if let Ok(mut s) = serde_json::to_string(&parsed) {
+            for (tok, orig) in replacements {
+                s = s.replace(&tok, &orig);
+            }
+            copy.body = s;
+        }
+    } else {
+        copy.body = redact_raw_text_secrets(&copy.body);
+    }
+    copy
 }
 
 fn redact_service_for_seed(svc: &HttpServiceSpec) -> HttpServiceSpec {
     let mut copy = svc.clone();
     copy.env = redact_env_map(&copy.env);
+    copy.args = redact_args_vec(&copy.args);
     for sc in &mut copy.sidecars {
         sc.env = redact_env_map(&sc.env);
+        sc.args = redact_args_vec(&sc.args);
     }
     copy
 }
@@ -1113,6 +1516,8 @@ pub async fn run_http_service_gate(
     let mut attempts: Vec<TransferAttempt> = Vec::new();
     let mut op_flush_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
     let mut post_seed_flush_epoch = 0u64;
+    let mut writes_before_workload = 0u64;
+    let mut writes_after_workload = 0u64;
     let mut live_violations = Vec::new();
     let mut live_budget_exceeded = false;
 
@@ -1142,7 +1547,9 @@ pub async fn run_http_service_gate(
             }
         }
 
+        let _ = srv_vm.trigger_writeback().await;
         post_seed_flush_epoch = srv_nbd.flushes_seen();
+        writes_before_workload = srv_nbd.writes_seen();
         if cfg.faults.power_cut {
             srv_nbd.set_barrier_recording(true);
         }
@@ -1169,11 +1576,22 @@ pub async fn run_http_service_gate(
             let att_before = attempts.len();
             let flush_before = srv_nbd.flushes_seen();
 
+            let do_enospc = cfg.faults.enospc && transfers.len() >= 3 && idx + 1 == transfers.len();
+            if do_enospc {
+                // Sample pre-ENOSPC disk writes BEFORE filling disk so ENOSPC filler never masks MisconfiguredDataMount!
+                let _ = srv_vm.trigger_writeback().await;
+                writes_after_workload = srv_nbd.writes_seen();
+                srv_vm
+                    .fill_disk(cfg.faults.enospc_leave_bytes)
+                    .await
+                    .context("ledger gate ENOSPC fill_disk failed")?;
+            }
+
             let do_blackhole =
-                cfg.faults.network_chaos && (idx == 2 || (transfers.len() >= 8 && idx == 6));
+                !do_enospc && cfg.faults.network_chaos && (idx == 2 || (transfers.len() >= 8 && idx == 6));
             let do_concurrent_dup =
-                cfg.faults.network_chaos && (idx == 3 || (transfers.len() >= 8 && idx == 7));
-            let do_lossy_link = cfg.faults.network_chaos && idx == 4;
+                !do_enospc && cfg.faults.network_chaos && (idx == 3 || (transfers.len() >= 8 && idx == 7));
+            let do_lossy_link = !do_enospc && cfg.faults.network_chaos && idx == 4;
 
             if do_blackhole {
                 if let Some(s) = sw.as_ref() {
@@ -1353,6 +1771,13 @@ pub async fn run_http_service_gate(
                 attempt_seq += 1;
             }
 
+            if do_enospc {
+                srv_vm
+                    .release_disk()
+                    .await
+                    .context("ledger gate ENOSPC release_disk failed")?;
+            }
+
             let flush_after = srv_nbd.flushes_seen();
             op_flush_milestones.push((flush_before, flush_after, att_before, attempts.len()));
         }
@@ -1391,6 +1816,9 @@ pub async fn run_http_service_gate(
         }
 
         let _ = srv_vm.trigger_writeback().await;
+        if writes_after_workload == 0 {
+            writes_after_workload = srv_nbd.writes_seen();
+        }
         Ok(())
     }
     .await;
@@ -1417,6 +1845,18 @@ pub async fn run_http_service_gate(
         .map(|a| a.idempotency_key.as_str())
         .collect::<BTreeSet<_>>()
         .len();
+
+    if live_committed > 0
+        && writes_after_workload == writes_before_workload
+        && live_violations.is_empty()
+    {
+        live_violations.push(Violation {
+            kind: ViolationKind::RecoveryHealthViolation,
+            message: format!(
+                "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`!)"
+            ),
+        });
+    }
 
     if !live_violations.is_empty() {
         return finalize_http_failure(
@@ -1454,6 +1894,7 @@ pub async fn run_http_service_gate(
             violations: Vec::new(),
             failure_signature: None,
             saved_seed: None,
+            has_exact_disk_patch: false,
         });
     }
 
@@ -1707,6 +2148,7 @@ pub async fn run_http_service_gate(
         violations: Vec::new(),
         failure_signature: None,
         saved_seed: None,
+        has_exact_disk_patch: false,
     })
 }
 
@@ -1898,9 +2340,12 @@ async fn evaluate_http_recovery_candidate(
         let _ = vm.service_stop().await;
         if let Some(db_path) = sqlite_integrity_check {
             let db_rel = translate_sqlite_path_for_guest(db_path, svc);
-            match vm.sqlite_verify(&db_rel).await {
+            let has_committed = cut_attempts
+                .iter()
+                .any(|a| matches!(a.outcome, TransferOutcome::Committed { .. }));
+            match vm.sqlite_verify_integrity_only(&db_rel).await {
                 Ok(sv) => {
-                    if !sv.db_exists
+                    if (has_committed && !sv.db_exists)
                         || !sv.integrity_ok
                         || sv.remounted_ro
                         || sv.ext4_errors_count > 0
@@ -1992,12 +2437,14 @@ fn finalize_http_failure(
     };
 
     let mut saved_seed = None;
+    let mut has_exact_disk_patch = false;
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
         let seed_path = out_dir.join("bug.seed");
         let patch_file = if let Some(patch) = cow_patch {
             let name = "bug.seed.cow.json".to_string();
             std::fs::write(out_dir.join(&name), serde_json::to_string(&patch)?)?;
+            has_exact_disk_patch = true;
             Some(name)
         } else {
             None
@@ -2022,7 +2469,7 @@ fn finalize_http_failure(
             nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
             service: svc_spec,
             workload: cfg.workload.clone(),
-            webhook: cfg.webhook.clone(),
+            webhook: cfg.webhook.as_ref().map(redact_webhook_for_seed),
             faults: cfg.faults.clone(),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
             accel: cfg.accel,
@@ -2057,6 +2504,7 @@ fn finalize_http_failure(
         violations,
         failure_signature: Some(sig),
         saved_seed,
+        has_exact_disk_patch,
     })
 }
 
@@ -2084,40 +2532,57 @@ pub async fn replay_http_service_seed(
         SCHEMA_VERSION
     );
 
-    // Auto-select 256 MiB ext4 base disk if the seed was recorded on it!
+    // Auto-select matching base disk (checks caller disk, 32m base_ext4, and 256m base_ext4_256m).
     let effective_base_disk = if !seed.base_disk_sha256.is_empty()
         && base_disk.sha256() != seed.base_disk_sha256
     {
-        if let Some(p256) = assets.base_ext4_256m() {
-            let d256 = Arc::new(BaseDisk::from_file(&p256)?);
-            if d256.sha256() == seed.base_disk_sha256 {
-                d256
-            } else {
-                bail!(
-                    "base disk SHA-256 mismatch: http_service_seed expects {}, local base disks are {} (32m) and {} (256m)",
-                    seed.base_disk_sha256,
-                    base_disk.sha256(),
-                    d256.sha256()
-                );
-            }
-        } else {
-            bail!(
-                "base disk SHA-256 mismatch: http_service_seed expects {}, local base disk is {}",
-                seed.base_disk_sha256,
-                base_disk.sha256()
-            );
+        let mut matched = None;
+        let d32 = Arc::new(BaseDisk::from_file(&assets.base_ext4)?);
+        if d32.sha256() == seed.base_disk_sha256 {
+            matched = Some(d32);
         }
+        if matched.is_none() {
+            if let Some(p256) = assets.base_ext4_256m() {
+                let d256 = Arc::new(BaseDisk::from_file(&p256)?);
+                if d256.sha256() == seed.base_disk_sha256 {
+                    matched = Some(d256);
+                }
+            }
+        }
+        matched.ok_or_else(|| {
+            anyhow::anyhow!(
+                "base disk SHA-256 mismatch: http_service_seed expects {}, does not match local 32m or 256m base disks",
+                seed.base_disk_sha256
+            )
+        })?
     } else {
         Arc::clone(base_disk)
     };
 
     let accel = accel_override.unwrap_or(seed.accel);
-    let has_override = service_override.is_some();
     let mut service = service_override.unwrap_or_else(|| seed.service.clone());
     let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
-    let resolved_disks = resolve_and_verify_service_disks(&service, Some(seed_dir), !has_override)?;
+    // Always verify SHA-256 on ALL disks (callers update the overridden binary/image SHA while
+    // keeping unchanged sidecar EROFS tamper checks strictly enforced!).
+    let resolved_disks = resolve_and_verify_service_disks(&service, Some(seed_dir), true)?;
     if let Some(tp) = &resolved_disks.tools_disk {
         service.tools_img = tp.display().to_string();
+    }
+    for (idx, slot_opt) in resolved_disks.sidecar_slots.iter().enumerate() {
+        if let Some(slot) = slot_opt {
+            if let Some(cidx) = slot.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
+                if let Some(ep) = resolved_disks.container_disks.get(cidx) {
+                    service.sidecars[idx].erofs_img = Some(ep.display().to_string());
+                }
+            }
+        }
+    }
+    if let Some(slot) = &resolved_disks.app_slot {
+        if let Some(cidx) = slot.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(ep) = resolved_disks.container_disks.get(cidx) {
+                service.erofs_img = Some(ep.display().to_string());
+            }
+        }
     }
 
     let start = Instant::now();
@@ -2132,13 +2597,13 @@ pub async fn replay_http_service_seed(
         let patch: CowDiskPatch = serde_json::from_str(&std::fs::read_to_string(&patch_path)?)?;
         let snap = patch.apply_to_base(effective_base_disk.as_ref().clone())?;
         let tmp = TempDirGuard::new("nemesis-http-exact")?;
-        let viols = if let Some(wh) = &seed.webhook {
+        let (viols, inconclusive) = if let Some(wh) = &seed.webhook {
             let retry_evt = seed.post_crash_replay_key.as_deref().and_then(|rk| {
                 plan_webhook_events(seed.workload.ops, wh)
                     .into_iter()
                     .find(|e| e.event_id == rk)
             });
-            let (v, _) = evaluate_webhook_recovery_candidate(
+            evaluate_webhook_recovery_candidate(
                 assets,
                 &service,
                 wh,
@@ -2151,8 +2616,7 @@ pub async fn replay_http_service_seed(
                 retry_evt.as_ref(),
                 &seed.expected_failure.phase,
             )
-            .await?;
-            v
+            .await?
         } else {
             let ledger_spec = LedgerSpec {
                 initial_balances: seed
@@ -2169,7 +2633,7 @@ pub async fn replay_http_service_seed(
                     .into_iter()
                     .find(|t| t.key == rk)
             });
-            let (v, _) = evaluate_http_recovery_candidate(
+            evaluate_http_recovery_candidate(
                 assets,
                 &service,
                 &seed.workload,
@@ -2183,8 +2647,7 @@ pub async fn replay_http_service_seed(
                 retry_tx.as_ref(),
                 &seed.expected_failure.phase,
             )
-            .await?;
-            v
+            .await?
         };
         let reproduced = !viols.is_empty();
         let mut kinds: Vec<ViolationKind> = viols.iter().map(|v| v.kind).collect();
@@ -2194,11 +2657,13 @@ pub async fn replay_http_service_seed(
         return Ok(HttpReplayResult {
             reproduced_failure: reproduced,
             kinds_match,
+            inconclusive,
             wall_ms: start.elapsed().as_millis() as u64,
             violations: viols,
         });
     }
 
+    let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
     let cfg = HttpGateConfig {
         service,
         workload: seed.workload,
@@ -2206,7 +2671,7 @@ pub async fn replay_http_service_seed(
         faults: seed.faults,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
-        jobs: 2,
+        jobs: safe_jobs,
         out_dir: None,
     };
     let report = run_http_service_gate(assets, &effective_base_disk, &cfg).await?;
@@ -2220,6 +2685,7 @@ pub async fn replay_http_service_seed(
     Ok(HttpReplayResult {
         reproduced_failure: reproduced,
         kinds_match,
+        inconclusive: report.budget_exceeded,
         wall_ms: start.elapsed().as_millis() as u64,
         violations: report.violations,
     })
@@ -2253,9 +2719,9 @@ fn plan_webhook_events(ops: usize, wh: &HttpWebhookWorkloadSpec) -> Vec<PlannedW
         );
         let mut expected_fields = BTreeMap::new();
         if !wh.check_fields.is_empty() {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Ok(parsed_body) = serde_json::from_str::<serde_json::Value>(&body) {
                 for f in &wh.check_fields {
-                    if let Some(v) = map.get(f) {
+                    if let Some(v) = json_get_path(&parsed_body, f) {
                         expected_fields.insert(f.clone(), v.clone());
                     }
                 }
@@ -2325,8 +2791,16 @@ async fn query_webhook_observation(
             })?;
             match resp.status {
                 Some(200..=299) => {
-                    let val = serde_json::from_str::<serde_json::Value>(&resp.body)
-                        .unwrap_or_else(|_| serde_json::json!({ &wh.match_field: eid }));
+                    let val = if resp.body.trim().is_empty() {
+                        serde_json::json!({ &wh.match_field: eid })
+                    } else {
+                        serde_json::from_str::<serde_json::Value>(&resp.body).with_context(|| {
+                            format!(
+                                "webhook lookup {url} returned HTTP 2xx with corrupt non-JSON body: {:?}",
+                                resp.body.trim()
+                            )
+                        })?
+                    };
                     items_by_key.entry(eid.clone()).or_default().push(val);
                 }
                 Some(404) => {}
@@ -2380,7 +2854,11 @@ async fn run_webhook_http_gate(
     let can_test_idempotency = wh.idempotent
         && (!wh.idempotency_header.trim().is_empty()
             || wh.body.contains("{{event_id}}")
-            || wh.body.contains("{{idempotency_key}}"));
+            || wh.body.contains("{{key}}")
+            || wh.body.contains("{{idempotency_key}}")
+            || wh.mutate.contains("{{event_id}}")
+            || wh.mutate.contains("{{key}}")
+            || wh.mutate.contains("{{idempotency_key}}"));
 
     let start = Instant::now();
     let tmp = TempDirGuard::new("nemesis-webhook-gate")?;
@@ -2504,27 +2982,43 @@ async fn run_webhook_http_gate(
         )
         .await?;
 
+        let _ = srv_vm.trigger_writeback().await;
         post_init_flush_epoch = srv_nbd.flushes_seen();
         writes_before_workload = srv_nbd.writes_seen();
         if cfg.faults.power_cut {
             srv_nbd.set_barrier_recording(true);
         }
 
-        let (mut_method, mut_path) = parse_method_path(&wh.mutate)?;
-        let mut_url = format!("{base_url}{mut_path}");
+        let (mut_method, mut_path_tpl) = parse_method_path(&wh.mutate)?;
         let mut attempt_seq = 1u64;
 
         for (idx, ev) in events.iter().enumerate() {
+            let mut_path = render_template(
+                &mut_path_tpl,
+                &[
+                    ("event_id", ev.event_id.clone()),
+                    ("key", ev.event_id.clone()),
+                    ("idempotency_key", ev.event_id.clone()),
+                    ("seq", ev.seq.to_string()),
+                ],
+            );
+            let mut_url = format!("{base_url}{mut_path}");
             let mut headers = BTreeMap::new();
             headers.insert("Content-Type".to_string(), "application/json".to_string());
             if !wh.idempotency_header.trim().is_empty() {
                 headers.insert(wh.idempotency_header.clone(), ev.event_id.clone());
             }
 
-            // Optional true guest `-ENOSPC` injection on the penultimate event (when ops >= 3).
+            // Optional true guest `-ENOSPC` injection on the final event (when ops >= 3).
             let do_enospc = cfg.faults.enospc && events.len() >= 3 && idx + 1 == events.len();
             if do_enospc {
-                let _ = srv_vm.fill_disk(cfg.faults.enospc_leave_bytes).await;
+                // Sample pre-ENOSPC disk writes BEFORE filling disk so filler I/O never defeats MisconfiguredDataMount!
+                let _ = srv_vm.trigger_writeback().await;
+                writes_after_workload = srv_nbd.writes_seen();
+                srv_vm
+                    .fill_disk(cfg.faults.enospc_leave_bytes)
+                    .await
+                    .context("webhook gate ENOSPC fill_disk failed")?;
             }
 
             let att_before = attempts.len();
@@ -2577,7 +3071,7 @@ async fn run_webhook_http_gate(
                     .await?;
                     let out2 = r2
                         .and_then(|r| r.attempts.into_iter().next())
-                        .map(|a| classify_webhook_attempt(&a))
+                        .map(|a| classify_webhook_retry_attempt(&a, &wh.duplicate_statuses))
                         .unwrap_or(WebhookOutcome::Indeterminate {
                             reason: "blackhole retry failed".to_string(),
                         });
@@ -2590,7 +3084,7 @@ async fn run_webhook_http_gate(
                     });
                     attempt_seq += 1;
                 } else {
-                    for _ in 0..2 {
+                    for retry_i in 0..2 {
                         let (_, r) = send_http_via_vm(
                             &mut srv_vm,
                             &mut_method,
@@ -2603,7 +3097,13 @@ async fn run_webhook_http_gate(
                         .await?;
                         let out = r
                             .and_then(|resp| resp.attempts.into_iter().next())
-                            .map(|a| classify_webhook_attempt(&a))
+                            .map(|a| {
+                                if retry_i > 0 {
+                                    classify_webhook_retry_attempt(&a, &wh.duplicate_statuses)
+                                } else {
+                                    classify_webhook_attempt(&a)
+                                }
+                            })
                             .unwrap_or(WebhookOutcome::Indeterminate {
                                 reason: "loopback retry failed".to_string(),
                             });
@@ -2688,7 +3188,10 @@ async fn run_webhook_http_gate(
             }
 
             if do_enospc {
-                let _ = srv_vm.release_disk().await;
+                srv_vm
+                    .release_disk()
+                    .await
+                    .context("webhook gate ENOSPC release_disk failed")?;
             }
 
             let flush_after = srv_nbd.flushes_seen();
@@ -2716,7 +3219,9 @@ async fn run_webhook_http_gate(
         }
 
         let _ = srv_vm.trigger_writeback().await;
-        writes_after_workload = srv_nbd.writes_seen();
+        if writes_after_workload == 0 {
+            writes_after_workload = srv_nbd.writes_seen();
+        }
         Ok(())
     }
     .await;
@@ -2793,6 +3298,7 @@ async fn run_webhook_http_gate(
             violations: Vec::new(),
             failure_signature: None,
             saved_seed: None,
+            has_exact_disk_patch: false,
         });
     }
 
@@ -3019,6 +3525,7 @@ async fn run_webhook_http_gate(
         violations: Vec::new(),
         failure_signature: None,
         saved_seed: None,
+        has_exact_disk_patch: false,
     })
 }
 
@@ -3116,7 +3623,16 @@ async fn evaluate_webhook_recovery_candidate(
         // Post-crash reboot redelivery killer (catches in-memory dict/Set/LRU idempotency caches!).
         if violations.is_empty() {
             if let Some(ev) = post_crash_retry_evt {
-                let (mut_method, mut_path) = parse_method_path(&wh.mutate)?;
+                let (mut_method, mut_path_tpl) = parse_method_path(&wh.mutate)?;
+                let mut_path = render_template(
+                    &mut_path_tpl,
+                    &[
+                        ("event_id", ev.event_id.clone()),
+                        ("key", ev.event_id.clone()),
+                        ("idempotency_key", ev.event_id.clone()),
+                        ("seq", ev.seq.to_string()),
+                    ],
+                );
                 let mut_url = format!("{base_url}{mut_path}");
                 let mut headers = BTreeMap::new();
                 headers.insert("Content-Type".to_string(), "application/json".to_string());
@@ -3136,7 +3652,9 @@ async fn evaluate_webhook_recovery_candidate(
                 let retry_att = r.and_then(|resp| resp.attempts.into_iter().next());
                 if let Some(att) = &retry_att {
                     if let Some(code) = att.status {
-                        if !wh.duplicate_statuses.contains(&code) {
+                        // Exempt transient overload/timeout statuses (408/429/499/5xx) to maintain 0-FP!
+                        let is_transient = matches!(code, 408 | 429 | 499 | 500..=599);
+                        if !is_transient && !wh.duplicate_statuses.contains(&code) {
                             violations.push(Violation {
                                 kind: ViolationKind::IdempotencyViolation,
                                 message: format!(
@@ -3151,7 +3669,7 @@ async fn evaluate_webhook_recovery_candidate(
                 }
                 let out = retry_att
                     .as_ref()
-                    .map(classify_webhook_attempt)
+                    .map(|a| classify_webhook_retry_attempt(a, &wh.duplicate_statuses))
                     .unwrap_or(WebhookOutcome::Indeterminate {
                         reason: "post-crash retry failed".to_string(),
                     });
@@ -3189,9 +3707,12 @@ async fn evaluate_webhook_recovery_candidate(
         let _ = vm.service_stop().await;
         if let Some(db_path) = sqlite_integrity_check {
             let db_rel = translate_sqlite_path_for_guest(db_path, svc);
-            match vm.sqlite_verify(&db_rel).await {
+            let has_committed = cut_attempts
+                .iter()
+                .any(|a| matches!(a.outcome, WebhookOutcome::Committed));
+            match vm.sqlite_verify_integrity_only(&db_rel).await {
                 Ok(sv) => {
-                    if !sv.db_exists
+                    if (has_committed && !sv.db_exists)
                         || !sv.integrity_ok
                         || sv.remounted_ro
                         || sv.ext4_errors_count > 0
@@ -3267,4 +3788,102 @@ fn select_evenly_spaced(len: usize, max_count: usize) -> Vec<usize> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_redaction_scrubs_urls_short_passwords_args_and_webhook_bodies() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "DATABASE_URL".into(),
+            "postgres://admin:SuperSecret123!@db:5432/prod".into(),
+        );
+        env.insert("REDIS_URL".into(), "redis://:mysecret@redis:6379".into());
+        env.insert("PGPASSWORD".into(), "shortpw".into());
+        env.insert("STRIPE_KEY".into(), "sk_live_abc123".into());
+        env.insert("POSTGRES_PASSWORD".into(), "dev".into());
+        env.insert("POSTGRES_HOST_AUTH_METHOD".into(), "trust".into());
+
+        let redacted = redact_env_map(&env);
+        assert_eq!(
+            redacted.get("DATABASE_URL").unwrap(),
+            "postgres://admin:<REDACTED>@db:5432/prod"
+        );
+        assert_eq!(
+            redacted.get("REDIS_URL").unwrap(),
+            "redis://:<REDACTED>@redis:6379"
+        );
+        assert_eq!(redacted.get("PGPASSWORD").unwrap(), "<REDACTED>");
+        assert_eq!(redacted.get("STRIPE_KEY").unwrap(), "<REDACTED>");
+        // Safe local dev fixtures preserved for zero-friction replay
+        assert_eq!(redacted.get("POSTGRES_PASSWORD").unwrap(), "dev");
+        assert_eq!(redacted.get("POSTGRES_HOST_AUTH_METHOD").unwrap(), "trust");
+
+        let args = redact_args_vec(&[
+            "--api-key=sk-live-999".into(),
+            "--password".into(),
+            "hunter2".into(),
+            "--addr".into(),
+            "0.0.0.0:8080".into(),
+        ]);
+        assert_eq!(
+            args,
+            vec![
+                "--api-key=<REDACTED>",
+                "--password",
+                "<REDACTED>",
+                "--addr",
+                "0.0.0.0:8080"
+            ]
+        );
+
+        let wh = HttpWebhookWorkloadSpec {
+            mutate: "POST /v1/webhooks?api_key=sk-live-query&id={{event_id}}".into(),
+            body: r#"{"event_id":"{{event_id}}","api_key":"sk-live-xyz","seq":{{seq}}}"#.into(),
+            ..Default::default()
+        };
+        let wh_r = redact_webhook_for_seed(&wh);
+        assert!(!wh_r.body.contains("sk-live-xyz"));
+        assert!(wh_r.body.contains("{{event_id}}"));
+        assert!(wh_r.body.contains("{{seq}}"));
+        assert!(!wh_r.mutate.contains("sk-live-query"));
+        assert!(wh_r.mutate.contains("api_key=<REDACTED>"));
+        assert!(wh_r.mutate.contains("id={{event_id}}"));
+    }
+
+    #[test]
+    fn sqlite_path_translation_uses_longest_prefix_with_slash_boundary() {
+        let svc = HttpServiceSpec {
+            name: "app".into(),
+            tools_img: String::new(),
+            tools_sha256: None,
+            program: "python3".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            port: 8080,
+            health: "GET /healthz".into(),
+            memory_mb: 512,
+            sidecars: Vec::new(),
+            erofs_img: Some("/tmp/app.erofs".into()),
+            erofs_sha256: None,
+            working_dir: "/app".into(),
+            user: String::new(),
+            data_mounts: vec!["/app/data".into(), "/app/data2".into(), "/mnt".into()],
+            ready_cmd: None,
+            ready_timeout_ms: None,
+        };
+        // Must NOT match `/app/data` and produce `vol-app-0/2/events.db`!
+        assert_eq!(
+            translate_sqlite_path_for_guest("/app/data2/events.db", &svc),
+            "vol-app-1/events.db"
+        );
+        // Must pick deeper `/mnt/data` (`vol-app-data`) over shallower `/mnt` (`vol-app-2`)!
+        assert_eq!(
+            translate_sqlite_path_for_guest("/mnt/data/events.db", &svc),
+            "vol-app-data/events.db"
+        );
+    }
 }

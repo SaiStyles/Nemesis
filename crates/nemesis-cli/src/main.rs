@@ -8,7 +8,7 @@ use nemesis_nbd::{
     BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultSchedule, Tear4kPattern,
 };
 use nemesis_oracle::{
-    check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed,
+    cap_jobs_for_memory, check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed,
     replay_http_service_seed, replay_seed, replay_seed_with_overrides, resolve_confined_rel_path,
     run_barrier_sweep, run_campaign, run_cluster_trial, run_guided_search, run_http_service_gate,
     run_trial, shrink_crash, BugSeed, CampaignConfig, ClusterFaultSchedule, ClusterReplayMode,
@@ -18,7 +18,9 @@ use nemesis_oracle::{
     WorkloadSpec, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -130,6 +132,15 @@ impl ReplayAccelArg {
             ReplayAccelArg::Seed => None,
         }
     }
+
+    /// HTTP/container replay resolver: uses KVM if available, else `TcgFast` on non-KVM CI
+    /// so heavy container / Postgres 18 seeds replay cleanly without stalling in single-vCPU icount.
+    fn to_override_for_http(self) -> Option<VmAccel> {
+        match self {
+            ReplayAccelArg::Auto => Some(resolve_gate_accel(AccelArg::Auto)),
+            other => other.to_override(),
+        }
+    }
 }
 
 fn detect_kvm_available() -> bool {
@@ -172,25 +183,35 @@ fn resolve_gate_accel(a: AccelArg) -> VmAccel {
     }
 }
 
-fn read_available_ram_mb() -> Option<usize> {
-    let raw = fs::read_to_string("/proc/meminfo").ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+fn resolve_default_cache_dir() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("NEMESIS_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_dir);
+    }
+    let local = PathBuf::from(".nemesis-cache");
+    if local.join("guest/vmlinuz-virt").is_file() {
+        return local;
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_cache = PathBuf::from(home).join(".nemesis-cache");
+        if home_cache.join("guest/vmlinuz-virt").is_file() {
+            return home_cache;
         }
     }
-    None
+    local
 }
 
-fn cap_jobs_by_available_ram(requested: usize, memory_mb: u32) -> usize {
-    let Some(avail_mb) = read_available_ram_mb() else {
-        return requested.max(1);
-    };
-    let per_vm = (memory_mb as usize).saturating_add(256).max(256);
-    let headroom = 2048usize;
-    let safe_max = avail_mb.saturating_sub(headroom) / per_vm;
-    requested.min(safe_max.max(1)).max(1)
+fn parse_env_overrides(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid --env {item:?}: expected KEY=VAL");
+        };
+        if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
+            bail!("invalid --env {item:?}: key must be non-empty and values cannot contain NUL");
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
 }
 
 fn default_parallel_jobs() -> usize {
@@ -605,6 +626,10 @@ enum Commands {
         /// Verify-fix mode (HTTP OCI container seeds): replace the recorded container tarball with a patched tarball (`exit 0` = fix verified, `exit 2` = bug still reproduces)
         #[arg(long)]
         image: Option<PathBuf>,
+
+        /// Inject or override runtime environment variables (`KEY=VAL`) during `http_service_seed` replay (for redacted secrets or patched config)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
 
         #[arg(long)]
         json: bool,
@@ -1328,10 +1353,7 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
 }
 
 async fn run_cli(cli: Cli) -> Result<ExitCode> {
-    let cache_dir = cli
-        .cache_dir
-        .or_else(|| std::env::var_os("NEMESIS_CACHE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(".nemesis-cache"));
+    let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
     let assets = GuestAssets::from_cache_dir(&cache_dir);
 
     match cli.command {
@@ -1890,16 +1912,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             accel,
             binary,
             image,
+            env_overrides,
             json,
         } => {
+            let parsed_env_overrides = parse_env_overrides(&env_overrides)?;
             if binary.is_some() && image.is_some() {
                 bail!("--binary and --image are mutually exclusive on `nemesis replay`");
             }
             if (binary.is_some() || image.is_some()) && exact_disk {
                 bail!("--binary/--image verify-fix mode cannot be combined with --exact-disk (exact-disk replays the old crashed disk instead of testing your patched write path)");
             }
-            if (binary.is_some() || image.is_some()) && check_history {
-                bail!("--binary/--image cannot be combined with --check-history");
+            if (binary.is_some() || image.is_some() || !parsed_env_overrides.is_empty())
+                && check_history
+            {
+                bail!("--binary/--image/--env cannot be combined with --check-history");
             }
             if check_history {
                 if exact_disk {
@@ -2001,21 +2027,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if kind_tag.as_deref() == Some("http_service_seed") {
                 let verify_fix_mode = binary.is_some() || image.is_some();
                 let mut tmp_override_dir: Option<PathBuf> = None;
-                let service_override = if let Some(bin_path) = &binary {
+                let mut service_override = if let Some(bin_path) = &binary {
                     let parsed: nemesis_oracle::HttpServiceSeed =
                         serde_json::from_str(&raw_seed).with_context(|| {
                             format!("failed to parse http_service_seed {}", seed_file.display())
                         })?;
+                    if parsed.service.erofs_img.is_some() {
+                        bail!(
+                            "--binary override requires a binary/pack http_service_seed (recorded seed uses OCI container erofs_img, use --image instead)"
+                        );
+                    }
                     dx::assert_binary_microvm_compatible(bin_path)?;
-                    let tmp_dir = std::env::temp_dir().join(format!(
-                        "nemesis-replay-override-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
-                    ));
-                    fs::create_dir_all(&tmp_dir)?;
+                    let tmp_dir = pack::create_private_temp_dir("replay-override")?;
                     let tools_out = tmp_dir.join("override.tools.img");
                     let (tp, sha, _) =
                         pack::build_single_binary_pack(&cache_dir, bin_path, &tools_out, None)?;
@@ -2030,29 +2053,92 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         serde_json::from_str(&raw_seed).with_context(|| {
                             format!("failed to parse http_service_seed {}", seed_file.display())
                         })?;
-                    let img_spec = img_path.to_string_lossy();
-                    let imported = pack::resolve_oci_spec(&cache_dir, None, &img_spec)?;
                     let mut svc = parsed.service;
                     if svc.erofs_img.is_none() {
                         bail!(
                             "--image override requires an OCI container http_service_seed (recorded seed uses tools_img, use --binary instead)"
                         );
                     }
-                    svc.erofs_img = Some(imported.erofs_path.to_string_lossy().into_owned());
-                    svc.erofs_sha256 = Some(imported.erofs_sha256);
-                    // Preserve recorded program/args/env/data_mounts/sidecars so verify-fix runs the
-                    // exact same workload & sidecars against the patched container filesystem.
+                    let img_spec = img_path.to_string_lossy();
+                    let imported = pack::resolve_oci_spec(&cache_dir, None, &img_spec)?;
+                    // Re-merge patched OCI image metadata (Entrypoint/Cmd/Env/WorkingDir/User/Volumes)
+                    // while preserving seed-level env vars (e.g. DB_PATH/PGHOST from nemesis.toml)
+                    // that are not redefined by the patched image.
+                    let mut merged_env = std::collections::BTreeMap::new();
+                    for kv in &imported.meta.env {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            merged_env.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                    for (k, v) in &svc.env {
+                        merged_env.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    let (program, args) = if !imported.meta.entrypoint.is_empty()
+                        || !imported.meta.cmd.is_empty()
+                    {
+                        let mut full = imported.meta.entrypoint.clone();
+                        full.extend(imported.meta.cmd.iter().cloned());
+                        (full[0].clone(), full[1..].to_vec())
+                    } else {
+                        (svc.program.clone(), svc.args.clone())
+                    };
+                    let wd_override = if imported.meta.working_dir.trim().is_empty() {
+                        Some(svc.working_dir.as_str())
+                    } else {
+                        Some(imported.meta.working_dir.as_str())
+                    };
+                    let user_override = if imported.meta.user.trim().is_empty() {
+                        Some(svc.user.as_str())
+                    } else {
+                        Some(imported.meta.user.as_str())
+                    };
+                    let merged = pack::merge_oci_container_config(
+                        &imported,
+                        Some(&program),
+                        &args,
+                        &merged_env,
+                        wd_override,
+                        user_override,
+                        &svc.data_mounts,
+                    )?;
+                    svc.erofs_img = Some(merged.erofs_img);
+                    svc.erofs_sha256 = Some(merged.erofs_sha256);
+                    svc.program = merged.program;
+                    svc.args = merged.args;
+                    svc.env = merged.env;
+                    svc.working_dir = merged.working_dir;
+                    svc.user = merged.user;
+                    svc.data_mounts = merged.data_mounts;
                     Some(svc)
+                } else if !parsed_env_overrides.is_empty() {
+                    let parsed: nemesis_oracle::HttpServiceSeed =
+                        serde_json::from_str(&raw_seed).with_context(|| {
+                            format!("failed to parse http_service_seed {}", seed_file.display())
+                        })?;
+                    Some(parsed.service)
                 } else {
                     None
                 };
+
+                if !parsed_env_overrides.is_empty() {
+                    if let Some(svc) = service_override.as_mut() {
+                        for (k, v) in &parsed_env_overrides {
+                            svc.env.insert(k.clone(), v.clone());
+                            for sc in &mut svc.sidecars {
+                                if sc.env.get(k).is_some_and(|old| old == "<REDACTED>") {
+                                    sc.env.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let res_out = replay_http_service_seed(
                     &assets,
                     &Arc::new(base_disk),
                     &seed_file,
                     exact_disk,
-                    accel.to_override(),
+                    accel.to_override_for_http(),
                     service_override,
                 )
                 .await;
@@ -2063,38 +2149,47 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if verify_fix_mode {
-                    let tag = if !res.reproduced_failure {
+                    let tag = if res.inconclusive {
+                        "INCONCLUSIVE"
+                    } else if !res.reproduced_failure {
                         "FIX VERIFIED"
                     } else {
                         "STILL BUGGY"
                     };
                     println!(
-                        "[{tag}] kind=http_service_seed verify_fix=true wall={}ms kinds_match={}",
-                        res.wall_ms, res.kinds_match
+                        "[{tag}] kind=http_service_seed verify_fix=true wall={}ms kinds_match={} inconclusive={}",
+                        res.wall_ms, res.kinds_match, res.inconclusive
                     );
                     for v in &res.violations {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }
                 } else {
-                    let tag = if res.reproduced_failure && res.kinds_match {
+                    let tag = if res.inconclusive {
+                        "INCONCLUSIVE"
+                    } else if res.reproduced_failure && res.kinds_match {
                         "REPRODUCED"
                     } else {
                         "REPLAY MISMATCH"
                     };
                     println!(
-                        "[{tag}] kind=http_service_seed exact_disk={} wall={}ms kinds_match={}",
-                        exact_disk, res.wall_ms, res.kinds_match
+                        "[{tag}] kind=http_service_seed exact_disk={} wall={}ms kinds_match={} inconclusive={}",
+                        exact_disk, res.wall_ms, res.kinds_match, res.inconclusive
                     );
                     for v in &res.violations {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }
                 }
                 if verify_fix_mode {
-                    return Ok(if !res.reproduced_failure {
+                    return Ok(if res.inconclusive {
+                        ExitCode::from(3)
+                    } else if !res.reproduced_failure {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(2)
                     });
+                }
+                if res.inconclusive {
+                    bail!("HTTP service replay was inconclusive (oracle budget/truncation exceeded)");
                 }
                 if !res.reproduced_failure || !res.kinds_match {
                     bail!("HTTP service replay did not reproduce recorded failure kinds");
@@ -2102,9 +2197,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            if binary.is_some() || image.is_some() {
+            if binary.is_some() || image.is_some() || !parsed_env_overrides.is_empty() {
                 bail!(
-                    "--binary/--image verify-fix override is only supported for http_service_seed files ({})",
+                    "--binary/--image/--env overrides are only supported for http_service_seed files ({})",
                     seed_file.display()
                 );
             }
@@ -2183,9 +2278,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             out,
             json,
         } => {
+            if let Some(tag) = &name {
+                nemesis_oci::validate_oci_tag(tag)?;
+            }
             let imported = match input.as_deref() {
                 None => {
                     let stdin = std::io::stdin();
+                    if stdin.is_terminal() {
+                        bail!(
+                            "no input tarball path provided and stdin is an interactive TTY.\n\
+                             Usage: `nemesis oci-import <image.tar> --name <tag>` or `docker save <image> | nemesis oci-import --name <tag>`"
+                        );
+                    }
                     nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
                 }
                 Some(p) if p.as_os_str() == "-" => {
@@ -2264,6 +2368,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     bail!("nemesis.toml cannot define both [service] and [target]");
                 }
                 pack::validate_target_name(&svc_toml.name)?;
+                let mut seen_names = BTreeSet::new();
+                seen_names.insert(svc_toml.name.clone());
+                for sc in &svc_toml.sidecars {
+                    pack::validate_target_name(&sc.name)?;
+                    if !seen_names.insert(sc.name.clone()) {
+                        bail!(
+                            "duplicate container/service name {:?} across [service] and [[service.sidecars]]",
+                            sc.name
+                        );
+                    }
+                }
                 anyhow::ensure!(svc_toml.port > 0, "[service].port must be > 0");
                 anyhow::ensure!(cfg_toml.workload.ops > 0, "[workload].ops must be >= 1");
                 anyhow::ensure!(
@@ -2276,9 +2391,6 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 let mut resolved_sidecars = Vec::with_capacity(svc_toml.sidecars.len());
                 let mut needs_large_disk = false;
                 for sc in &svc_toml.sidecars {
-                    if pack::is_db_sidecar(sc) {
-                        needs_large_disk = true;
-                    }
                     if let Some(sc_img_spec) = &sc.image {
                         let imported = pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), sc_img_spec)
                             .with_context(|| {
@@ -2305,6 +2417,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             },
                             &sc.data_mounts,
                         )?;
+                        if pack::is_db_container_merged(&sc.name, sc.image.as_deref(), &merged) {
+                            needs_large_disk = true;
+                        }
                         resolved_sidecars.push(nemesis_oracle::HttpSidecarSpec {
                             name: sc.name.clone(),
                             program: merged.program,
@@ -2321,6 +2436,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: sc.ready_timeout_ms,
                         });
                     } else {
+                        if pack::is_db_sidecar(sc) {
+                            needs_large_disk = true;
+                        }
                         resolved_sidecars.push(sc.clone());
                     }
                 }
@@ -2429,6 +2547,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             svc_toml.user.as_deref(),
                             &svc_toml.data_mounts,
                         )?;
+                        if pack::is_db_container_merged(&svc_toml.name, Some(img_spec), &merged) {
+                            needs_large_disk = true;
+                        }
                         let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
                             1024
                         } else {
@@ -2485,6 +2606,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     .with_context(|| {
                         format!("HTTP regression seed failed to run: {}", reg_path.display())
                     })?;
+                    if res.inconclusive {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                        } else {
+                            println!(
+                                "[GATE HTTP REGRESSION INCONCLUSIVE] regression seed {} hit oracle budget/truncation",
+                                reg_path.display()
+                            );
+                        }
+                        return Ok(ExitCode::from(3));
+                    }
                     if res.reproduced_failure {
                         if let Some(md_path) = &markdown {
                             let md = dx::render_pack_gate_markdown(
@@ -2520,7 +2652,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         d
                     }
                 });
-                let safe_jobs = cap_jobs_by_available_ram(desired_jobs, service_spec.memory_mb);
+                let safe_jobs = cap_jobs_for_memory(desired_jobs, service_spec.memory_mb);
 
                 let gate_cfg = HttpGateConfig {
                     service: service_spec,
@@ -2751,7 +2883,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 let crash = CrashSpec {
                     seed: cfg_toml.sweep.base_seed,
                     policy: CrashPolicy::DropAllUnflushed,
-                    accel: VmAccel::TcgIcount,
+                    accel: resolved_accel,
                     freeze_before_flush: None,
                     fault_schedule: None,
                     nested_crash: None,
@@ -2774,7 +2906,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     let md = dx::render_pack_gate_markdown(
                         &trial.report.target.short_name(),
                         trial.report.passed,
-                        "TCG",
+                        &format!("{resolved_accel:?}"),
                         usize::from(trial.report.passed),
                         usize::from(!trial.report.passed),
                         trial.report.total_wall_ms,

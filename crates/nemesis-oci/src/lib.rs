@@ -4,7 +4,7 @@
 //! untrusted container layers.
 
 use anyhow::{anyhow, bail, Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -12,16 +12,88 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const OCI_EPOCH: u64 = 1_765_929_600;
 pub const OCI_EROFS_UUID: &str = "55555555-6666-4777-8888-999999999999";
 
-const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cumulative across all layers
 const MAX_SINGLE_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_INODES: usize = 250_000;
+const MAX_TOTAL_TAR_ENTRIES: usize = 1_000_000;
 const MAX_SYMLINK_DEPTH: usize = 16;
 const MAX_SYMLINK_HOPS: usize = 32;
 const MAX_PATH_LEN: usize = 4096;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_tmp_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{prefix}.{}.{seq}.{}.{ext}", std::process::id(), now_nanos()))
+}
+
+struct BudgetReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> BudgetReader<R> {
+    fn new(inner: R, budget: u64) -> Self {
+        Self {
+            inner,
+            remaining: budget,
+        }
+    }
+}
+
+impl<R: Read> Read for BudgetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        if (n as u64) > self.remaining {
+            self.remaining = 0;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "container image exceeded cumulative uncompressed stream budget ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                ),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 /// Extracted OCI container runtime metadata persisted alongside `<digest>.erofs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,24 +118,41 @@ pub struct OciImageMeta {
 }
 
 impl OciImageMeta {
-    /// Returns deduplicated stateful mount paths combining OCI `Config.Volumes` and `$PGDATA`
-    /// (covering Postgres 18's `/var/lib/postgresql` + `/var/lib/postgresql/18/docker`!).
+    /// Returns deduplicated stateful mount paths combining OCI `Config.Volumes` and last-wins `$PGDATA`
+    /// (resolving relative paths against `working_dir` and deduplicating nested mounts such as
+    /// Postgres 18's `/var/lib/postgresql` + `/var/lib/postgresql/18/docker`).
     pub fn inferred_data_mounts(&self) -> Vec<String> {
         let mut raw = BTreeSet::new();
+        let base_wd = if self.working_dir.trim().is_empty() {
+            "/".to_string()
+        } else {
+            normalize_abs_mount_path(&self.working_dir)
+        };
+        let resolve_mount = |p: &str| -> String {
+            let trimmed = p.trim();
+            if trimmed.starts_with('/') {
+                normalize_abs_mount_path(trimmed)
+            } else {
+                normalize_abs_mount_path(&format!("{base_wd}/{trimmed}"))
+            }
+        };
         for v in &self.volumes {
-            let norm = normalize_abs_mount_path(v);
+            let norm = resolve_mount(v);
             if !norm.is_empty() && norm != "/" {
                 raw.insert(norm);
             }
         }
-        // Check PGDATA in OCI Env so Postgres 18 (/var/lib/postgresql/18/docker) is always covered
-        // even if an image declares VOLUME /var/lib/postgresql or omits VOLUME.
+        // Last-wins PGDATA in OCI Env so derived images overriding base PGDATA don't leak stale mounts.
+        let mut last_pgdata: Option<&str> = None;
         for kv in &self.env {
             if let Some(val) = kv.strip_prefix("PGDATA=") {
-                let norm = normalize_abs_mount_path(val);
-                if !norm.is_empty() && norm != "/" {
-                    raw.insert(norm);
-                }
+                last_pgdata = Some(val);
+            }
+        }
+        if let Some(val) = last_pgdata {
+            let norm = resolve_mount(val);
+            if !norm.is_empty() && norm != "/" {
+                raw.insert(norm);
             }
         }
         // Deduplicate nested mounts: if both `/var/lib/postgresql` and `/var/lib/postgresql/18/docker`
@@ -179,10 +268,77 @@ impl BackingStore {
     }
 }
 
+/// Staged non-whiteout operation collected during Pass 1 of a single layer so all
+/// `.wh..wh..opq` and `.wh.<name>` whiteouts strictly scope to lower layers (OCI Image Layer Spec).
+enum StagedOp {
+    Dir {
+        clean_comps: Vec<String>,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
+    File {
+        clean_comps: Vec<String>,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        payload: PayloadRef,
+    },
+    Symlink {
+        clean_comps: Vec<String>,
+        uid: u32,
+        gid: u32,
+        target: String,
+    },
+    Hardlink {
+        clean_comps: Vec<String>,
+        target_comps: Vec<String>,
+    },
+}
+
+fn extract_pax_u32_and_sparse<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    raw_path: &str,
+) -> Result<(Option<u32>, Option<u32>, bool)> {
+    let mut pax_uid: Option<u32> = None;
+    let mut pax_gid: Option<u32> = None;
+    let mut is_pax_sparse = false;
+    if let Ok(Some(exts)) = entry.pax_extensions() {
+        for ext_res in exts {
+            let ext = ext_res.with_context(|| format!("corrupt PAX extension on {raw_path:?}"))?;
+            let key = ext.key().unwrap_or("");
+            if key.starts_with("GNU.sparse.") {
+                is_pax_sparse = true;
+            } else if key == "uid" {
+                let s = ext.value().unwrap_or("");
+                let v: u64 = s
+                    .parse()
+                    .with_context(|| format!("invalid PAX uid {s:?} on {raw_path:?}"))?;
+                pax_uid = Some(
+                    u32::try_from(v)
+                        .map_err(|_| anyhow!("PAX uid {v} exceeds u32::MAX on {raw_path:?}"))?,
+                );
+            } else if key == "gid" {
+                let s = ext.value().unwrap_or("");
+                let v: u64 = s
+                    .parse()
+                    .with_context(|| format!("invalid PAX gid {s:?} on {raw_path:?}"))?;
+                pax_gid = Some(
+                    u32::try_from(v)
+                        .map_err(|_| anyhow!("PAX gid {v} exceeds u32::MAX on {raw_path:?}"))?,
+                );
+            }
+        }
+    }
+    Ok((pax_uid, pax_gid, is_pax_sparse))
+}
+
 /// Pure in-memory canonical VFS merger over ordered OCI layers.
 struct VfsMerger {
     entries: BTreeMap<String, VfsNode>,
     backing: BackingStore,
+    remaining_stream_budget: u64,
+    total_tar_entries: usize,
 }
 
 impl VfsMerger {
@@ -190,6 +346,8 @@ impl VfsMerger {
         Self {
             entries: BTreeMap::new(),
             backing,
+            remaining_stream_budget: MAX_TOTAL_UNCOMPRESSED_BYTES,
+            total_tar_entries: 0,
         }
     }
 
@@ -217,22 +375,41 @@ impl VfsMerger {
         let is_zstd =
             magic.1 >= 4 && magic.0[0] == 0x28 && magic.0[1] == 0xb5 && magic.0[2] == 0x2f && magic.0[3] == 0xfd;
 
-        if is_gzip {
-            let gz = GzDecoder::new(chained);
-            self.apply_uncompressed_tar(gz.take(MAX_TOTAL_UNCOMPRESSED_BYTES))
+        let budget = self.remaining_stream_budget;
+        let consumed = if is_gzip {
+            let gz = MultiGzDecoder::new(chained);
+            let mut br = BudgetReader::new(gz, budget);
+            self.apply_uncompressed_tar(&mut br)?;
+            budget - br.remaining
         } else if is_zstd {
-            let dec = zstd::stream::read::Decoder::new(chained)
-                .context("failed initializing zstd layer decoder")?;
-            self.apply_uncompressed_tar(dec.take(MAX_TOTAL_UNCOMPRESSED_BYTES))
+            let dec = ruzstd::StreamingDecoder::new(chained)
+                .map_err(|e| anyhow!("failed initializing pure-Rust ruzstd layer decoder: {e}"))?;
+            let mut br = BudgetReader::new(dec, budget);
+            self.apply_uncompressed_tar(&mut br)?;
+            budget - br.remaining
         } else {
-            self.apply_uncompressed_tar(chained.take(MAX_TOTAL_UNCOMPRESSED_BYTES))
-        }
+            let mut br = BudgetReader::new(chained, budget);
+            self.apply_uncompressed_tar(&mut br)?;
+            budget - br.remaining
+        };
+        self.remaining_stream_budget = self.remaining_stream_budget.saturating_sub(consumed);
+        Ok(())
     }
 
     fn apply_uncompressed_tar<R: Read>(&mut self, reader: R) -> Result<()> {
         let mut archive = tar::Archive::new(reader);
+        let mut opaque_dirs: Vec<Vec<String>> = Vec::new();
+        let mut whiteouts: Vec<(Vec<String>, String)> = Vec::new();
+        let mut staged_ops: Vec<StagedOp> = Vec::new();
+
+        // Phase 1: Stream this layer's tar entries once, separating whiteouts from additions
+        // (payloads go directly into `self.backing` without buffering files in RAM).
         for entry_res in archive.entries().context("failed reading OCI layer tar")? {
             let mut entry = entry_res.context("corrupt OCI layer tar entry")?;
+            self.total_tar_entries = self.total_tar_entries.saturating_add(1);
+            if self.total_tar_entries > MAX_TOTAL_TAR_ENTRIES {
+                bail!("container image exceeded cumulative tar entry cap ({MAX_TOTAL_TAR_ENTRIES})");
+            }
             let entry_type = entry.header().entry_type();
 
             // Skip PAX global/extended metadata pseudo-entries (handled internally by `tar` crate).
@@ -260,12 +437,9 @@ impl VfsMerger {
             let (parent_comps, leaf) = clean_comps.split_at(clean_comps.len() - 1);
             let leaf_name = &leaf[0];
 
-            // Resolve intermediate directory symlinks (Debian/Ubuntu usrmerge: /bin -> usr/bin, /lib -> usr/lib).
-            let resolved_parent = self.resolve_parent_dir(parent_comps)?;
-
-            // Handle OCI whiteouts FIRST.
+            // Collect OCI whiteouts (applied strictly against pre-layer state in Phase 2A!).
             if leaf_name == ".wh..wh..opq" {
-                self.prune_children(&resolved_parent);
+                opaque_dirs.push(parent_comps.to_vec());
                 continue;
             }
             if let Some(target_name) = leaf_name.strip_prefix(".wh.") {
@@ -277,8 +451,7 @@ impl VfsMerger {
                 {
                     bail!("malicious whiteout entry {raw_path:?}");
                 }
-                let victim = join_vfs(&resolved_parent, target_name);
-                self.remove_path_and_subtree(&victim);
+                whiteouts.push((parent_comps.to_vec(), target_name.to_string()));
                 continue;
             }
 
@@ -290,126 +463,251 @@ impl VfsMerger {
                 continue;
             }
 
-            let full_path = join_vfs(&resolved_parent, leaf_name);
-            let uid = entry.header().uid().unwrap_or(0) as u32;
-            let gid = entry.header().gid().unwrap_or(0) as u32;
+            let (pax_uid, pax_gid, is_pax_sparse) =
+                extract_pax_u32_and_sparse(&mut entry, &raw_path)?;
+            let uid = match pax_uid {
+                Some(u) => u,
+                None => {
+                    let raw_u = entry.header().uid().unwrap_or(0);
+                    u32::try_from(raw_u)
+                        .map_err(|_| anyhow!("tar uid {raw_u} exceeds u32::MAX on {raw_path:?}"))?
+                }
+            };
+            let gid = match pax_gid {
+                Some(g) => g,
+                None => {
+                    let raw_g = entry.header().gid().unwrap_or(0);
+                    u32::try_from(raw_g)
+                        .map_err(|_| anyhow!("tar gid {raw_g} exceeds u32::MAX on {raw_path:?}"))?
+                }
+            };
             // Strip SUID/SGID (0o6000), preserve sticky bit (0o1000) & rwx (0o0777).
             let raw_mode = entry.header().mode().unwrap_or(0o644) & 0o1777;
 
-            if self.entries.len() >= MAX_INODES && !self.entries.contains_key(&full_path) {
-                bail!("container image exceeds maximum allowed inode count ({MAX_INODES})");
+            let is_log_sparse_skip = leaf_name == "lastlog" || leaf_name == "faillog";
+            if entry_type == tar::EntryType::GNUSparse || is_pax_sparse {
+                if is_log_sparse_skip {
+                    continue;
+                }
+                bail!(
+                    "unsupported GNU/PAX sparse regular file {raw_path:?} in OCI layer (would corrupt holes)"
+                );
             }
 
             match entry_type {
                 tar::EntryType::Directory => {
-                    self.ensure_parent_dirs(&resolved_parent);
+                    staged_ops.push(StagedOp::Dir {
+                        clean_comps,
+                        uid,
+                        gid,
+                        mode: raw_mode,
+                    });
+                }
+                tar::EntryType::Regular | tar::EntryType::Continuous => {
+                    let declared_len = entry.size();
+                    if declared_len > MAX_SINGLE_FILE_BYTES && is_log_sparse_skip {
+                        // Only skip if it won't exceed remaining cumulative stream budget.
+                        if declared_len <= self.remaining_stream_budget {
+                            continue;
+                        }
+                        bail!("oversized non-sparse {raw_path:?} ({declared_len} bytes) exceeds stream budget");
+                    }
+                    let payload = self.backing.write_payload(&mut entry, declared_len)?;
+                    staged_ops.push(StagedOp::File {
+                        clean_comps,
+                        uid,
+                        gid,
+                        mode: raw_mode,
+                        payload,
+                    });
+                }
+                tar::EntryType::Symlink => {
+                    let link_target = entry
+                        .link_name()
+                        .context("invalid symlink target in OCI layer")?
+                        .ok_or_else(|| anyhow!("symlink {raw_path:?} missing link target"))?
+                        .to_string_lossy()
+                        .into_owned();
+                    if link_target.contains('\0') || link_target.len() > MAX_PATH_LEN {
+                        bail!("invalid symlink target on {raw_path:?}");
+                    }
+                    staged_ops.push(StagedOp::Symlink {
+                        clean_comps,
+                        uid,
+                        gid,
+                        target: link_target,
+                    });
+                }
+                tar::EntryType::Link => {
+                    let link_raw = entry
+                        .link_name()
+                        .context("invalid hardlink target in OCI layer")?
+                        .ok_or_else(|| anyhow!("hardlink {raw_path:?} missing target"))?
+                        .to_string_lossy()
+                        .into_owned();
+                    let target_comps = sanitize_tar_components(&link_raw)?;
+                    if target_comps.is_empty() {
+                        bail!("hardlink {raw_path:?} points to root");
+                    }
+                    staged_ops.push(StagedOp::Hardlink {
+                        clean_comps,
+                        target_comps,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Phase 2A: Apply all opaque-dir and individual whiteouts against PRE-LAYER state ONLY.
+        for opq_parent in opaque_dirs {
+            let resolved_parent = self.resolve_parent_dir(&opq_parent)?;
+            self.prune_children(&resolved_parent);
+        }
+        for (wh_parent, target_name) in whiteouts {
+            let resolved_parent = self.resolve_parent_dir(&wh_parent)?;
+            let victim = join_vfs(&resolved_parent, &target_name);
+            self.remove_path_and_subtree(&victim);
+        }
+
+        // Phase 2B: Apply all non-whiteout additions in tar order so same-layer dotfiles/files survive!
+        for op in staged_ops {
+            match op {
+                StagedOp::Dir {
+                    clean_comps,
+                    uid,
+                    gid,
+                    mode,
+                } => {
+                    let (parent_comps, leaf) = clean_comps.split_at(clean_comps.len() - 1);
+                    let resolved_parent = self.resolve_parent_dir(parent_comps)?;
+                    let full_path = join_vfs(&resolved_parent, &leaf[0]);
+                    self.ensure_parent_dirs(&resolved_parent)?;
                     match self.entries.get(&full_path) {
                         Some(existing) if matches!(existing.kind, VfsKind::Dir) => {
-                            // Update metadata in place, preserving children.
                             if let Some(node) = self.entries.get_mut(&full_path) {
                                 node.uid = uid;
                                 node.gid = gid;
-                                node.mode = raw_mode;
+                                node.mode = mode;
                             }
                         }
-                        _ => {
+                        Some(existing) if matches!(existing.kind, VfsKind::Symlink(_)) => {
+                            // Preserve Debian/Ubuntu usrmerge & /var/run -> /run symlinks pointing to dirs!
+                            let resolved_target = self.resolve_parent_dir(&clean_comps)?;
+                            if let Some(target_node) = self.entries.get_mut(&resolved_target) {
+                                if matches!(target_node.kind, VfsKind::Dir) {
+                                    target_node.uid = uid;
+                                    target_node.gid = gid;
+                                    target_node.mode = mode;
+                                    continue;
+                                }
+                            }
                             self.remove_path_and_subtree(&full_path);
+                            self.check_inode_cap(&full_path)?;
                             self.entries.insert(
                                 full_path,
                                 VfsNode {
                                     uid,
                                     gid,
-                                    mode: raw_mode,
+                                    mode,
+                                    kind: VfsKind::Dir,
+                                },
+                            );
+                        }
+                        _ => {
+                            self.remove_path_and_subtree(&full_path);
+                            self.check_inode_cap(&full_path)?;
+                            self.entries.insert(
+                                full_path,
+                                VfsNode {
+                                    uid,
+                                    gid,
+                                    mode,
                                     kind: VfsKind::Dir,
                                 },
                             );
                         }
                     }
                 }
-                tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
-                    let declared_len = entry.header().size().unwrap_or(0);
-                    // Handle Debian's infamous 292 GiB sparse `/var/log/lastlog` / `faillog` entry cleanly.
-                    if declared_len > MAX_SINGLE_FILE_BYTES
-                        && (full_path.ends_with("/lastlog") || full_path.ends_with("/faillog"))
-                    {
-                        continue;
-                    }
-                    self.ensure_parent_dirs(&resolved_parent);
+                StagedOp::File {
+                    clean_comps,
+                    uid,
+                    gid,
+                    mode,
+                    payload,
+                } => {
+                    let (parent_comps, leaf) = clean_comps.split_at(clean_comps.len() - 1);
+                    let resolved_parent = self.resolve_parent_dir(parent_comps)?;
+                    let full_path = join_vfs(&resolved_parent, &leaf[0]);
+                    self.ensure_parent_dirs(&resolved_parent)?;
                     self.remove_path_and_subtree(&full_path);
-                    let payload = self.backing.write_payload(&mut entry, declared_len)?;
+                    self.check_inode_cap(&full_path)?;
                     self.entries.insert(
                         full_path,
                         VfsNode {
                             uid,
                             gid,
-                            mode: raw_mode,
+                            mode,
                             kind: VfsKind::File(payload),
                         },
                     );
                 }
-                tar::EntryType::Symlink => {
-                    let link_target = entry
-                        .link_name()
-                        .context("invalid symlink target in OCI layer")?
-                        .ok_or_else(|| anyhow!("symlink {full_path:?} missing link target"))?
-                        .to_string_lossy()
-                        .into_owned();
-                    if link_target.contains('\0') || link_target.len() > MAX_PATH_LEN {
-                        bail!("invalid symlink target on {full_path:?}");
-                    }
-                    self.ensure_parent_dirs(&resolved_parent);
+                StagedOp::Symlink {
+                    clean_comps,
+                    uid,
+                    gid,
+                    target,
+                } => {
+                    let (parent_comps, leaf) = clean_comps.split_at(clean_comps.len() - 1);
+                    let resolved_parent = self.resolve_parent_dir(parent_comps)?;
+                    let full_path = join_vfs(&resolved_parent, &leaf[0]);
+                    self.ensure_parent_dirs(&resolved_parent)?;
                     self.remove_path_and_subtree(&full_path);
+                    self.check_inode_cap(&full_path)?;
                     self.entries.insert(
                         full_path,
                         VfsNode {
                             uid,
                             gid,
                             mode: 0o777,
-                            kind: VfsKind::Symlink(link_target),
+                            kind: VfsKind::Symlink(target),
                         },
                     );
                 }
-                tar::EntryType::Link => {
-                    let link_raw = entry
-                        .link_name()
-                        .context("invalid hardlink target in OCI layer")?
-                        .ok_or_else(|| anyhow!("hardlink {full_path:?} missing target"))?
-                        .to_string_lossy()
-                        .into_owned();
-                    let link_comps = sanitize_tar_components(&link_raw)?;
-                    if link_comps.is_empty() {
-                        bail!("hardlink {full_path:?} points to root");
-                    }
-                    let (lp, ll) = link_comps.split_at(link_comps.len() - 1);
+                StagedOp::Hardlink {
+                    clean_comps,
+                    target_comps,
+                } => {
+                    let (parent_comps, leaf) = clean_comps.split_at(clean_comps.len() - 1);
+                    let resolved_parent = self.resolve_parent_dir(parent_comps)?;
+                    let full_path = join_vfs(&resolved_parent, &leaf[0]);
+                    let (lp, ll) = target_comps.split_at(target_comps.len() - 1);
                     let resolved_lp = self.resolve_parent_dir(lp)?;
                     let resolved_target = join_vfs(&resolved_lp, &ll[0]);
-                    let target_payload = match self.entries.get(&resolved_target) {
-                        Some(VfsNode {
-                            kind: VfsKind::File(p),
-                            uid: t_uid,
-                            gid: t_gid,
-                            mode: t_mode,
-                        }) => (*p, *t_uid, *t_gid, *t_mode),
+                    let cloned_node = match self.entries.get(&resolved_target) {
+                        Some(node)
+                            if matches!(node.kind, VfsKind::File(_) | VfsKind::Symlink(_)) =>
+                        {
+                            node.clone()
+                        }
                         _ => {
                             bail!(
-                                "hardlink {full_path:?} -> {resolved_target:?} does not reference an existing regular file"
+                                "hardlink {full_path:?} -> {resolved_target:?} does not reference an existing file or symlink"
                             );
                         }
                     };
-                    self.ensure_parent_dirs(&resolved_parent);
+                    self.ensure_parent_dirs(&resolved_parent)?;
                     self.remove_path_and_subtree(&full_path);
-                    self.entries.insert(
-                        full_path,
-                        VfsNode {
-                            uid: target_payload.1,
-                            gid: target_payload.2,
-                            mode: target_payload.3,
-                            kind: VfsKind::File(target_payload.0),
-                        },
-                    );
+                    self.check_inode_cap(&full_path)?;
+                    self.entries.insert(full_path, cloned_node);
                 }
-                _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn check_inode_cap(&self, path: &str) -> Result<()> {
+        if self.entries.len() >= MAX_INODES && !self.entries.contains_key(path) {
+            bail!("container image exceeds maximum allowed inode count ({MAX_INODES})");
         }
         Ok(())
     }
@@ -462,9 +760,9 @@ impl VfsMerger {
         Ok(stack.join("/"))
     }
 
-    fn ensure_parent_dirs(&mut self, dir: &str) {
+    fn ensure_parent_dirs(&mut self, dir: &str) -> Result<()> {
         if dir.is_empty() {
-            return;
+            return Ok(());
         }
         let mut cur = String::new();
         for part in dir.split('/') {
@@ -472,7 +770,19 @@ impl VfsMerger {
                 cur.push('/');
             }
             cur.push_str(part);
-            if !self.entries.contains_key(&cur) {
+            let needs_insert = match self.entries.get(&cur) {
+                Some(VfsNode {
+                    kind: VfsKind::Dir, ..
+                }) => false,
+                Some(_) => {
+                    // Replace conflicting non-directory ancestor cleanly so EROFS tree stays valid.
+                    self.remove_path_and_subtree(&cur);
+                    true
+                }
+                None => true,
+            };
+            if needs_insert {
+                self.check_inode_cap(&cur)?;
                 self.entries.insert(
                     cur.clone(),
                     VfsNode {
@@ -484,6 +794,7 @@ impl VfsMerger {
                 );
             }
         }
+        Ok(())
     }
 
     fn prune_children(&mut self, dir: &str) {
@@ -680,11 +991,8 @@ pub fn import_oci_tar_file(cache_dir: &Path, tar_path: &Path) -> Result<Imported
 pub fn import_oci_tar_stream<R: Read>(cache_dir: &Path, mut reader: R) -> Result<ImportedOciImage> {
     let oci_dir = cache_dir.join("oci");
     fs::create_dir_all(&oci_dir)?;
-    let tmp_tar = oci_dir.join(format!(
-        "import-stream-{}-{}.tar.tmp",
-        std::process::id(),
-        now_nanos()
-    ));
+    let tmp_tar = unique_tmp_path(&oci_dir, "import-stream", "tar.tmp");
+    let _tar_guard = TempFileGuard::new(tmp_tar.clone());
     let mut out = File::create(&tmp_tar)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -698,7 +1006,6 @@ pub fn import_oci_tar_stream<R: Read>(cache_dir: &Path, mut reader: R) -> Result
             .checked_add(n as u64)
             .ok_or_else(|| anyhow!("stream length overflow"))?;
         if total > MAX_TOTAL_UNCOMPRESSED_BYTES {
-            let _ = fs::remove_file(&tmp_tar);
             bail!("OCI import stream exceeded {MAX_TOTAL_UNCOMPRESSED_BYTES} bytes");
         }
         hasher.update(&buf[..n]);
@@ -709,13 +1016,10 @@ pub fn import_oci_tar_stream<R: Read>(cache_dir: &Path, mut reader: R) -> Result
 
     let input_sha = hex_encode(&hasher.finalize());
     if let Some(cached) = try_load_cached(cache_dir, &input_sha)? {
-        let _ = fs::remove_file(&tmp_tar);
         return Ok(cached);
     }
     let f = File::open(&tmp_tar)?;
-    let res = import_from_staged_tar(cache_dir, &tmp_tar, f, &input_sha);
-    let _ = fs::remove_file(&tmp_tar);
-    res
+    import_from_staged_tar(cache_dir, &tmp_tar, f, &input_sha)
 }
 
 /// Load a previously imported OCI image from `.nemesis-cache/oci/` by its 64-hex SHA-256 digest.
@@ -740,13 +1044,15 @@ pub fn save_oci_tag(cache_dir: &Path, tag: &str, img: &ImportedOciImage) -> Resu
     let tags_dir = cache_dir.join("oci").join("tags");
     fs::create_dir_all(&tags_dir)?;
     let tag_path = tags_dir.join(format!("{tag}.json"));
-    let tmp_path = tags_dir.join(format!("{tag}.json.tmp.{}", std::process::id()));
+    let tmp_path = unique_tmp_path(&tags_dir, tag, "json.tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let doc = serde_json::json!({
         "digest": img.digest,
         "erofs_sha256": img.erofs_sha256,
     });
     fs::write(&tmp_path, serde_json::to_string_pretty(&doc)?)?;
     fs::rename(&tmp_path, &tag_path)?;
+    tmp_guard.disarm();
     Ok(tag_path)
 }
 
@@ -765,10 +1071,20 @@ pub fn load_oci_tag(cache_dir: &Path, tag: &str) -> Result<ImportedOciImage> {
         .get("digest")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("corrupt OCI tag file {}: missing `digest`", tag_path.display()))?;
-    load_cached_oci_image(cache_dir, digest)
+    let loaded = load_cached_oci_image(cache_dir, digest)?;
+    if let Some(expected_sha) = val.get("erofs_sha256").and_then(|v| v.as_str()) {
+        if !expected_sha.is_empty() && loaded.erofs_sha256 != expected_sha {
+            bail!(
+                "OCI EROFS SHA-256 mismatch for tag {tag:?}: tag expects {expected_sha}, cached file {} has {}",
+                loaded.erofs_path.display(),
+                loaded.erofs_sha256
+            );
+        }
+    }
+    Ok(loaded)
 }
 
-fn validate_oci_tag(tag: &str) -> Result<()> {
+pub fn validate_oci_tag(tag: &str) -> Result<()> {
     if tag.is_empty()
         || tag.len() > 64
         || !tag
@@ -808,14 +1124,48 @@ struct OuterMemberRange {
     size: u64,
 }
 
+fn resolve_outer_link_target(member_norm: &str, raw_target: &str, is_symlink: bool) -> Result<String> {
+    if raw_target.contains('\0') || raw_target.len() > MAX_PATH_LEN {
+        bail!("invalid outer archive link target for {member_norm:?}");
+    }
+    if !is_symlink || raw_target.starts_with('/') {
+        return validate_archive_member_path(raw_target);
+    }
+    // Relative symlink inside outer archive: resolve against member's parent dir without escaping root.
+    let mut stack: Vec<String> = match member_norm.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => {
+            parent.split('/').map(|s| s.to_string()).collect()
+        }
+        _ => Vec::new(),
+    };
+    for seg in raw_target.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                bail!("outer archive symlink {member_norm:?} -> {raw_target:?} escapes archive root");
+            }
+            continue;
+        }
+        stack.push(seg.to_string());
+    }
+    if stack.is_empty() {
+        bail!("outer archive symlink {member_norm:?} -> {raw_target:?} points to root");
+    }
+    Ok(stack.join("/"))
+}
+
 fn import_from_staged_tar(
     cache_dir: &Path,
     tar_path: &Path,
     mut file: File,
     input_sha: &str,
 ) -> Result<ImportedOciImage> {
-    // Pass 1: Index all members in the outer archive (zero extraction to host FS!).
+    // Pass 1: Index all members (including docker-archive hardlink/symlink layer deduplication!)
+    // without extracting any file to the host filesystem.
     let mut members: HashMap<String, OuterMemberRange> = HashMap::new();
+    let mut outer_links: HashMap<String, String> = HashMap::new();
     {
         let mut archive = tar::Archive::new(&mut file);
         for entry_res in archive
@@ -824,18 +1174,42 @@ fn import_from_staged_tar(
         {
             let entry = entry_res.context("corrupt outer archive tar entry")?;
             let et = entry.header().entry_type();
-            if !matches!(et, tar::EntryType::Regular | tar::EntryType::Continuous) {
-                continue;
-            }
             let raw_p = entry.path()?.to_string_lossy().into_owned();
-            let norm = validate_archive_member_path(&raw_p)?;
-            members.insert(
-                norm,
-                OuterMemberRange {
-                    offset: entry.raw_file_position(),
-                    size: entry.size(),
-                },
-            );
+            if matches!(et, tar::EntryType::Regular | tar::EntryType::Continuous) {
+                let norm = validate_archive_member_path(&raw_p)?;
+                members.insert(
+                    norm,
+                    OuterMemberRange {
+                        offset: entry.raw_file_position(),
+                        size: entry.size(),
+                    },
+                );
+            } else if matches!(et, tar::EntryType::Link | tar::EntryType::Symlink) {
+                let norm = validate_archive_member_path(&raw_p)?;
+                if let Ok(Some(target)) = entry.link_name() {
+                    let t_str = target.to_string_lossy().into_owned();
+                    let resolved =
+                        resolve_outer_link_target(&norm, &t_str, et == tar::EntryType::Symlink)?;
+                    outer_links.insert(norm, resolved);
+                }
+            }
+        }
+    }
+    for (alias, initial_target) in &outer_links {
+        if members.contains_key(alias) {
+            continue;
+        }
+        let mut cur = initial_target.as_str();
+        for _ in 0..8 {
+            if let Some(range) = members.get(cur).copied() {
+                members.insert(alias.clone(), range);
+                break;
+            }
+            if let Some(next) = outer_links.get(cur) {
+                cur = next.as_str();
+            } else {
+                break;
+            }
         }
     }
 
@@ -868,44 +1242,38 @@ fn import_from_staged_tar(
 
     let oci_dir = cache_dir.join("oci");
     fs::create_dir_all(&oci_dir)?;
-    let backing_path = oci_dir.join(format!("backing-{}-{}.tmp", std::process::id(), now_nanos()));
+    let backing_path = unique_tmp_path(&oci_dir, "backing", "bin.tmp");
+    let _backing_guard = TempFileGuard::new(backing_path.clone());
     let backing = BackingStore::new(&backing_path)?;
     let mut merger = VfsMerger::new(backing);
 
-    let apply_res: Result<()> = (|| {
-        for lp in &layer_paths {
-            let range = members.get(lp).copied().ok_or_else(|| {
-                anyhow!("container archive missing referenced layer {lp:?}")
-            })?;
-            file.seek(SeekFrom::Start(range.offset))?;
-            let limited = (&mut file).take(range.size);
-            merger
-                .apply_layer(limited)
-                .with_context(|| format!("failed applying container layer {lp:?}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = apply_res {
-        let _ = fs::remove_file(&backing_path);
-        return Err(e);
+    for lp in &layer_paths {
+        let range = members.get(lp).copied().ok_or_else(|| {
+            anyhow!("container archive missing referenced layer {lp:?}")
+        })?;
+        file.seek(SeekFrom::Start(range.offset))?;
+        let limited = (&mut file).take(range.size);
+        merger
+            .apply_layer(limited)
+            .with_context(|| format!("failed applying container layer {lp:?}"))?;
     }
 
     let erofs_path = oci_dir.join(format!("{input_sha}.erofs"));
-    let erofs_tmp = oci_dir.join(format!("{input_sha}.erofs.tmp.{}", std::process::id()));
+    let erofs_tmp = unique_tmp_path(&oci_dir, input_sha, "erofs.tmp");
+    let mut erofs_guard = TempFileGuard::new(erofs_tmp.clone());
     let meta_path = oci_dir.join(format!("{input_sha}.meta.json"));
-    let meta_tmp = oci_dir.join(format!("{input_sha}.meta.json.tmp.{}", std::process::id()));
+    let meta_tmp = unique_tmp_path(&oci_dir, input_sha, "meta.json.tmp");
+    let mut meta_guard = TempFileGuard::new(meta_tmp.clone());
 
-    let mkfs_res = pipe_vfs_to_mkfs_erofs(cache_dir, &mut merger, &erofs_tmp);
-    let _ = fs::remove_file(&backing_path);
-    if let Err(e) = mkfs_res {
-        let _ = fs::remove_file(&erofs_tmp);
-        return Err(e);
-    }
+    pipe_vfs_to_mkfs_erofs(cache_dir, &mut merger, &erofs_tmp)?;
+    drop(merger);
 
     let erofs_sha256 = sha256_file(&erofs_tmp)?;
     fs::rename(&erofs_tmp, &erofs_path)?;
+    erofs_guard.disarm();
     fs::write(&meta_tmp, serde_json::to_string_pretty(&meta)?)?;
     fs::rename(&meta_tmp, &meta_path)?;
+    meta_guard.disarm();
 
     Ok(ImportedOciImage {
         digest: input_sha.to_string(),
@@ -1038,6 +1406,13 @@ fn parse_oci_archive_plan(
                     .as_ref()
                     .is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
             })
+            .or_else(|| {
+                if nested.manifests.len() == 1 && nested.manifests[0].platform.is_none() {
+                    Some(&nested.manifests[0])
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| {
                 anyhow!("OCI image index has no linux/amd64 manifest; rebuild with `--platform linux/amd64`")
             })?;
@@ -1135,11 +1510,14 @@ fn pipe_vfs_to_mkfs_erofs(
     }
 
     // CRITICAL mkfs.erofs gotcha (verified live): omit `-` source arg so `--tar=f` reads stdin!
+    // Pin `-b4096 --workers=1` for cross-host single-threaded determinism.
     let mut child = Command::new(&ld_musl)
         .arg("--library-path")
         .arg(&lib_dir)
         .arg(&mkfs_erofs)
         .arg("--tar=f")
+        .arg("-b4096")
+        .arg("--workers=1")
         .arg("-zlz4")
         .arg("-T")
         .arg(OCI_EPOCH.to_string())
@@ -1156,23 +1534,39 @@ fn pipe_vfs_to_mkfs_erofs(
         .spawn()
         .context("failed spawning pinned mkfs.erofs")?;
 
+    // Drain stdout & stderr concurrently on bounded reader threads to prevent pipe deadlocks
+    // if mkfs.erofs emits >64 KiB of diagnostics before stdin reaches EOF.
+    let mut child_stdout = child.stdout.take().expect("mkfs.erofs stdout piped");
+    let mut child_stderr = child.stderr.take().expect("mkfs.erofs stderr piped");
+    let out_thr = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = (&mut child_stdout).take(256 * 1024).read_to_end(&mut buf);
+        let _ = io::copy(&mut child_stdout, &mut io::sink());
+        buf
+    });
+    let err_thr = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = (&mut child_stderr).take(256 * 1024).read_to_end(&mut buf);
+        let _ = io::copy(&mut child_stderr, &mut io::sink());
+        buf
+    });
+
     let mut stdin = child.stdin.take().expect("mkfs.erofs stdin piped");
     let write_res = merger.write_canonical_tar(&mut stdin);
     drop(stdin);
 
-    let output = child
-        .wait_with_output()
-        .context("failed waiting on mkfs.erofs")?;
+    let status = child.wait().context("failed waiting on mkfs.erofs")?;
+    let stdout_bytes = out_thr.join().unwrap_or_default();
+    let stderr_bytes = err_thr.join().unwrap_or_default();
     if let Err(e) = write_res {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!("failed piping canonical tar to mkfs.erofs: {e} (stderr: {stderr})");
     }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         bail!(
-            "mkfs.erofs failed (status={}): stderr={stderr} stdout={stdout}",
-            output.status
+            "mkfs.erofs failed (status={status}): stderr={stderr} stdout={stdout}"
         );
     }
     Ok(())
@@ -1338,5 +1732,79 @@ mod tests {
             meta_no_vol.inferred_data_mounts(),
             vec!["/var/lib/postgresql/18/docker".to_string()]
         );
+
+        // Last-wins PGDATA + relative path resolved against working_dir
+        let meta_override = OciImageMeta {
+            working_dir: "/app".to_string(),
+            env: vec![
+                "PGDATA=/old/ignored".to_string(),
+                "PGDATA=pgdata".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            meta_override.inferred_data_mounts(),
+            vec!["/app/pgdata".to_string()]
+        );
+    }
+
+    struct TestDirGuard(PathBuf);
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn same_layer_whiteout_preserves_dotfiles_and_dir_preserves_usrmerge_symlink() {
+        let tmp = std::env::temp_dir().join(format!("nemesis-oci-rc4-{}", now_nanos()));
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TestDirGuard(tmp.clone());
+        let backing = BackingStore::new(&tmp.join("backing.bin")).unwrap();
+        let mut merger = VfsMerger::new(backing);
+
+        // Layer 1: usrmerge `bin -> usr/bin`, `app/stale.txt`, file `conflict`, symlink `sym_src`
+        let l1 = make_layer_tar(&[
+            ("usr", tar::EntryType::Directory, 0, 0, 0o755, b"", None),
+            ("usr/bin", tar::EntryType::Directory, 0, 0, 0o755, b"", None),
+            ("bin", tar::EntryType::Symlink, 0, 0, 0o777, b"", Some("usr/bin")),
+            ("app", tar::EntryType::Directory, 0, 0, 0o755, b"", None),
+            ("app/stale.txt", tar::EntryType::Regular, 0, 0, 0o644, b"old", None),
+            ("conflict", tar::EntryType::Regular, 0, 0, 0o644, b"file", None),
+            ("sym_src", tar::EntryType::Symlink, 0, 0, 0o777, b"", Some("usr/bin")),
+        ]);
+        // Split a single tar stream across TWO concatenated gzip members (pigz / RFC 1952) to verify MultiGzDecoder!
+        let mid = l1.len() / 2;
+        let mut multi_gz = gz_bytes(&l1[..mid]);
+        multi_gz.extend_from_slice(&gz_bytes(&l1[mid..]));
+        merger.apply_layer(io::Cursor::new(multi_gz)).unwrap();
+
+        // Layer 2: `app/.env` sorts BEFORE `app/.wh..wh..opq`, `bin/` Dir entry over symlink,
+        // `conflict/child.txt` replaces file ancestor `conflict`, hardlink to symlink `sym_src`!
+        let l2 = make_layer_tar(&[
+            ("app/.env", tar::EntryType::Regular, 0, 0, 0o600, b"OK=1", None),
+            ("app/.wh..wh..opq", tar::EntryType::Regular, 0, 0, 0o644, b"", None),
+            ("bin", tar::EntryType::Directory, 0, 0, 0o755, b"", None),
+            ("conflict/child.txt", tar::EntryType::Regular, 0, 0, 0o644, b"ok", None),
+            ("sym_hardlink", tar::EntryType::Link, 0, 0, 0o777, b"", Some("sym_src")),
+        ]);
+        merger.apply_layer(io::Cursor::new(l2)).unwrap();
+
+        assert!(!merger.entries.contains_key("app/stale.txt"));
+        assert!(merger.entries.contains_key("app/.env"));
+        assert!(matches!(
+            merger.entries.get("bin"),
+            Some(VfsNode { kind: VfsKind::Symlink(t), .. }) if t == "usr/bin"
+        ));
+        assert!(matches!(
+            merger.entries.get("conflict"),
+            Some(VfsNode { kind: VfsKind::Dir, .. })
+        ));
+        assert!(merger.entries.contains_key("conflict/child.txt"));
+        assert!(matches!(
+            merger.entries.get("sym_hardlink"),
+            Some(VfsNode { kind: VfsKind::Symlink(t), .. }) if t == "usr/bin"
+        ));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

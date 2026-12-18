@@ -24,7 +24,7 @@ fn default_match_field() -> String {
 }
 
 fn default_duplicate_statuses() -> Vec<u16> {
-    vec![200, 201, 204, 409]
+    vec![200, 201, 202, 204, 409]
 }
 
 fn default_true() -> bool {
@@ -102,8 +102,84 @@ pub struct WebhookListObservation {
     pub truncated: bool,
 }
 
+/// Resolve a dot-separated field path inside a JSON value (e.g., `"seq"` or `"data.seq"`).
+pub fn json_get_path<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = val;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// Numeric-aware JSON equality so `10` (JSON integer) equals `10.0` (SQLite REAL / JS Number / Python float).
+pub fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (serde_json::Value::Number(na), serde_json::Value::Number(nb)) => {
+            if let (Some(ia), Some(ib)) = (na.as_i64(), nb.as_i64()) {
+                return ia == ib;
+            }
+            if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
+                return ua == ub;
+            }
+            if let (Some(fa), Some(fb)) = (na.as_f64(), nb.as_f64()) {
+                return fa.is_finite() && fb.is_finite() && fa == fb;
+            }
+            false
+        }
+        (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| json_values_equivalent(x, y))
+        }
+        (serde_json::Value::Object(oa), serde_json::Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_equivalent(va, vb)))
+        }
+        _ => false,
+    }
+}
+
+fn object_indicates_truncation(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj.get("has_more").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("hasMore").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("has_next_page").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    for cursor_key in ["next_cursor", "nextCursor", "next_page_token", "nextPageToken", "next"] {
+        if let Some(v) = obj.get(cursor_key) {
+            let active = match v {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Array(a) => !a.is_empty(),
+                serde_json::Value::Object(m) => !m.is_empty(),
+            };
+            if active {
+                return true;
+            }
+        }
+    }
+    for wrapper in ["meta", "pagination", "page_info", "pageInfo"] {
+        if let Some(sub) = obj.get(wrapper).and_then(|v| v.as_object()) {
+            if object_indicates_truncation(sub) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Extract the JSON array of persisted items from a list endpoint response, checking for
-/// pagination truncation (`next_cursor` / `has_more`) to prevent false positives.
+/// pagination truncation (`next_cursor` / `has_more`, including nested envelopes) to prevent FPs.
 pub fn parse_webhook_list_json(
     body: &str,
     list_path: &str,
@@ -114,21 +190,15 @@ pub fn parse_webhook_list_json(
 
     let mut truncated = false;
     if let Some(obj) = root.as_object() {
-        if obj.get("has_more").and_then(|v| v.as_bool()) == Some(true) {
-            truncated = true;
-        }
-        for cursor_key in ["next_cursor", "next_page_token", "next"] {
-            if let Some(v) = obj.get(cursor_key) {
-                if !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()) {
-                    truncated = true;
-                }
-            }
-        }
+        truncated |= object_indicates_truncation(obj);
     }
 
     let arr = if !list_path.trim().is_empty() {
         let mut cur = &root;
         for seg in list_path.split('.').filter(|s| !s.is_empty()) {
+            if let Some(obj) = cur.as_object() {
+                truncated |= object_indicates_truncation(obj);
+            }
             cur = cur
                 .get(seg)
                 .ok_or_else(|| anyhow::anyhow!("list_path segment {seg:?} not found in response"))?;
@@ -156,8 +226,7 @@ pub fn parse_webhook_list_json(
 
     let mut items_by_key: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for item in arr {
-        let key_opt = item
-            .get(match_field)
+        let key_opt = json_get_path(item, match_field)
             .or_else(|| item.get("id"))
             .and_then(|v| match v {
                 serde_json::Value::String(s) => Some(s.clone()),
@@ -189,12 +258,6 @@ pub fn evaluate_webhook_oracle(
     phase: &str,
 ) -> WebhookOracleVerdict {
     let mut violations = Vec::new();
-    if obs.truncated {
-        return WebhookOracleVerdict {
-            violations,
-            inconclusive: true,
-        };
-    }
 
     // Aggregate per logical event_id:
     // - If ANY attempt Committed -> K_req (must exist exactly once if idempotent, >=1 otherwise)
@@ -230,7 +293,9 @@ pub fn evaluate_webhook_oracle(
         let items = obs.items_by_key.get(k).map(|v| v.as_slice()).unwrap_or(&[]);
         let count = items.len();
         if committed.contains(k) {
-            if count == 0 {
+            // Only flag lost keys when observation is NOT pagination-truncated (0-FP!),
+            // while STILL checking duplicates & field corruption visible on page 1 (0-FN!).
+            if count == 0 && !obs.truncated {
                 lost_keys.push(k.clone());
             } else if idempotent && count > 1 {
                 dup_keys.push(format!("{k}(x{count})"));
@@ -249,8 +314,8 @@ pub fn evaluate_webhook_oracle(
                 for item in items {
                     for f in check_fields {
                         if let Some(exp_val) = exp_map.get(f) {
-                            let act_val = item.get(f);
-                            if act_val != Some(exp_val) {
+                            let act_val = json_get_path(item, f);
+                            if !act_val.is_some_and(|av| json_values_equivalent(av, exp_val)) {
                                 corrupt_details.push(format!(
                                     "{k}.{f}: expected={exp_val}, actual={act_val:?}"
                                 ));
@@ -303,7 +368,7 @@ pub fn evaluate_webhook_oracle(
 
     WebhookOracleVerdict {
         violations,
-        inconclusive: false,
+        inconclusive: obs.truncated,
     }
 }
 
@@ -373,5 +438,33 @@ mod tests {
         .unwrap();
         let v_trunc = evaluate_webhook_oracle(&attempts, &trunc, &[], true, "live");
         assert!(v_trunc.inconclusive && v_trunc.violations.is_empty());
+
+        // Int vs float JSON coercion (`100` vs `100.0`) + `next: false` + `next_cursor: 0` -> 0 FP!
+        let float_clean = parse_webhook_list_json(
+            r#"{"events":[{"event_id":"evt-0001","tokens":100.0}],"next":false,"next_cursor":0}"#,
+            "events",
+            "event_id",
+        )
+        .unwrap();
+        assert!(!float_clean.truncated);
+        let v_float =
+            evaluate_webhook_oracle(&attempts, &float_clean, &["tokens".into()], true, "test");
+        assert!(!v_float.inconclusive && v_float.violations.is_empty());
+
+        // Nested pagination (`meta.has_more: true`) STILL catches visible duplicate on page 1 (0 FN)!
+        let nested_dup = parse_webhook_list_json(
+            r#"{"data":{"events":[{"event_id":"evt-0001","tokens":100},{"event_id":"evt-0001","tokens":100}]},"meta":{"has_more":true}}"#,
+            "data.events",
+            "event_id",
+        )
+        .unwrap();
+        assert!(nested_dup.truncated);
+        let v_nested =
+            evaluate_webhook_oracle(&attempts, &nested_dup, &["tokens".into()], true, "live");
+        assert!(v_nested.inconclusive);
+        assert!(v_nested
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::IdempotencyViolation));
     }
 }

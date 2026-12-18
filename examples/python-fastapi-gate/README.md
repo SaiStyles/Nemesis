@@ -8,19 +8,19 @@ Demonstrates Nemesis's 5-minute AI-Agent PR Merge Gate on an unmodified Python 3
 - `app_buggy_mem_idemp.py` (AI PR #2): Tracks idempotency keys in a Python `set()` without a SQLite `UNIQUE` constraint. Passes `test-unit.sh` (including retry dedup!), caught by Nemesis as `IdempotencyViolation` on post-crash webhook redelivery.
 - `nemesis-buggy-tmp-mount.toml`: Points `DB_PATH=/tmp/events.db` (ephemeral tmpfs). Caught immediately by Nemesis's **Zero-Write Blindspot Guard** (`MisconfiguredDataMount`).
 
-## Run With Docker
+## Run With Docker (from `examples/python-fastapi-gate/`)
 ```bash
 docker build --platform linux/amd64 -t py-webhook:fixed .
-docker save py-webhook:fixed | nemesis oci-import --name python-webhook-fixed
-nemesis gate nemesis-fixed.toml --accel auto
+docker save py-webhook:fixed | nemesis --cache-dir ../../.nemesis-cache oci-import --name python-webhook-fixed
+nemesis --cache-dir ../../.nemesis-cache gate nemesis-fixed.toml --accel auto
 ```
 
-## Run 100% Rootless Without Docker
+## Run 100% Rootless Without Docker (from `examples/python-fastapi-gate/`)
 ```bash
 ../../scripts/fetch-oci-tar.py pull --repo library/python --reference 3.12-alpine --out ../../.nemesis-cache/dl/python-3.12-alpine.oci.tar
 ../../scripts/fetch-oci-tar.py overlay-app --base ../../.nemesis-cache/dl/python-3.12-alpine.oci.tar \
   --file app.py:/app/app.py --workdir /app --volume /app/data --port 8080 \
   --cmd '["python3", "/app/app.py"]' --out ../../.nemesis-cache/dl/python-webhook-fixed.oci.tar
-nemesis oci-import ../../.nemesis-cache/dl/python-webhook-fixed.oci.tar --name python-webhook-fixed
-nemesis gate nemesis-fixed.toml --accel auto
+nemesis --cache-dir ../../.nemesis-cache oci-import ../../.nemesis-cache/dl/python-webhook-fixed.oci.tar --name python-webhook-fixed
+nemesis --cache-dir ../../.nemesis-cache gate nemesis-fixed.toml --accel auto
 ```

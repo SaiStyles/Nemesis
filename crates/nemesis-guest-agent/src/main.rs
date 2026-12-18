@@ -1089,6 +1089,7 @@ fn validate_safe_rel_db_path(name: &str) -> Result<(), String> {
 fn handle_sqlite_verify(
     data_dir: &Path,
     db: &str,
+    integrity_only: bool,
     block_name: &str,
     timeout: Duration,
 ) -> GuestResponse {
@@ -1158,13 +1159,22 @@ fn handle_sqlite_verify(
     };
 
     let db_size_bytes = db_meta.len();
-    let verify_sql = "\
+    let verify_sql = if integrity_only {
+        "\
+        .bail on\n\
+        PRAGMA busy_timeout = 5000;\n\
+        SELECT '__IC_START__';\n\
+        PRAGMA integrity_check;\n\
+        SELECT '__IC_END__';\n"
+    } else {
+        "\
         .bail on\n\
         PRAGMA busy_timeout = 5000;\n\
         SELECT '__IC_START__';\n\
         PRAGMA integrity_check;\n\
         SELECT '__IC_END__';\n\
-        SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM kv ORDER BY k;\n";
+        SELECT hex(CAST(k AS BLOB)) || '|' || hex(CAST(v AS BLOB)) FROM kv ORDER BY k;\n"
+    };
 
     let mut cmd = Command::new(SQLITE_BIN);
     cmd.args(["-batch", "-noheader"]).arg(&db_path);
@@ -2447,6 +2457,18 @@ fn umount_with_timeout(target: &Path) -> bool {
 }
 
 fn main() {
+    // Single-threaded self-re-exec subcommands for rootless OCI container runtime:
+    // MUST execute BEFORE spawning any worker threads or opening `/dev/vport*`!
+    let mut args_iter = std::env::args();
+    let _ = args_iter.next();
+    if let Some(first) = args_iter.next() {
+        if first == "--container-supervisor" {
+            std::process::exit(container::run_supervisor_cli());
+        }
+        if first == "--container-exec" {
+            std::process::exit(container::run_exec_cli());
+        }
+    }
     let exit_code = run_agent();
     std::process::exit(exit_code);
 }
@@ -2781,7 +2803,7 @@ fn run_agent() -> i32 {
                     }
                 }
             }
-            GuestRequest::SqliteVerify { db } => {
+            GuestRequest::SqliteVerify { db, integrity_only } => {
                 if !mounted {
                     GuestResponse::Error {
                         ok: false,
@@ -2792,7 +2814,7 @@ fn run_agent() -> i32 {
                         old.close_graceful(true);
                     }
                     cleanup_enospc_filler_if_present(&data_dir);
-                    handle_sqlite_verify(&data_dir, &db, &block_name, child_timeout)
+                    handle_sqlite_verify(&data_dir, &db, integrity_only, &block_name, child_timeout)
                 }
             }
             GuestRequest::DuckdbOpen {
@@ -2815,6 +2837,9 @@ fn run_agent() -> i32 {
                     }
                     for mut svc in services.drain(..).rev() {
                         svc.stop_graceful();
+                    }
+                    for mut ctr in containers.drain(..).rev() {
+                        ctr.stop_graceful();
                     }
                     client_pool.shutdown_all(false);
                     match validate_safe_name(&db) {
@@ -2927,6 +2952,9 @@ fn run_agent() -> i32 {
                     for mut svc in services.drain(..).rev() {
                         svc.stop_graceful();
                     }
+                    for mut ctr in containers.drain(..).rev() {
+                        ctr.stop_graceful();
+                    }
                     client_pool.shutdown_all(false);
                     match PersistentPackAdapter::open(
                         &adapter,
@@ -2986,6 +3014,9 @@ fn run_agent() -> i32 {
                     }
                     for mut svc in services.drain(..).rev() {
                         svc.stop_graceful();
+                    }
+                    for mut ctr in containers.drain(..).rev() {
+                        ctr.stop_graceful();
                     }
                     client_pool.shutdown_all(false);
                     cleanup_enospc_filler_if_present(&data_dir);
@@ -3141,6 +3172,7 @@ fn run_agent() -> i32 {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
+                    cleanup_enospc_filler_if_present(&data_dir);
                     let ready_to = Duration::from_millis(ready_timeout_ms.clamp(500, 60_000));
                     match client_ops::ManagedService::start(
                         &program,
@@ -3191,7 +3223,7 @@ fn run_agent() -> i32 {
                 argv,
                 timeout_ms,
             } => {
-                if let Some(ctr) = containers.iter().rev().find(|c| c.name == name) {
+                if let Some(ctr) = containers.iter_mut().rev().find(|c| c.name == name) {
                     let to = Duration::from_millis(timeout_ms.clamp(200, 120_000));
                     match ctr.exec(&argv, to) {
                         Ok((exit_code, stdout, stderr)) => GuestResponse::ContainerExecResult {

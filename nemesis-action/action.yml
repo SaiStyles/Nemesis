@@ -10,7 +10,7 @@ inputs:
     required: true
     default: "nemesis.toml"
   accel:
-    description: "QEMU acceleration mode: auto (uses /dev/kvm if R/W else deterministic TCG), kvm, or tcg"
+    description: "QEMU acceleration mode: auto (uses /dev/kvm if R/W else tcg-fast/tcg), kvm, tcg, or tcg-fast"
     required: false
     default: "auto"
   cache-dir:
@@ -26,9 +26,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download prebuilt static binary + guest-core (e.g. 'v0.1.0' or 'latest' for ~10s zero-Rust CI), or 'source' to build locally"
+    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.1.0', or 'source' to build locally)"
     required: false
-    default: "source"
+    default: "auto"
   release-repo:
     description: "GitHub owner/repo hosting Nemesis release assets"
     required: false
@@ -37,6 +37,10 @@ inputs:
     description: "Post sticky PR comment on pull_request events ('auto', 'true', or 'false'; uses GITHUB_TOKEN with fork-safe fallback)"
     required: false
     default: "auto"
+  artifact-name:
+    description: "Uploaded artifact name on failure (defaults to unique job-scoped name to avoid matrix 409 collisions)"
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -55,15 +59,32 @@ runs:
         set -euo pipefail
         # Note: apt-get/udev is only for host QEMU + runner /dev/kvm group permission on GitHub-hosted runners;
         # Nemesis itself executes 100% rootlessly (zero sudo, zero Docker daemon, zero /dev/nbd0).
-        if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 zstd
+        NEED_PKGS=()
+        command -v qemu-system-x86_64 >/dev/null 2>&1 || NEED_PKGS+=(qemu-system-x86)
+        command -v zstd >/dev/null 2>&1 || NEED_PKGS+=(zstd)
+        if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
+          if [ "$(id -u)" -eq 0 ]; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends "${NEED_PKGS[@]}"
+          elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED_PKGS[@]}"
+          else
+            echo "::warning::Missing host packages (${NEED_PKGS[*]}) and passwordless sudo unavailable."
+          fi
         fi
         # Standard GitHub-hosted x64 ubuntu-latest runners ship /dev/kvm as root:kvm 0660 without runner in kvm group.
         # Applying GitHub's documented 99-kvm4all.rules unlocks 20x KVM hardware acceleration immediately.
         if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
-          if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || sudo chmod 0666 /dev/kvm || true
+          SUDO_CMD=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            SUDO_CMD="sudo"
+          fi
+          if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO_CMD" ]; then
+            if [ -d /etc/udev/rules.d ] && command -v udevadm >/dev/null 2>&1; then
+              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | $SUDO_CMD tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null || true
+              $SUDO_CMD udevadm control --reload-rules && $SUDO_CMD udevadm trigger --name-match=kvm && $SUDO_CMD udevadm settle --timeout=5 || $SUDO_CMD chmod 0666 /dev/kvm || true
+            else
+              $SUDO_CMD chmod 0666 /dev/kvm || true
+            fi
           fi
         fi
         if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
@@ -77,6 +98,8 @@ runs:
       shell: bash
       env:
         ACTION_ROOT: ${{ github.action_path }}/..
+        ACTION_REF: ${{ github.action_ref }}
+        WORKSPACE_DIR: ${{ github.workspace }}
         INPUT_NEMESIS_BIN: ${{ inputs.nemesis-bin }}
         INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
         INPUT_VERSION: ${{ inputs.version }}
@@ -86,50 +109,83 @@ runs:
         mkdir -p "$INPUT_CACHE_DIR"
         BIN_PATH="$INPUT_NEMESIS_BIN"
 
+        # Resolve `version: auto`: local `./nemesis-action` builds from source; external `@vX.Y.Z`
+        # downloads matching prebuilt static musl + guest-core release in ~10s with zero Rust needed!
+        RESOLVED_VERSION="$INPUT_VERSION"
+        if [ "$RESOLVED_VERSION" = "auto" ]; then
+          REAL_ACTION="$(cd "$ACTION_ROOT" && pwd -P)"
+          REAL_WS="$(cd "$WORKSPACE_DIR" && pwd -P)"
+          if [ "$REAL_ACTION" = "$REAL_WS" ] || [ -z "$ACTION_REF" ]; then
+            RESOLVED_VERSION="source"
+          elif [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            RESOLVED_VERSION="$ACTION_REF"
+          else
+            RESOLVED_VERSION="latest"
+          fi
+        fi
+
         have_guest_core() {
           [ -f "$INPUT_CACHE_DIR/guest/vmlinuz-virt" ] \
             && [ -f "$INPUT_CACHE_DIR/guest/initramfs.cpio" ] \
             && [ -f "$INPUT_CACHE_DIR/guest/base-ext4-32m.img" ] \
+            && [ -f "$INPUT_CACHE_DIR/guest/base-ext4-256m.img" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
+            && [ -f "$INPUT_CACHE_DIR/host-tools/bin/mkfs.erofs" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]
         }
 
-        if [ -z "$BIN_PATH" ] && [ "$INPUT_VERSION" != "source" ]; then
+        if [ -z "$BIN_PATH" ] && [ "$RESOLVED_VERSION" != "source" ]; then
           BIN_PATH="$INPUT_CACHE_DIR/bin/nemesis"
-          if [ ! -x "$BIN_PATH" ] || ! have_guest_core; then
+          STAMP_FILE="$INPUT_CACHE_DIR/.nemesis-release-version"
+          CACHED_VER="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+          if [ ! -x "$BIN_PATH" ] || ! have_guest_core || [ "$CACHED_VER" != "$RESOLVED_VERSION" ]; then
             DL_TMP="$(mktemp -d /tmp/nemesis-release-dl-XXXXXX)"
             trap 'rm -rf "$DL_TMP"' EXIT
-            if [ "$INPUT_VERSION" = "latest" ]; then
+            if [ "$RESOLVED_VERSION" = "latest" ]; then
               BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/latest/download"
               curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
-              CLI_TAR="$(awk '/nemesis-.*-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
-              GUEST_TAR="$(awk '/nemesis-guest-core-.*\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
+              CLI_TAR="$(awk '$2 ~ /^nemesis-[A-Za-z0-9._-]+-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
+              GUEST_TAR="$(awk '$2 ~ /^nemesis-guest-core-[A-Za-z0-9._-]+\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
             else
-              BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/download/${INPUT_VERSION}"
+              BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/download/${RESOLVED_VERSION}"
               curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
-              CLI_TAR="nemesis-${INPUT_VERSION}-x86_64-unknown-linux-musl.tar.zst"
-              GUEST_TAR="nemesis-guest-core-${INPUT_VERSION}.tar.zst"
+              CLI_TAR="nemesis-${RESOLVED_VERSION}-x86_64-unknown-linux-musl.tar.zst"
+              GUEST_TAR="nemesis-guest-core-${RESOLVED_VERSION}.tar.zst"
+            fi
+            if [ -z "$CLI_TAR" ] || [ -z "$GUEST_TAR" ] || [[ "$CLI_TAR" == */* ]] || [[ "$GUEST_TAR" == */* ]]; then
+              echo "::error::Invalid archive filenames resolved from SHA256SUMS.txt"
+              exit 1
             fi
             curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$DL_TMP/${CLI_TAR}"
             curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$DL_TMP/${GUEST_TAR}"
-            (cd "$DL_TMP" && grep -E "(${CLI_TAR}|${GUEST_TAR})$" SHA256SUMS.txt | sha256sum -c -)
+            (
+              cd "$DL_TMP"
+              MATCHED="$(awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt)"
+              if [ "$(printf '%s\n' "$MATCHED" | grep -c .)" -ne 2 ]; then
+                echo "::error::Expected exactly 2 SHA256SUMS entries for $CLI_TAR and $GUEST_TAR"
+                exit 1
+              fi
+              printf '%s\n' "$MATCHED" | sha256sum -c -
+            )
             mkdir -p "$INPUT_CACHE_DIR/bin"
             tar --zstd -xf "$DL_TMP/${CLI_TAR}" -C "$INPUT_CACHE_DIR/bin"
             chmod 0755 "$BIN_PATH"
             tar --zstd -xf "$DL_TMP/${GUEST_TAR}" -C "$INPUT_CACHE_DIR"
-            echo "Provisioned prebuilt Nemesis (${INPUT_VERSION}) + guest-core in zero-Rust mode."
+            printf '%s\n' "$RESOLVED_VERSION" > "$STAMP_FILE"
+            echo "Provisioned prebuilt Nemesis (${RESOLVED_VERSION}) + guest-core in zero-Rust mode."
           fi
         else
           if [ -z "$BIN_PATH" ]; then
             BIN_PATH="$ACTION_ROOT/target/release/nemesis"
           fi
           if [ ! -x "$BIN_PATH" ]; then
-            cargo build --locked --release --manifest-path "$ACTION_ROOT/Cargo.toml" --bin nemesis
+            # Run inside ACTION_ROOT so rustup honors Nemesis's pinned rust-toolchain.toml!
+            (cd "$ACTION_ROOT" && cargo build --locked --release --bin nemesis)
           fi
           if ! have_guest_core; then
             if command -v rustup >/dev/null 2>&1; then
-              rustup target add x86_64-unknown-linux-musl
+              (cd "$ACTION_ROOT" && rustup target add x86_64-unknown-linux-musl)
             fi
             NEMESIS_CACHE_DIR="$INPUT_CACHE_DIR" "$ACTION_ROOT/scripts/build-guest.sh"
           fi
@@ -151,13 +207,16 @@ runs:
         INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
         INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
         GH_TOKEN: ${{ github.token }}
         GITHUB_EVENT_NAME: ${{ github.event_name }}
         GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_JOB_ID: ${{ github.job }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set +e
         mkdir -p "$INPUT_OUT_DIR"
+        rm -f "$INPUT_OUT_DIR/summary.md"
         "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" gate "$INPUT_CONFIG" \
           --accel "$INPUT_ACCEL" \
           --out-dir "$INPUT_OUT_DIR" \
@@ -177,18 +236,29 @@ runs:
           } >> "$GITHUB_OUTPUT"
         fi
 
-        # Sticky PR comment (pure GITHUB_TOKEN + gh api, fork-safe 403 warning fallback — never overrides gate RC)
+        ART_NAME="$INPUT_ARTIFACT_NAME"
+        if [ -z "$ART_NAME" ]; then
+          SAFE_CFG="$(printf '%s' "$INPUT_CONFIG" | tr -c 'A-Za-z0-9_-' '-')"
+          ART_NAME="nemesis-bug-seed-${GITHUB_JOB_ID}-${SAFE_CFG}"
+        fi
+        {
+          echo "artifact_name<<NEMESIS_EOF_ART"
+          printf '%s\n' "$ART_NAME"
+          echo "NEMESIS_EOF_ART"
+        } >> "$GITHUB_OUTPUT"
+
+        # Sticky PR comment (pure GITHUB_TOKEN + gh api, restricted strictly to github-actions[bot] to prevent comment hijacking!)
         SHOULD_COMMENT=0
         if [ "$INPUT_COMMENT" = "true" ] || { [ "$INPUT_COMMENT" = "auto" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; }; then
           SHOULD_COMMENT=1
         fi
         if [ "$SHOULD_COMMENT" -eq 1 ] && [ -n "${PR_NUMBER:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ] && command -v gh >/dev/null 2>&1; then
           MARKER="$(grep -m1 '^<!-- nemesis-pr-gate:v1:' "$INPUT_OUT_DIR/summary.md" || true)"
-          if [ -z "$MARKER" ]; then
+          if [[ ! "$MARKER" =~ ^\<\!--\ nemesis-pr-gate:v1:[A-Za-z0-9_-]+\ --\>$ ]]; then
             MARKER="<!-- nemesis-pr-gate:v1:default -->"
           fi
-          EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n1 || true)"
+          EXISTING_ID="$(MARKER="$MARKER" gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARKER))) | .id' 2>/dev/null | head -n1 || true)"
           if [ -n "$EXISTING_ID" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
               -F "body=@${INPUT_OUT_DIR}/summary.md" >/dev/null 2>&1 \
@@ -206,7 +276,7 @@ runs:
       if: failure()
       uses: actions/upload-artifact@v4
       with:
-        name: nemesis-bug-seed
+        name: ${{ steps.gate.outputs.artifact_name }}
         path: |
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json

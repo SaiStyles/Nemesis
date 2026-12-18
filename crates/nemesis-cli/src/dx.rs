@@ -202,7 +202,8 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
     let accel_detected = if kvm_rw {
         "kvm (fast ~350ms microVM boots)".to_string()
     } else {
-        "tcg_icount (deterministic fallback, no /dev/kvm R/W)".to_string()
+        "tcg-fast (HTTP/container) / tcg_icount (deterministic fallback, no /dev/kvm R/W)"
+            .to_string()
     };
     checks.push(DoctorCheck {
         name: "virtualization".into(),
@@ -248,7 +249,7 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         fix: if missing.is_empty() {
             None
         } else {
-            Some("Run `./scripts/build-guest.sh` to build pinned rootless Alpine guest & host-tools".into())
+            Some("Run `./scripts/build-guest.sh` (from source) or the release `install.sh` (or set `--cache-dir` / `$NEMESIS_CACHE_DIR`)".into())
         },
     });
 
@@ -274,7 +275,7 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         fix: if oci_missing.is_empty() {
             None
         } else {
-            Some("Run `./scripts/build-guest.sh` to stage pinned mkfs.erofs and 256 MiB ext4 base disk".into())
+            Some("Run `./scripts/build-guest.sh` or the release `install.sh` to stage pinned mkfs.erofs and 256 MiB ext4 base disk".into())
         },
     });
 
@@ -401,6 +402,64 @@ fn detect_project_stack(dir: &Path) -> DetectedStack {
     }
 }
 
+fn sanitize_docker_tag(name: &str) -> String {
+    let cleaned: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        "nemesis-app".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn ensure_dockerignore_entries(out_dir: &Path) -> Result<bool> {
+    let path = out_dir.join(".dockerignore");
+    let entries = [
+        ".nemesis-app.tar",
+        ".nemesis-cache",
+        "nemesis-gate-out",
+        ".git",
+    ];
+    let existing = if path.is_file() {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let existing_lines: std::collections::BTreeSet<&str> =
+        existing.lines().map(str::trim).collect();
+    let missing: Vec<&str> = entries
+        .iter()
+        .copied()
+        .filter(|e| !existing_lines.contains(e))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if updated.is_empty() {
+        updated.push_str("# Added by `nemesis init` to avoid recursive image tarballs\n");
+    }
+    for e in missing {
+        updated.push_str(e);
+        updated.push('\n');
+    }
+    fs::write(&path, updated)?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_init(
     http: bool,
@@ -411,6 +470,10 @@ pub fn run_init(
     out_dir: &Path,
     force: bool,
 ) -> Result<()> {
+    if http && container {
+        bail!("--http and --container are mutually exclusive on `nemesis init`");
+    }
+    crate::pack::validate_target_name(name)?;
     fs::create_dir_all(out_dir)?;
     let toml_path = out_dir.join("nemesis.toml");
     let wf_dir = out_dir.join(".github/workflows");
@@ -430,6 +493,7 @@ pub fn run_init(
     }
 
     let name_lit = serde_json::to_string(name)?;
+    let docker_tag = sanitize_docker_tag(name);
     let detected = if container {
         if out_dir.join("Dockerfile").is_file() {
             DetectedStack::ExistingDockerfile
@@ -453,10 +517,14 @@ pub fn run_init(
             ));
 
     let mut generated_dockerfile: Option<std::path::PathBuf> = None;
+    let mut updated_dockerignore = false;
+    let df_arg = if detected == DetectedStack::ExistingDockerfile {
+        String::new()
+    } else {
+        " -f .nemesis/Dockerfile".to_string()
+    };
     let toml_content = if use_container {
-        let dockerfile_flag = if detected == DetectedStack::ExistingDockerfile {
-            "Dockerfile".to_string()
-        } else {
+        if detected != DetectedStack::ExistingDockerfile {
             let nem_dir = out_dir.join(".nemesis");
             fs::create_dir_all(&nem_dir)?;
             let df_path = nem_dir.join("Dockerfile");
@@ -485,16 +553,15 @@ pub fn run_init(
                 fs::write(&df_path, df_body)?;
                 generated_dockerfile = Some(df_path);
             }
-            ".nemesis/Dockerfile".to_string()
-        };
-        let _ = dockerfile_flag;
+        }
+        updated_dockerignore = ensure_dockerignore_entries(out_dir)?;
         format!(
             r#"# Nemesis Rootless Container Crash-Consistency PR Merge Gate (<5 min setup, zero SDKs)
 # Build & test locally (zero sudo, zero Docker daemon needed inside Nemesis):
-#   docker build --platform linux/amd64 -t {name}:nemesis .
-#   docker save {name}:nemesis -o .nemesis-app.tar
+#   docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
+#   docker save {docker_tag}:nemesis -o .nemesis-app.tar
 #   nemesis gate nemesis.toml --accel auto
-# Tip: Or stream without saving a .tar: `docker save {name}:nemesis | nemesis oci-import --name {name}` and set `image = "oci:{name}"`.
+# Tip: Or stream without saving a .tar: `docker save {docker_tag}:nemesis | nemesis oci-import --name {docker_tag}` and set `image = "oci:{docker_tag}"`.
 
 [service]
 name = {name_lit}
@@ -502,7 +569,7 @@ image = ".nemesis-app.tar"
 port = {port}
 health = "GET /healthz"
 data_mounts = ["/app/data"]
-memory_mb = 512
+# memory_mb = 512  # Auto-sized when omitted: 512 MiB single container, 1024 MiB with DB sidecar
 
 # Optional: uncomment to run a real Postgres 18 sidecar inside the same microVM pod:
 # [[service.sidecars]]
@@ -638,11 +705,6 @@ nested_crash = false
     fs::write(&toml_path, toml_content)?;
 
     let wf_content = if use_container {
-        let df_arg = if detected == DetectedStack::ExistingDockerfile {
-            String::new()
-        } else {
-            " -f .nemesis/Dockerfile".to_string()
-        };
         format!(
             r#"name: Nemesis Crash-Consistency Gate
 on:
@@ -660,14 +722,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build container image (linux/amd64)
         run: |
-          docker build --platform linux/amd64{df_arg} -t {name}:nemesis .
-          docker save {name}:nemesis -o .nemesis-app.tar
+          docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
+          docker save {docker_tag}:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Deterministic Crash-Consistency Gate
         uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
         with:
           config: nemesis.toml
           accel: auto
-          comment-pr: "true"
+          version: "v0.1.0"
+          comment: "true"
 "#
         )
     } else {
@@ -686,11 +749,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Nemesis Deterministic Merge Gate
-        # For external repos, use `SaiStyles/Nemesis/nemesis-action@v0.1.0`.
-        uses: ./nemesis-action
+        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
         with:
           config: nemesis.toml
           accel: auto
+          version: "v0.1.0"
+          comment: "true"
 "#
         .to_string()
     };
@@ -704,8 +768,18 @@ jobs:
     if let Some(df) = generated_dockerfile {
         println!("[INIT] Created {}", df.display());
     }
+    if updated_dockerignore {
+        println!("[INIT] Updated {}", out_dir.join(".dockerignore").display());
+    }
     println!("[INIT] Created {}", wf_path.display());
-    println!("Next: run `nemesis gate {} --accel auto`", toml_path.display());
+    if use_container {
+        println!(
+            "Next:\n  docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .\n  docker save {docker_tag}:nemesis -o .nemesis-app.tar\n  nemesis gate {} --accel auto",
+            toml_path.display()
+        );
+    } else {
+        println!("Next: run `nemesis gate {} --accel auto`", toml_path.display());
+    }
     Ok(())
 }
 
@@ -764,8 +838,14 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
     }
     if let Some(seed) = &report.saved_seed {
         md.push_str("### 1-Command Local Replay\n\n```bash\n");
-        md.push_str(&format!("nemesis replay {seed} --exact-disk   # <1.5s deterministic repro\n"));
-        md.push_str(&format!("nemesis replay {seed}                # full end-to-end replay\n"));
+        if report.has_exact_disk_patch {
+            md.push_str(&format!(
+                "nemesis replay {seed} --exact-disk   # <1.5s deterministic repro\n"
+            ));
+        }
+        md.push_str(&format!(
+            "nemesis replay {seed}                # full end-to-end replay\n"
+        ));
         md.push_str("```\n\n");
 
         let primary_kind = report
@@ -773,13 +853,19 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
             .first()
             .map(|v| format!("{:?}", v.kind))
             .unwrap_or_else(|| "unknown".to_string());
+        let repro_cmd = if report.has_exact_disk_patch {
+            format!("nemesis replay {seed} --exact-disk")
+        } else {
+            format!("nemesis replay {seed}")
+        };
         let agent_ctx = serde_json::json!({
             "schema": "nemesis_agent_context_v1",
             "service": report.service_name,
             "config": config_path.display().to_string(),
             "violation_kind": primary_kind,
             "seed_path": seed,
-            "repro_cmd": format!("nemesis replay {seed} --exact-disk"),
+            "has_exact_disk_patch": report.has_exact_disk_patch,
+            "repro_cmd": repro_cmd,
             "verify_fix_binary_cmd": format!("nemesis replay {seed} --binary <patched-binary>"),
             "verify_fix_image_cmd": format!("nemesis replay {seed} --image <patched-app.tar>"),
             "full_gate_cmd": format!("nemesis gate {} --accel auto", config_path.display()),
@@ -791,7 +877,7 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
         }
         md.push_str("```\n\n");
         md.push_str("1. Reproduce the failure locally (`exit 0` confirms exact reproduction):\n");
-        md.push_str(&format!("   `nemesis replay {seed} --exact-disk`\n"));
+        md.push_str(&format!("   `{repro_cmd}`\n"));
         md.push_str("2. Inspect the recorded fault schedule & NBD barriers:\n");
         md.push_str(&format!("   `nemesis inspect {seed}`\n"));
         md.push_str("3. Patch the bug, rebuild your binary or container tarball, and verify the fix end-to-end (`exit 0` = fixed, `exit 2` = still buggy; do **not** pass `--exact-disk` when verifying a write-path fix):\n");

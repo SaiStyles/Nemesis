@@ -1,45 +1,83 @@
-//! Protocol v8 Guest OCI Container Pod Runtime.
+//! Rootless Linux Container Pod Runtime inside QEMU `microvm` (`nemesis-guest-agent`).
 //!
-//! Runs 1..4 OCI containers inside a single Nemesis microVM ("Pod") from attached read-only
-//! EROFS block devices (`nemesis-c0..c3`):
-//! - Private `CLONE_NEWNS | CLONE_NEWPID` namespaces per container (atomic mount & grandchild teardown)
-//! - Read-only EROFS lowerdir + capped `tmpfs` upperdir -> `overlayfs` merged rootfs
-//! - Isolated minimal `/dev` + `/dev/fd` + `/dev/shm` + `/dev/pts` + fresh PID-ns `/proc` + `/sys`
-//! - Auto-bound `/mnt/data/<host_subdir>` stateful NBD ext4 volumes with preserved `(uid, gid, mode)`
-//! - Clean OCI `Config.Env` (never inheriting Alpine `LD_LIBRARY_PATH`), IPv4-only `/etc/hosts`,
-//!   fail-fast `/etc/resolv.conf`, `/etc/passwd` UID/GID drop, and `setns`-based `ContainerExec` (`ready_cmd`).
+//! Runs unmodified OCI container images (Python, Node, Go, Postgres, Redis, etc.) mounted from
+//! read-only EROFS block devices (`nemesis-c0..c3`) + writable `tmpfs` `overlayfs` upper layer
+//! + bind-mounted NBD-backed ext4 stateful volumes under `/mnt/data/<host_subdir>`.
+//!
+//! Hardened against multi-threaded fork UB, FD leaks, host-NS symlink escapes, chroot escapes,
+//! PID reuse, orphaned exec children, unbounded RAM logs, and `umount /mnt/data` EBUSY races:
+//! - Both supervisor (`--container-supervisor`) and exec (`--container-exec`) launch via
+//!   single-threaded self-re-exec (`Command::spawn` with `O_CLOEXEC` pipes).
+//! - All rootfs path setup resolves symlinks strictly inside `merged_dir` (never host `/`).
+//! - Container PID-1 switches root via `pivot_root` (or `MS_MOVE` onto `/` when host is initramfs)
+//!   before signaling readiness, mounts `/sys` read-only, and caps container logs to 512 KiB.
 
 use crate::client_ops::{probe_tcp, read_log_tail, single_http_request, SingleHttpResult};
 use crate::set_nonblocking;
 use nemesis_protocol::ContainerSpec;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 static MINI_INIT_APP_PID: AtomicI32 = AtomicI32::new(0);
 
+const MAX_CONTAINER_LOG_BYTES: usize = 512 * 1024;
+const MAX_SYMLINK_HOPS: usize = 32;
+
 extern "C" fn mini_init_forward_signal(sig: libc::c_int) {
-    let pid = MINI_INIT_APP_PID.load(Ordering::Relaxed);
-    if pid > 0 {
+    let app = MINI_INIT_APP_PID.load(Ordering::Relaxed);
+    if app > 0 {
         unsafe {
-            libc::kill(pid, sig);
+            libc::kill(app, sig);
         }
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SupervisorLaunchPayload {
+    spec: ContainerSpec,
+    block_dev: String,
+    data_dir: String,
+    run_dir: String,
+    stderr_log: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExecLaunchPayload {
+    init_pid: i32,
+    working_dir: String,
+    uid: u32,
+    gid: u32,
+    supp_gids: Vec<u32>,
+    env: BTreeMap<String, String>,
+    argv: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupervisorHandshakeOk {
+    init_pid: i32,
+    uid: u32,
+    gid: u32,
+    supp_gids: Vec<u32>,
+    env: BTreeMap<String, String>,
+}
+
 pub struct ManagedContainer {
     pub name: String,
-    sup_pid: libc::pid_t,
+    sup_child: Child,
     init_pid: libc::pid_t,
-    merged_dir: PathBuf,
+    run_dir: PathBuf,
     working_dir: String,
     uid: u32,
     gid: u32,
@@ -57,142 +95,145 @@ impl ManagedContainer {
     ) -> Result<(Self, u32, String), String> {
         validate_container_name(&spec.name)?;
         if spec.argv.is_empty() || spec.argv[0].is_empty() {
-            return Err(format!("container {:?} has empty argv", spec.name));
+            return Err("ContainerSpec.argv must not be empty".to_string());
         }
-        let block_dev = container_disks.get(&spec.disk_slot).ok_or_else(|| {
-            format!(
-                "container {:?} requested unknown disk_slot {:?} (available: {:?})",
-                spec.name,
-                spec.disk_slot,
-                container_disks.keys().collect::<Vec<_>>()
-            )
-        })?;
-        if !Path::new(block_dev).exists() {
-            return Err(format!("container block device not found: {block_dev}"));
-        }
+        let block_dev = container_disks
+            .get(&spec.disk_slot)
+            .ok_or_else(|| {
+                format!(
+                    "container disk slot {:?} not attached (available: {:?})",
+                    spec.disk_slot,
+                    container_disks.keys().collect::<Vec<_>>()
+                )
+            })?
+            .clone();
 
-        static CTR_SEQ: AtomicUsize = AtomicUsize::new(1);
-        let seq = CTR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let base_dir = PathBuf::from(format!("/run/nemesis-ctr/{}-{seq}", spec.name));
-        let lower_dir = base_dir.join("lower");
-        let upper_tmp = base_dir.join("upper_tmp");
-        let merged_dir = base_dir.join("merged");
+        let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir = PathBuf::from(format!("/run/nemesis-ctr/{}-{seq}", spec.name));
         let stderr_log = PathBuf::from(format!("/tmp/nemesis-ctr-{}-{seq}.log", spec.name));
-
-        let log_file = File::create(&stderr_log)
-            .map_err(|e| format!("failed creating container log {}: {e}", stderr_log.display()))?;
-        let log_fd = log_file.as_raw_fd();
-
-        // Pipe for supervisor -> agent startup handshake (`OK:<init_pid>:<uid>:<gid>\n` or `ERR:<msg>\n`).
-        let mut pipe_fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-            let _ = fs::remove_file(&stderr_log);
-            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
-        }
-        let (rd_fd, wr_fd) = (pipe_fds[0], pipe_fds[1]);
-        unsafe {
-            libc::fcntl(rd_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(wr_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-
-        // Pre-prepare clean container env map.
-        let clean_env = build_clean_container_env(&spec.env);
         let workdir = if spec.working_dir.trim().is_empty() {
             "/".to_string()
         } else {
             spec.working_dir.clone()
         };
 
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            unsafe {
-                libc::close(rd_fd);
-                libc::close(wr_fd);
-            }
-            let _ = fs::remove_file(&stderr_log);
-            return Err(format!("fork failed: {}", io::Error::last_os_error()));
-        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed resolving guest-agent current_exe: {e}"))?;
+        let payload = SupervisorLaunchPayload {
+            spec: spec.clone(),
+            block_dev,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            run_dir: run_dir.to_string_lossy().into_owned(),
+            stderr_log: stderr_log.to_string_lossy().into_owned(),
+        };
+        let payload_json =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize supervisor payload: {e}"))?;
 
-        if pid == 0 {
-            // Child: Container Supervisor process.
-            unsafe {
-                libc::close(rd_fd);
-            }
-            let rc = run_container_supervisor(
-                spec,
-                block_dev,
-                data_dir,
-                &lower_dir,
-                &upper_tmp,
-                &merged_dir,
-                &workdir,
-                &clean_env,
-                log_fd,
-                wr_fd,
-            );
-            unsafe {
-                libc::_exit(rc);
+        let mut child = Command::new(&exe)
+            .arg("--container-supervisor")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn --container-supervisor failed: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(&payload_json) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&stderr_log);
+                return Err(format!("failed writing supervisor payload: {e}"));
             }
         }
 
-        // Parent (nemesis-guest-agent): close write end & log_file copy, read startup status.
-        unsafe {
-            libc::close(wr_fd);
-        }
-        drop(log_file);
-
-        let mut rd_file = unsafe { File::from_raw_fd(rd_fd) };
-        let mut handshake = String::new();
-        let _ = rd_file.read_to_string(&mut handshake);
-        drop(rd_file);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "supervisor stdout missing".to_string())?;
+        let stderr = child.stderr.take();
+        let handshake = match read_fd_until_eof_with_timeout(
+            stdout.as_raw_fd(),
+            Duration::from_secs(15),
+            64 * 1024,
+        ) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let sup_err = stderr
+                    .and_then(|s| read_fd_until_eof_with_timeout(s.as_raw_fd(), Duration::from_millis(200), 8192).ok())
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
+                let _ = fs::remove_file(&stderr_log);
+                let _ = fs::remove_dir_all(&run_dir);
+                return Err(format!(
+                    "container {:?} startup handshake failed: {e}{}",
+                    spec.name,
+                    if sup_err.is_empty() { String::new() } else { format!(" [sup_stderr: {sup_err}]") }
+                ));
+            }
+        };
+        drop(stdout);
 
         let trimmed = handshake.trim();
-        let (init_pid, uid, gid) = if let Some(rest) = trimmed.strip_prefix("OK:") {
-            let mut parts = rest.split(':');
-            let ipid = parts
-                .next()
-                .and_then(|s| s.parse::<libc::pid_t>().ok())
-                .unwrap_or(0);
-            let u = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            let g = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            if ipid <= 0 {
-                reap_supervisor(pid, 0);
+        let hs: SupervisorHandshakeOk = if let Some(rest) = trimmed.strip_prefix("OK:") {
+            drop(stderr);
+            serde_json::from_str(rest).map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = fs::remove_file(&stderr_log);
-                return Err(format!("invalid container init pid in handshake: {trimmed:?}"));
-            }
-            (ipid, u, g)
+                let _ = fs::remove_dir_all(&run_dir);
+                format!("corrupt container handshake JSON: {e} (raw={trimmed:?})")
+            })?
         } else {
-            reap_supervisor(pid, 0);
+            let pre_status = child.try_wait().ok().flatten();
+            if pre_status.is_none() {
+                let _ = child.kill();
+            }
+            let status = pre_status.or_else(|| child.wait().ok());
+            let sup_err = stderr
+                .and_then(|s| read_fd_until_eof_with_timeout(s.as_raw_fd(), Duration::from_millis(500), 8192).ok())
+                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                .unwrap_or_default();
             let tail = read_log_tail(&stderr_log);
             let _ = fs::remove_file(&stderr_log);
+            let _ = fs::remove_dir_all(&run_dir);
             let detail = trimmed.strip_prefix("ERR:").unwrap_or(trimmed);
             return Err(format!(
-                "container {:?} startup failed: {detail}{}",
+                "container {:?} startup failed: {detail} (status={status:?}{}{})",
                 spec.name,
+                if sup_err.is_empty() {
+                    String::new()
+                } else {
+                    format!(", sup_stderr={sup_err:?}")
+                },
                 if tail.is_empty() {
                     String::new()
                 } else {
-                    format!(" [log: {tail}]")
+                    format!(", log={tail:?}")
                 }
             ));
         };
 
+        if hs.init_pid <= 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&stderr_log);
+            let _ = fs::remove_dir_all(&run_dir);
+            return Err(format!("invalid container init_pid in handshake: {}", hs.init_pid));
+        }
+
+        let init_pid = hs.init_pid as libc::pid_t;
         let mut ctr = Self {
             name: spec.name.clone(),
-            sup_pid: pid,
+            sup_child: child,
             init_pid,
-            merged_dir,
+            run_dir,
             working_dir: workdir,
-            uid,
-            gid,
-            supp_gids: vec![gid],
-            env: clean_env,
+            uid: hs.uid,
+            gid: hs.gid,
+            supp_gids: hs.supp_gids,
+            env: hs.env,
             stderr_log,
             stopped: false,
         };
@@ -204,6 +245,7 @@ impl ManagedContainer {
         let has_ready_tcp = spec.ready_tcp.as_deref().is_some_and(|s| !s.is_empty());
 
         let info = if has_ready_cmd || has_ready_tcp {
+            let mut last_cmd_err = String::new();
             loop {
                 if let Some(exit_code) = ctr.try_wait_exited() {
                     let tail = read_log_tail(&ctr.stderr_log);
@@ -251,7 +293,21 @@ impl ManagedContainer {
                                 .saturating_duration_since(Instant::now())
                                 .min(Duration::from_secs(3))
                                 .max(Duration::from_millis(200));
-                            matches!(ctr.exec(argv, rem), Ok((0, _, _)))
+                            match ctr.exec(argv, rem) {
+                                Ok((0, _, _)) => true,
+                                Ok((rc, out, err)) => {
+                                    last_cmd_err = format!(
+                                        "rc={rc} out={:?} err={:?}",
+                                        out.trim(),
+                                        err.trim()
+                                    );
+                                    false
+                                }
+                                Err(e) => {
+                                    last_cmd_err = format!("exec_err={e}");
+                                    false
+                                }
+                            }
                         }
                         _ => true,
                     }
@@ -261,8 +317,8 @@ impl ManagedContainer {
 
                 if tcp_ok && cmd_ok {
                     break format!(
-                        "container ready name={} init_pid={init_pid} uid={uid}:{gid}",
-                        spec.name
+                        "container ready name={} init_pid={init_pid} uid={}:{}",
+                        spec.name, ctr.uid, ctr.gid
                     );
                 }
 
@@ -270,12 +326,13 @@ impl ManagedContainer {
                     let tail = read_log_tail(&ctr.stderr_log);
                     ctr.stop_graceful();
                     return Err(format!(
-                        "container {:?} did not become ready within {}ms (tcp={:?}, http={:?}, cmd={:?}): {tail}",
+                        "container {:?} did not become ready within {}ms (tcp={:?}, http={:?}, cmd={:?}, last_cmd={}): {tail}",
                         spec.name,
                         ready_timeout.as_millis(),
                         spec.ready_tcp,
                         spec.ready_http_path,
-                        spec.ready_cmd
+                        spec.ready_cmd,
+                        last_cmd_err
                     ));
                 }
                 thread::sleep(Duration::from_millis(40));
@@ -296,192 +353,87 @@ impl ManagedContainer {
         Ok((ctr, init_pid as u32, info))
     }
 
-    fn try_wait_exited(&mut self) -> Option<i32> {
+    pub fn try_wait_exited(&mut self) -> Option<i32> {
         if self.stopped {
             return Some(0);
         }
-        let mut status: libc::c_int = 0;
-        let r = unsafe { libc::waitpid(self.sup_pid, &mut status, libc::WNOHANG) };
-        if r == self.sup_pid {
-            self.stopped = true;
-            let code = if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                1
-            };
-            return Some(code);
+        match self.sup_child.try_wait() {
+            Ok(Some(st)) => {
+                self.stopped = true;
+                Some(st.code().unwrap_or(1))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.stopped = true;
+                Some(1)
+            }
         }
-        None
     }
 
-    /// Execute `argv` inside this container's mount & PID namespaces (`setns` + `chroot` + UID/GID drop).
-    pub fn exec(&self, argv: &[String], timeout: Duration) -> Result<(i32, String, String), String> {
-        if self.stopped {
+    /// Execute `argv` inside this container's mount & PID namespaces via a single-threaded
+    /// `--container-exec` helper (`O_CLOEXEC` pipes, `poll(2)` draining, `PR_SET_PDEATHSIG`).
+    pub fn exec(&mut self, argv: &[String], timeout: Duration) -> Result<(i32, String, String), String> {
+        if self.try_wait_exited().is_some() {
             return Err(format!("container {:?} is not running", self.name));
         }
         if argv.is_empty() || argv[0].is_empty() {
             return Err("ContainerExec argv must not be empty".to_string());
         }
-
-        let mnt_ns = File::open(format!("/proc/{}/ns/mnt", self.init_pid))
-            .map_err(|e| format!("failed opening container mnt ns: {e}"))?;
-        let pid_ns = File::open(format!("/proc/{}/ns/pid", self.init_pid))
-            .map_err(|e| format!("failed opening container pid ns: {e}"))?;
-
-        let mut out_pipe = [0 as libc::c_int; 2];
-        let mut err_pipe = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(out_pipe.as_mut_ptr()) } != 0 {
-            return Err(format!("pipe stdout failed: {}", io::Error::last_os_error()));
-        }
-        if unsafe { libc::pipe(err_pipe.as_mut_ptr()) } != 0 {
-            unsafe {
-                libc::close(out_pipe[0]);
-                libc::close(out_pipe[1]);
-            }
-            return Err(format!("pipe stderr failed: {}", io::Error::last_os_error()));
+        if !Path::new(&format!("/proc/{}", self.init_pid)).exists() {
+            return Err(format!(
+                "container {:?} init pid {} is no longer alive",
+                self.name, self.init_pid
+            ));
         }
 
-        let helper = unsafe { libc::fork() };
-        if helper < 0 {
-            unsafe {
-                libc::close(out_pipe[0]);
-                libc::close(out_pipe[1]);
-                libc::close(err_pipe[0]);
-                libc::close(err_pipe[1]);
-            }
-            return Err(format!("fork ContainerExec helper failed: {}", io::Error::last_os_error()));
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed resolving guest-agent current_exe: {e}"))?;
+        let payload = ExecLaunchPayload {
+            init_pid: self.init_pid,
+            working_dir: self.working_dir.clone(),
+            uid: self.uid,
+            gid: self.gid,
+            supp_gids: self.supp_gids.clone(),
+            env: self.env.clone(),
+            argv: argv.to_vec(),
+        };
+        let payload_json =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
+
+        let mut helper = Command::new(&exe)
+            .arg("--container-exec")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn --container-exec failed: {e}"))?;
+
+        if let Some(mut stdin) = helper.stdin.take() {
+            let _ = stdin.write_all(&payload_json);
         }
 
-        if helper == 0 {
-            unsafe {
-                libc::close(out_pipe[0]);
-                libc::close(err_pipe[0]);
-                if libc::setns(mnt_ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
-                    libc::_exit(125);
-                }
-                if libc::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID) != 0 {
-                    libc::_exit(125);
-                }
-            }
-            drop(mnt_ns);
-            drop(pid_ns);
+        let mut out_pipe = helper
+            .stdout
+            .take()
+            .ok_or_else(|| "exec stdout missing".to_string())?;
+        let mut err_pipe = helper
+            .stderr
+            .take()
+            .ok_or_else(|| "exec stderr missing".to_string())?;
 
-            // Second fork so exec'd process enters the target PID namespace.
-            let inner = unsafe { libc::fork() };
-            if inner < 0 {
-                unsafe {
-                    libc::_exit(125);
-                }
-            }
-            if inner == 0 {
-                unsafe {
-                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                    if devnull >= 0 {
-                        libc::dup2(devnull, 0);
-                        if devnull > 2 {
-                            libc::close(devnull);
-                        }
-                    }
-                    libc::dup2(out_pipe[1], 1);
-                    libc::dup2(err_pipe[1], 2);
-                    libc::close(out_pipe[1]);
-                    libc::close(err_pipe[1]);
-                }
-                let rc = chroot_drop_and_exec(
-                    &self.merged_dir,
-                    &self.working_dir,
-                    self.uid,
-                    self.gid,
-                    &self.supp_gids,
-                    &self.env,
-                    argv,
-                );
-                unsafe {
-                    libc::_exit(rc);
-                }
-            }
-            unsafe {
-                libc::close(out_pipe[1]);
-                libc::close(err_pipe[1]);
-                let mut st: libc::c_int = 0;
-                while libc::waitpid(inner, &mut st, 0) < 0 {
-                    if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-                        libc::_exit(1);
-                    }
-                }
-                let code = if libc::WIFEXITED(st) {
-                    libc::WEXITSTATUS(st)
-                } else if libc::WIFSIGNALED(st) {
-                    128 + libc::WTERMSIG(st)
-                } else {
-                    1
-                };
-                libc::_exit(code);
-            }
-        }
-
-        // Parent: close write ends, drain stdout/stderr with deadline.
-        unsafe {
-            libc::close(out_pipe[1]);
-            libc::close(err_pipe[1]);
-        }
-        drop(mnt_ns);
-        drop(pid_ns);
-
-        let _ = set_nonblocking(out_pipe[0]);
-        let _ = set_nonblocking(err_pipe[0]);
-        let mut out_f = unsafe { File::from_raw_fd(out_pipe[0]) };
-        let mut err_f = unsafe { File::from_raw_fd(err_pipe[0]) };
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut out_eof = false;
-        let mut err_eof = false;
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        let mut tmp = [0u8; 4096];
-
-        while !(out_eof && err_eof) {
-            if Instant::now() >= deadline {
-                timed_out = true;
-                break;
-            }
-            if !out_eof {
-                match out_f.read(&mut tmp) {
-                    Ok(0) => out_eof = true,
-                    Ok(n) => {
-                        if out_buf.len() < 256 * 1024 {
-                            out_buf.extend_from_slice(&tmp[..n]);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => out_eof = true,
-                }
-            }
-            if !err_eof {
-                match err_f.read(&mut tmp) {
-                    Ok(0) => err_eof = true,
-                    Ok(n) => {
-                        if err_buf.len() < 64 * 1024 {
-                            err_buf.extend_from_slice(&tmp[..n]);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => err_eof = true,
-                }
-            }
-            if !(out_eof && err_eof) {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
+        let (out_buf, err_buf, timed_out) = drain_two_fds_poll(
+            &mut out_pipe,
+            &mut err_pipe,
+            timeout,
+            256 * 1024,
+            64 * 1024,
+        );
+        drop(out_pipe);
+        drop(err_pipe);
 
         if timed_out {
-            unsafe {
-                libc::kill(helper, libc::SIGKILL);
-                let mut st: libc::c_int = 0;
-                libc::waitpid(helper, &mut st, 0);
-            }
+            let _ = helper.kill();
+            let _ = helper.wait();
             return Err(format!(
                 "ContainerExec {:?} in {:?} timed out after {}ms",
                 argv,
@@ -490,28 +442,29 @@ impl ManagedContainer {
             ));
         }
 
-        let mut st: libc::c_int = 0;
         let wait_deadline = Instant::now() + Duration::from_secs(2);
         let code = loop {
-            let r = unsafe { libc::waitpid(helper, &mut st, libc::WNOHANG) };
-            if r == helper {
-                break if libc::WIFEXITED(st) {
-                    libc::WEXITSTATUS(st)
-                } else if libc::WIFSIGNALED(st) {
-                    128 + libc::WTERMSIG(st)
-                } else {
-                    1
-                };
-            }
-            if Instant::now() >= wait_deadline {
-                unsafe {
-                    libc::kill(helper, libc::SIGKILL);
-                    libc::waitpid(helper, &mut st, 0);
+            match helper.try_wait() {
+                Ok(Some(st)) => break st.code().unwrap_or(1),
+                Ok(None) => {
+                    if Instant::now() >= wait_deadline {
+                        let _ = helper.kill();
+                        let _ = helper.wait();
+                        break 137;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                break 137;
+                Err(_) => break 1,
             }
-            thread::sleep(Duration::from_millis(10));
         };
+
+        // Distinguish dead PID namespace ENOMEM exit sentinel (124) explicitly.
+        if code == 124 {
+            return Err(format!(
+                "container {:?} PID namespace exited during ContainerExec",
+                self.name
+            ));
+        }
 
         Ok((
             code,
@@ -521,8 +474,9 @@ impl ManagedContainer {
     }
 
     pub fn stop_graceful(&mut self) {
-        if self.stopped {
+        if self.try_wait_exited().is_some() {
             let _ = fs::remove_file(&self.stderr_log);
+            let _ = fs::remove_dir_all(&self.run_dir);
             return;
         }
         // Forward SIGTERM to container mini-init (PID 1 in PID NS) so Postgres/FastAPI/Node flush cleanly.
@@ -532,19 +486,39 @@ impl ManagedContainer {
             }
         }
         let deadline = Instant::now() + Duration::from_millis(2_500);
-        loop {
-            let mut st: libc::c_int = 0;
-            let r = unsafe { libc::waitpid(self.sup_pid, &mut st, libc::WNOHANG) };
-            if r == self.sup_pid {
-                break;
-            }
-            if Instant::now() >= deadline {
-                reap_supervisor(self.sup_pid, self.init_pid);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if self.try_wait_exited().is_some() {
+                exited = true;
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
+        if !exited {
+            // Kill init_pid FIRST and wait up to 3s for sup_child to reap init_pid and exit naturally,
+            // guaranteeing the kernel finishes tearing down the container mount namespace and releasing
+            // `/mnt/data/<vol>` BEFORE `Fsck` runs `umount /mnt/data` (zero EBUSY!).
+            if self.init_pid > 0 {
+                unsafe {
+                    libc::kill(self.init_pid, libc::SIGKILL);
+                }
+            }
+            let reap_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < reap_deadline {
+                if self.try_wait_exited().is_some() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !exited {
+                let _ = self.sup_child.kill();
+                let _ = self.sup_child.wait();
+                self.stopped = true;
+            }
+        }
         let _ = fs::remove_file(&self.stderr_log);
+        let _ = fs::remove_dir_all(&self.run_dir);
         self.stopped = true;
     }
 }
@@ -555,41 +529,169 @@ impl Drop for ManagedContainer {
     }
 }
 
-fn reap_supervisor(sup_pid: libc::pid_t, init_pid: libc::pid_t) {
-    if init_pid > 0 {
-        // Killing PID 1 of the container PID namespace atomically SIGKILLs every descendant daemon
-        // AND destroys the container's private mount namespace (zero EBUSY on umount /mnt/data!).
-        unsafe {
-            libc::kill(init_pid, libc::SIGKILL);
+// =========================================================================
+// Single-Threaded Self-Re-Exec Entrypoints (`--container-supervisor`, `--container-exec`)
+// =========================================================================
+
+pub fn run_supervisor_cli() -> i32 {
+    let mut raw = Vec::new();
+    if io::stdin().read_to_end(&mut raw).is_err() {
+        write_stdout_err("failed reading supervisor payload from stdin");
+        return 1;
+    }
+    let payload: SupervisorLaunchPayload = match serde_json::from_slice(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            write_stdout_err(&format!("invalid supervisor payload JSON: {e}"));
+            return 1;
+        }
+    };
+    run_container_supervisor_single_threaded(payload)
+}
+
+pub fn run_exec_cli() -> i32 {
+    let mut raw = Vec::new();
+    if io::stdin().read_to_end(&mut raw).is_err() {
+        return 125;
+    }
+    let payload: ExecLaunchPayload = match serde_json::from_slice(&raw) {
+        Ok(p) => p,
+        Err(_) => return 125,
+    };
+
+    let mnt_ns = match File::open(format!("/proc/{}/ns/mnt", payload.init_pid)) {
+        Ok(f) => f,
+        Err(_) => return 124,
+    };
+    let pid_ns = match File::open(format!("/proc/{}/ns/pid", payload.init_pid)) {
+        Ok(f) => f,
+        Err(_) => return 124,
+    };
+    let root_path = match CString::new(format!("/proc/{}/root", payload.init_pid)) {
+        Ok(s) => s,
+        Err(_) => return 125,
+    };
+    let root_fd = unsafe {
+        libc::open(
+            root_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return 124;
+    }
+
+    unsafe {
+        if libc::setns(mnt_ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
+            libc::close(root_fd);
+            return 124;
+        }
+        if libc::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID) != 0 {
+            libc::close(root_fd);
+            return 124;
         }
     }
-    if sup_pid > 0 {
+    drop(mnt_ns);
+    drop(pid_ns);
+
+    // Fork into the target PID namespace (100% single-threaded here!).
+    let inner = unsafe { libc::fork() };
+    if inner < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(root_fd) };
+        // Linux returns ENOMEM when forking into a dead PID namespace.
+        if err.raw_os_error() == Some(libc::ENOMEM) {
+            return 124;
+        }
+        return 125;
+    }
+    if inner == 0 {
         unsafe {
-            libc::kill(sup_pid, libc::SIGKILL);
-            let mut st: libc::c_int = 0;
-            libc::waitpid(sup_pid, &mut st, 0);
+            // Atomic parent-death kill so timing out the exec helper NEVER orphans `inner`!
+            // Inside the child PID namespace, a live parent in an ancestor PID namespace reports
+            // `getppid() == 0`; if the parent died before `prctl`, Linux reparents `inner` to PID 1.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() != 0 {
+                libc::_exit(137);
+            }
+            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+            if devnull >= 0 {
+                libc::dup2(devnull, 0);
+                if devnull > 2 {
+                    libc::close(devnull);
+                }
+            }
+            if libc::fchdir(root_fd) != 0 {
+                libc::_exit(126);
+            }
+            if libc::chroot(c".".as_ptr()) != 0 {
+                libc::_exit(126);
+            }
+            if libc::chdir(c"/".as_ptr()) != 0 {
+                libc::_exit(126);
+            }
+            libc::close(root_fd);
+        }
+        let rc = drop_privs_and_exec(
+            &payload.working_dir,
+            payload.uid,
+            payload.gid,
+            &payload.supp_gids,
+            &payload.env,
+            &payload.argv,
+        );
+        unsafe { libc::_exit(rc) };
+    }
+
+    unsafe {
+        libc::close(root_fd);
+        let mut st: libc::c_int = 0;
+        while libc::waitpid(inner, &mut st, 0) < 0 {
+            if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                return 1;
+            }
+        }
+        if libc::WIFEXITED(st) {
+            libc::WEXITSTATUS(st)
+        } else if libc::WIFSIGNALED(st) {
+            128 + libc::WTERMSIG(st)
+        } else {
+            1
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_container_supervisor(
-    spec: &ContainerSpec,
-    block_dev: &str,
-    data_dir: &Path,
-    lower_dir: &Path,
-    upper_tmp: &Path,
-    merged_dir: &Path,
-    workdir: &str,
-    clean_env: &BTreeMap<String, String>,
-    log_fd: libc::c_int,
-    wr_fd: libc::c_int,
-) -> i32 {
-    let setup = (|| -> Result<(u32, u32, Vec<u32>), String> {
+fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) -> i32 {
+    let spec = &payload.spec;
+    let data_dir = Path::new(&payload.data_dir);
+    let run_dir = Path::new(&payload.run_dir);
+    let lower_dir = run_dir.join("lower");
+    let upper_tmp = run_dir.join("upper_tmp");
+    let merged_dir = run_dir.join("merged");
+    let stderr_log = PathBuf::from(&payload.stderr_log);
+    let workdir = if spec.working_dir.trim().is_empty() {
+        "/".to_string()
+    } else {
+        spec.working_dir.clone()
+    };
+
+    // Open the host-namespace log file BEFORE `unshare(CLONE_NEWNS)` / `MS_MOVE` so writes
+    // always go to host `/tmp/nemesis-ctr-*.log` where `guest-agent` can inspect diagnostics!
+    let log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&stderr_log)
+        .ok();
+
+    let setup = (|| -> Result<SupervisorHandshakeOk, String> {
         unsafe {
             libc::setsid();
             if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) != 0 {
-                return Err(format!("unshare(CLONE_NEWNS|CLONE_NEWPID) failed: {}", io::Error::last_os_error()));
+                return Err(format!(
+                    "unshare(CLONE_NEWNS|CLONE_NEWPID) failed: {}",
+                    io::Error::last_os_error()
+                ));
             }
             // Isolate mount propagation so all mounts die atomically when this namespace exits.
             if libc::mount(
@@ -600,19 +702,22 @@ fn run_container_supervisor(
                 std::ptr::null(),
             ) != 0
             {
-                return Err(format!("mount MS_PRIVATE / failed: {}", io::Error::last_os_error()));
+                return Err(format!(
+                    "mount MS_PRIVATE / failed: {}",
+                    io::Error::last_os_error()
+                ));
             }
         }
 
-        fs::create_dir_all(lower_dir).map_err(|e| format!("mkdir lower: {e}"))?;
-        fs::create_dir_all(upper_tmp).map_err(|e| format!("mkdir upper_tmp: {e}"))?;
-        fs::create_dir_all(merged_dir).map_err(|e| format!("mkdir merged: {e}"))?;
+        fs::create_dir_all(&lower_dir).map_err(|e| format!("mkdir lower: {e}"))?;
+        fs::create_dir_all(&upper_tmp).map_err(|e| format!("mkdir upper_tmp: {e}"))?;
+        fs::create_dir_all(&merged_dir).map_err(|e| format!("mkdir merged: {e}"))?;
 
-        mount_sys(block_dev, lower_dir, Some("erofs"), libc::MS_RDONLY, None)?;
+        mount_sys(&payload.block_dev, &lower_dir, Some("erofs"), libc::MS_RDONLY, None)?;
 
         let upper_mb = spec.upper_tmpfs_mb.clamp(16, 512);
         let tmpfs_opts = format!("mode=0755,size={upper_mb}m");
-        mount_sys("tmpfs", upper_tmp, Some("tmpfs"), 0, Some(&tmpfs_opts))?;
+        mount_sys("tmpfs", &upper_tmp, Some("tmpfs"), 0, Some(&tmpfs_opts))?;
         let upper_dir = upper_tmp.join("upper");
         let work_dir = upper_tmp.join("work");
         fs::create_dir_all(&upper_dir).map_err(|e| format!("mkdir upper: {e}"))?;
@@ -624,11 +729,11 @@ fn run_container_supervisor(
             upper_dir.display(),
             work_dir.display()
         );
-        mount_sys("overlay", merged_dir, Some("overlay"), 0, Some(&ovl_opts))?;
+        mount_sys("overlay", &merged_dir, Some("overlay"), 0, Some(&ovl_opts))?;
 
-        // Mount isolated minimal `/dev`, `/dev/shm`, `/dev/pts`, `/sys` (NEVER bind-mount host `/dev`!).
-        let dev_dir = merged_dir.join("dev");
-        fs::create_dir_all(&dev_dir).map_err(|e| format!("mkdir dev: {e}"))?;
+        // Mount isolated minimal `/dev`, `/dev/shm`, `/dev/pts`, and read-only `/sys`.
+        // Resolve every mountpoint strictly inside `merged_dir` (never follow symlinks into host `/`).
+        let dev_dir = ensure_confined_dir(&merged_dir, "dev")?;
         mount_sys("tmpfs", &dev_dir, Some("tmpfs"), 0, Some("mode=0755,size=1m"))?;
         for node in ["null", "zero", "full", "random", "urandom", "tty"] {
             let src = format!("/dev/{node}");
@@ -658,111 +763,176 @@ fn run_container_supervisor(
         );
         let _ = std::os::unix::fs::symlink("pts/ptmx", dev_dir.join("ptmx"));
 
-        let sys_dir = merged_dir.join("sys");
-        fs::create_dir_all(&sys_dir).map_err(|e| format!("mkdir sys: {e}"))?;
-        let _ = mount_sys("sysfs", &sys_dir, Some("sysfs"), 0, None);
+        let sys_dir = ensure_confined_dir(&merged_dir, "sys")?;
+        let _ = mount_sys(
+            "sysfs",
+            &sys_dir,
+            Some("sysfs"),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
+            None,
+        );
 
-        // Resolve container UID/GID from `<merged>/etc/passwd` & `<merged>/etc/group`.
-        let (uid, gid, supp_gids) = resolve_container_user(merged_dir, &spec.user)?;
+        // Ensure `/proc` mountpoint exists confined inside `merged_dir` before PID-1 mounts procfs.
+        let _ = ensure_confined_dir(&merged_dir, "proc")?;
 
-        // Bind-mount stateful NBD ext4 volumes (`/mnt/data/<host_subdir>` -> `<merged>/<container_path>`).
-        for vol in &spec.volume_mounts {
+        // Resolve container UID/GID/supp_gids/HOME strictly inside `merged_dir`.
+        let (uid, gid, supp_gids, home_dir) = resolve_container_user(&merged_dir, &spec.user)?;
+        let clean_env = build_clean_container_env(&spec.env, &home_dir);
+
+        // Sort volume mounts by depth ascending so shallower mounts NEVER shadow deeper mounts.
+        let mut sorted_vols = spec.volume_mounts.clone();
+        sorted_vols.sort_by_key(|v| {
+            v.container_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .count()
+        });
+
+        for vol in &sorted_vols {
             validate_safe_subdir(&vol.host_subdir)?;
+            validate_container_rel_path(&vol.container_path)?;
             let rel_cpath = vol.container_path.trim_start_matches('/');
-            if rel_cpath.is_empty() || rel_cpath.contains("..") || rel_cpath.contains('\0') {
-                return Err(format!("invalid container volume path: {:?}", vol.container_path));
-            }
             let host_vol = data_dir.join(&vol.host_subdir);
-            let lower_vol = lower_dir.join(rel_cpath);
-            let merged_vol = merged_dir.join(rel_cpath);
+            let confined_merged_vol = ensure_confined_dir(&merged_dir, rel_cpath)?;
+            let confined_rel = confined_merged_vol
+                .strip_prefix(&merged_dir)
+                .unwrap_or_else(|_| Path::new(rel_cpath));
+            let lower_vol = lower_dir.join(confined_rel);
 
-            let freshly_created = !host_vol.exists();
-            fs::create_dir_all(&host_vol)
-                .map_err(|e| format!("mkdir host volume {}: {e}", host_vol.display()))?;
-            if freshly_created {
-                // Preserve image dir ownership/mode (e.g. postgres 70:70 or 999:999), fallback to container user!
-                let (v_uid, v_gid, v_mode) = match fs::symlink_metadata(&lower_vol) {
-                    Ok(meta) if meta.is_dir() => (meta.uid(), meta.gid(), meta.mode() & 0o1777),
-                    _ => (uid, gid, 0o755),
-                };
-                chown_chmod(&host_vol, v_uid, v_gid, v_mode);
+            // Crash-safe atomic volume initialization: stage -> copy seed files from lowerdir ->
+            // chown/chmod -> fsync -> atomic rename -> fsync(data_dir), so a sudden power-cut
+            // right after mkdir can NEVER leave a permanently `0:0`-owned empty volume directory!
+            if !host_vol.exists() {
+                init_host_volume_atomic(data_dir, &vol.host_subdir, &lower_vol, uid, gid)?;
             }
-            ensure_traversable_mountpoint(merged_dir, rel_cpath)?;
+
             mount_sys(
                 &host_vol.to_string_lossy(),
-                &merged_vol,
+                &confined_merged_vol,
                 None,
                 libc::MS_BIND,
                 None,
             )?;
         }
 
-        // Write IPv4-only `/etc/hosts` (strips `::1` so Node 17+/Prisma never fail on IPv6!)
-        // and fail-fast `/etc/resolv.conf` (prevents 10s UDP-53 DNS timeouts on offline microVMs).
-        let etc_dir = merged_dir.join("etc");
-        let _ = fs::create_dir_all(&etc_dir);
+        // Write IPv4-only `/etc/hosts` and fail-fast `/etc/resolv.conf` strictly inside `merged_dir`,
+        // unlinking any existing symlink first (e.g. systemd's dangling `/etc/resolv.conf`).
+        let etc_dir = ensure_confined_dir(&merged_dir, "etc")?;
         let mut hosts = String::from("127.0.0.1 localhost");
         for h in &spec.pod_hosts {
             if !h.is_empty()
                 && h != "localhost"
-                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
             {
                 hosts.push(' ');
                 hosts.push_str(h);
             }
         }
         hosts.push('\n');
-        let _ = fs::write(etc_dir.join("hosts"), hosts);
-        let _ = fs::write(
-            etc_dir.join("resolv.conf"),
-            "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n",
-        );
+        write_regular_replacing_symlink(&etc_dir.join("hosts"), hosts.as_bytes())?;
+        write_regular_replacing_symlink(
+            &etc_dir.join("resolv.conf"),
+            b"nameserver 127.0.0.1\noptions timeout:1 attempts:1\n",
+        )?;
 
-        Ok((uid, gid, supp_gids))
+        Ok(SupervisorHandshakeOk {
+            init_pid: 0,
+            uid,
+            gid,
+            supp_gids,
+            env: clean_env,
+        })
     })();
 
-    let (uid, gid, supp_gids) = match setup {
+    let SupervisorHandshakeOk {
+        uid,
+        gid,
+        supp_gids,
+        env: clean_env,
+        ..
+    } = match setup {
         Ok(v) => v,
         Err(msg) => {
-            write_all_fd(wr_fd, format!("ERR:{msg}\n").as_bytes());
-            unsafe {
-                libc::close(wr_fd);
-            }
+            write_stdout_err(&msg);
             return 1;
         }
     };
 
-    // Fork Mini-Init (PID 1 inside the new PID namespace).
+    // Sync pipe: mini-init writes `R` ONLY AFTER mounting /proc, switching root, and installing
+    // SIGTERM/SIGINT handlers (eliminates premature-OK /proc & signal races!).
+    let (ready_rd, ready_wr) = match make_cloexec_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            write_stdout_err(&format!("ready pipe failed: {e}"));
+            return 1;
+        }
+    };
+    // Capped log pipe: app stdout/stderr -> supervisor drain thread -> <=512 KiB rolling log file.
+    let (log_rd, log_wr) = match make_cloexec_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe {
+                libc::close(ready_rd);
+                libc::close(ready_wr);
+            }
+            write_stdout_err(&format!("log pipe failed: {e}"));
+            return 1;
+        }
+    };
+
+    // Fork Mini-Init (PID 1 inside the new PID namespace — 100% single-threaded here!).
     let init_pid = unsafe { libc::fork() };
     if init_pid < 0 {
         let msg = format!("fork mini-init failed: {}", io::Error::last_os_error());
-        write_all_fd(wr_fd, format!("ERR:{msg}\n").as_bytes());
         unsafe {
-            libc::close(wr_fd);
+            libc::close(ready_rd);
+            libc::close(ready_wr);
+            libc::close(log_rd);
+            libc::close(log_wr);
         }
+        write_stdout_err(&msg);
         return 1;
     }
 
     if init_pid == 0 {
         // Inside Container PID-1 Mini-Init!
+        drop(log_file);
         unsafe {
-            libc::close(wr_fd);
+            libc::close(ready_rd);
+            libc::close(log_rd);
+            // Close stdout & stderr so guest-agent handshake pipes are held ONLY by supervisor.
+            libc::close(1);
+            libc::close(2);
         }
+
         let proc_dir = merged_dir.join("proc");
-        let _ = fs::create_dir_all(&proc_dir);
         if let Err(e) = mount_sys("proc", &proc_dir, Some("proc"), 0, None) {
-            write_all_fd(log_fd, format!("mini-init mount /proc failed: {e}\n").as_bytes());
+            write_all_fd(ready_wr, format!("E:mount /proc failed: {e}\n").as_bytes());
+            unsafe { libc::close(ready_wr) };
             return 1;
         }
 
+        // Switch root via `pivot_root` (or `MS_MOVE` onto `/` when host is initramfs rootfs)
+        // so host mount tree is completely detached from the container!
+        if let Err(e) = switch_container_root(&merged_dir) {
+            write_all_fd(ready_wr, format!("E:{e}\n").as_bytes());
+            unsafe { libc::close(ready_wr) };
+            return 1;
+        }
+
+        // Install SIGTERM/SIGINT forwarders BEFORE signaling readiness or forking app!
+        install_mini_init_signals();
+
         let app_pid = unsafe { libc::fork() };
         if app_pid < 0 {
-            write_all_fd(log_fd, b"mini-init fork app failed\n");
+            write_all_fd(ready_wr, b"E:mini-init fork app failed\n");
+            unsafe { libc::close(ready_wr) };
             return 1;
         }
         if app_pid == 0 {
-            // PID 2 inside Container PID namespace: chroot + drop UID/GID + clean env + execvp!
             unsafe {
+                libc::close(ready_wr);
                 let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
                 if devnull >= 0 {
                     libc::dup2(devnull, 0);
@@ -770,29 +940,25 @@ fn run_container_supervisor(
                         libc::close(devnull);
                     }
                 }
-                libc::dup2(log_fd, 1);
-                libc::dup2(log_fd, 2);
-                if log_fd > 2 {
-                    libc::close(log_fd);
+                libc::dup2(log_wr, 1);
+                libc::dup2(log_wr, 2);
+                if log_wr > 2 {
+                    libc::close(log_wr);
                 }
             }
-            return chroot_drop_and_exec(
-                merged_dir,
-                workdir,
-                uid,
-                gid,
-                &supp_gids,
-                clean_env,
-                &spec.argv,
-            );
+            return drop_privs_and_exec(&workdir, uid, gid, &supp_gids, &clean_env, &spec.argv);
         }
 
-        // Mini-Init signal forwarding & zombie reaping loop.
         MINI_INIT_APP_PID.store(app_pid, Ordering::Relaxed);
         unsafe {
-            libc::signal(libc::SIGTERM, mini_init_forward_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, mini_init_forward_signal as *const () as libc::sighandler_t);
+            libc::close(log_wr);
         }
+        // Signal supervisor that /proc, root switch, signals, and app fork are all complete!
+        write_all_fd(ready_wr, b"R");
+        unsafe {
+            libc::close(ready_wr);
+        }
+
         let mut app_exit_code = 0i32;
         loop {
             let mut st: libc::c_int = 0;
@@ -818,14 +984,75 @@ fn run_container_supervisor(
         return app_exit_code;
     }
 
-    // Supervisor parent: notify nemesis-guest-agent of host-NS `init_pid` + resolved uid/gid, then wait on init_pid.
-    write_all_fd(wr_fd, format!("OK:{init_pid}:{uid}:{gid}\n").as_bytes());
+    // Supervisor parent: close unused pipe ends, wait for mini-init readiness signal, start capped log drainer.
     unsafe {
-        libc::close(wr_fd);
+        libc::close(ready_wr);
+        libc::close(log_wr);
+    }
+
+    let init_ready = read_fd_until_eof_with_timeout(ready_rd, Duration::from_secs(10), 4096);
+    unsafe { libc::close(ready_rd) };
+    match init_ready {
+        Ok(bytes) if bytes.starts_with(b"R") => {}
+        Ok(bytes) => {
+            unsafe {
+                libc::kill(init_pid, libc::SIGKILL);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(init_pid, &mut st, 0);
+                libc::close(log_rd);
+            }
+            let detail = String::from_utf8_lossy(&bytes);
+            write_stdout_err(&format!("mini-init setup failed: {}", detail.trim()));
+            return 1;
+        }
+        Err(e) => {
+            unsafe {
+                libc::kill(init_pid, libc::SIGKILL);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(init_pid, &mut st, 0);
+                libc::close(log_rd);
+            }
+            write_stdout_err(&format!("mini-init readiness timed out: {e}"));
+            return 1;
+        }
+    }
+
+    // Notify guest-agent of host-NS `init_pid`, resolved uid/gid/supp_gids, and clean env, then close stdout!
+    let hs = SupervisorHandshakeOk {
+        init_pid,
+        uid,
+        gid,
+        supp_gids,
+        env: clean_env,
+    };
+    let line = format!(
+        "OK:{}\n",
+        serde_json::to_string(&hs).unwrap_or_else(|_| "{}".to_string())
+    );
+    write_all_fd(1, line.as_bytes());
+    unsafe {
+        // Close stdout (and redirect stderr to /dev/null) so guest-agent sees EOF immediately
+        // and supervisor never blocks on a closed stderr pipe.
+        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        if devnull >= 0 {
+            libc::dup2(devnull, 2);
+            if devnull > 2 {
+                libc::close(devnull);
+            }
+        }
+        libc::close(1);
+    }
+
+    // Drain bounded 512 KiB container log directly on this single thread (Linux forbids
+    // `clone(CLONE_THREAD)` after `unshare(CLONE_NEWPID)` with EINVAL!). Because PID 1 exiting
+    // SIGKILLs all descendants in the PID namespace, `log_rd` reaches EOF as soon as `init_pid` exits.
+    drain_capped_container_log(log_rd, log_file, MAX_CONTAINER_LOG_BYTES);
+
+    unsafe {
         let mut st: libc::c_int = 0;
         while libc::waitpid(init_pid, &mut st, 0) < 0 {
             if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-                return 1;
+                break;
             }
         }
         if libc::WIFEXITED(st) {
@@ -838,8 +1065,82 @@ fn run_container_supervisor(
     }
 }
 
-fn chroot_drop_and_exec(
-    merged_dir: &Path,
+/// Switch container PID-1 root completely off the host mount tree:
+/// tries `pivot_root` first; when the host root is Linux `initramfs` (`rootfs`, where `pivot_root`
+/// returns `EINVAL`), falls back cleanly to `mount(".", "/", NULL, MS_MOVE, NULL)` + `chroot(".")`.
+fn switch_container_root(merged_dir: &Path) -> Result<(), String> {
+    let c_merged = CString::new(merged_dir.as_os_str().as_bytes())
+        .map_err(|e| format!("bad merged_dir: {e}"))?;
+    unsafe {
+        if libc::chdir(c_merged.as_ptr()) != 0 {
+            return Err(format!(
+                "chdir({}) failed: {}",
+                merged_dir.display(),
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    let put_old = merged_dir.join(".nemesis_put_old");
+    let _ = fs::create_dir(&put_old);
+    let c_put_old = CString::new(put_old.as_os_str().as_bytes())
+        .map_err(|e| format!("bad put_old: {e}"))?;
+    let pr = unsafe {
+        libc::syscall(
+            libc::SYS_pivot_root,
+            c".".as_ptr(),
+            c_put_old.as_ptr(),
+        )
+    };
+    if pr == 0 {
+        unsafe {
+            if libc::chdir(c"/".as_ptr()) != 0 {
+                return Err(format!("chdir(/) after pivot_root failed: {}", io::Error::last_os_error()));
+            }
+            let _ = libc::umount2(c"/.nemesis_put_old".as_ptr(), libc::MNT_DETACH);
+        }
+        let _ = fs::remove_dir("/.nemesis_put_old");
+        return Ok(());
+    }
+    let _ = fs::remove_dir(&put_old);
+    // Expected on Linux initramfs rootfs (`EINVAL`): use standard runc MS_MOVE root replacement!
+    let mv = unsafe {
+        libc::mount(
+            c".".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_MOVE,
+            std::ptr::null(),
+        )
+    };
+    if mv != 0 {
+        return Err(format!(
+            "mount(., /, MS_MOVE) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        if libc::chroot(c".".as_ptr()) != 0 {
+            return Err(format!("chroot(.) after MS_MOVE failed: {}", io::Error::last_os_error()));
+        }
+        if libc::chdir(c"/".as_ptr()) != 0 {
+            return Err(format!("chdir(/) after chroot failed: {}", io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+fn install_mini_init_signals() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = mini_init_forward_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn drop_privs_and_exec(
     workdir: &str,
     uid: u32,
     gid: u32,
@@ -847,20 +1148,10 @@ fn chroot_drop_and_exec(
     clean_env: &BTreeMap<String, String>,
     argv: &[String],
 ) -> i32 {
-    let Ok(c_root) = CString::new(merged_dir.as_os_str().as_bytes()) else {
-        return 126;
-    };
     let Ok(c_wd) = CString::new(workdir.as_bytes()) else {
         return 126;
     };
     unsafe {
-        if libc::chroot(c_root.as_ptr()) != 0 {
-            let _ = io::stderr().write_all(format!("chroot failed: {}\n", io::Error::last_os_error()).as_bytes());
-            return 126;
-        }
-        if libc::chdir(c"/".as_ptr()) != 0 {
-            return 126;
-        }
         if workdir != "/" && libc::chdir(c_wd.as_ptr()) != 0 {
             let _ = io::stderr().write_all(
                 format!("chdir({workdir}) failed: {}\n", io::Error::last_os_error()).as_bytes(),
@@ -873,13 +1164,22 @@ fn chroot_drop_and_exec(
             } else {
                 supp_gids.iter().map(|&g| g as libc::gid_t).collect()
             };
-            let _ = libc::setgroups(gids.len(), gids.as_ptr());
+            if libc::setgroups(gids.len(), gids.as_ptr()) != 0 {
+                let _ = io::stderr().write_all(
+                    format!("setgroups failed: {}\n", io::Error::last_os_error()).as_bytes(),
+                );
+                return 126;
+            }
             if libc::setgid(gid as libc::gid_t) != 0 {
-                let _ = io::stderr().write_all(format!("setgid({gid}) failed: {}\n", io::Error::last_os_error()).as_bytes());
+                let _ = io::stderr().write_all(
+                    format!("setgid({gid}) failed: {}\n", io::Error::last_os_error()).as_bytes(),
+                );
                 return 126;
             }
             if libc::setuid(uid as libc::uid_t) != 0 {
-                let _ = io::stderr().write_all(format!("setuid({uid}) failed: {}\n", io::Error::last_os_error()).as_bytes());
+                let _ = io::stderr().write_all(
+                    format!("setuid({uid}) failed: {}\n", io::Error::last_os_error()).as_bytes(),
+                );
                 return 126;
             }
         }
@@ -907,13 +1207,187 @@ fn chroot_drop_and_exec(
     127
 }
 
-fn build_clean_container_env(user_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// Resolve `rel_path` strictly inside `root`, following symlinks ONLY within `root` (never
+/// escaping into host `/`). Returns the resolved path under `root`.
+fn resolve_in_root(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let mut stack: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = rel_path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .rev()
+        .map(|s| s.to_string())
+        .collect();
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop() {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(comp);
+        let cur = join_root_comps(root, &stack);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(format!("symlink loop resolving {rel_path:?} inside container root"));
+                }
+                let target = fs::read_link(&cur)
+                    .map_err(|e| format!("read_link {} failed: {e}", cur.display()))?;
+                let target_str = target.to_string_lossy();
+                stack.pop();
+                if target_str.starts_with('/') {
+                    stack.clear();
+                }
+                let mut parts: Vec<String> = target_str
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(|s| s.to_string())
+                    .collect();
+                while let Some(p) = parts.pop() {
+                    queue.push(p);
+                }
+            }
+        }
+    }
+    Ok(join_root_comps(root, &stack))
+}
+
+fn join_root_comps(root: &Path, comps: &[String]) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for c in comps {
+        p.push(c);
+    }
+    p
+}
+
+/// Resolve `rel_path` strictly inside `root` and ensure every component is a directory (replacing
+/// a conflicting regular file leaf only if needed for a volume mountpoint, never escaping `root`).
+fn ensure_confined_dir(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let resolved = resolve_in_root(root, rel_path)?;
+    let rel = resolved
+        .strip_prefix(root)
+        .map_err(|_| format!("resolved path {} escapes container root", resolved.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&cur);
+                fs::create_dir(&cur).map_err(|e| format!("mkdir {}: {e}", cur.display()))?;
+                chown_chmod(&cur, 0, 0, 0o755);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|e| format!("mkdir {}: {e}", cur.display()))?;
+                chown_chmod(&cur, 0, 0, 0o755);
+            }
+            Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+        }
+    }
+    Ok(cur)
+}
+
+fn write_regular_replacing_symlink(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path)
+                .map_err(|e| format!("unlink symlink {}: {e}", path.display()))?;
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Crash-safe atomic host volume initialization:
+/// stages under `.init-<subdir>.tmp`, recursively copies pre-existing image seed files from
+/// `lower_vol` (preserving uid/gid/mode/symlinks), applies root ownership/mode, fsyncs, and
+/// atomically renames to `data_dir/<subdir>` so a sudden power cut can never leave a half-owned dir.
+fn init_host_volume_atomic(
+    data_dir: &Path,
+    host_subdir: &str,
+    lower_vol: &Path,
+    default_uid: u32,
+    default_gid: u32,
+) -> Result<(), String> {
+    let host_vol = data_dir.join(host_subdir);
+    let stage = data_dir.join(format!(".init-{host_subdir}.tmp"));
+    if stage.exists() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    fs::create_dir_all(&stage).map_err(|e| format!("mkdir stage {}: {e}", stage.display()))?;
+
+    let (v_uid, v_gid, v_mode) = match fs::symlink_metadata(lower_vol) {
+        Ok(meta) if meta.is_dir() => {
+            copy_dir_seed_contents(lower_vol, &stage, 0)?;
+            (meta.uid(), meta.gid(), meta.mode() & 0o1777)
+        }
+        _ => (default_uid, default_gid, 0o755),
+    };
+    chown_chmod(&stage, v_uid, v_gid, v_mode);
+    fsync_path(&stage);
+    fs::rename(&stage, &host_vol).map_err(|e| {
+        let _ = fs::remove_dir_all(&stage);
+        format!("rename {} -> {}: {e}", stage.display(), host_vol.display())
+    })?;
+    fsync_path(data_dir);
+    Ok(())
+}
+
+fn copy_dir_seed_contents(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let rd = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| format!("read_dir entry: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from)
+            .map_err(|e| format!("lstat {}: {e}", from.display()))?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            fs::create_dir_all(&to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
+            copy_dir_seed_contents(&from, &to, depth + 1)?;
+            chown_chmod(&to, meta.uid(), meta.gid(), meta.mode() & 0o1777);
+        } else if ft.is_symlink() {
+            if let Ok(target) = fs::read_link(&from) {
+                let _ = std::os::unix::fs::symlink(target, &to);
+            }
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+            chown_chmod(&to, meta.uid(), meta.gid(), meta.mode() & 0o1777);
+            fsync_path(&to);
+        }
+    }
+    Ok(())
+}
+
+fn fsync_path(path: &Path) {
+    if let Ok(f) = File::open(path) {
+        let _ = f.sync_all();
+    }
+}
+
+fn build_clean_container_env(
+    user_env: &BTreeMap<String, String>,
+    home_dir: &str,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert(
         "PATH".to_string(),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
     );
-    env.insert("HOME".to_string(), "/root".to_string());
+    env.insert(
+        "HOME".to_string(),
+        if home_dir.is_empty() {
+            "/root".to_string()
+        } else {
+            home_dir.to_string()
+        },
+    );
     env.insert("LANG".to_string(), "C.UTF-8".to_string());
     env.insert("LC_ALL".to_string(), "C.UTF-8".to_string());
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
@@ -975,51 +1449,54 @@ fn chown_chmod(path: &Path, uid: u32, gid: u32, mode: u32) {
     }
 }
 
-fn ensure_traversable_mountpoint(merged_dir: &Path, rel_path: &str) -> Result<(), String> {
-    let mut cur = merged_dir.to_path_buf();
-    let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
-    for (idx, part) in parts.iter().enumerate() {
-        cur.push(part);
-        if !cur.exists() {
-            fs::create_dir(&cur).map_err(|e| format!("mkdir {}: {e}", cur.display()))?;
-            if idx + 1 < parts.len() {
-                chown_chmod(&cur, 0, 0, 0o755);
-            }
-        }
-    }
-    Ok(())
-}
+fn resolve_container_user(
+    merged_dir: &Path,
+    user_spec: &str,
+) -> Result<(u32, u32, Vec<u32>, String), String> {
+    let passwd_path = resolve_in_root(merged_dir, "etc/passwd").unwrap_or_else(|_| merged_dir.join("etc/passwd"));
+    let group_path = resolve_in_root(merged_dir, "etc/group").unwrap_or_else(|_| merged_dir.join("etc/group"));
+    let passwd_raw = fs::read_to_string(&passwd_path).unwrap_or_default();
+    let group_raw = fs::read_to_string(&group_path).unwrap_or_default();
 
-fn resolve_container_user(merged_dir: &Path, user_spec: &str) -> Result<(u32, u32, Vec<u32>), String> {
     let trimmed = user_spec.trim();
     if trimmed.is_empty() || trimmed == "0" || trimmed == "0:0" || trimmed == "root" || trimmed == "root:root" {
-        return Ok((0, 0, vec![0]));
+        return Ok((0, 0, vec![0], "/root".to_string()));
     }
     let (user_part, group_part) = match trimmed.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
         None => (trimmed, None),
     };
-    let passwd_raw = fs::read_to_string(merged_dir.join("etc/passwd")).unwrap_or_default();
-    let group_raw = fs::read_to_string(merged_dir.join("etc/group")).unwrap_or_default();
 
-    let (uid, default_gid) = if let Ok(num) = user_part.parse::<u32>() {
-        // Check if /etc/passwd has a primary gid for this numeric uid.
+    let (uid, default_gid, username, home_dir) = if user_part.is_empty() {
+        (0u32, 0u32, Some("root".to_string()), "/root".to_string())
+    } else if let Ok(num) = user_part.parse::<u32>() {
         let mut g = 0u32;
+        let mut uname = None;
+        let mut home = if num == 0 { "/root".to_string() } else { "/".to_string() };
         for line in passwd_raw.lines() {
             let cols: Vec<&str> = line.split(':').collect();
             if cols.len() >= 4 && cols[2].parse::<u32>().ok() == Some(num) {
                 g = cols[3].parse::<u32>().unwrap_or(0);
+                uname = Some(cols[0].to_string());
+                if cols.len() >= 6 && !cols[5].is_empty() {
+                    home = cols[5].to_string();
+                }
                 break;
             }
         }
-        (num, g)
+        (num, g, uname, home)
     } else {
         let mut found = None;
         for line in passwd_raw.lines() {
             let cols: Vec<&str> = line.split(':').collect();
             if cols.len() >= 4 && cols[0] == user_part {
                 if let (Ok(u), Ok(g)) = (cols[2].parse::<u32>(), cols[3].parse::<u32>()) {
-                    found = Some((u, g));
+                    let home = if cols.len() >= 6 && !cols[5].is_empty() {
+                        cols[5].to_string()
+                    } else {
+                        "/".to_string()
+                    };
+                    found = Some((u, g, Some(cols[0].to_string()), home));
                     break;
                 }
             }
@@ -1048,17 +1525,248 @@ fn resolve_container_user(merged_dir: &Path, user_spec: &str) -> Result<(u32, u3
         _ => default_gid,
     };
 
-    Ok((uid, gid, vec![gid]))
+    // Collect primary gid + all supplementary groups listing `username` in `/etc/group` col 4.
+    let mut supp_gids = vec![gid];
+    if let Some(ref uname) = username {
+        for line in group_raw.lines() {
+            let cols: Vec<&str> = line.split(':').collect();
+            if cols.len() >= 4 {
+                if let Ok(g) = cols[2].parse::<u32>() {
+                    if cols[3].split(',').any(|m| m.trim() == uname) && !supp_gids.contains(&g) {
+                        supp_gids.push(g);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((uid, gid, supp_gids, home_dir))
+}
+
+fn make_cloexec_pipe() -> Result<(libc::c_int, libc::c_int), String> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2 failed: {}", io::Error::last_os_error()));
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn read_fd_until_eof_with_timeout(
+    fd: libc::c_int,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let _ = set_nonblocking(fd);
+    let mut out = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out after {}ms", timeout.as_millis()));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if r < 0 {
+            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll failed: {}", io::Error::last_os_error()));
+        }
+        if r == 0 {
+            return Err(format!("timed out after {}ms", timeout.as_millis()));
+        }
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let take = (n as usize).min(max_bytes.saturating_sub(out.len()));
+                out.extend_from_slice(&buf[..take]);
+            } else if n == 0 {
+                return Ok(out);
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Ok(out);
+            }
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Ok(out);
+        }
+    }
+}
+
+fn drain_two_fds_poll(
+    out_f: &mut impl AsRawFd,
+    err_f: &mut impl AsRawFd,
+    timeout: Duration,
+    max_out: usize,
+    max_err: usize,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    let fd1 = out_f.as_raw_fd();
+    let fd2 = err_f.as_raw_fd();
+    let _ = set_nonblocking(fd1);
+    let _ = set_nonblocking(fd2);
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut eof1 = false;
+    let mut eof2 = false;
+    let deadline = Instant::now() + timeout;
+    let mut tmp = [0u8; 8192];
+
+    while !(eof1 && eof2) {
+        let now = Instant::now();
+        if now >= deadline {
+            return (out_buf, err_buf, true);
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as libc::c_int;
+        let mut pfds = [
+            libc::pollfd {
+                fd: if eof1 { -1 } else { fd1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if eof2 { -1 } else { fd2 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, rem_ms) };
+        if r < 0 {
+            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if r == 0 {
+            return (out_buf, err_buf, true);
+        }
+        if !eof1 && pfds[0].revents != 0 {
+            loop {
+                let n = unsafe { libc::read(fd1, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+                if n > 0 {
+                    let take = (n as usize).min(max_out.saturating_sub(out_buf.len()));
+                    out_buf.extend_from_slice(&tmp[..take]);
+                } else if n == 0 {
+                    eof1 = true;
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eof1 = true;
+                    break;
+                }
+            }
+        }
+        if !eof2 && pfds[1].revents != 0 {
+            loop {
+                let n = unsafe { libc::read(fd2, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+                if n > 0 {
+                    let take = (n as usize).min(max_err.saturating_sub(err_buf.len()));
+                    err_buf.extend_from_slice(&tmp[..take]);
+                } else if n == 0 {
+                    eof2 = true;
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eof2 = true;
+                    break;
+                }
+            }
+        }
+    }
+    (out_buf, err_buf, false)
+}
+
+/// Drain container stdout+stderr pipe into an already-open host-namespace log file (`<= max_bytes`),
+/// keeping the most recent bytes on rotation without ever re-opening by path (safe across `MS_MOVE`).
+fn drain_capped_container_log(log_rd: libc::c_int, mut out: Option<File>, max_bytes: usize) {
+    use std::io::{Seek, SeekFrom};
+    let mut rd = unsafe { File::from_raw_fd(log_rd) };
+    let mut written = 0usize;
+    let tail_keep = (max_bytes / 4).max(4096);
+    let mut ring: Vec<u8> = Vec::with_capacity(tail_keep * 2);
+    let mut buf = [0u8; 8192];
+    loop {
+        match rd.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                ring.extend_from_slice(slice);
+                if ring.len() > tail_keep {
+                    let drop_n = ring.len() - tail_keep;
+                    ring.drain(..drop_n);
+                }
+                if let Some(f) = out.as_mut() {
+                    if written.saturating_add(n) > max_bytes {
+                        let _ = f.seek(SeekFrom::Start(0));
+                        let _ = f.set_len(0);
+                        let _ = f.write_all(&ring);
+                        written = ring.len();
+                    } else {
+                        let _ = f.write_all(slice);
+                        written = written.saturating_add(n);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 fn validate_container_name(name: &str) -> Result<(), String> {
     if name.is_empty()
-        || name.len() > 48
+        || name.len() > 64
+        || name == "."
+        || name == ".."
+        || name.contains("..")
         || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(format!("invalid container name {name:?}"));
+    }
+    Ok(())
+}
+
+fn validate_container_rel_path(path: &str) -> Result<(), String> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!("invalid container volume path: {path:?}"));
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err(format!("invalid container volume path (contains '..'): {path:?}"));
+        }
     }
     Ok(())
 }
@@ -1073,6 +1781,10 @@ fn validate_safe_subdir(sub: &str) -> Result<(), String> {
         return Err(format!("invalid volume host_subdir {sub:?}"));
     }
     Ok(())
+}
+
+fn write_stdout_err(msg: &str) {
+    write_all_fd(1, format!("ERR:{msg}\n").as_bytes());
 }
 
 fn write_all_fd(fd: libc::c_int, mut data: &[u8]) {

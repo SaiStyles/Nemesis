@@ -768,7 +768,7 @@ impl BlockStore {
             } else {
                 self.live.insert(sec, ZERO_SECTOR);
             }
-            if fua {
+            if fua && (!base_is_zero || self.durable.get_sector(sec).is_some()) {
                 self.durable.apply_sector_if_newer(sec, ZERO_SECTOR, seq);
             }
         }
@@ -840,9 +840,18 @@ impl BlockStore {
         let committed_ops = self.volatile.len();
         let mut committed_sectors = 0usize;
 
+        let base = self.durable.base().clone();
+        let base_bytes = base.as_bytes();
         for op in self.volatile.drain(..) {
             let seq = op.op_seq;
+            let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
             op.for_each_sector(|sec, buf| {
+                if is_zero_op && self.durable.get_sector(sec).is_none() {
+                    let off = (sec as usize) * SECTOR_SIZE;
+                    if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
+                        return;
+                    }
+                }
                 if self.durable.apply_sector_if_newer(sec, buf, seq) {
                     committed_sectors += 1;
                 }
