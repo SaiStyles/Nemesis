@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Determine & validate release version
         id: ver
@@ -134,6 +136,19 @@ jobs:
           #!/usr/bin/env bash
           # Nemesis rootless installer (Linux x86_64 static musl binary + guest-core assets)
           set -euo pipefail
+          if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+            echo "ERROR: Nemesis currently supports Linux x86_64 only (detected $(uname -s)/$(uname -m))." >&2
+            exit 1
+          fi
+          for req in curl sha256sum zstd tar; do
+            if ! command -v "$req" >/dev/null 2>&1; then
+              echo "ERROR: Required command '$req' not found on PATH. Install it first (e.g. sudo apt-get install -y $req)." >&2
+              exit 1
+            fi
+          done
+          if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+            echo "WARNING: qemu-system-x86_64 not found on PATH. Install QEMU before running trials (e.g. sudo apt-get install -y qemu-system-x86)." >&2
+          fi
           REPO="${NEMESIS_REPO:-SaiStyles/Nemesis}"
           TAG="${NEMESIS_VERSION:-latest}"
           BIN_DIR="${NEMESIS_BIN_DIR:-$HOME/.local/bin}"
@@ -146,11 +161,14 @@ jobs:
             curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
             CLI_TAR="$(awk '$2 ~ /^nemesis-[A-Za-z0-9._-]+-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
             GUEST_TAR="$(awk '$2 ~ /^nemesis-guest-core-[A-Za-z0-9._-]+\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
+            RESOLVED_TAG="${CLI_TAR#nemesis-}"
+            RESOLVED_TAG="${RESOLVED_TAG%-x86_64-unknown-linux-musl.tar.zst}"
           else
             BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
             curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
             CLI_TAR="nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
             GUEST_TAR="nemesis-guest-core-${TAG}.tar.zst"
+            RESOLVED_TAG="$TAG"
           fi
           if [ -z "$CLI_TAR" ] || [ -z "$GUEST_TAR" ] || [[ "$CLI_TAR" == */* ]] || [[ "$GUEST_TAR" == */* ]]; then
             echo "ERROR: Invalid archive filenames in SHA256SUMS.txt" >&2
@@ -167,15 +185,20 @@ jobs:
             fi
             printf '%s\n' "$MATCHED" | sha256sum -c -
           )
-          tar --zstd -xf "$TMP/${CLI_TAR}" -C "$BIN_DIR" nemesis
+          zstd -dc "$TMP/${CLI_TAR}" | tar -xf - -C "$BIN_DIR" nemesis
           chmod 0755 "$BIN_DIR/nemesis"
-          tar --zstd -xf "$TMP/${GUEST_TAR}" -C "$CACHE_DIR"
-          printf '%s\n' "$TAG" > "$CACHE_DIR/.nemesis-release-version"
-          echo "Installed nemesis -> $BIN_DIR/nemesis"
-          echo "Installed guest-core -> $CACHE_DIR (auto-discovered by nemesis)"
+          zstd -dc "$TMP/${GUEST_TAR}" | tar -xf - -C "$CACHE_DIR"
+          printf '%s\n' "$RESOLVED_TAG" > "$CACHE_DIR/.nemesis-release-version"
+          echo "Installed nemesis (${RESOLVED_TAG}) -> $BIN_DIR/nemesis"
+          echo "Installed guest-core + LICENSE + THIRD_PARTY_NOTICES.txt -> $CACHE_DIR (auto-discovered by nemesis)"
+          case ":${PATH}:" in
+            *":${BIN_DIR}:"*) ;;
+            *) echo "Note: add $BIN_DIR to your PATH -> export PATH=\"$BIN_DIR:\$PATH\"" ;;
+          esac
           echo "Run: $BIN_DIR/nemesis doctor"
           INSTALL_EOF
           chmod 0755 "$DIST/install.sh"
+          bash -n "$DIST/install.sh"
 
           (cd "$DIST" && sha256sum \
             "nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst" \

@@ -238,6 +238,13 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    pub fn trace_events_dropped(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().store.trace_events_dropped())
+            .unwrap_or(0)
+    }
+
     /// Enable or disable pre-flush barrier recording on the live `BlockStore`
     /// (deferred until after DB `initdb`/migrations/seeding to keep barriers lean and avoid OOM).
     pub fn set_barrier_recording(&self, enabled: bool) {
@@ -1860,5 +1867,32 @@ mod tests {
         assert_eq!(fault_events, vec!["write", "write_zeroes", "trim", "flush"]);
         // Durable sector 0 must still be 0xAA (FUA WRITE_ZEROES and FLUSH both failed!)
         assert_eq!(final_store.durable_snapshot().read_sector(0), [0xAA; SECTOR_SIZE]);
+    }
+
+    #[test]
+    fn reset_to_durable_clears_barriers_and_fua_records_multipage_barriers() {
+        let base = BaseDisk::zeroed(1024 * 1024).unwrap();
+        let mut store = BlockStore::new(base).with_barrier_recording(true);
+        // Single 4 KiB FUA write on empty volatile queue does not double ext4 jbd2 barriers:
+        store.write(0, &[0x11; 4096], true).unwrap();
+        assert_eq!(store.barriers().len(), 0);
+        // Multi-page (8 KiB) FUA write DOES record a pre-FUA barrier:
+        store.write(4096, &[0x22; 8192], true).unwrap();
+        assert_eq!(store.barriers().len(), 1);
+        assert!(store.barriers()[0].is_fua);
+        // Single 4 KiB FUA write while volatile is non-empty does NOT inject a spurious barrier
+        // (atomic 4 KiB FUA does not flush volatile ops), whereas multi-page (8 KiB) FUA captures both:
+        store.write(16384, &[0x33; 4096], false).unwrap();
+        store.write(20480, &[0x44; 4096], true).unwrap();
+        assert_eq!(store.barriers().len(), 1);
+        store.write(24576, &[0x55; 8192], true).unwrap();
+        assert_eq!(store.barriers().len(), 2);
+        assert!(store.barriers()[1].is_fua);
+        assert_eq!(store.barriers()[1].volatile_before_flush.len(), 2);
+        // reset_to_durable must clear stale recorded barriers alongside barrier_bytes:
+        let snap = store.durable_snapshot().clone();
+        store.reset_to_durable(snap);
+        assert!(store.barriers().is_empty());
+        assert_eq!(store.trace_events_dropped(), 0);
     }
 }

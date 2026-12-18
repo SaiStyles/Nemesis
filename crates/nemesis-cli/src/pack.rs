@@ -93,6 +93,10 @@ pub struct TomlService {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub setup_cmd: Option<Vec<String>>,
+    #[serde(default)]
     pub working_dir: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
@@ -950,6 +954,61 @@ pub fn build_single_binary_pack(
     build_tools_pack(cache_dir, &stage, out_img, size_mb)
 }
 
+/// Expand `${VAR_NAME}` placeholders in header or config values using the host environment.
+/// Rejects unset/empty referenced variables and unclosed `${` syntax so secrets are never silently
+/// sent as literal `"${API_TOKEN}"`.
+pub fn expand_env_placeholders(
+    map: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    expand_env_placeholders_with(map, |k| std::env::var(k).ok())
+}
+
+fn expand_env_placeholders_with<F>(
+    map: &BTreeMap<String, String>,
+    lookup: F,
+) -> Result<BTreeMap<String, String>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let mut expanded = String::with_capacity(v.len());
+        let mut rest = v.as_str();
+        while let Some(idx) = rest.find("${") {
+            expanded.push_str(&rest[..idx]);
+            let after = &rest[idx + 2..];
+            let Some(end) = after.find('}') else {
+                bail!(
+                    "unclosed `${{...}}` placeholder in header/config key {:?}",
+                    k
+                );
+            };
+            let var_name = after[..end].trim();
+            if var_name.is_empty()
+                || !var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                bail!(
+                    "invalid environment placeholder `${{{var_name}}}` in key {:?}",
+                    k
+                );
+            }
+            let val = lookup(var_name).filter(|s| !s.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "header/config key {:?} references `${{{var_name}}}` which is not set in environment",
+                    k
+                )
+            })?;
+            expanded.push_str(&val);
+            rest = &after[end + 1..];
+        }
+        expanded.push_str(rest);
+        out.insert(k.clone(), expanded);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1045,30 @@ mod tests {
         assert!(validate_pack_symlink("/lib/sub/a.so", "/lib/sub", Path::new("../a.so.1")).is_ok());
         assert!(validate_pack_symlink("/lib/bad", "/lib", Path::new("/etc/passwd")).is_err());
         assert!(validate_pack_symlink("/lib/bad", "/lib", Path::new("../../etc/passwd")).is_err());
+    }
+
+    #[test]
+    fn expand_env_placeholders_resolves_and_rejects_missing() -> Result<()> {
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("Authorization".into(), "Bearer ${API_TOKEN}".into());
+        hdrs.insert("X-Tenant".into(), "acme-${ENV_NAME}".into());
+        hdrs.insert("X-Static".into(), "plain".into());
+        let res = expand_env_placeholders_with(&hdrs, |k| match k {
+            "API_TOKEN" => Some("tok_secret_12345".into()),
+            "ENV_NAME" => Some("staging".into()),
+            _ => None,
+        })?;
+        assert_eq!(res["Authorization"], "Bearer tok_secret_12345");
+        assert_eq!(res["X-Tenant"], "acme-staging");
+        assert_eq!(res["X-Static"], "plain");
+
+        let mut missing = BTreeMap::new();
+        missing.insert("Authorization".into(), "Bearer ${UNSET_VAR}".into());
+        assert!(expand_env_placeholders_with(&missing, |_| None).is_err());
+
+        let mut unclosed = BTreeMap::new();
+        unclosed.insert("X-Bad".into(), "Bearer ${UNCLOSED".into());
+        assert!(expand_env_placeholders_with(&unclosed, |_| Some("x".into())).is_err());
+        Ok(())
     }
 }

@@ -21,6 +21,12 @@ pub enum ViolationKind {
     DivergentClusterState,
     QuorumUnavailable,
     RecoveryHealthViolation,
+    /// Reserved v2 variant: Linux/FS kernel quirk detected via FIEMAP/physical-sector diff.
+    KernelFsQuirk,
+    /// Reserved v2 variant: external mock side-effects diverged from durable DB state.
+    ExternalSideEffectDivergence,
+    /// Reserved v2 variant: BYO `verify_cmd` failed after crash recovery.
+    VerifyCmdFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +299,7 @@ pub fn evaluate_oracles_full(
             integrity_ok,
             mount_ok,
             digest_sha256,
+            barrier_anchor: None,
         })
     };
 

@@ -6,7 +6,7 @@
 #   Week-5 packs:     prometheus-tsdb, garage, meilisearch, weaviate
 # Usage:
 #   ./scripts/build-packs.sh                       # build core 7 packs
-#   ./scripts/build-packs.sh --all                 # build all 16 packs (+ base-ext4-256m.img)
+#   ./scripts/build-packs.sh --all                 # build all 16 packs (256 MiB ext4 base disk owned by build-guest.sh)
 #   ./scripts/build-packs.sh turso qdrant garage weaviate
 set -euo pipefail
 umask 022
@@ -348,24 +348,9 @@ TANTIVY_BIN="$ROOT_DIR/targets/tantivy-adapter/target/x86_64-unknown-linux-musl/
 TURSO_BIN="$ROOT_DIR/targets/turso-adapter/target/x86_64-unknown-linux-musl/release/nemesis-turso-adapter"
 
 if [[ "$NEED_DISK_256M" -eq 1 ]]; then
-  DISK_256="$CACHE_DIR/base-ext4-256m.img"
-  if [[ ! -f "$DISK_256" ]]; then
-    echo "[disk] Building deterministic 256 MiB ext4 base disk ($DISK_256)..."
-    DISK_256_TMP="$DISK_256.tmp.$$"
-    TMP_CLEANUP+=("$DISK_256_TMP")
-    rm -f "$DISK_256_TMP"
-    truncate -s 256M "$DISK_256_TMP"
-    MKE2FS_CONFIG="$CACHE_DIR/host-tools/etc/mke2fs.conf" \
-    SOURCE_DATE_EPOCH=1765929600 E2FSPROGS_FAKE_TIME=1765929600 TZ=UTC LC_ALL=C \
-      "$CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" \
-      --library-path "$CACHE_DIR/host-tools/lib" \
-      "$CACHE_DIR/host-tools/sbin/mke2fs" \
-      -t ext4 -b 4096 \
-      -O has_journal,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
-      -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=11111111-2222-4333-8444-555555555556,root_owner=0:0 \
-      -U 11111111-2222-4333-8444-555555555557 \
-      -F -q "$DISK_256_TMP"
-    mv "$DISK_256_TMP" "$DISK_256"
+  if [[ ! -f "$CACHE_DIR/guest/base-ext4-256m.img" ]]; then
+    echo "ERROR: $CACHE_DIR/guest/base-ext4-256m.img missing — run ./scripts/build-guest.sh first." >&2
+    exit 1
   fi
 fi
 
@@ -504,10 +489,6 @@ rm -rf "$STAGE_ROOT"
 echo "=== Pack Build Complete ($PACK_OUT) ==="
 (
   cd "$PACK_OUT"
-  if [[ -f "$CACHE_DIR/base-ext4-256m.img" ]]; then
-    sha256sum ./*.img ../base-ext4-256m.img > manifest.sha256
-  else
-    sha256sum ./*.img > manifest.sha256
-  fi
+  sha256sum ./*.img > manifest.sha256
   cat manifest.sha256
 )

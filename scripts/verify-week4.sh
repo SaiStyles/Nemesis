@@ -277,7 +277,7 @@ echo "[OK] All 5 HTTP Payment Ledger modes, replays, tamper check, regressions &
 echo "=== Gate 5/6: Live 3-Node KVM Clusters (etcd/NATS split-brain + Valkey native-CAS + tamper check) ==="
 "$NEMESIS" cluster \
   --tools-img .nemesis-cache/packs/etcd-cluster.img \
-  --data-disk-img .nemesis-cache/base-ext4-256m.img \
+  --data-disk-img .nemesis-cache/guest/base-ext4-256m.img \
   --name etcd-v3.7.5-w4-sb \
   --server-memory-mb 256 --settle-ms 2800 \
   --ops 24 --clients 3 --keys 2 --write-pct 45 --cas-pct 20 \

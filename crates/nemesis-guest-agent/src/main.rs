@@ -1744,6 +1744,45 @@ fn cleanup_enospc_filler_if_present(data_dir: &Path) {
     let _ = fs::remove_file(&filler_path);
 }
 
+/// Detect whether any running guest process currently executes with a non-zero effective UID.
+/// Catches UID-0 container entrypoints (e.g. `postgres:18-alpine` via `gosu`) that drop privileges
+/// internally after launch so `FillDisk` respects ext4's non-root `f_bavail` space accounting.
+fn guest_has_non_root_process() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let status_path = entry.path().join("status");
+        let Ok(content) = fs::read_to_string(status_path) else {
+            continue;
+        };
+        if proc_status_has_non_root_euid(&content) {
+            return true;
+        }
+    }
+    false
+}
+
+fn proc_status_has_non_root_euid(status_text: &str) -> bool {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let _real = parts.next();
+            if let Some(euid) = parts.next() {
+                if euid != "0" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn handle_fill_disk(data_dir: &Path, leave_bytes: u64, use_bavail: bool) -> GuestResponse {
     let filler_path = data_dir.join(".nemesis-enospc-filler");
     let _ = fs::remove_file(&filler_path);
@@ -3354,9 +3393,11 @@ fn run_agent() -> i32 {
                 } else {
                     // When `leave_bytes == 0`, drain `f_bfree` (including ext4's 5% root-reserved pool)
                     // so BOTH root targets (e.g. generic_pack) and non-root pods hit true `-ENOSPC`.
-                    // When `leave_bytes > 0` with an active non-root container (e.g. Postgres uid 70/999),
-                    // target `f_bavail` so the unprivileged pod sees exact `leave_bytes` (`PP-3`).
-                    let use_bavail = leave_bytes > 0 && containers.iter().any(|c| c.is_non_root());
+                    // When `leave_bytes > 0` with an active non-root container OR any live non-root
+                    // process (e.g. UID-0 Postgres entrypoint after `gosu`), target `f_bavail` (`PP-3`).
+                    let use_bavail = leave_bytes > 0
+                        && (containers.iter().any(|c| c.is_non_root())
+                            || guest_has_non_root_process());
                     handle_fill_disk(&data_dir, leave_bytes, use_bavail)
                 }
             }
@@ -3369,7 +3410,8 @@ fn run_agent() -> i32 {
                         error: Some("data filesystem is not mounted".to_string()),
                     }
                 } else {
-                    let use_bavail = containers.iter().any(|c| c.is_non_root());
+                    let use_bavail = containers.iter().any(|c| c.is_non_root())
+                        || guest_has_non_root_process();
                     handle_release_disk(&data_dir, use_bavail)
                 }
             }

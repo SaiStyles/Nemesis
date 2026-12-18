@@ -83,7 +83,7 @@ Every negative control and clean production target sweep executed on real Linux 
 
 - **UCB1 Guided Search (`nemesis-search`) vs Linear Sweep (`DuckDB v2.0.1`, `--torn-4k`):**
   - Linear NBD-Barrier Sweep: `48` recovery boots (`28.2 s`).
-  - UCB1 `nemesis search`: **`1` recovery boot (`1.25 s`) — 48× fewer boots, 22× faster** (`InPlaceMultiPage` prior immediately targeted Block-0's multi-page overwrite).
+  - UCB1 `nemesis search`: **`1` recovery boot (`1.25 s`) — 48× fewer boots, 22× faster** *(note: `nemesis-search` encodes a domain-informed structural prior that ranks `InPlaceMultiPage + Torn4kHead` highest before observing rewards, so this 1-boot catch reflects that structural prior directly rather than zero-prior blind search)*.
   - SQLite negative control (`--budget 12 --torn-4k`): `12/12 PASSED, 0 FAILED` in `5.23 s`.
 - **Rootless 3-Node KVM Cluster (`nemesis-net` + `nemesis net-smoke`):**
   - Simultaneous 3-node boot (`10.77.0.{1,2,3}`): **`360–383 ms`** (`<4 s` end-to-end).

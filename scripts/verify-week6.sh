@@ -125,7 +125,7 @@ touch "$WORK/init-py/requirements.txt" "$WORK/init-node/package.json" "$WORK/ini
 "$NEMESIS" init --dir "$WORK/init-node" --name node-app >/dev/null
 "$NEMESIS" init --dir "$WORK/init-df" --name df-app >/dev/null
 "$NEMESIS" init --dir "$WORK/init-rust" --name rs-app >/dev/null
-grep -q 'FROM python:3.12-alpine' "$WORK/init-py/.nemesis/Dockerfile"
+grep -q 'FROM python:3.12-slim' "$WORK/init-py/.nemesis/Dockerfile"
 grep -q 'FROM node:22-alpine' "$WORK/init-node/.nemesis/Dockerfile"
 grep -q ' -f .nemesis/Dockerfile' "$WORK/init-py/nemesis.toml"
 grep -q '\.nemesis-app\.tar' "$WORK/init-py/.dockerignore"
@@ -202,14 +202,15 @@ test "$SZ" -lt 5120
 "$NEMESIS" --cache-dir "$CACHE_DIR" replay "$WORK/py-mem-idemp/bug.seed" --exact-disk
 "$NEMESIS" --cache-dir "$CACHE_DIR" replay "$WORK/py-mem-idemp/bug.seed" --image oci:python-webhook-fixed
 
-# 3d. Zero-Write Blindspot Guard (/tmp/events.db on tmpfs -> MUST fail with MisconfiguredDataMount)
+# 3d. Zero-Write Blindspot Guard (/tmp/events.db on tmpfs -> MUST exit 3 INCONCLUSIVE with MisconfiguredDataMount)
 set +e
-ZW_OUT="$("$NEMESIS" --cache-dir "$CACHE_DIR" gate examples/python-fastapi-gate/nemesis-buggy-tmp-mount.toml \
+ZW_OUT="$("$NEMESIS" --cache-dir "$CACHE_DIR" --check-out "$WORK/py-tmp/check.md" gate examples/python-fastapi-gate/nemesis-buggy-tmp-mount.toml \
   --accel "$GATE_ACCEL" --jobs 1 --out-dir "$WORK/py-tmp" 2>&1)"
 ZW_RC=$?
 set -e
-test "$ZW_RC" -eq 2
+test "$ZW_RC" -eq 3
 printf '%s' "$ZW_OUT" | grep -q 'MisconfiguredDataMount'
+head -n1 "$WORK/py-tmp/check.md" | grep -q '^fail: inconclusive: '
 echo "[OK] Gate 3/5 Python 3.12 + SQLite WAL OCI container gate verified."
 
 echo "=== Gate 4/5: Real Node.js 22 + Official Postgres 18 Multi-Container Pod Gate ==="

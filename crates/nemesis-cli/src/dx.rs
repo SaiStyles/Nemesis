@@ -5,7 +5,7 @@
 //! - GitHub Actions `$GITHUB_STEP_SUMMARY` Markdown PR report renderer
 
 use anyhow::{bail, Context, Result};
-use nemesis_oracle::{HttpGateReport, Violation};
+use nemesis_oracle::{HttpGateReport, Redactor, Violation};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -200,9 +200,10 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         .open("/dev/kvm")
         .is_ok();
     let accel_detected = if kvm_rw {
-        "kvm (fast ~350ms microVM boots)".to_string()
+        "kvm (fast ~350ms microVM boots, full barrier + 2-VM network_chaos + torn_4k coverage)"
+            .to_string()
     } else {
-        "tcg-fast (HTTP/container) / tcg_icount (deterministic fallback, no /dev/kvm R/W)"
+        "tcg-fast (HTTP/container) / tcg_icount (no /dev/kvm R/W — partial coverage: <=2 barriers, skips 2-VM network_chaos & torn_4k)"
             .to_string()
     };
     checks.push(DoctorCheck {
@@ -294,6 +295,111 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
             Some("Ensure TMPDIR or /tmp is writable".into())
         },
     });
+
+    // 4b. Cache directory writability check
+    let cache_probe_dir = if cache_dir.is_dir() {
+        cache_dir.to_path_buf()
+    } else {
+        cache_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf())
+    };
+    let cache_probe = cache_probe_dir.join(format!(".nemesis-doctor-probe-{}", std::process::id()));
+    let cache_writable = fs::write(&cache_probe, b"ok").is_ok();
+    let _ = fs::remove_file(&cache_probe);
+    checks.push(DoctorCheck {
+        name: "cache-writable".into(),
+        ok: cache_writable,
+        detail: format!(
+            "{} (writable={cache_writable})",
+            cache_probe_dir.display()
+        ),
+        fix: if cache_writable {
+            None
+        } else {
+            Some("Set `--cache-dir` or `$NEMESIS_CACHE_DIR` to a writable directory".into())
+        },
+    });
+
+    // 4c. zstd CLI check (required by release installer & compressed tarballs; informational for runtime)
+    match Command::new("zstd").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("zstd")
+                .trim()
+                .to_string();
+            checks.push(DoctorCheck {
+                name: "zstd".into(),
+                ok: true,
+                detail: line,
+                fix: None,
+            });
+        }
+        _ => {
+            checks.push(DoctorCheck {
+                name: "zstd".into(),
+                ok: true,
+                detail: "not found on PATH (optional at runtime; required by install.sh / release unpack)".into(),
+                fix: Some("Install zstd if unpacking release bundles: `sudo apt-get install -y zstd`".into()),
+            });
+        }
+    }
+
+    // 4d. Docker CLI check (informational only — Nemesis itself never requires Docker daemon at runtime)
+    match Command::new("docker").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("docker")
+                .trim()
+                .to_string();
+            checks.push(DoctorCheck {
+                name: "docker".into(),
+                ok: true,
+                detail: format!("{line} (optional: only for exporting OCI tarballs)"),
+                fix: None,
+            });
+        }
+        _ => {
+            checks.push(DoctorCheck {
+                name: "docker".into(),
+                ok: true,
+                detail: "not found (optional — Nemesis runs rootless microVMs with zero Docker daemon)".into(),
+                fix: None,
+            });
+        }
+    }
+
+    // 4e. Free host RAM check (warn below 1024 MiB for Postgres / DB sidecar pods)
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        let avail_kib = meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok());
+        if let Some(kib) = avail_kib {
+            let avail_mib = kib / 1024;
+            let ok = avail_mib >= 512;
+            let fix = if avail_mib < 512 {
+                Some("Free at least 512 MiB RAM (1024+ MiB recommended for Postgres / multi-VM pods)".into())
+            } else if avail_mib < 1024 {
+                Some("Below 1024 MiB available: lightweight binary gates work, but Postgres / DB sidecar pods recommend >= 1024 MiB free RAM".into())
+            } else {
+                None
+            };
+            checks.push(DoctorCheck {
+                name: "free-ram".into(),
+                ok,
+                detail: format!("{avail_mib} MiB available"),
+                fix,
+            });
+        }
+    }
 
     // 5. Optional ELF binary compatibility pre-flight
     if let Some(bin) = binary {
@@ -643,7 +749,7 @@ pub fn run_init(
                          CMD [\"node\", \"server.js\"]\n"
                     ),
                     _ => format!(
-                        "FROM python:3.12-alpine\n\
+                        "FROM python:3.12-slim\n\
                          WORKDIR /app\n\
                          COPY . .\n\
                          RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi\n\
@@ -663,7 +769,7 @@ pub fn run_init(
 #   docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
 #   docker save {docker_tag}:nemesis -o .nemesis-app.tar
 #   nemesis gate nemesis.toml --accel auto
-# Tip: Or stream without saving a .tar: `docker save {docker_tag}:nemesis | nemesis oci-import --name {docker_tag}` and set `image = "oci:{docker_tag}"`.
+# Tip: Or stream without saving a .tar: `docker save {docker_tag}:nemesis | nemesis oci-import - --name {docker_tag}` and set `image = "oci:{docker_tag}"`.
 
 [service]
 name = {name_lit}
@@ -854,6 +960,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build static musl binary (x86_64-unknown-linux-musl)
         run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --target x86_64-unknown-linux-musl
       - name: Run Nemesis Deterministic Merge Gate
@@ -882,6 +989,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Build static Go binary (linux/amd64)
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./{bin_name} .
       - name: Run Nemesis Deterministic Merge Gate
@@ -936,16 +1046,31 @@ jobs:
     println!("[INIT] Created {}", wf_path.display());
     if use_container {
         println!(
-            "Next:\n  docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .\n  docker save {docker_tag}:nemesis -o .nemesis-app.tar\n  nemesis gate {} --accel auto",
+            "Next:\n  docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .\n  docker save {docker_tag}:nemesis -o .nemesis-app.tar\n  # Or stream without a temp tar: docker save {docker_tag}:nemesis | nemesis oci-import - --name {docker_tag}\n  nemesis gate {} --accel auto",
+            toml_path.display()
+        );
+    } else if detected == DetectedStack::Rust {
+        println!(
+            "Next:\n  rustup target add x86_64-unknown-linux-musl\n  cargo build --release --target x86_64-unknown-linux-musl\n  nemesis gate {} --accel auto",
+            toml_path.display()
+        );
+    } else if detected == DetectedStack::Go {
+        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
+        println!(
+            "Next:\n  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./{bin_name} .\n  nemesis gate {} --accel auto",
             toml_path.display()
         );
     } else {
-        println!("Next: run `nemesis gate {} --accel auto`", toml_path.display());
+        println!("Next: build your Linux x86_64 static/musl binary, then run `nemesis gate {} --accel auto`", toml_path.display());
     }
     Ok(())
 }
 
-pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) -> String {
+pub fn render_http_gate_markdown(
+    report: &HttpGateReport,
+    config_path: &Path,
+    redactor: &Redactor,
+) -> String {
     let mut md = String::new();
     let safe_marker: String = report
         .service_name
@@ -959,23 +1084,39 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
         })
         .collect();
     md.push_str(&format!("<!-- nemesis-pr-gate:v1:{safe_marker} -->\n"));
+    let is_inconclusive = report
+        .trial_verdict
+        .as_ref()
+        .map(|tv| tv.is_inconclusive())
+        .unwrap_or(report.budget_exceeded && report.violations.is_empty());
     if report.passed {
         md.push_str(&format!(
             "## Nemesis Gate: PASSED (`{}`)\n\n",
             report.service_name
         ));
-    } else if report.budget_exceeded && report.violations.is_empty() {
+    } else if is_inconclusive {
         md.push_str(&format!(
             "## Nemesis Gate: INCONCLUSIVE — Coverage/Budget Precondition Unmet (`{}`)\n\n",
             report.service_name
         ));
         if let Some(reason) = &report.inconclusive_reason {
-            md.push_str(&format!("> **Reason:** {reason}\n\n"));
+            let safe_reason = redactor.scrub_untrusted_output(reason);
+            md.push_str(&format!("> **Reason:** {safe_reason}\n\n"));
         }
     } else {
         md.push_str(&format!(
             "## Nemesis Gate: FAILED — Merge Blocked (`{}`)\n\n",
             report.service_name
+        ));
+    }
+    if let Some(note) = report
+        .trial_verdict
+        .as_ref()
+        .and_then(|tv| tv.coverage.partial_coverage_note.as_deref())
+    {
+        let safe_note = redactor.scrub_untrusted_output(note);
+        md.push_str(&format!(
+            "> **Partial Coverage (TCG):** {safe_note}\n\n"
         ));
     }
     md.push_str("| Metric | Value |\n|---|---|\n");
@@ -997,7 +1138,7 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
     if !report.violations.is_empty() {
         md.push_str("### Invariant Violations Caught\n\n");
         for v in &report.violations {
-            let safe_msg = nemesis_oracle::redact_json_string_secrets(&v.message);
+            let safe_msg = redactor.scrub_untrusted_output(&v.message);
             md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, safe_msg));
         }
         md.push('\n');
@@ -1063,12 +1204,14 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
 pub fn render_pack_gate_markdown(
     target_name: &str,
     passed: bool,
+    inconclusive_reason: Option<&str>,
     accel: &str,
     states_passed: usize,
     states_failed: usize,
     wall_ms: u64,
     violations: &[Violation],
     bug_seed: Option<&str>,
+    redactor: &Redactor,
 ) -> String {
     let mut md = String::new();
     let safe_marker: String = target_name
@@ -1084,10 +1227,16 @@ pub fn render_pack_gate_markdown(
     md.push_str(&format!("<!-- nemesis-pr-gate:v1:{safe_marker} -->\n"));
     let status = if passed {
         "PASSED"
+    } else if inconclusive_reason.is_some() && violations.is_empty() {
+        "INCONCLUSIVE — Coverage/Budget Precondition Unmet"
     } else {
         "FAILED — Merge Blocked"
     };
     md.push_str(&format!("## Nemesis Gate: {status} (`{target_name}`)\n\n"));
+    if let Some(reason) = inconclusive_reason {
+        let safe_reason = redactor.scrub_untrusted_output(reason);
+        md.push_str(&format!("> **Reason:** {safe_reason}\n\n"));
+    }
     md.push_str("| Metric | Value |\n|---|---|\n");
     md.push_str(&format!("| Accelerator | `{accel}` |\n"));
     md.push_str(&format!(
@@ -1101,7 +1250,7 @@ pub fn render_pack_gate_markdown(
     if !violations.is_empty() {
         md.push_str("### Invariant Violations Caught\n\n");
         for v in violations {
-            let safe_msg = nemesis_oracle::redact_json_string_secrets(&v.message);
+            let safe_msg = redactor.scrub_untrusted_output(&v.message);
             md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, safe_msg));
         }
         md.push('\n');
@@ -1122,6 +1271,7 @@ mod tests {
 
     #[test]
     fn markdown_reports_scrub_secrets_from_violation_messages() {
+        let redactor = Redactor::default();
         let viols = vec![Violation {
             kind: ViolationKind::RecoveryHealthViolation,
             message: "HTTP 500: failed with Bearer tok_live_987654 and postgres://admin:TopSecret99@db:5432/app and sk_live_abc123".into(),
@@ -1129,7 +1279,7 @@ mod tests {
         let report = HttpGateReport {
             passed: false,
             budget_exceeded: false,
-            inconclusive_reason: None,
+            inconclusive_reason: Some("probe failed with Bearer inc_secret_777".into()),
             service_name: "demo".into(),
             accel: nemesis_vm::VmAccel::Kvm,
             live_transfers_attempted: 1,
@@ -1142,14 +1292,35 @@ mod tests {
             failure_signature: None,
             saved_seed: None,
             has_exact_disk_patch: false,
+            trial_verdict: None,
         };
-        let http_md = render_http_gate_markdown(&report, Path::new("nemesis.toml"));
+        let http_md = render_http_gate_markdown(&report, Path::new("nemesis.toml"), &redactor);
         assert!(!http_md.contains("tok_live_987654"));
         assert!(!http_md.contains("TopSecret99"));
         assert!(!http_md.contains("sk_live_abc123"));
         assert!(http_md.contains("<REDACTED>"));
 
-        let pack_md = render_pack_gate_markdown("demo", false, "kvm", 0, 1, 100, &viols, None);
+        let inc_report = HttpGateReport {
+            budget_exceeded: true,
+            violations: Vec::new(),
+            ..report
+        };
+        let inc_md = render_http_gate_markdown(&inc_report, Path::new("nemesis.toml"), &redactor);
+        assert!(!inc_md.contains("inc_secret_777"));
+        assert!(inc_md.contains("<REDACTED>"));
+
+        let pack_md = render_pack_gate_markdown(
+            "demo",
+            false,
+            None,
+            "kvm",
+            0,
+            1,
+            100,
+            &viols,
+            None,
+            &redactor,
+        );
         assert!(!pack_md.contains("tok_live_987654"));
         assert!(!pack_md.contains("TopSecret99"));
         assert!(!pack_md.contains("sk_live_abc123"));

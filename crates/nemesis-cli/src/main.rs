@@ -9,16 +9,18 @@ use nemesis_nbd::{
 };
 use nemesis_oracle::{
     cap_jobs_for_memory, check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed,
-    replay_http_service_seed, replay_seed, replay_seed_with_overrides, resolve_confined_rel_path,
-    run_barrier_sweep, run_campaign, run_cluster_trial, run_guided_search, run_http_service_gate,
-    run_trial, shrink_crash, BugSeed, CampaignConfig, ClusterFaultSchedule, ClusterReplayMode,
-    ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig, ClusterWorkloadSpec,
-    CrashSpec, GuidedSearchConfig, HttpGateConfig, HttpLedgerWorkloadSpec, HttpServiceSeed,
-    HttpServiceSpec, NestedCrashSpec, ReplayMode, SweepConfig, TargetSpec, TraceRecord,
-    WorkloadSpec, SCHEMA_VERSION,
+    replay_http_service_seed, replay_http_service_seed_with_sidecars, replay_seed,
+    replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep, run_campaign,
+    run_cluster_trial, run_guided_search, run_http_service_gate, run_trial, shrink_crash,
+    write_check_md_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterFaultSchedule,
+    ClusterReplayMode, ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig,
+    ClusterWorkloadSpec, CoverageProof, CoverageRequirements, CrashSpec, FsType,
+    GuidedSearchConfig, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec, HttpServiceSeed,
+    HttpServiceSpec, NestedCrashSpec, Redactor, ReplayMode, SweepConfig, TargetSpec, TraceRecord,
+    TrialVerdict, WorkloadSpec, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,10 @@ struct Cli {
     /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
     #[arg(long, global = true)]
     cache_dir: Option<PathBuf>,
+
+    /// Write a compact, redacted ICM verification verdict (`<= 6144 B`, Line-1 `pass` / `fail: ...`) atomically to this path
+    #[arg(long, global = true)]
+    check_out: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -212,6 +218,59 @@ fn parse_env_overrides(raw: &[String]) -> Result<Vec<(String, String)>> {
         out.push((k.to_string(), v.to_string()));
     }
     Ok(out)
+}
+
+fn parse_sidecar_overrides(raw: &[String], cache_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut out = BTreeMap::new();
+    for item in raw {
+        let Some((name, spec)) = item.split_once('=') else {
+            bail!("invalid --sidecar {item:?}: expected NAME=PATH_OR_OCI_SPEC");
+        };
+        pack::validate_target_name(name)?;
+        let spec_path = Path::new(spec);
+        let erofs = if spec_path.is_file()
+            && spec_path.extension().and_then(|e| e.to_str()) == Some("erofs")
+        {
+            spec_path.to_path_buf()
+        } else {
+            let imported = pack::resolve_oci_spec(cache_dir, None, spec).with_context(|| {
+                format!("failed resolving --sidecar {name}={spec}")
+            })?;
+            imported.erofs_path
+        };
+        out.insert(name.to_string(), erofs);
+    }
+    Ok(out)
+}
+
+fn build_http_service_redactor(svc: &HttpServiceSpec) -> Redactor {
+    let mut r = Redactor::new();
+    r.ingest_kv_map(&svc.env);
+    r.ingest_kv_map(&svc.headers);
+    r.ingest_args(&svc.args);
+    for sc in &svc.sidecars {
+        r.ingest_kv_map(&sc.env);
+        r.ingest_args(&sc.args);
+    }
+    r
+}
+
+fn print_scrubbed_json<T: serde::Serialize>(val: &T, redactor: &Redactor) -> Result<()> {
+    let mut v = serde_json::to_value(val)?;
+    redactor.scrub_json_value(&mut v);
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+fn emit_check_md_if_requested(
+    check_out: Option<&Path>,
+    verdict: &TrialVerdict,
+    redactor: &Redactor,
+) -> Result<()> {
+    if let Some(p) = check_out {
+        write_check_md_atomic(p, verdict, redactor)?;
+    }
+    Ok(())
 }
 
 fn default_parallel_jobs() -> usize {
@@ -631,6 +690,10 @@ enum Commands {
         #[arg(long = "env", value_name = "KEY=VAL")]
         env_overrides: Vec<String>,
 
+        /// Override a recorded sidecar EROFS or OCI image (`NAME=/path/to.erofs` or `NAME=oci:<tag>`) during `http_service_seed` replay
+        #[arg(long = "sidecar", value_name = "NAME=PATH")]
+        sidecars: Vec<String>,
+
         #[arg(long)]
         json: bool,
     },
@@ -717,7 +780,7 @@ enum Commands {
         #[arg(long, default_value_t = 256)]
         server_memory_mb: u32,
 
-        /// Optional ext4 data disk image override (e.g. `.nemesis-cache/base-ext4-256m.img` for etcd 64 MiB WAL)
+        /// Optional ext4 data disk image override (e.g. `.nemesis-cache/guest/base-ext4-256m.img` for etcd 64 MiB WAL)
         #[arg(long)]
         data_disk_img: Option<PathBuf>,
 
@@ -983,10 +1046,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 bail!("--trace is only supported for single-node bug.seed files, not http_service_seed");
             }
             let seed: HttpServiceSeed = serde_json::from_value(val)?;
-            if seed.schema_version != SCHEMA_VERSION {
+            if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version) {
                 bail!(
-                    "unsupported http_service_seed schema_version {} (expected {})",
+                    "unsupported http_service_seed schema_version {} (supported {}..={})",
                     seed.schema_version,
+                    MIN_SUPPORTED_SCHEMA_VERSION,
                     SCHEMA_VERSION
                 );
             }
@@ -1070,10 +1134,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 bail!("--trace is only supported for single-node bug.seed files, not cluster_seed");
             }
             let seed: ClusterSeed = serde_json::from_value(val)?;
-            if seed.schema_version != SCHEMA_VERSION {
+            if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version) {
                 bail!(
-                    "unsupported cluster_seed schema_version {} (expected {})",
+                    "unsupported cluster_seed schema_version {} (supported {}..={})",
                     seed.schema_version,
+                    MIN_SUPPORTED_SCHEMA_VERSION,
                     SCHEMA_VERSION
                 );
             }
@@ -1346,9 +1411,9 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     );
                 }
                 TraceRecord::Header { schema_version, .. } => {
-                    if schema_version != SCHEMA_VERSION {
+                    if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&schema_version) {
                         bail!(
-                            "unsupported trace.jsonl schema_version {schema_version} (expected {SCHEMA_VERSION})"
+                            "unsupported trace.jsonl schema_version {schema_version} (supported {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION})"
                         );
                     }
                 }
@@ -1360,7 +1425,9 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
 
 async fn run_cli(cli: Cli) -> Result<ExitCode> {
     let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
+    let check_out = cli.check_out;
     let assets = GuestAssets::from_cache_dir(&cache_dir);
+    let default_redactor = Redactor::default();
 
     match cli.command {
         Commands::Run {
@@ -1489,6 +1556,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 seed,
                 policy: build_policy(policy, keep_prob, tear_prob, tear4k_pattern),
                 accel: accel.into(),
+                fs_type: FsType::Ext4,
                 freeze_before_flush,
                 fault_schedule,
                 nested_crash: nested_spec,
@@ -1530,11 +1598,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
+            if let Some(tv) = trial.report.trial_verdict.as_ref() {
+                emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+            }
+
+            let is_inconclusive = trial
+                .report
+                .trial_verdict
+                .as_ref()
+                .is_some_and(|tv| tv.is_inconclusive());
             if json {
-                println!("{}", serde_json::to_string_pretty(&trial.report)?);
+                print_scrubbed_json(&trial.report, &default_redactor)?;
             } else {
                 let r = &trial.report;
-                let status = if r.passed { "PASS" } else { "BUG CAUGHT" };
+                let status = if r.passed {
+                    "PASS"
+                } else if is_inconclusive {
+                    "INCONCLUSIVE"
+                } else {
+                    "BUG CAUGHT"
+                };
                 let nested_tag = r
                     .nested_summary
                     .as_ref()
@@ -1568,9 +1651,23 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     r.boot1_ms,
                     r.boot2_ms
                 );
+                if let Some(reason) = r
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref())
+                {
+                    println!(
+                        "  INCONCLUSIVE REASON: {}",
+                        default_redactor.scrub_untrusted_output(reason)
+                    );
+                }
                 if !r.passed {
                     for v in &r.verdict.violations {
-                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            default_redactor.scrub_untrusted_output(&v.message)
+                        );
                     }
                     if let Some(sp) = &out_seed {
                         let sz = fs::metadata(sp).map(|m| m.len()).unwrap_or(0);
@@ -1586,6 +1683,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
             Ok(if trial.report.passed {
                 ExitCode::SUCCESS
+            } else if is_inconclusive {
+                ExitCode::from(3)
             } else {
                 ExitCode::from(2)
             })
@@ -1655,9 +1754,41 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 output_dir: out_dir,
             };
 
-            let (summary, _first_fail) = run_campaign(&assets, &base_disk, cfg).await?;
+            let (summary, first_fail) = run_campaign(&assets, &base_disk, cfg).await?;
+            if check_out.is_some() {
+                let viols = first_fail
+                    .as_ref()
+                    .map(|f| f.report.verdict.violations.clone())
+                    .unwrap_or_default();
+                let (tv, _) = TrialVerdict::finalize(
+                    summary.target.short_name(),
+                    accel.into(),
+                    FsType::Ext4,
+                    summary.total_wall_ms,
+                    Some("campaign".into()),
+                    viols,
+                    None,
+                    CoverageProof {
+                        ops_attempted: summary.total_acknowledged_ops,
+                        ops_committed: summary.total_acknowledged_ops,
+                        crash_states_evaluated: summary.total_seeds_tested,
+                        crash_states_failed: summary.failed_seeds,
+                        ..Default::default()
+                    },
+                    &CoverageRequirements {
+                        require_crash_states_evaluated: true,
+                        ..Default::default()
+                    },
+                    ArtifactPaths {
+                        bug_seed: summary.first_bug_seed_path.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                );
+                emit_check_md_if_requested(check_out.as_deref(), &tv, &default_redactor)?;
+            }
             if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
+                print_scrubbed_json(&summary, &default_redactor)?;
             } else {
                 println!("=== Campaign Complete: {} ===", summary.target.short_name());
                 println!(
@@ -1780,8 +1911,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             };
 
             let (summary, _first_fail) = run_barrier_sweep(&assets, &base_disk, cfg).await?;
+            if let Some(tv) = summary.trial_verdict.as_ref() {
+                emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+            }
+            let is_inconclusive = summary
+                .trial_verdict
+                .as_ref()
+                .is_some_and(|tv| tv.is_inconclusive());
             if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
+                print_scrubbed_json(&summary, &default_redactor)?;
             } else {
                 println!(
                     "=== NBD-Barrier CoW Sweep Complete: {} ===",
@@ -1803,15 +1941,27 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     (summary.total_wall_ms as f64) / 1000.0
                 );
                 println!("Policies: {:?}", summary.policy_counts);
+                if let Some(reason) = summary
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref())
+                {
+                    println!(
+                        "INCONCLUSIVE REASON: {}",
+                        default_redactor.scrub_untrusted_output(reason)
+                    );
+                }
                 if let Some(sp) = &summary.first_bug_seed_path {
                     println!("First bug seed saved: {sp}");
                 }
             }
 
-            Ok(if summary.failed_states == 0 {
-                ExitCode::SUCCESS
-            } else {
+            Ok(if summary.failed_states > 0 {
                 ExitCode::from(2)
+            } else if is_inconclusive {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
             })
         }
 
@@ -1881,8 +2031,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 output_dir: out_dir,
             };
             let (report, _fail) = run_guided_search(&assets, &base_disk, cfg).await?;
+            if let Some(tv) = report.trial_verdict.as_ref() {
+                emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+            }
+            let is_inconclusive = report
+                .trial_verdict
+                .as_ref()
+                .is_some_and(|tv| tv.is_inconclusive());
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_scrubbed_json(&report, &default_redactor)?;
             } else {
                 println!(
                     "=== UCB1 Guided Search Complete: {} ===",
@@ -1899,14 +2056,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     report.search_summary.unique_novelties,
                     (report.total_wall_ms as f64) / 1000.0
                 );
+                if let Some(reason) = report
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref())
+                {
+                    println!(
+                        "INCONCLUSIVE REASON: {}",
+                        default_redactor.scrub_untrusted_output(reason)
+                    );
+                }
                 if let Some(sp) = &report.first_bug_seed_path {
                     println!("First bug seed saved: {sp}");
                 }
             }
-            Ok(if report.failed_states == 0 {
-                ExitCode::SUCCESS
-            } else {
+            Ok(if report.failed_states > 0 {
                 ExitCode::from(2)
+            } else if is_inconclusive {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
             })
         }
 
@@ -1919,19 +2088,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             binary,
             image,
             env_overrides,
+            sidecars,
             json,
         } => {
             let parsed_env_overrides = parse_env_overrides(&env_overrides)?;
+            let parsed_sidecar_overrides = parse_sidecar_overrides(&sidecars, &cache_dir)?;
             if binary.is_some() && image.is_some() {
                 bail!("--binary and --image are mutually exclusive on `nemesis replay`");
             }
             if (binary.is_some() || image.is_some()) && exact_disk {
                 bail!("--binary/--image verify-fix mode cannot be combined with --exact-disk (exact-disk replays the old crashed disk instead of testing your patched write path)");
             }
-            if (binary.is_some() || image.is_some() || !parsed_env_overrides.is_empty())
+            if (binary.is_some()
+                || image.is_some()
+                || !parsed_env_overrides.is_empty()
+                || !parsed_sidecar_overrides.is_empty())
                 && check_history
             {
-                bail!("--binary/--image/--env cannot be combined with --check-history");
+                bail!("--binary/--image/--env/--sidecar cannot be combined with --check-history");
             }
             if check_history {
                 if exact_disk {
@@ -1966,8 +2140,39 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     _ => seed_file.clone(),
                 };
                 let verdict = check_cluster_history_file(&history_path)?;
+                if check_out.is_some() {
+                    let (viols, explicit_inc) = match &verdict {
+                        nemesis_oracle::LinearizabilityVerdict::Linearizable { .. } => {
+                            (Vec::new(), None)
+                        }
+                        nemesis_oracle::LinearizabilityVerdict::NonLinearizable { .. } => (
+                            vec![nemesis_oracle::Violation {
+                                kind: nemesis_oracle::ViolationKind::LinearizabilityViolation,
+                                message: format!("{verdict:?}"),
+                            }],
+                            None,
+                        ),
+                        nemesis_oracle::LinearizabilityVerdict::BudgetExceeded { .. } => {
+                            (Vec::new(), Some(format!("{verdict:?}")))
+                        }
+                    };
+                    let (tv, _) = TrialVerdict::finalize(
+                        history_path.display().to_string(),
+                        VmAccel::TcgIcount,
+                        FsType::Ext4,
+                        0,
+                        Some("check_history".into()),
+                        viols,
+                        explicit_inc,
+                        CoverageProof::default(),
+                        &CoverageRequirements::default(),
+                        ArtifactPaths::default(),
+                        None,
+                    );
+                    emit_check_md_if_requested(check_out.as_deref(), &tv, &default_redactor)?;
+                }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&verdict)?);
+                    print_scrubbed_json(&verdict, &default_redactor)?;
                 } else {
                     println!("[HISTORY CHECK] {verdict:?}");
                 }
@@ -2008,21 +2213,39 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     retries,
                 )
                 .await?;
+                if let Some(tv) = res.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+                }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    print_scrubbed_json(&res, &default_redactor)?;
                 } else {
-                    let tag = if res.reproduced_failure && res.kinds_match {
+                    let tag = if res.inconclusive {
+                        "INCONCLUSIVE"
+                    } else if res.reproduced_failure && res.kinds_match {
                         "REPRODUCED"
                     } else {
                         "REPLAY MISMATCH"
                     };
                     println!(
-                        "[{tag}] kind=cluster_seed wall={}ms attempts={} kinds_match={}",
-                        res.wall_ms, res.attempts_run, res.kinds_match
+                        "[{tag}] kind=cluster_seed wall={}ms attempts={} kinds_match={} inconclusive={}",
+                        res.wall_ms, res.attempts_run, res.kinds_match, res.inconclusive
                     );
-                    for v in &res.violations {
-                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    if let Some(reason) = &res.inconclusive_reason {
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            default_redactor.scrub_untrusted_output(reason)
+                        );
                     }
+                    for v in &res.violations {
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            default_redactor.scrub_untrusted_output(&v.message)
+                        );
+                    }
+                }
+                if res.inconclusive {
+                    return Ok(ExitCode::from(3));
                 }
                 if !res.reproduced_failure || !res.kinds_match {
                     bail!("cluster replay did not reproduce recorded failure kinds");
@@ -2139,21 +2362,35 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                 }
 
-                let res_out = replay_http_service_seed(
+                let mut replay_redactor = Redactor::new();
+                if let Some(svc) = service_override.as_ref() {
+                    replay_redactor = build_http_service_redactor(svc);
+                }
+                if !parsed_env_overrides.is_empty() {
+                    let env_map: BTreeMap<String, String> =
+                        parsed_env_overrides.iter().cloned().collect();
+                    replay_redactor.ingest_kv_map(&env_map);
+                }
+
+                let res_out = replay_http_service_seed_with_sidecars(
                     &assets,
                     &Arc::new(base_disk),
                     &seed_file,
                     exact_disk,
                     accel.to_override_for_http(),
                     service_override,
+                    parsed_sidecar_overrides,
                 )
                 .await;
                 if let Some(d) = tmp_override_dir {
                     let _ = fs::remove_dir_all(d);
                 }
                 let res = res_out?;
+                if let Some(tv) = res.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &replay_redactor)?;
+                }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    print_scrubbed_json(&res, &replay_redactor)?;
                 } else if verify_fix_mode {
                     let tag = if res.inconclusive {
                         "INCONCLUSIVE"
@@ -2167,10 +2404,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         res.wall_ms, res.kinds_match, res.inconclusive
                     );
                     if let Some(reason) = &res.inconclusive_reason {
-                        println!("  INCONCLUSIVE REASON: {reason}");
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            replay_redactor.scrub_untrusted_output(reason)
+                        );
                     }
                     for v in &res.violations {
-                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            replay_redactor.scrub_untrusted_output(&v.message)
+                        );
                     }
                 } else {
                     let tag = if res.inconclusive {
@@ -2185,10 +2429,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         exact_disk, res.wall_ms, res.kinds_match, res.inconclusive
                     );
                     if let Some(reason) = &res.inconclusive_reason {
-                        println!("  INCONCLUSIVE REASON: {reason}");
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            replay_redactor.scrub_untrusted_output(reason)
+                        );
                     }
                     for v in &res.violations {
-                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            replay_redactor.scrub_untrusted_output(&v.message)
+                        );
                     }
                 }
                 if verify_fix_mode {
@@ -2201,11 +2452,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     });
                 }
                 if res.inconclusive {
-                    let detail = res
-                        .inconclusive_reason
-                        .as_deref()
-                        .unwrap_or("oracle budget/coverage precondition unmet");
-                    bail!("HTTP service replay was inconclusive: {detail}");
+                    return Ok(ExitCode::from(3));
                 }
                 if !res.reproduced_failure || !res.kinds_match {
                     bail!("HTTP service replay did not reproduce recorded failure kinds");
@@ -2213,9 +2460,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            if binary.is_some() || image.is_some() || !parsed_env_overrides.is_empty() {
+            if binary.is_some()
+                || image.is_some()
+                || !parsed_env_overrides.is_empty()
+                || !parsed_sidecar_overrides.is_empty()
+            {
                 bail!(
-                    "--binary/--image/--env overrides are only supported for http_service_seed files ({})",
+                    "--binary/--image/--env/--sidecar overrides are only supported for http_service_seed files ({})",
                     seed_file.display()
                 );
             }
@@ -2233,6 +2484,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .await
                 .with_context(|| format!("replay failed for {}", seed_file.display()))?;
 
+            if let Some(tv) = res.trial_verdict.as_ref() {
+                emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+            }
+
             let strict_ok = if exact_disk {
                 res.reproduced_failure && res.exact_violation_kinds_match && res.exact_digest_match
             } else {
@@ -2240,22 +2495,41 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             };
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                print_scrubbed_json(&res, &default_redactor)?;
             } else {
-                let tag = if strict_ok {
+                let tag = if res.inconclusive {
+                    "INCONCLUSIVE"
+                } else if strict_ok {
                     "REPRODUCED"
                 } else {
                     "REPLAY MISMATCH"
                 };
                 println!(
-                    "[{tag}] mode={} wall={}ms kinds_match={} exact_digest_match={}",
-                    res.mode, res.wall_ms, res.exact_violation_kinds_match, res.exact_digest_match
+                    "[{tag}] mode={} wall={}ms kinds_match={} exact_digest_match={} inconclusive={}",
+                    res.mode,
+                    res.wall_ms,
+                    res.exact_violation_kinds_match,
+                    res.exact_digest_match,
+                    res.inconclusive
                 );
+                if let Some(reason) = &res.inconclusive_reason {
+                    println!(
+                        "  INCONCLUSIVE REASON: {}",
+                        default_redactor.scrub_untrusted_output(reason)
+                    );
+                }
                 for v in &res.verdict.violations {
-                    println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    println!(
+                        "  VIOLATION [{:?}]: {}",
+                        v.kind,
+                        default_redactor.scrub_untrusted_output(&v.message)
+                    );
                 }
             }
 
+            if res.inconclusive {
+                return Ok(ExitCode::from(3));
+            }
             if !strict_ok {
                 bail!(
                     "replay did not strictly match recorded failure (reproduced={}, kinds_match={}, digest_match={})",
@@ -2371,7 +2645,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             // Prepare output directory, clearing stale artifacts so passing runs never leak old bug.seed!
             let work_out = out_dir.unwrap_or_else(|| cfg_dir.join("nemesis-gate-out"));
             fs::create_dir_all(&work_out)?;
-            for stale in ["bug.seed", "bug.seed.cow.json", "trace.jsonl"] {
+            for stale in [
+                "bug.seed",
+                "bug.seed.cow.json",
+                "trace.jsonl",
+                "verdict.json",
+                "check.md",
+            ] {
                 let p = work_out.join(stale);
                 if p.exists() {
                     let _ = fs::remove_file(&p);
@@ -2459,6 +2739,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                 }
 
+                let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)
+                    .with_context(|| {
+                        format!(
+                            "failed expanding `${{ENV}}` placeholders in [service].headers for {:?}",
+                            svc_toml.name
+                        )
+                    })?;
                 let mut is_container_service = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
                 let service_spec = match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
                     (Some(bin_rel), None, None) => {
@@ -2495,6 +2782,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             data_mounts: Vec::new(),
                             ready_cmd: svc_toml.ready_cmd,
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
+                            headers: expanded_headers,
+                            setup_cmd: svc_toml.setup_cmd,
                         }
                     }
                     (None, Some(dir_rel), None) => {
@@ -2546,6 +2835,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             data_mounts: Vec::new(),
                             ready_cmd: svc_toml.ready_cmd,
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
+                            headers: expanded_headers,
+                            setup_cmd: svc_toml.setup_cmd,
                         }
                     }
                     (None, None, Some(img_spec)) => {
@@ -2589,11 +2880,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             data_mounts: merged.data_mounts,
                             ready_cmd: svc_toml.ready_cmd,
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
+                            headers: expanded_headers,
+                            setup_cmd: svc_toml.setup_cmd,
                         }
                     }
                     _ => bail!("[service] must set exactly one of `binary`, `pack_dir`, or `image`"),
                 };
                 let _ = is_container_service;
+                let svc_redactor = build_http_service_redactor(&service_spec);
 
                 // Auto-select 256 MiB ext4 base disk when a DB sidecar (e.g. Postgres 18) is configured.
                 let svc_base_disk = if needs_large_disk {
@@ -2623,42 +2917,70 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         format!("HTTP regression seed failed to run: {}", reg_path.display())
                     })?;
                     if res.inconclusive {
+                        if let Some(tv) = res.trial_verdict.as_ref() {
+                            emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
+                        }
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&res)?);
+                            print_scrubbed_json(&res, &svc_redactor)?;
                         } else {
                             let detail = res
                                 .inconclusive_reason
                                 .as_deref()
                                 .unwrap_or("oracle budget/coverage precondition unmet");
                             println!(
-                                "[GATE HTTP REGRESSION INCONCLUSIVE] regression seed {} was inconclusive: {detail}",
-                                reg_path.display()
+                                "[GATE HTTP REGRESSION INCONCLUSIVE] regression seed {} was inconclusive: {}",
+                                reg_path.display(),
+                                svc_redactor.scrub_untrusted_output(detail)
                             );
                         }
                         return Ok(ExitCode::from(3));
                     }
                     if res.reproduced_failure {
+                        if let Some(tv) = res.trial_verdict.as_ref() {
+                            emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
+                        }
                         if let Some(md_path) = &markdown {
-                            let md = dx::render_pack_gate_markdown(
-                                &svc_toml.name,
-                                false,
-                                &format!("{gate_accel:?}"),
-                                0,
-                                1,
-                                res.wall_ms,
-                                &res.violations,
-                                Some(&reg_path.display().to_string()),
+                            let reg_report = HttpGateReport {
+                                passed: false,
+                                budget_exceeded: false,
+                                inconclusive_reason: None,
+                                service_name: svc_toml.name.clone(),
+                                accel: gate_accel,
+                                live_transfers_attempted: 0,
+                                live_transfers_committed: 0,
+                                crash_states_evaluated: 1,
+                                crash_states_failed: 1,
+                                barriers_captured: 0,
+                                wall_ms: res.wall_ms,
+                                violations: res.violations.clone(),
+                                failure_signature: None,
+                                saved_seed: Some(reg_path.display().to_string()),
+                                has_exact_disk_patch: reg_path
+                                    .with_extension("seed.cow.json")
+                                    .is_file(),
+                                trial_verdict: res.trial_verdict.clone(),
+                            };
+                            let md = dx::render_http_gate_markdown(
+                                &reg_report,
+                                &config_file,
+                                &svc_redactor,
                             );
                             fs::write(md_path, md)?;
                         }
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&res)?);
+                            print_scrubbed_json(&res, &svc_redactor)?;
                         } else {
                             println!(
-                                "[GATE HTTP REGRESSION] PR re-introduced bug from {} ({:?})",
-                                reg_path.display(),
-                                res.violations
+                                "[GATE HTTP REGRESSION] PR re-introduced bug from {}",
+                                reg_path.display()
                             );
+                            for v in &res.violations {
+                                println!(
+                                    "  VIOLATION [{:?}]: {}",
+                                    v.kind,
+                                    svc_redactor.scrub_untrusted_output(&v.message)
+                                );
+                            }
                         }
                         return Ok(ExitCode::from(2));
                     }
@@ -2693,16 +3015,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 };
 
                 let report = run_http_service_gate(&assets, &svc_base_disk, &gate_cfg).await?;
+                if let Some(tv) = report.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
+                }
                 if let Some(md_path) = markdown {
-                    let md = dx::render_http_gate_markdown(&report, &config_file);
+                    let md = dx::render_http_gate_markdown(&report, &config_file, &svc_redactor);
                     fs::write(&md_path, md)?;
                 }
+                let is_inconclusive = report
+                    .trial_verdict
+                    .as_ref()
+                    .map(|tv| tv.is_inconclusive())
+                    .unwrap_or(report.budget_exceeded && report.violations.is_empty());
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    print_scrubbed_json(&report, &svc_redactor)?;
                 } else {
                     let st = if report.passed {
                         "PASS"
-                    } else if report.budget_exceeded && report.violations.is_empty() {
+                    } else if is_inconclusive {
                         "INCONCLUSIVE"
                     } else {
                         "BUG CAUGHT"
@@ -2717,11 +3047,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         report.barriers_captured,
                         (report.wall_ms as f64) / 1000.0
                     );
+                    if let Some(note) = report
+                        .trial_verdict
+                        .as_ref()
+                        .and_then(|tv| tv.coverage.partial_coverage_note.as_deref())
+                    {
+                        println!(
+                            "  PARTIAL COVERAGE (TCG): {}",
+                            svc_redactor.scrub_untrusted_output(note)
+                        );
+                    }
                     if let Some(reason) = &report.inconclusive_reason {
-                        println!("  INCONCLUSIVE REASON: {reason}");
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            svc_redactor.scrub_untrusted_output(reason)
+                        );
                     }
                     for v in &report.violations {
-                        println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            svc_redactor.scrub_untrusted_output(&v.message)
+                        );
                     }
                     if let Some(sp) = &report.saved_seed {
                         println!("  Bug seed saved: {sp} -> replay via `nemesis replay {sp}`");
@@ -2729,7 +3076,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
                 return Ok(if report.passed {
                     ExitCode::SUCCESS
-                } else if report.budget_exceeded && report.violations.is_empty() {
+                } else if is_inconclusive {
                     ExitCode::from(3)
                 } else {
                     ExitCode::from(2)
@@ -2790,22 +3137,61 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 )
                 .await
                 .with_context(|| format!("regression seed failed to run: {}", reg_path.display()))?;
-                if res.reproduced_failure {
+                if res.inconclusive {
+                    if let Some(tv) = res.trial_verdict.as_ref() {
+                        emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+                    }
                     if let Some(md_path) = &markdown {
                         let md = dx::render_pack_gate_markdown(
                             &target_toml.name,
                             false,
+                            res.inconclusive_reason.as_deref(),
+                            &format!("{resolved_accel:?}"),
+                            0,
+                            0,
+                            res.wall_ms,
+                            &[],
+                            Some(&reg_path.display().to_string()),
+                            &default_redactor,
+                        );
+                        fs::write(md_path, md)?;
+                    }
+                    if json {
+                        print_scrubbed_json(&res, &default_redactor)?;
+                    } else {
+                        let detail = res
+                            .inconclusive_reason
+                            .as_deref()
+                            .unwrap_or("coverage precondition unmet");
+                        println!(
+                            "[GATE REGRESSION INCONCLUSIVE] regression seed {} was inconclusive: {}",
+                            reg_path.display(),
+                            default_redactor.scrub_untrusted_output(detail)
+                        );
+                    }
+                    return Ok(ExitCode::from(3));
+                }
+                if res.reproduced_failure {
+                    if let Some(tv) = res.trial_verdict.as_ref() {
+                        emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+                    }
+                    if let Some(md_path) = &markdown {
+                        let md = dx::render_pack_gate_markdown(
+                            &target_toml.name,
+                            false,
+                            None,
                             &format!("{resolved_accel:?}"),
                             0,
                             1,
                             res.wall_ms,
                             &res.verdict.violations,
                             Some(&reg_path.display().to_string()),
+                            &default_redactor,
                         );
                         fs::write(md_path, md)?;
                     }
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        print_scrubbed_json(&res, &default_redactor)?;
                     } else {
                         println!(
                             "[GATE REGRESSION] PR re-introduced bug from {} ({:?})",
@@ -2842,6 +3228,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     output_dir: Some(work_out.clone()),
                 };
                 let (summary, fail_opt) = run_barrier_sweep(&assets, &base_disk, sweep_cfg).await?;
+                if let Some(tv) = summary.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+                }
+                let is_inconclusive = summary
+                    .trial_verdict
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_inconclusive());
+                let inc_reason = summary
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref());
                 if let Some(md_path) = &markdown {
                     let viols = fail_opt
                         .as_ref()
@@ -2849,18 +3246,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         .unwrap_or(&[]);
                     let md = dx::render_pack_gate_markdown(
                         &summary.target.short_name(),
-                        summary.failed_states == 0,
+                        summary.failed_states == 0 && !is_inconclusive,
+                        inc_reason,
                         "KVM",
                         summary.passed_states,
                         summary.failed_states,
                         summary.total_wall_ms,
                         viols,
                         summary.first_bug_seed_path.as_deref(),
+                        &default_redactor,
                     );
                     fs::write(md_path, md)?;
                 }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                    print_scrubbed_json(&summary, &default_redactor)?;
                 } else {
                     println!(
                         "[GATE KVM] target={} states={}/{} FAILED={} barriers={} nested={} wall={:.2}s",
@@ -2872,14 +3271,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         summary.nested_crashes_tested,
                         (summary.total_wall_ms as f64) / 1000.0
                     );
+                    if let Some(reason) = inc_reason {
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            default_redactor.scrub_untrusted_output(reason)
+                        );
+                    }
                     if let Some(sp) = &summary.first_bug_seed_path {
                         println!("  Bug seed saved: {sp}");
                     }
                 }
-                Ok(if summary.failed_states == 0 {
-                    ExitCode::SUCCESS
-                } else {
+                Ok(if summary.failed_states > 0 {
                     ExitCode::from(2)
+                } else if is_inconclusive {
+                    ExitCode::from(3)
+                } else {
+                    ExitCode::SUCCESS
                 })
             } else {
                 // Free CI (no /dev/kvm): explicitly warn when downsizing config for deterministic TCG smoke mode!
@@ -2907,6 +3314,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     seed: cfg_toml.sweep.base_seed,
                     policy: CrashPolicy::DropAllUnflushed,
                     accel: resolved_accel,
+                    fs_type: FsType::Ext4,
                     freeze_before_flush: None,
                     fault_schedule: None,
                     nested_crash: None,
@@ -2915,13 +3323,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     release_disk_before_crash: false,
                 };
                 let trial = run_trial(&assets, &base_disk, target_spec, wl, crash).await?;
+                if let Some(tv) = trial.report.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+                }
+                let is_inconclusive = trial
+                    .report
+                    .trial_verdict
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_inconclusive());
+                let inc_reason = trial
+                    .report
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref());
                 let seed_out = work_out.join("bug.seed");
-                if !trial.report.passed {
+                if !trial.report.passed && !is_inconclusive {
                     trial.write_bug_seed(&seed_out, true)?;
                     trial.write_trace_jsonl(&work_out.join("trace.jsonl"))?;
                 }
                 if let Some(md_path) = &markdown {
-                    let seed_s = if trial.report.passed {
+                    let seed_s = if trial.report.passed || is_inconclusive {
                         None
                     } else {
                         Some(seed_out.display().to_string())
@@ -2929,19 +3350,27 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     let md = dx::render_pack_gate_markdown(
                         &trial.report.target.short_name(),
                         trial.report.passed,
+                        inc_reason,
                         &format!("{resolved_accel:?}"),
                         usize::from(trial.report.passed),
-                        usize::from(!trial.report.passed),
+                        usize::from(!trial.report.passed && !is_inconclusive),
                         trial.report.total_wall_ms,
                         &trial.report.verdict.violations,
                         seed_s.as_deref(),
+                        &default_redactor,
                     );
                     fs::write(md_path, md)?;
                 }
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&trial.report)?);
+                    print_scrubbed_json(&trial.report, &default_redactor)?;
                 } else {
-                    let st = if trial.report.passed { "PASS" } else { "BUG CAUGHT" };
+                    let st = if trial.report.passed {
+                        "PASS"
+                    } else if is_inconclusive {
+                        "INCONCLUSIVE"
+                    } else {
+                        "BUG CAUGHT"
+                    };
                     println!(
                         "[GATE TCG {st}] target={} ack={}/{} recovered={} wall={}ms",
                         trial.report.target.short_name(),
@@ -2950,9 +3379,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         trial.report.recovered_count,
                         trial.report.total_wall_ms
                     );
+                    if let Some(reason) = inc_reason {
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            default_redactor.scrub_untrusted_output(reason)
+                        );
+                    }
                 }
                 Ok(if trial.report.passed {
                     ExitCode::SUCCESS
+                } else if is_inconclusive {
+                    ExitCode::from(3)
                 } else {
                     ExitCode::from(2)
                 })
@@ -3033,12 +3470,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 out_dir,
             };
             let report = run_cluster_trial(&assets, &base_disk, &cfg).await?;
+            if let Some(tv) = report.trial_verdict.as_ref() {
+                emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
+            }
+            let is_inconclusive = report
+                .trial_verdict
+                .as_ref()
+                .map(|tv| tv.is_inconclusive())
+                .unwrap_or(report.budget_exceeded && report.violations.is_empty());
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_scrubbed_json(&report, &default_redactor)?;
             } else {
                 let st = if report.passed {
                     "PASS"
-                } else if report.budget_exceeded && report.violations.is_empty() {
+                } else if is_inconclusive {
                     "INCONCLUSIVE"
                 } else {
                     "BUG CAUGHT"
@@ -3055,10 +3500,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     report.summary.total_wall_ms
                 );
                 for v in &report.violations {
-                    println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
+                    println!(
+                        "  VIOLATION [{:?}]: {}",
+                        v.kind,
+                        default_redactor.scrub_untrusted_output(&v.message)
+                    );
                 }
                 if report.budget_exceeded {
                     println!("  ORACLE BUDGET EXCEEDED: {:?}", report.linearizability);
+                }
+                if let Some(reason) = report
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.as_deref())
+                {
+                    println!(
+                        "  INCONCLUSIVE REASON: {}",
+                        default_redactor.scrub_untrusted_output(reason)
+                    );
                 }
                 if let Some(sp) = &report.saved_seed {
                     println!("  Cluster seed saved: {sp} -> replay via `nemesis replay {sp}`");
@@ -3066,7 +3525,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(if report.passed {
                 ExitCode::SUCCESS
-            } else if report.budget_exceeded && report.violations.is_empty() {
+            } else if is_inconclusive {
                 ExitCode::from(3)
             } else {
                 ExitCode::from(2)
@@ -3074,6 +3533,32 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Doctor { binary, json } => {
             let ok = dx::run_doctor(&cache_dir, binary.as_deref(), json)?;
+            if let Some(co) = check_out.as_deref() {
+                let tv = if ok {
+                    let (v, _) = TrialVerdict::finalize(
+                        "doctor",
+                        AccelArg::Auto.into(),
+                        FsType::Ext4,
+                        0,
+                        None,
+                        Vec::new(),
+                        None,
+                        CoverageProof::default(),
+                        &CoverageRequirements::default(),
+                        ArtifactPaths::default(),
+                        None,
+                    );
+                    v
+                } else {
+                    TrialVerdict::harness_error(
+                        "doctor",
+                        AccelArg::Auto.into(),
+                        0,
+                        "nemesis doctor checks failed — run `nemesis doctor` for fixes",
+                    )
+                };
+                emit_check_md_if_requested(Some(co), &tv, &default_redactor)?;
+            }
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -3098,8 +3583,38 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
             let vm_accel = VmAccel::from(accel);
             let report = net_smoke::run_net_smoke(&assets, &base_disk, vm_accel, seed).await?;
+            if check_out.is_some() {
+                let viols = if report.passed {
+                    Vec::new()
+                } else {
+                    vec![nemesis_oracle::Violation {
+                        kind: nemesis_oracle::ViolationKind::RecoveryHealthViolation,
+                        message: format!(
+                            "net-smoke failed: mesh={} asym_part={} dup={} dual_cut_reboot={}",
+                            report.full_mesh_ok,
+                            report.asymmetric_partition_ok,
+                            report.duplication_ok,
+                            report.dual_power_cut_reboot_ok
+                        ),
+                    }]
+                };
+                let (tv, _) = TrialVerdict::finalize(
+                    "net-smoke",
+                    vm_accel,
+                    FsType::Ext4,
+                    report.total_wall_ms,
+                    Some("net_smoke".into()),
+                    viols,
+                    None,
+                    CoverageProof::default(),
+                    &CoverageRequirements::default(),
+                    ArtifactPaths::default(),
+                    None,
+                );
+                emit_check_md_if_requested(check_out.as_deref(), &tv, &default_redactor)?;
+            }
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_scrubbed_json(&report, &default_redactor)?;
             } else {
                 println!(
                     "[NET-SMOKE {}] accel={} boot_3nodes={}ms mesh={} asym_part={} dup={} dual_cut_reboot={} total={}ms rx={} fwd={} bcast={} part_drop={} dup_frames={}",
@@ -3138,13 +3653,25 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    let check_out_on_err = cli.check_out.clone();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
     tokio::select! {
         res = run_cli(cli) => match res {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("Error: {e:?}");
+                let redactor = Redactor::default();
+                let scrubbed = redactor.scrub_untrusted_output(&format!("{e:#}"));
+                eprintln!("Error: {scrubbed}");
+                if let Some(co) = check_out_on_err.as_deref() {
+                    let tv = TrialVerdict::harness_error(
+                        "nemesis",
+                        AccelArg::Auto.into(),
+                        0,
+                        scrubbed,
+                    );
+                    let _ = write_check_md_atomic(co, &tv, &redactor);
+                }
                 ExitCode::FAILURE
             }
         },

@@ -15,7 +15,9 @@ use crate::linearizability::{
     check_linearizability, HistoryOp, KvOp, KvOutput, LinearizabilityVerdict, OpOutcome,
 };
 use crate::oracle::{Violation, ViolationKind};
-use crate::schema::SCHEMA_VERSION;
+use crate::artifacts::ArtifactResolver;
+use crate::schema::{FsType, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
+use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot,
@@ -302,6 +304,8 @@ pub struct ClusterSeed {
     pub exact_disks_patch_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_history_file: Option<String>,
+    #[serde(default, skip_serializing_if = "FsType::is_default")]
+    pub fs_type: FsType,
 }
 
 /// Sidecar holding exact post-crash `CowDiskPatch`es per server node (`cluster.seed.disks.json`).
@@ -324,6 +328,9 @@ pub struct ClusterTrialReport {
     pub failure_signature: Option<ClusterFailureSignature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_seed: Option<String>,
+    /// Canonical sealed v2 verdict (`RC-B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 #[derive(Debug, Clone)]
@@ -346,9 +353,15 @@ pub enum ClusterReplayMode {
 pub struct ClusterReplayResult {
     pub reproduced_failure: bool,
     pub kinds_match: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
     pub wall_ms: u64,
     pub attempts_run: usize,
     pub violations: Vec<Violation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 struct LiveServerNode {
@@ -1431,6 +1444,20 @@ pub async fn run_cluster_trial(
         }
     }
 
+    // Collect aggregate NBD eviction/drop counters across all server nodes BEFORE tearing down.
+    let mut cluster_evicted_bytes: u64 = 0;
+    let mut cluster_barriers_dropped: u64 = 0;
+    let mut cluster_trace_dropped: u64 = 0;
+    let mut cluster_nbd_writes: u64 = 0;
+    for node in guard.servers.values() {
+        if let Some(nbd) = &node.nbd {
+            cluster_evicted_bytes = cluster_evicted_bytes.saturating_add(nbd.volatile_bytes_evicted());
+            cluster_barriers_dropped = cluster_barriers_dropped.saturating_add(nbd.barriers_dropped());
+            cluster_trace_dropped = cluster_trace_dropped.saturating_add(nbd.trace_events_dropped());
+            cluster_nbd_writes = cluster_nbd_writes.saturating_add(nbd.writes_seen());
+        }
+    }
+
     let switch_stats = guard.teardown().await;
 
     // Run pure-Rust Porcupine / Wing-Gong Linearizability Oracle on full recorded history!
@@ -1473,8 +1500,38 @@ pub async fn run_cluster_trial(
         LinearizabilityVerdict::Linearizable { .. } => {}
     }
 
-    let passed = violations.is_empty() && !budget_exceeded;
     let total_wall_ms = total_start.elapsed().as_millis() as u64;
+    let (cluster_verdict, _) = TrialVerdict::finalize(
+        cfg.target.name.clone(),
+        cfg.accel,
+        FsType::Ext4,
+        total_wall_ms,
+        Some("cluster".to_string()),
+        violations.clone(),
+        None,
+        CoverageProof {
+            ops_attempted: ops_attempted as u64,
+            ops_committed: ops_ok as u64,
+            nbd_writes_workload: cluster_nbd_writes,
+            barriers_dropped: cluster_barriers_dropped,
+            volatile_bytes_evicted: cluster_evicted_bytes,
+            trace_events_dropped: cluster_trace_dropped,
+            crash_states_evaluated: 1,
+            crash_states_failed: usize::from(!violations.is_empty()),
+            oracle_budget_exceeded: budget_exceeded,
+            ..Default::default()
+        },
+        &CoverageRequirements {
+            min_committed_ops: 0,
+            require_nbd_writes: false,
+            require_crash_states_evaluated: true,
+            ..Default::default()
+        },
+        ArtifactPaths::default(),
+        None,
+    );
+    let passed = cluster_verdict.is_pass();
+    let budget_exceeded = budget_exceeded || cluster_verdict.is_inconclusive();
     let summary = ClusterRunDigest {
         ops_attempted,
         ops_ok,
@@ -1532,7 +1589,7 @@ pub async fn run_cluster_trial(
             let mut sanitized_target = cfg.target.clone();
             if !sanitized_target.server_config_json.trim().is_empty() {
                 sanitized_target.server_config_json =
-                    crate::http_gate::redact_json_string_secrets(&sanitized_target.server_config_json);
+                    crate::redact::redact_json_string_secrets(&sanitized_target.server_config_json);
             }
             let seed = ClusterSeed {
                 schema_version: SCHEMA_VERSION,
@@ -1549,12 +1606,15 @@ pub async fn run_cluster_trial(
                 summary: summary.clone(),
                 exact_disks_patch_file: sidecar_name,
                 recorded_history_file: Some(hist_name),
+                fs_type: FsType::Ext4,
             };
             std::fs::write(&seed_path, serde_json::to_string_pretty(&seed)?)?;
             saved_seed = Some(seed_path.display().to_string());
         }
     }
 
+    let mut cluster_verdict = cluster_verdict;
+    cluster_verdict.artifacts.bug_seed = saved_seed.clone();
     Ok(ClusterTrialReport {
         passed,
         budget_exceeded,
@@ -1565,6 +1625,7 @@ pub async fn run_cluster_trial(
         summary,
         failure_signature,
         saved_seed,
+        trial_verdict: Some(cluster_verdict),
     })
 }
 
@@ -1934,14 +1995,24 @@ pub async fn replay_cluster_seed(
         seed.kind
     );
     anyhow::ensure!(
-        seed.schema_version == SCHEMA_VERSION,
-        "unsupported cluster.seed schema_version {} (expected {})",
+        (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version),
+        "unsupported cluster.seed schema_version {} (supported {}..={})",
         seed.schema_version,
+        MIN_SUPPORTED_SCHEMA_VERSION,
         SCHEMA_VERSION
     );
     validate_topology(&seed.topology)?;
     let accel = accel_override.unwrap_or(seed.accel);
-    let tools_path = resolve_seed_tools_path(seed_path, &seed.target.tools_img);
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let tools_path = ArtifactResolver::new(
+        cache_dir.map(Path::to_path_buf),
+        seed_path.parent().map(Path::to_path_buf),
+    )
+    .resolve_path(
+        &seed.target.tools_img,
+        seed.tools_sha256.as_deref(),
+        None,
+    );
     if !tools_path.is_file() {
         bail!(
             "cluster seed references missing tools_img {}",
@@ -1976,6 +2047,9 @@ pub async fn replay_cluster_seed(
         ClusterReplayMode::LiveEndToEnd => {
             let max_tries = retries.max(1);
             let mut last_violations = Vec::new();
+            let mut last_inconclusive = false;
+            let mut last_inconclusive_reason = None;
+            let mut last_tv = None;
             for attempt in 1..=max_tries {
                 let mut target = seed.target.clone();
                 target.tools_img = tools_path.display().to_string();
@@ -1999,20 +2073,42 @@ pub async fn replay_cluster_seed(
                         return Ok(ClusterReplayResult {
                             reproduced_failure: true,
                             kinds_match,
+                            inconclusive: false,
+                            inconclusive_reason: None,
                             wall_ms: start.elapsed().as_millis() as u64,
                             attempts_run: attempt,
                             violations: report.violations,
+                            trial_verdict: report.trial_verdict,
                         });
                     }
                 }
+                last_inconclusive = report.budget_exceeded
+                    || report
+                        .trial_verdict
+                        .as_ref()
+                        .is_some_and(|tv| tv.is_inconclusive());
+                last_inconclusive_reason = report
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.clone())
+                    .or_else(|| {
+                        report.budget_exceeded.then(|| {
+                            "Porcupine linearizability search budget exceeded during cluster replay"
+                                .to_string()
+                        })
+                    });
                 last_violations = report.violations;
+                last_tv = report.trial_verdict;
             }
             Ok(ClusterReplayResult {
                 reproduced_failure: false,
                 kinds_match: false,
+                inconclusive: last_inconclusive,
+                inconclusive_reason: last_inconclusive_reason,
                 wall_ms: start.elapsed().as_millis() as u64,
                 attempts_run: max_tries,
                 violations: last_violations,
+                trial_verdict: last_tv,
             })
         }
         ClusterReplayMode::ExactDisks => {
@@ -2148,9 +2244,12 @@ pub async fn replay_cluster_seed(
             Ok(ClusterReplayResult {
                 reproduced_failure: reproduced,
                 kinds_match,
+                inconclusive: false,
+                inconclusive_reason: None,
                 wall_ms: start.elapsed().as_millis() as u64,
                 attempts_run: 1,
                 violations,
+                trial_verdict: None,
             })
         }
     }
@@ -2171,20 +2270,6 @@ pub fn check_cluster_history_file(history_path: &Path) -> Result<Linearizability
         ops.push(op);
     }
     Ok(check_linearizability(&ops))
-}
-
-fn resolve_seed_tools_path(seed_path: &Path, tools_img: &str) -> PathBuf {
-    let p = PathBuf::from(tools_img);
-    if p.is_absolute() || p.is_file() {
-        return p;
-    }
-    if let Some(parent) = seed_path.parent() {
-        let joined = parent.join(&p);
-        if joined.is_file() {
-            return joined;
-        }
-    }
-    p
 }
 
 /// Concurrently poll a Vec of `Result<T>` futures via `JoinSet` (auto-aborts on drop; panics return `Err`).

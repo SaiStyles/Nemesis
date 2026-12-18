@@ -1,7 +1,7 @@
 # Nemesis — Root Context Contract (ICM)
 
 ## Mission
-Open-core (Apache-2.0) local-first, 100% rootless deterministic crash-consistency, chaos-replay, and AI-PR verification engine for unmodified Linux binaries and OCI containers.
+Open-core (Apache-2.0) local-first, 100% rootless microVM crash-consistency, fault-injection, and exact-disk replay engine for unmodified Linux binaries, databases, and OCI containers.
 
 ## Non-Negotiable Technical Invariants
 1. **Zero `sudo`, zero Docker, zero host kernel patches, zero host `/dev/nbd0`.**
@@ -9,10 +9,14 @@ Open-core (Apache-2.0) local-first, 100% rootless deterministic crash-consistenc
 3. **Faithful Linux/NVMe storage barrier semantics:**
    - All block I/O is strictly 512B sector-aligned (no sub-sector live-RMW byte smuggling).
    - `NBD_CMD_FLUSH` commits all prior completed volatile writes to durable storage.
-   - `NBD_CMD_FLAG_FUA` commits *only* that write's sectors and prunes shadowed earlier volatile sectors.
-   - `CrashPolicy::TornWrite4K` never splits a 4 KiB NVMe/EBS atomic page; `NbdFaultSchedule` injects live block `EIO` (note: QEMU `virtio-blk` maps wire NBD `ENOSPC` to guest `-EIO`, while Protocol v7 `FillDisk`/`ReleaseDisk` delivers true guest Linux VFS `-ENOSPC` without mutating NBD barriers).
-   - Rebooted post-crash disks normalize durable sector `seq = 0` so new boot writes cleanly supersede crashed blocks.
-4. **Machine-readable, versioned external artifacts** (`bug.seed` / `http_service_seed` / `cluster_seed` JSON v1 `<5 KB`, chronological `trace.jsonl` v1, `cluster-history.jsonl`, `RunReport` JSON v1, `SweepSummary` JSON v1, `GuidedSearchReport` JSON v1, `HttpServiceGateReport` JSON v1, `ClusterTrialReport` JSON v1) and byte-reproducible guest/pack images (`SOURCE_DATE_EPOCH` + pinned Alpine `mke2fs 1.47.4` & `debugfs 1.47.4` rootless uid/gid/timestamp normalization).
+   - `NBD_CMD_FLAG_FUA` commits *only* that write's sectors and prunes shadowed earlier volatile sectors; multi-page (`> 4 KiB`) FUA writes also record pre-FUA barriers (`is_fua = true`) so `O_DIRECT | O_DSYNC` writes can be torn across 4 KiB boundaries.
+   - `CrashPolicy::TornWrite4K` never splits a 4 KiB NVMe/EBS atomic page; `NbdFaultSchedule` injects live block `EIO` (note: QEMU `virtio-blk` maps wire NBD `ENOSPC` to guest `-EIO`, while Protocol v7 `FillDisk`/`ReleaseDisk` delivers true guest Linux VFS `-ENOSPC` without mutating NBD barriers, detecting non-root child processes via `/proc/[0-9]*/status`).
+   - Rebooted post-crash disks normalize durable sector `seq = 0` so new boot writes cleanly supersede crashed blocks, and `reset_to_durable` clears stale barriers.
+4. **Sealed verdicts & versioned artifacts (`SCHEMA_VERSION = 2`, backward-compatible read of `v1..=v2`):**
+   - `TrialVerdict` (`verdict.rs`) with private `PassProof` enforces every soundness precondition (`volatile_bytes_evicted == 0`, `barriers_dropped == 0`, `trace_events_dropped == 0`, non-zero committed ops & disk writes, armed faults/freezes fired, `volatile_ops_torn > 0` for torn modes, accel parity) before minting `Pass` (`exit 0`), returning `Inconclusive` (`exit 3`) on unmet preconditions or `MisconfiguredDataMount`, `Fail` (`exit 2`) on real violations, and `HarnessError` (`exit 1`) on runtime errors.
+   - Single-boundary `Redactor` (`redact.rs`) scrubs all external sinks (`bug.seed`, `verdict.json`, `trace.jsonl`, `summary.md`, `check.md`, CLI stdout, `--json`) with env-taint tracking + pattern scrubbing + ANSI/CSI stripping.
+   - Native `--check-out <path>` emits atomic redacted ICM `check.md` (`<= 6144 B`, Line-1 grammar `pass` / `fail: violation: ...` / `fail: inconclusive: ...` / `fail: harness_error: ...`).
+   - Portable `ArtifactResolver` (`artifacts.rs`) strips host-absolute cache prefixes and resolves packs/EROFS images by `--sidecar`, direct path, SHA-256 index, seed dir, or cache rebase.
 
 ## Active Workspace Map
 - `scripts/build-guest.sh` — Hermetic, byte-reproducible, SHA-256 pinned Alpine v3.25.1 (`linux-virt 7.3.9` + `sqlite 3.54.1` + `e2fsprogs 1.47.4` + `erofs-utils 1.9.4` + `erofs.ko`/`overlay.ko`/`virtio-rng.ko`/`virtio_net.ko`) `microvm` initramfs, 32 MiB & 256 MiB ext4 base disks, read-only `tools-duckdb.img`, and staged pinned host `mke2fs`/`debugfs`/`mkfs.erofs`.
@@ -25,8 +29,8 @@ Open-core (Apache-2.0) local-first, 100% rootless deterministic crash-consistenc
 - `crates/nemesis-vm` — Supervised QEMU `microvm` (`KVM`, `TcgFast` MTTCG, and deterministic `TcgIcount`) launcher, 192 MiB RAM floor, `virtio-rng-device`, strict 8-slot `virtio-mmio` cap, `serial=nemesis-c0..c3` OCI EROFS disks, `id`-demuxed `MultiplexedVm`, dynamic per-RPC timeouts, `SIGKILL` power-cut & recovery booter.
 - `crates/nemesis-guest-agent` — Static `x86_64-unknown-linux-musl` guest daemon (`PersistentSqlCli`, `PersistentPackAdapter`, `ManagedService`, rootless `CLONE_NEWNS|CLONE_NEWPID` EROFS+tmpfs+overlayfs container pod runtime + `setns` `ContainerExec`, built-in `@http`, `ClientWorkerPool`, ext4 health telemetry).
 - `crates/nemesis-search` — UCB1 Guided Fault Optimizer (`BarrierClass` structural priors + novelty/violation rewards).
-- `crates/nemesis-oracle` — Versioned v1 schemas, crash-consistency oracles, Porcupine linearizability oracle (`linearizability.rs`), Conservation/Idempotency ledger oracle (`ledger.rs`), 0-FP generic webhook/CRUD oracle (`webhook.rs`), 3-node cluster chaos (`cluster.rs`), zero-adapter HTTP & OCI Pod merge gate (`http_gate.rs` with Zero-Write Blindspot Guard & `bug.seed` secret redaction), parallel KVM sweeps, and `ddmin` shrinker.
-- `crates/nemesis-cli` — User-facing `nemesis` CLI (`run`, `campaign`, `sweep`, `search`, `cluster`, `replay [--binary|--image]`, `inspect`, `pack`, `oci-import`, `gate`, `doctor`, `init`, `net-smoke`).
-- `nemesis-action/`, `.github/workflows/release.yml`, & `examples/` — Composite GitHub Action (3-line `/dev/kvm` unlock, prebuilt static musl + `guest-core` download, fork-safe sticky PR comment bot + AI-agent repair instructions) + Python 3.12/SQLite WAL, Node 22/Postgres 18 Pod, and Rust HTTP Ledger PR gate examples.
+- `crates/nemesis-oracle` — Versioned v2 schemas (v1-compatible), sealed `TrialVerdict` + native `--check-out check.md` (`verdict.rs`), unified env-taint `Redactor` (`redact.rs`), SHA-first `ArtifactResolver` (`artifacts.rs`), crash-consistency oracles, Porcupine linearizability oracle (`linearizability.rs`), Conservation/Idempotency ledger oracle (`ledger.rs`), 0-FP generic webhook/CRUD oracle (`webhook.rs`), 3-node cluster chaos (`cluster.rs`), zero-adapter HTTP & OCI Pod merge gate (`http_gate.rs` with `[service].headers`, `setup_cmd`, `verdict.json`, `trace.jsonl`), parallel KVM sweeps, and `ddmin` shrinker.
+- `crates/nemesis-cli` — User-facing `nemesis` CLI with global `--check-out <path>` (`run`, `campaign`, `sweep`, `search`, `cluster`, `replay [--binary|--image|--sidecar|--env]`, `inspect`, `pack`, `oci-import`, `gate`, `doctor`, `init`, `net-smoke`).
+- `nemesis-action/`, `.github/workflows/release.yml`, & `examples/` — SHA-pinned Composite GitHub Action (3-line `/dev/kvm` unlock, prebuilt static musl + `guest-core` download via `zstd -dc | tar`, `--check-out check.md` + `verdict.json`, fork-safe sticky PR comment bot + AI-agent repair instructions) + Python 3.12/SQLite WAL, Node 22/Postgres 18 Pod, and Rust HTTP Ledger PR gate examples.
 - `_shared/change-impact.md` — Cross-crate schema & wire-protocol impact table.
-- `docs/` — Phase-0 audit, Week-2/3/4/5 hunt reports, filed upstream disclosures (`qdrant#12243`, `prometheus#20932`, `meilisearch#6813`, `weaviate#14378`, `inngest#5492`/`#5335`, `turso#12816`, `valkey#1148`, `tantivy#3276`), and committed `<5 KB` `.seed` reproducers.
+- `docs/` — 4-wave `Nemesis × ICM` blueprint (`docs/ROADMAP.md`), Phase-0 audit, Week-2/3/4/5 hunt reports, filed upstream disclosures (`qdrant#12243`, `prometheus#20932`, `meilisearch#6813`, `weaviate#14378`, `inngest#5492`/`#5335`, `turso#12816`, `valkey#1148`, `tantivy#3276`), and committed `<5 KB` `.seed` reproducers.

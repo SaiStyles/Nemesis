@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain (rust-toolchain.toml)
         run: |
@@ -39,7 +39,7 @@ jobs:
           fi
 
       - name: Cache Cargo, download artifacts & ledger target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -114,6 +114,20 @@ jobs:
                   toml_txt = open(f"{work}/go/nemesis.toml", encoding="utf-8").read()
                   assert '"./demo-go"' in toml_txt, f"Go binary name not inferred in {toml_txt}"
           print("[OK] Action YAML and nemesis init workflow/build schemas verified for Python, Rust, and Go.")
+          PY
+          python3 - <<'PY'
+          import re, subprocess, tempfile, yaml
+          with open(".github/workflows/release.yml", "r", encoding="utf-8") as f:
+              rel = yaml.safe_load(f)
+          steps = rel["jobs"]["build-release"]["steps"]
+          pkg = next(s["run"] for s in steps if "Package release tarballs" in s.get("name", ""))
+          m = re.search(r"cat > \"\$DIST/install\.sh\" <<'INSTALL_EOF'\n(.*?)\nINSTALL_EOF", pkg, re.S)
+          assert m, "install.sh heredoc not found in release.yml"
+          with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=True) as tf:
+              tf.write(m.group(1) + "\n")
+              tf.flush()
+              subprocess.run(["bash", "-n", tf.name], check=True)
+          print("[OK] Generated release install.sh passes bash -n syntax check.")
           PY
 
       - name: Validate All Committed Reproducer Seeds & Offline Linearizability Oracle
@@ -201,15 +215,23 @@ jobs:
             "$WORK/ci-http-buggy.toml" > "$WORK/ci-http-fixed.toml"
 
           set +e
-          ./target/release/nemesis gate "$WORK/ci-http-buggy.toml" --accel auto --jobs 1 --out-dir "$WORK/out-buggy"
+          ./target/release/nemesis --check-out "$WORK/out-buggy/check.md" gate "$WORK/ci-http-buggy.toml" --accel auto --jobs 1 --out-dir "$WORK/out-buggy"
           HTTP_BUG_RC=$?
           set -e
           echo "HTTP buggy PR gate exit code: ${HTTP_BUG_RC}"
           test "${HTTP_BUG_RC}" -eq 2
           test -f "$WORK/out-buggy/bug.seed"
+          test -f "$WORK/out-buggy/verdict.json"
+          test -f "$WORK/out-buggy/check.md"
           test "$(wc -c < "$WORK/out-buggy/bug.seed")" -lt 5120
+          test "$(wc -c < "$WORK/out-buggy/check.md")" -le 6144
+          head -n1 "$WORK/out-buggy/check.md" | grep -q '^fail: violation: '
 
-          ./target/release/nemesis gate "$WORK/ci-http-fixed.toml" --accel auto --jobs 1 --out-dir "$WORK/out-fixed"
+          ./target/release/nemesis --check-out "$WORK/out-fixed/check.md" gate "$WORK/ci-http-fixed.toml" --accel auto --jobs 1 --out-dir "$WORK/out-fixed"
+          test -f "$WORK/out-fixed/verdict.json"
+          test -f "$WORK/out-fixed/check.md"
+          test "$(wc -c < "$WORK/out-fixed/check.md")" -le 6144
+          test "$(head -n1 "$WORK/out-fixed/check.md")" = "pass"
 
       - name: Verify Zero Leaked QEMU Processes & Temp Dirs
         run: |

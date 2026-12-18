@@ -4,9 +4,9 @@
 [![Release](https://img.shields.io/github/v/release/SaiStyles/Nemesis)](https://github.com/SaiStyles/Nemesis/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-An open-source, rootless crash-consistency and chaos testing engine for unmodified Linux binaries, databases, and OCI containers.
+An open-source, rootless microVM crash-consistency and fault-injection CI engine for unmodified Linux binaries, databases, and OCI containers.
 
-Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file (plus an optional `.cow.json` crashed-disk sidecar) that replays the failure deterministically in seconds on any Linux laptop or in GitHub Actions.
+Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file (plus an optional `.cow.json` crashed-disk sidecar) that replays the exact crashed disk bit-identically (`--exact-disk`) on any Linux laptop or in GitHub Actions, alongside machine-readable `verdict.json` and compact redacted `--check-out check.md` outputs. *(Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism; exact-disk replay reproduces the captured crashed block image deterministically.)*
 
 ## How it works
 
@@ -77,7 +77,7 @@ jobs:
 When a PR fails, Nemesis posts a sticky PR comment with the violation, attaches the `<5 KB` `bug.seed` (with secrets scrubbed), and lets you or a coding agent run a best-effort fix check locally in one command (for full coverage, run `nemesis gate` before merging):
 
 ```bash
-docker save my-app:fixed | nemesis oci-import --name my-app-fixed
+docker save my-app:fixed | nemesis oci-import - --name my-app-fixed
 nemesis replay bug.seed --image oci:my-app-fixed
 ```
 
@@ -164,6 +164,7 @@ Nemesis also reproduced two clean-restart durability bugs on the official **`inn
 
 ## Documentation
 
+- Architecture roadmap (Nemesis × ICM 4-Wave Blueprint): [docs/ROADMAP.md](docs/ROADMAP.md)
 - Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
 - Posted upstream disclosures (including Inngest `#5492` & `#5335`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
 - Workspace context map: [CONTEXT.md](CONTEXT.md)

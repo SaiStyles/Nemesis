@@ -49,6 +49,9 @@ outputs:
   bug-seed:
     description: "Path to generated bug.seed if a violation was caught"
     value: ${{ steps.gate.outputs.bug_seed }}
+  check-md:
+    description: "Path to compact redacted ICM check.md verdict (<=6144 B)"
+    value: ${{ steps.gate.outputs.check_md }}
 
 runs:
   using: "composite"
@@ -174,9 +177,9 @@ runs:
               printf '%s\n' "$MATCHED" | sha256sum -c -
             )
             mkdir -p "$INPUT_CACHE_DIR/bin"
-            tar --zstd -xf "$DL_TMP/${CLI_TAR}" -C "$INPUT_CACHE_DIR/bin"
+            zstd -dc "$DL_TMP/${CLI_TAR}" | tar -xf - -C "$INPUT_CACHE_DIR/bin"
             chmod 0755 "$BIN_PATH"
-            tar --zstd -xf "$DL_TMP/${GUEST_TAR}" -C "$INPUT_CACHE_DIR"
+            zstd -dc "$DL_TMP/${GUEST_TAR}" | tar -xf - -C "$INPUT_CACHE_DIR"
             printf '%s\n' "$RESOLVED_VERSION" > "$STAMP_FILE"
             echo "Provisioned prebuilt Nemesis (${RESOLVED_VERSION}) + guest-core in zero-Rust mode."
           fi
@@ -217,12 +220,13 @@ runs:
         GITHUB_EVENT_NAME: ${{ github.event_name }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_JOB_ID: ${{ github.job }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set +e
         mkdir -p "$INPUT_OUT_DIR"
-        rm -f "$INPUT_OUT_DIR/summary.md"
-        "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" gate "$INPUT_CONFIG" \
+        rm -f "$INPUT_OUT_DIR/summary.md" "$INPUT_OUT_DIR/check.md"
+        "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" --check-out "$INPUT_OUT_DIR/check.md" gate "$INPUT_CONFIG" \
           --accel "$INPUT_ACCEL" \
           --out-dir "$INPUT_OUT_DIR" \
           --markdown "$INPUT_OUT_DIR/summary.md"
@@ -233,6 +237,13 @@ runs:
           cat "$INPUT_OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
         fi
         echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
+        if [ -f "$INPUT_OUT_DIR/check.md" ]; then
+          {
+            echo "check_md<<NEMESIS_EOF_CHECK"
+            printf '%s/check.md\n' "$INPUT_OUT_DIR"
+            echo "NEMESIS_EOF_CHECK"
+          } >> "$GITHUB_OUTPUT"
+        fi
         if [ "$RC" -eq 2 ] && [ -f "$INPUT_OUT_DIR/bug.seed" ]; then
           {
             echo "bug_seed<<NEMESIS_EOF_SEED"
@@ -244,7 +255,7 @@ runs:
         ART_NAME="$INPUT_ARTIFACT_NAME"
         if [ -z "$ART_NAME" ]; then
           SAFE_CFG="$(printf '%s' "$INPUT_CONFIG" | tr -c 'A-Za-z0-9_-' '-')"
-          ART_NAME="nemesis-bug-seed-${GITHUB_JOB_ID}-${SAFE_CFG}"
+          ART_NAME="nemesis-bug-seed-${GITHUB_JOB_ID}-${SAFE_CFG}-a${GITHUB_RUN_ATTEMPT:-1}"
         fi
         {
           echo "artifact_name<<NEMESIS_EOF_ART"
@@ -279,12 +290,14 @@ runs:
 
     - name: Upload <5 KB bug.seed reproducer artifact on violation
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ steps.gate.outputs.artifact_name }}
         path: |
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json
           ${{ inputs.out-dir }}/trace.jsonl
+          ${{ inputs.out-dir }}/verdict.json
+          ${{ inputs.out-dir }}/check.md
           ${{ inputs.out-dir }}/summary.md
         if-no-files-found: ignore

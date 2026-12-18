@@ -5,7 +5,44 @@ use nemesis_vm::{KvSyncMode, VmAccel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsType {
+    #[default]
+    Ext4,
+    Xfs,
+}
+
+impl FsType {
+    pub fn is_default(&self) -> bool {
+        matches!(self, FsType::Ext4)
+    }
+}
+
+/// Optional semantic barrier anchor (v2 extension slot, populated in Wave 2) replacing
+/// brittle absolute `flush_epoch_after` matching on verify-fix replays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrierAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_marker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent_hash: Option<String>,
+}
+
+/// Content-addressed artifact pointer (`RC-A`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRef {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
 
 fn validate_confined_rel_path(field: &str, p: &str) -> Result<()> {
     ensure!(!p.trim().is_empty(), "{field} cannot be empty");
@@ -263,6 +300,9 @@ pub struct CrashSpec {
     /// If true, unlink the ENOSPC filler file before power-cut/reboot so recovery boots with free space.
     #[serde(default, skip_serializing_if = "is_false")]
     pub release_disk_before_crash: bool,
+    /// Data filesystem type (v2 extension slot; defaults to `ext4` for v1 seeds).
+    #[serde(default, skip_serializing_if = "FsType::is_default")]
+    pub fs_type: FsType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +332,8 @@ pub struct FailureSignature {
     pub integrity_ok: bool,
     pub mount_ok: bool,
     pub digest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_anchor: Option<BarrierAnchor>,
 }
 
 /// Self-contained `<5 KB` versioned bug reproducer artifact (`nemesis replay bug.seed`).
@@ -386,9 +428,10 @@ impl CrashSpec {
 impl BugSeed {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.schema_version == SCHEMA_VERSION,
-            "unsupported bug.seed schema_version {} (expected {})",
+            (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&self.schema_version),
+            "unsupported bug.seed schema_version {} (supported {}..={})",
             self.schema_version,
+            MIN_SUPPORTED_SCHEMA_VERSION,
             SCHEMA_VERSION
         );
         self.target.validate()?;
@@ -425,6 +468,9 @@ pub struct RunReport {
     pub verdict: OracleVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shrink: Option<crate::shrink::ShrinkReport>,
+    /// Canonical sealed v2 verdict (`RC-B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<crate::verdict::TrialVerdict>,
 }
 
 /// Summary report emitted by `nemesis sweep` (NBD-Barrier CoW Branching + optional Nested Recovery Crashes).
@@ -447,6 +493,9 @@ pub struct SweepSummary {
     pub policy_counts: BTreeMap<String, usize>,
     pub total_wall_ms: u64,
     pub first_bug_seed_path: Option<String>,
+    /// Canonical sealed v2 verdict (`RC-B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<crate::verdict::TrialVerdict>,
 }
 
 /// Versioned chronological NDJSON record for `trace.jsonl`.

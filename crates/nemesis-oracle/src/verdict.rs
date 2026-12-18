@@ -1,0 +1,637 @@
+//! Sealed `TrialVerdict` / `CoverageProof` contract (`RC-B`) & native ICM `check.md` emitter.
+//!
+//! No execution path can mint `VerdictStatus::Pass` without passing EVERY soundness precondition
+//! (zero NBD volatile evictions, zero dropped barriers/trace events, non-zero committed ops &
+//! disk writes when required, armed faults/freezes actually fired, oracle budget within bounds,
+//! and KVM/TCG accelerator parity).
+
+use crate::oracle::Violation;
+use crate::redact::{cap_utf8_bytes, Redactor};
+use crate::schema::{FsType, SCHEMA_VERSION};
+use anyhow::{Context, Result};
+use nemesis_vm::VmAccel;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Maximum byte budget for ICM `check.md` (`<= 6144 B` / `< 1.5k` tokens).
+pub const MAX_CHECK_MD_BYTES: usize = 6144;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictStatus {
+    Pass,
+    Fail,
+    Inconclusive,
+    HarnessError,
+}
+
+impl VerdictStatus {
+    pub fn exit_code(self) -> u8 {
+        match self {
+            VerdictStatus::Pass => 0,
+            VerdictStatus::HarnessError => 1,
+            VerdictStatus::Fail => 2,
+            VerdictStatus::Inconclusive => 3,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerdictStatus::Pass => "pass",
+            VerdictStatus::Fail => "fail",
+            VerdictStatus::Inconclusive => "inconclusive",
+            VerdictStatus::HarnessError => "harness_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoverageProof {
+    pub ops_attempted: u64,
+    pub ops_committed: u64,
+    pub nbd_writes_workload: u64,
+    pub barriers_captured: usize,
+    pub barriers_evaluated: usize,
+    pub barriers_dropped: u64,
+    pub volatile_bytes_evicted: u64,
+    pub trace_events_dropped: u64,
+    pub crash_states_evaluated: usize,
+    pub crash_states_failed: usize,
+    #[serde(default)]
+    pub faults_expected: bool,
+    #[serde(default)]
+    pub faults_injected: u64,
+    #[serde(default)]
+    pub freeze_expected: bool,
+    #[serde(default)]
+    pub frozen_by_barrier: bool,
+    #[serde(default)]
+    pub torn_required: bool,
+    #[serde(default)]
+    pub volatile_ops_torn: usize,
+    #[serde(default)]
+    pub oracle_budget_exceeded: bool,
+    #[serde(default)]
+    pub fiemap_quirk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_coverage_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CoverageRequirements {
+    pub min_committed_ops: u64,
+    pub require_nbd_writes: bool,
+    pub require_crash_states_evaluated: bool,
+    pub require_faults_fired: bool,
+    pub require_freeze_hit: bool,
+    pub require_torn_ops: bool,
+    /// Optional `(seed_accel, replay_accel, phase_label)` parity check refusing silent KVM↔TCG downgrades.
+    pub accel_parity: Option<(VmAccel, VmAccel, String)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArtifactPaths {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bug_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_disk_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_jsonl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_fix_cmd: Option<String>,
+}
+
+/// Sealed proof token — private field ensures `PassProof` can ONLY be minted inside `TrialVerdict::finalize`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassProof {
+    _sealed: (),
+}
+
+/// Canonical machine-readable verdict shared across every Nemesis command and serialized as `verdict.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrialVerdict {
+    pub schema_version: u32,
+    pub status: VerdictStatus,
+    pub exit_code: u8,
+    pub target: String,
+    pub accel: VmAccel,
+    #[serde(default)]
+    pub fs_type: FsType,
+    pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<Violation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
+    pub coverage: CoverageProof,
+    #[serde(default)]
+    pub artifacts: ArtifactPaths,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+}
+
+impl TrialVerdict {
+    /// Single sealed constructor evaluating violations AND all soundness preconditions (`RC-B`).
+    /// Returns `(TrialVerdict, Option<PassProof>)` where `PassProof` is `Some` iff `status == Pass`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize(
+        target: impl Into<String>,
+        accel: VmAccel,
+        fs_type: FsType,
+        wall_ms: u64,
+        failing_phase: Option<String>,
+        violations: Vec<Violation>,
+        explicit_inconclusive: Option<String>,
+        coverage: CoverageProof,
+        reqs: &CoverageRequirements,
+        artifacts: ArtifactPaths,
+        stderr_tail: Option<String>,
+    ) -> (Self, Option<PassProof>) {
+        let target = target.into();
+
+        // 1. Any explicit inconclusive reason that indicates config/harness invalidity (like MisconfiguredDataMount)
+        // takes precedence when there are no genuine app violations.
+        if !violations.is_empty() && explicit_inconclusive.is_none() {
+            let v = Self {
+                schema_version: SCHEMA_VERSION,
+                status: VerdictStatus::Fail,
+                exit_code: VerdictStatus::Fail.exit_code(),
+                target,
+                accel,
+                fs_type,
+                wall_ms,
+                failing_phase,
+                violations,
+                inconclusive_reason: None,
+                coverage,
+                artifacts,
+                stderr_tail,
+            };
+            return (v, None);
+        }
+
+        // 2. Enforce EVERY soundness precondition before allowing `VerdictStatus::Pass`.
+        let inconclusive_reason = explicit_inconclusive
+            .or_else(|| check_preconditions(&coverage, reqs));
+
+        if let Some(reason) = inconclusive_reason {
+            let v = Self {
+                schema_version: SCHEMA_VERSION,
+                status: VerdictStatus::Inconclusive,
+                exit_code: VerdictStatus::Inconclusive.exit_code(),
+                target,
+                accel,
+                fs_type,
+                wall_ms,
+                failing_phase,
+                violations,
+                inconclusive_reason: Some(reason),
+                coverage,
+                artifacts,
+                stderr_tail,
+            };
+            return (v, None);
+        }
+
+        let v = Self {
+            schema_version: SCHEMA_VERSION,
+            status: VerdictStatus::Pass,
+            exit_code: VerdictStatus::Pass.exit_code(),
+            target,
+            accel,
+            fs_type,
+            wall_ms,
+            failing_phase: None,
+            violations: Vec::new(),
+            inconclusive_reason: None,
+            coverage,
+            artifacts,
+            stderr_tail,
+        };
+        (v, Some(PassProof { _sealed: () }))
+    }
+
+    /// Construct a `HarnessError` (`exit 1`) verdict for QEMU/asset/TOML/runtime errors.
+    pub fn harness_error(
+        target: impl Into<String>,
+        accel: VmAccel,
+        wall_ms: u64,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            status: VerdictStatus::HarnessError,
+            exit_code: VerdictStatus::HarnessError.exit_code(),
+            target: target.into(),
+            accel,
+            fs_type: FsType::Ext4,
+            wall_ms,
+            failing_phase: None,
+            violations: Vec::new(),
+            inconclusive_reason: Some(reason.into()),
+            coverage: CoverageProof::default(),
+            artifacts: ArtifactPaths::default(),
+            stderr_tail: None,
+        }
+    }
+
+    pub fn is_pass(&self) -> bool {
+        self.status == VerdictStatus::Pass
+    }
+
+    pub fn is_inconclusive(&self) -> bool {
+        self.status == VerdictStatus::Inconclusive
+    }
+
+    /// Render a compact, scrubbed ICM `check.md` (`<= 6144 B`, `< 1.5k` tokens).
+    /// Line 1 obeys the strict ICM `## Check` grammar:
+    /// - `pass`
+    /// - `fail: violation: <ViolationKind> @ <phase> (<msg <=140B>)`
+    /// - `fail: inconclusive: <reason <=140B>`
+    /// - `fail: harness_error: <reason <=140B>`
+    pub fn render_check_md(&self, redactor: &Redactor) -> String {
+        let line1 = match self.status {
+            VerdictStatus::Pass => "pass".to_string(),
+            VerdictStatus::Fail => {
+                let (kind, msg) = self
+                    .violations
+                    .first()
+                    .map(|v| (format!("{:?}", v.kind), v.message.as_str()))
+                    .unwrap_or_else(|| ("Violation".to_string(), "durability violation detected"));
+                let phase = self.failing_phase.as_deref().unwrap_or("recovery");
+                let clean_msg = single_line(&redactor.scrub_untrusted_output(msg));
+                format!(
+                    "fail: violation: {kind} @ {phase} ({})",
+                    cap_utf8_bytes(&clean_msg, 140)
+                )
+            }
+            VerdictStatus::Inconclusive => {
+                let reason = self
+                    .inconclusive_reason
+                    .as_deref()
+                    .unwrap_or("coverage precondition not met");
+                let clean = single_line(&redactor.scrub_untrusted_output(reason));
+                format!("fail: inconclusive: {}", cap_utf8_bytes(&clean, 140))
+            }
+            VerdictStatus::HarnessError => {
+                let reason = self
+                    .inconclusive_reason
+                    .as_deref()
+                    .unwrap_or("harness execution failed");
+                let clean = single_line(&redactor.scrub_untrusted_output(reason));
+                format!("fail: harness_error: {}", cap_utf8_bytes(&clean, 140))
+            }
+        };
+
+        let mut md = String::with_capacity(2048);
+        md.push_str(&line1);
+        md.push_str("\n\n## Verdict\n");
+        md.push_str(&format!(
+            "- status: {} | exit_code: {} | schema: {} | target: {} | accel: {:?} | fs: {:?} | wall_ms: {}\n",
+            self.status.as_str(),
+            self.exit_code,
+            self.schema_version,
+            redactor.scrub_text(&self.target),
+            self.accel,
+            self.fs_type,
+            self.wall_ms
+        ));
+        md.push_str(&format!(
+            "- coverage: committed={}/{} nbd_writes={} barriers={}/{} dropped={} evicted_bytes={} trace_dropped={} crash_states={} failed={} fiemap_quirk={}\n",
+            self.coverage.ops_committed,
+            self.coverage.ops_attempted,
+            self.coverage.nbd_writes_workload,
+            self.coverage.barriers_evaluated,
+            self.coverage.barriers_captured,
+            self.coverage.barriers_dropped,
+            self.coverage.volatile_bytes_evicted,
+            self.coverage.trace_events_dropped,
+            self.coverage.crash_states_evaluated,
+            self.coverage.crash_states_failed,
+            self.coverage.fiemap_quirk
+        ));
+        if let Some(note) = &self.coverage.partial_coverage_note {
+            md.push_str(&format!(
+                "- partial_coverage: {}\n",
+                single_line(&redactor.scrub_text(note))
+            ));
+        }
+        if let Some(reason) = &self.inconclusive_reason {
+            md.push_str(&format!(
+                "- reason: {}\n",
+                cap_utf8_bytes(&single_line(&redactor.scrub_untrusted_output(reason)), 300)
+            ));
+        }
+
+        if !self.violations.is_empty() {
+            md.push_str("\n## Violations\n");
+            let phase = self.failing_phase.as_deref().unwrap_or("recovery");
+            for v in self.violations.iter().take(6) {
+                let clean = single_line(&redactor.scrub_untrusted_output(&v.message));
+                md.push_str(&format!(
+                    "- `{:?}` [{}]: {}\n",
+                    v.kind,
+                    phase,
+                    cap_utf8_bytes(&clean, 240)
+                ));
+            }
+        }
+
+        let has_artifacts = self.artifacts.bug_seed.is_some()
+            || self.artifacts.exact_disk_patch.is_some()
+            || self.artifacts.trace_jsonl.is_some()
+            || self.artifacts.repro_cmd.is_some()
+            || self.artifacts.verify_fix_cmd.is_some();
+        if has_artifacts {
+            md.push_str("\n## Artifacts\n");
+            if let Some(p) = &self.artifacts.bug_seed {
+                md.push_str(&format!("- bug_seed: `{}`\n", redactor.scrub_text(p)));
+            }
+            if let Some(p) = &self.artifacts.exact_disk_patch {
+                md.push_str(&format!("- exact_disk_patch: `{}`\n", redactor.scrub_text(p)));
+            }
+            if let Some(p) = &self.artifacts.trace_jsonl {
+                md.push_str(&format!("- trace_jsonl: `{}`\n", redactor.scrub_text(p)));
+            }
+            if let Some(c) = &self.artifacts.repro_cmd {
+                md.push_str(&format!("- repro: `{}`\n", redactor.scrub_text(c)));
+            }
+            if let Some(c) = &self.artifacts.verify_fix_cmd {
+                md.push_str(&format!("- verify_fix: `{}`\n", redactor.scrub_text(c)));
+            }
+        }
+
+        if let Some(stderr) = &self.stderr_tail {
+            let clean = redactor.scrub_untrusted_output(stderr);
+            let lines: Vec<&str> = clean.lines().collect();
+            let start = lines.len().saturating_sub(25);
+            let tail = cap_utf8_bytes(&lines[start..].join("\n"), 1500);
+            if !tail.trim().is_empty() {
+                md.push_str("\n## Stderr Tail\n```text\n");
+                md.push_str(&tail);
+                if !tail.ends_with('\n') {
+                    md.push('\n');
+                }
+                md.push_str("```\n");
+            }
+        }
+
+        if md.len() > MAX_CHECK_MD_BYTES {
+            let mut capped = cap_utf8_bytes(&md, MAX_CHECK_MD_BYTES - 1);
+            capped.push('\n');
+            return capped;
+        }
+        md
+    }
+}
+
+fn check_preconditions(cov: &CoverageProof, reqs: &CoverageRequirements) -> Option<String> {
+    if let Some((seed_accel, run_accel, phase)) = &reqs.accel_parity {
+        if seed_accel.is_tcg() != run_accel.is_tcg() {
+            return Some(format!(
+                "seed failed at {phase} under {seed_accel:?} but replay is running under {run_accel:?} (KVM vs TCG parity mismatch); re-run on matching accelerator or use --exact-disk"
+            ));
+        }
+    }
+    if cov.volatile_bytes_evicted > 0 {
+        return Some(format!(
+            "volatile writeback cache exceeded 128 MiB cap ({} bytes evicted into durable before flush); reduce workload size so unflushed loss cannot be masked",
+            cov.volatile_bytes_evicted
+        ));
+    }
+    if cov.barriers_dropped > 0 {
+        return Some(format!(
+            "{} NBD pre-flush barriers were dropped due to memory cap; reduce workload size so crash coverage is complete",
+            cov.barriers_dropped
+        ));
+    }
+    if cov.trace_events_dropped > 0 {
+        return Some(format!(
+            "{} NBD trace events were dropped past 100,000 cap; reduce workload length for complete forensics",
+            cov.trace_events_dropped
+        ));
+    }
+    if cov.oracle_budget_exceeded {
+        return Some(
+            "oracle search budget exceeded (e.g. Porcupine linearizability state cap); result is inconclusive"
+                .to_string(),
+        );
+    }
+    if cov.ops_committed < reqs.min_committed_ops {
+        return Some(format!(
+            "only {}/{} minimum committed ops completed before crash",
+            cov.ops_committed, reqs.min_committed_ops
+        ));
+    }
+    if reqs.require_nbd_writes && cov.nbd_writes_workload == 0 {
+        return Some(format!(
+            "MisconfiguredDataMount: service committed {} ops but wrote 0 sectors to the NBD data disk (ensure data lives under /mnt/data)",
+            cov.ops_committed
+        ));
+    }
+    if reqs.require_crash_states_evaluated
+        && cov.crash_states_evaluated == 0
+        && cov.barriers_evaluated == 0
+    {
+        return Some("0 crash states or NBD barriers were evaluated".to_string());
+    }
+    if reqs.require_faults_fired && cov.faults_expected && cov.faults_injected == 0 {
+        return Some(
+            "armed NBD fault_schedule injected 0 faults during workload (write/flush target never reached)"
+                .to_string(),
+        );
+    }
+    if reqs.require_freeze_hit && cov.freeze_expected && !cov.frozen_by_barrier {
+        return Some(
+            "armed freeze_before_flush barrier never fired before workload completed".to_string(),
+        );
+    }
+    if reqs.require_torn_ops && cov.torn_required && cov.volatile_ops_torn == 0 {
+        return Some(
+            "required TornWrite4K policy tore 0 volatile ops during crash evaluation".to_string(),
+        );
+    }
+    None
+}
+
+fn single_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Atomically write ICM `check.md` (tmp file + rename in same directory) so downstream stages
+/// never read a partial or stale verdict.
+pub fn write_check_md_atomic(path: &Path, verdict: &TrialVerdict, redactor: &Redactor) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        }
+    }
+    let body = verdict.render_check_md(redactor);
+    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body.as_bytes())
+        .with_context(|| format!("failed to write temporary check file {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to atomically rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+/// Atomically write `verdict.json` scrubbed through `Redactor`.
+pub fn write_verdict_json_atomic(
+    path: &Path,
+    verdict: &TrialVerdict,
+    redactor: &Redactor,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut val = serde_json::to_value(verdict)?;
+    redactor.scrub_json_value(&mut val);
+    let body = serde_json::to_string_pretty(&val)?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oracle::ViolationKind;
+
+    #[test]
+    fn sealed_verdict_blocks_false_pass_on_every_precondition() {
+        let base_cov = CoverageProof {
+            ops_attempted: 8,
+            ops_committed: 8,
+            nbd_writes_workload: 42,
+            barriers_captured: 4,
+            barriers_evaluated: 4,
+            crash_states_evaluated: 8,
+            ..Default::default()
+        };
+        let base_reqs = CoverageRequirements {
+            min_committed_ops: 1,
+            require_nbd_writes: true,
+            require_crash_states_evaluated: true,
+            require_faults_fired: true,
+            require_freeze_hit: true,
+            require_torn_ops: true,
+            accel_parity: None,
+        };
+
+        // Clean run -> Pass + PassProof
+        let (ok, proof) = TrialVerdict::finalize(
+            "api",
+            VmAccel::Kvm,
+            FsType::Ext4,
+            1000,
+            None,
+            vec![],
+            None,
+            base_cov.clone(),
+            &base_reqs,
+            ArtifactPaths::default(),
+            None,
+        );
+        assert_eq!(ok.status, VerdictStatus::Pass);
+        assert_eq!(ok.exit_code, 0);
+        assert!(proof.is_some());
+        assert_eq!(ok.render_check_md(&Redactor::default()).lines().next(), Some("pass"));
+
+        // Volatile eviction -> Inconclusive (exit 3)
+        let mut ev = base_cov.clone();
+        ev.volatile_bytes_evicted = 4096;
+        let (v, p) = TrialVerdict::finalize(
+            "api",
+            VmAccel::Kvm,
+            FsType::Ext4,
+            1000,
+            None,
+            vec![],
+            None,
+            ev,
+            &base_reqs,
+            ArtifactPaths::default(),
+            None,
+        );
+        assert_eq!(v.status, VerdictStatus::Inconclusive);
+        assert_eq!(v.exit_code, 3);
+        assert!(p.is_none());
+
+        // Armed fault never fired -> Inconclusive (exit 3)
+        let mut unfired = base_cov.clone();
+        unfired.faults_expected = true;
+        unfired.faults_injected = 0;
+        let (v, p) = TrialVerdict::finalize(
+            "api",
+            VmAccel::Kvm,
+            FsType::Ext4,
+            1000,
+            None,
+            vec![],
+            None,
+            unfired,
+            &base_reqs,
+            ArtifactPaths::default(),
+            None,
+        );
+        assert_eq!(v.status, VerdictStatus::Inconclusive);
+        assert!(p.is_none());
+
+        // Zero NBD writes -> Inconclusive MisconfiguredDataMount (exit 3, NOT exit 2!)
+        let mut zero_wr = base_cov.clone();
+        zero_wr.nbd_writes_workload = 0;
+        let (v, _) = TrialVerdict::finalize(
+            "api",
+            VmAccel::Kvm,
+            FsType::Ext4,
+            1000,
+            None,
+            vec![],
+            None,
+            zero_wr,
+            &base_reqs,
+            ArtifactPaths::default(),
+            None,
+        );
+        assert_eq!(v.status, VerdictStatus::Inconclusive);
+        assert!(v.inconclusive_reason.unwrap().contains("MisconfiguredDataMount"));
+
+        // Violation -> Fail (exit 2) and line-1 matches ICM grammar + redacts secrets
+        let mut redactor = Redactor::new();
+        redactor.taint_value("ultra_secret_token_999");
+        let (fail_v, fail_p) = TrialVerdict::finalize(
+            "api",
+            VmAccel::Kvm,
+            FsType::Ext4,
+            1200,
+            Some("live_network".into()),
+            vec![Violation {
+                kind: ViolationKind::IdempotencyViolation,
+                message: "duplicate charge with ultra_secret_token_999".into(),
+            }],
+            None,
+            base_cov,
+            &base_reqs,
+            ArtifactPaths {
+                bug_seed: Some("out/bug.seed".into()),
+                ..Default::default()
+            },
+            Some("stderr leaked Bearer supersecret99".into()),
+        );
+        assert_eq!(fail_v.status, VerdictStatus::Fail);
+        assert_eq!(fail_v.exit_code, 2);
+        assert!(fail_p.is_none());
+        let md = fail_v.render_check_md(&redactor);
+        assert!(md.len() <= MAX_CHECK_MD_BYTES);
+        assert!(md.starts_with("fail: violation: IdempotencyViolation @ live_network ("));
+        assert!(!md.contains("ultra_secret_token_999"));
+        assert!(!md.contains("supersecret99"));
+    }
+}

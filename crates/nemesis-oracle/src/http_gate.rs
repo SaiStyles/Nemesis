@@ -11,12 +11,20 @@
 //!   crashed disk, checks conservation / non-negativity / durability / ext4 health, and replays
 //!   the last acknowledged `Idempotency-Key` after reboot to kill in-memory idempotency caches.
 
-use crate::engine::{compute_file_sha256, resolve_confined_rel_path, TempDirGuard};
+use crate::artifacts::{normalize_artifact_path_for_seed, ArtifactResolver};
+use crate::engine::{resolve_confined_rel_path, TempDirGuard};
 use crate::ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerSpec, TransferAttempt, TransferOutcome,
 };
 use crate::oracle::{Violation, ViolationKind};
-use crate::schema::SCHEMA_VERSION;
+use crate::redact::{
+    redact_args_vec, redact_env_map_with_keys, redact_query_string_secrets,
+    redact_raw_text_secrets, Redactor,
+};
+use crate::schema::{BarrierAnchor, FsType, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
+use crate::verdict::{
+    write_verdict_json_atomic, ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict,
+};
 use crate::webhook::{
     evaluate_webhook_oracle, json_get_path, parse_webhook_list_json, HttpWebhookWorkloadSpec,
     WebhookAttempt, WebhookListObservation, WebhookOutcome,
@@ -163,6 +171,13 @@ pub struct HttpServiceSpec {
     pub ready_cmd: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_timeout_ms: Option<u64>,
+    /// Optional custom HTTP headers sent on every workload/query request (e.g. `Authorization`, `X-API-Key`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional one-shot setup command (e.g. DB migrations `["alembic", "upgrade", "head"]`) run once inside
+    /// the app container after Boot-1 startup, before workload traffic begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_cmd: Option<Vec<String>>,
 }
 
 impl HttpServiceSpec {
@@ -300,6 +315,8 @@ pub struct HttpFailureSignature {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failing_policy_keep_all: bool,
     pub digest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_anchor: Option<BarrierAnchor>,
 }
 
 /// Self-contained `<5 KB` reproducible HTTP service / AI-PR failure seed (`bug.seed`).
@@ -331,6 +348,8 @@ pub struct HttpServiceSeed {
     /// Secret env keys redacted to `<REDACTED>` when this seed was saved; pass `--env KEY=VAL` on replay if required by the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "FsType::is_default")]
+    pub fs_type: FsType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +373,9 @@ pub struct HttpGateReport {
     pub saved_seed: Option<String>,
     #[serde(default)]
     pub has_exact_disk_patch: bool,
+    /// Canonical sealed v2 verdict (`RC-B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +388,8 @@ pub struct HttpReplayResult {
     pub inconclusive_reason: Option<String>,
     pub wall_ms: u64,
     pub violations: Vec<Violation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 /// Cap parallel microVM job count using `min(/proc/meminfo MemAvailable, cgroup v2 available RAM)`
@@ -668,35 +692,17 @@ struct ResolvedServiceDisks {
 
 fn resolve_and_verify_service_disks(
     svc: &HttpServiceSpec,
-    base_dir: Option<&Path>,
+    resolver: &ArtifactResolver,
     verify_sha: bool,
 ) -> Result<ResolvedServiceDisks> {
-    let resolve_p = |raw: &str| -> PathBuf {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() || p.is_file() {
-            p
-        } else if let Some(dir) = base_dir {
-            dir.join(p)
-        } else {
-            p
-        }
-    };
-
     let (tools_disk, tools_sha256) = if !svc.tools_img.trim().is_empty() {
-        let tp = resolve_p(&svc.tools_img);
-        if !tp.is_file() {
-            bail!("missing service tools_img at {}", tp.display());
-        }
-        let sha = compute_file_sha256(&tp)?;
-        if verify_sha {
-            if let Some(expected) = &svc.tools_sha256 {
-                anyhow::ensure!(
-                    &sha == expected,
-                    "tools_sha256 mismatch for {}: expected {expected}, got {sha}",
-                    tp.display()
-                );
-            }
-        }
+        let (tp, sha) = resolver.resolve_and_verify(
+            "service tools_img",
+            &svc.tools_img,
+            svc.tools_sha256.as_deref(),
+            None,
+            verify_sha,
+        )?;
         (Some(tp), sha)
     } else {
         (None, String::new())
@@ -706,25 +712,13 @@ fn resolve_and_verify_service_disks(
     let mut sidecar_slots = Vec::with_capacity(svc.sidecars.len());
     for sc in &svc.sidecars {
         if let Some(erofs_raw) = &sc.erofs_img {
-            let ep = resolve_p(erofs_raw);
-            if !ep.is_file() {
-                bail!(
-                    "missing sidecar {:?} container EROFS image at {}",
-                    sc.name,
-                    ep.display()
-                );
-            }
-            let sha = compute_file_sha256(&ep)?;
-            if verify_sha {
-                if let Some(expected) = &sc.erofs_sha256 {
-                    anyhow::ensure!(
-                        &sha == expected,
-                        "erofs_sha256 mismatch for sidecar {:?} ({}): expected {expected}, got {sha}",
-                        sc.name,
-                        ep.display()
-                    );
-                }
-            }
+            let (ep, _sha) = resolver.resolve_and_verify(
+                &format!("sidecar {:?} container EROFS image", sc.name),
+                erofs_raw,
+                sc.erofs_sha256.as_deref(),
+                Some(&sc.name),
+                verify_sha,
+            )?;
             let slot = format!("c{}", container_disks.len());
             container_disks.push(ep);
             sidecar_slots.push(Some(slot));
@@ -734,25 +728,13 @@ fn resolve_and_verify_service_disks(
     }
 
     let app_slot = if let Some(erofs_raw) = &svc.erofs_img {
-        let ep = resolve_p(erofs_raw);
-        if !ep.is_file() {
-            bail!(
-                "missing service {:?} container EROFS image at {}",
-                svc.name,
-                ep.display()
-            );
-        }
-        let sha = compute_file_sha256(&ep)?;
-        if verify_sha {
-            if let Some(expected) = &svc.erofs_sha256 {
-                anyhow::ensure!(
-                    &sha == expected,
-                    "erofs_sha256 mismatch for service {:?} ({}): expected {expected}, got {sha}",
-                    svc.name,
-                    ep.display()
-                );
-            }
-        }
+        let (ep, _sha) = resolver.resolve_and_verify(
+            &format!("service {:?} container EROFS image", svc.name),
+            erofs_raw,
+            svc.erofs_sha256.as_deref(),
+            None,
+            verify_sha,
+        )?;
         let slot = format!("c{}", container_disks.len());
         container_disks.push(ep);
         Some(slot)
@@ -775,239 +757,46 @@ fn resolve_and_verify_service_disks(
     })
 }
 
-fn is_safe_dev_fixture_value(val: &str) -> bool {
-    matches!(
-        val.trim(),
-        "" | "dev" | "trust" | "postgres" | "test" | "local" | "localhost" | "password"
-    )
+fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
+    let mut r = Redactor::new();
+    r.ingest_kv_map(&svc.env);
+    r.ingest_kv_map(&svc.headers);
+    r.ingest_args(&svc.args);
+    if let Some(rc) = &svc.ready_cmd {
+        r.ingest_args(rc);
+    }
+    if let Some(sc) = &svc.setup_cmd {
+        r.ingest_args(sc);
+    }
+    for sidecar in &svc.sidecars {
+        r.ingest_kv_map(&sidecar.env);
+        r.ingest_args(&sidecar.args);
+        if let Some(rc) = &sidecar.ready_cmd {
+            r.ingest_args(rc);
+        }
+    }
+    r
 }
 
-fn looks_like_secret_value(val: &str) -> bool {
-    let v = val.trim();
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "pk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "AKIA",
-        "ASIA",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "eyJ",
-        "-----BEGIN",
-        "Bearer ",
-        "Basic ",
-    ];
-    PREFIXES.iter().any(|p| v.starts_with(p))
-}
-
-/// Truncate & scrub an HTTP response snippet stored in `TransferOutcome` / `WebhookOutcome`
-/// so secrets never leak and `bug.seed` stays strictly under 5 KiB (`RC-3 / O-9`).
-fn cap_outcome_reason(raw: &str) -> String {
-    let scrubbed = redact_raw_text_secrets(raw.trim());
-    const MAX_REASON_BYTES: usize = 120;
-    if scrubbed.len() <= MAX_REASON_BYTES {
-        return scrubbed;
+fn tcg_partial_coverage_note(accel: VmAccel, faults: &HttpFaultsSpec) -> Option<String> {
+    if !accel.is_tcg() {
+        return None;
     }
-    let mut end = MAX_REASON_BYTES - 3;
-    while end > 0 && !scrubbed.is_char_boundary(end) {
-        end -= 1;
+    let mut skipped = Vec::new();
+    if faults.network_chaos {
+        skipped.push("2-VM network_chaos");
     }
-    format!("{}...", &scrubbed[..end])
-}
-
-/// Scrub ALL embedded URI credentials (`scheme://user:password@host`), libpq `password=...` DSNs,
-/// and inline `Bearer <tok>` / `Basic <tok>` headers inside any string (`RC-3 / O-4`).
-fn redact_uri_userinfo(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 16);
-    let mut cursor = 0usize;
-    while let Some(rel) = val[cursor..].find("://") {
-        let scheme_pos = cursor + rel;
-        let after_scheme = scheme_pos + 3;
-        let rest = &val[after_scheme..];
-        let auth_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ';'))
-            .unwrap_or(rest.len());
-        let authority = &rest[..auth_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            let userinfo = &authority[..at_pos];
-            if let Some(colon_pos) = userinfo.find(':') {
-                let pass = &userinfo[colon_pos + 1..];
-                if !pass.contains("{{") && !is_safe_dev_fixture_value(pass) {
-                    out.push_str(&val[cursor..after_scheme + colon_pos + 1]);
-                    out.push_str("<REDACTED>");
-                    cursor = after_scheme + at_pos;
-                    continue;
-                }
-            }
-        }
-        out.push_str(&val[cursor..after_scheme + auth_end]);
-        cursor = after_scheme + auth_end;
+    if faults.torn_4k {
+        skipped.push("TornWrite4K");
     }
-    out.push_str(&val[cursor..]);
-    redact_inline_auth_and_libpq(&out)
-}
-
-fn redact_inline_auth_and_libpq(val: &str) -> String {
-    let mut s = val.to_string();
-    // Scrub inline `Bearer <token>` / `Basic <token>` headers (e.g. single-arg `"Authorization: Bearer xxx"`).
-    for prefix in ["Bearer ", "Basic ", "bearer ", "basic "] {
-        let mut out = String::with_capacity(s.len());
-        let mut pos = 0usize;
-        while let Some(rel) = s[pos..].find(prefix) {
-            let start = pos + rel + prefix.len();
-            let end = s[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                .map(|i| start + i)
-                .unwrap_or(s.len());
-            out.push_str(&s[pos..start]);
-            let tok = &s[start..end];
-            if tok.contains("{{") || is_safe_dev_fixture_value(tok) {
-                out.push_str(tok);
-            } else {
-                out.push_str("<REDACTED>");
-            }
-            pos = end;
-        }
-        out.push_str(&s[pos..]);
-        s = out;
+    if faults.branches_per_barrier >= 3 {
+        skipped.push("KeepAllUnflushed");
     }
-    // Scrub libpq / DSN keyword `password=secret` (whitespace-delimited or `;`-delimited key=val).
-    let mut out = String::with_capacity(s.len());
-    let mut pos = 0usize;
-    while pos < s.len() {
-        let next_delim = s[pos..]
-            .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&'))
-            .map(|i| pos + i)
-            .unwrap_or(s.len());
-        let seg = &s[pos..next_delim];
-        if let Some((k, v)) = seg.split_once('=') {
-            let clean_k = k
-                .rsplit('?')
-                .next()
-                .unwrap_or(k)
-                .trim_start_matches(['"', '\'']);
-            if !v.contains("{{")
-                && ((is_sensitive_key_name(clean_k) && !is_safe_dev_fixture_value(v))
-                    || looks_like_secret_value(v))
-            {
-                out.push_str(k);
-                out.push_str("=<REDACTED>");
-            } else {
-                out.push_str(seg);
-            }
-        } else {
-            out.push_str(seg);
-        }
-        if next_delim < s.len() {
-            let ch = s[next_delim..].chars().next().unwrap();
-            out.push(ch);
-            pos = next_delim + ch.len_utf8();
-        } else {
-            pos = s.len();
-        }
-    }
-    out
-}
-
-fn is_sensitive_key_name(key: &str) -> bool {
-    let ku = key.to_ascii_uppercase();
-    // Explicitly exempt known non-secret config names.
-    if matches!(
-        ku.as_str(),
-        "POSTGRES_HOST_AUTH_METHOD"
-            | "IDEMPOTENCY_KEY"
-            | "KEY_SPACE"
-            | "MATCH_KEY"
-            | "PUBLIC_KEY"
-            | "PRIMARY_KEY"
-    ) {
-        return false;
-    }
-    let tokens: Vec<&str> = ku
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let sensitive_token = tokens.iter().any(|t| {
-        matches!(
-            *t,
-            "SECRET"
-                | "TOKEN"
-                | "PASSWORD"
-                | "PASSWD"
-                | "PASS"
-                | "PWD"
-                | "PGPASSWORD"
-                | "REQUIREPASS"
-                | "MASTERPASS"
-                | "AUTHTOKEN"
-                | "APISECRET"
-                | "ACCESSKEY"
-                | "SECRETKEY"
-                | "CONNSTR"
-                | "APIKEY"
-                | "KEY"
-                | "PRIVATE"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "CRED"
-                | "AUTH"
-                | "BEARER"
-                | "SIGNING"
-                | "CERT"
-                | "DSN"
-        ) || t.ends_with("PASS")
-            || t.ends_with("SECRET")
-            || t.ends_with("TOKEN")
-    });
-    sensitive_token
-        || ku.contains("API_KEY")
-        || ku.contains("SECRET")
-        || ku.contains("TOKEN")
-        || ku.contains("PASSWORD")
-        || ku.contains("PASSWD")
-        || ku.contains("PRIVATE_KEY")
-        || ku.contains("BEARER")
-        || ku.starts_with("AWS_")
-        || ku.starts_with("OPENAI_")
-        || ku.starts_with("ANTHROPIC_")
-        || ku.starts_with("STRIPE_")
-        || ku.starts_with("GITHUB_")
-        || ku.starts_with("JWT_")
-}
-
-fn redact_env_map_with_keys(
-    env: &BTreeMap<String, String>,
-    redacted_keys: &mut BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in env {
-        let uri_scrubbed = redact_uri_userinfo(v);
-        if uri_scrubbed != *v {
-            redacted_keys.insert(k.clone());
-            out.insert(k.clone(), uri_scrubbed);
-            continue;
-        }
-        if looks_like_secret_value(v) {
-            redacted_keys.insert(k.clone());
-            out.insert(k.clone(), "<REDACTED>".to_string());
-            continue;
-        }
-        if is_sensitive_key_name(k) && !is_safe_dev_fixture_value(v) {
-            redacted_keys.insert(k.clone());
-            out.insert(k.clone(), "<REDACTED>".to_string());
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    out
+    skipped.push("sampled <=2 barriers");
+    Some(format!(
+        "TCG partial coverage ({}): run on KVM for full fault matrix",
+        skipped.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -1016,239 +805,71 @@ fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     redact_env_map_with_keys(env, &mut keys)
 }
 
-fn redact_args_vec(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut redact_next = false;
-    for arg in args {
-        if redact_next {
-            redact_next = false;
-            if is_safe_dev_fixture_value(arg) {
-                out.push(arg.clone());
-            } else {
-                out.push("<REDACTED>".to_string());
-            }
-            continue;
-        }
-        let uri_scrubbed = redact_uri_userinfo(arg);
-        if uri_scrubbed != *arg {
-            out.push(uri_scrubbed);
-            continue;
-        }
-        if let Some((flag, val)) = arg.split_once('=') {
-            if is_sensitive_key_name(flag) || looks_like_secret_value(val) {
-                if is_safe_dev_fixture_value(val) {
-                    out.push(arg.clone());
-                } else {
-                    out.push(format!("{flag}=<REDACTED>"));
-                }
-                continue;
-            }
-        }
-        if arg.starts_with('-') && is_sensitive_key_name(arg) {
-            out.push(arg.clone());
-            redact_next = true;
-            continue;
-        }
-        if looks_like_secret_value(arg) {
-            out.push("<REDACTED>".to_string());
-            continue;
-        }
-        out.push(arg.clone());
-    }
-    out
+#[cfg(test)]
+fn cap_outcome_reason(raw: &str) -> String {
+    Redactor::default().cap_outcome_reason(raw)
 }
 
-fn replace_unquoted_json_templates(src: &str) -> (String, Vec<(String, String)>) {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 32);
-    let mut replacements = Vec::new();
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(rel_end) = src[i + 2..].find("}}") {
-                let end = i + 2 + rel_end + 2;
-                let orig = src[i..end].to_string();
-                let idx = replacements.len();
-                let quoted_token = format!("\"__NEMESIS_TPL_{idx}__\"");
-                out.push_str(&quoted_token);
-                replacements.push((quoted_token, orig));
-                i = end;
-                continue;
-            }
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, replacements)
-}
-
-fn redact_query_string_secrets(path_or_url: &str) -> String {
-    let uri_scrubbed = redact_uri_userinfo(path_or_url);
-    let Some((prefix, query)) = uri_scrubbed.split_once('?') else {
-        return uri_scrubbed;
-    };
-    let mut parts = Vec::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if !v.contains("{{")
-                && ((is_sensitive_key_name(k) && !is_safe_dev_fixture_value(v))
-                    || looks_like_secret_value(v))
-            {
-                parts.push(format!("{k}=<REDACTED>"));
-                continue;
-            }
-        }
-        parts.push(pair.to_string());
-    }
-    format!("{prefix}?{}", parts.join("&"))
-}
-
-fn redact_raw_text_secrets(raw: &str) -> String {
-    // First scrub full-string patterns that span whitespace (`Bearer <tok>`, `Basic <tok>`,
-    // embedded URI userinfo, and libpq/query `password=...`) while preserving `{{...}}`.
-    let pre = redact_uri_userinfo(raw);
-    // Then scan individual tokens for standalone secret prefixes (`sk_live_`, `ghp_`, `AKIA`, etc.).
-    let mut out = String::with_capacity(pre.len());
-    let mut token = String::new();
-    let flush_token = |tok: &mut String, dst: &mut String| {
-        if tok.is_empty() {
-            return;
-        }
-        if !tok.contains("{{") && looks_like_secret_value(tok) {
-            dst.push_str("<REDACTED>");
-        } else {
-            dst.push_str(tok);
-        }
-        tok.clear();
-    };
-    for ch in pre.chars() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '&') {
-            flush_token(&mut token, &mut out);
-            out.push(ch);
-        } else {
-            token.push(ch);
-        }
-    }
-    flush_token(&mut token, &mut out);
-    out
-}
-
-fn redact_json_secrets(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_sensitive_key_name(k) {
-                    if let Some(s) = v.as_str() {
-                        if !s.contains("{{")
-                            && !s.starts_with("__NEMESIS_TPL_")
-                            && !is_safe_dev_fixture_value(s)
-                        {
-                            *v = serde_json::Value::String("<REDACTED>".to_string());
-                            continue;
-                        }
-                    }
-                }
-                redact_json_secrets(v);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                redact_json_secrets(item);
-            }
-        }
-        serde_json::Value::String(s) => {
-            let uri_scrubbed = redact_uri_userinfo(s);
-            if uri_scrubbed != *s {
-                *s = uri_scrubbed;
-            } else if !s.contains("{{")
-                && !s.starts_with("__NEMESIS_TPL_")
-                && looks_like_secret_value(s)
-            {
-                *s = "<REDACTED>".to_string();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Shared JSON/text secret scrubber used across HTTP seeds, Cluster seeds, and GenericPack `config_json` (`RC-3`).
-pub fn redact_json_string_secrets(raw: &str) -> String {
-    let (prepped, replacements) = replace_unquoted_json_templates(raw);
-    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&prepped) {
-        redact_json_secrets(&mut parsed);
-        if let Ok(mut s) = serde_json::to_string(&parsed) {
-            for (tok, orig) in replacements {
-                s = s.replace(&tok, &orig);
-            }
-            return s;
-        }
-    }
-    redact_raw_text_secrets(raw)
-}
-
-fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec) -> HttpWebhookWorkloadSpec {
+fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec, redactor: &Redactor) -> HttpWebhookWorkloadSpec {
     let mut copy = wh.clone();
-    copy.mutate = redact_query_string_secrets(&copy.mutate);
+    copy.mutate = redact_query_string_secrets(&redactor.apply_taint(&copy.mutate));
     if let Some(l) = &copy.list {
-        copy.list = Some(redact_query_string_secrets(l));
+        copy.list = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
     }
     if let Some(l) = &copy.lookup {
-        copy.lookup = Some(redact_query_string_secrets(l));
+        copy.lookup = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
     }
-    copy.body = redact_json_string_secrets(&copy.body);
+    copy.body = redactor.scrub_json_string(&copy.body);
     copy
 }
 
-fn redact_ledger_workload_for_seed(wl: &HttpLedgerWorkloadSpec) -> HttpLedgerWorkloadSpec {
+fn redact_ledger_workload_for_seed(
+    wl: &HttpLedgerWorkloadSpec,
+    redactor: &Redactor,
+) -> HttpLedgerWorkloadSpec {
     let mut copy = wl.clone();
-    copy.http.seed = redact_query_string_secrets(&copy.http.seed);
-    copy.http.seed_body = redact_json_string_secrets(&copy.http.seed_body);
-    copy.http.transfer = redact_query_string_secrets(&copy.http.transfer);
-    copy.http.transfer_body = redact_json_string_secrets(&copy.http.transfer_body);
-    copy.http.balances = redact_query_string_secrets(&copy.http.balances);
+    copy.http.seed = redact_query_string_secrets(&redactor.apply_taint(&copy.http.seed));
+    copy.http.seed_body = redactor.scrub_json_string(&copy.http.seed_body);
+    copy.http.transfer = redact_query_string_secrets(&redactor.apply_taint(&copy.http.transfer));
+    copy.http.transfer_body = redactor.scrub_json_string(&copy.http.transfer_body);
+    copy.http.balances = redact_query_string_secrets(&redactor.apply_taint(&copy.http.balances));
     if let Some(l) = &copy.http.transfer_lookup {
-        copy.http.transfer_lookup = Some(redact_query_string_secrets(l));
+        copy.http.transfer_lookup = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
     }
     copy
 }
 
-fn redact_service_for_seed(svc: &HttpServiceSpec) -> (HttpServiceSpec, Vec<String>) {
+fn redact_service_for_seed(
+    svc: &HttpServiceSpec,
+    cache_dir: Option<&Path>,
+) -> (HttpServiceSpec, Vec<String>) {
     let mut redacted_keys = BTreeSet::new();
     let mut copy = svc.clone();
+    if !copy.tools_img.trim().is_empty() {
+        copy.tools_img = normalize_artifact_path_for_seed(&copy.tools_img, cache_dir);
+    }
+    if let Some(ep) = &copy.erofs_img {
+        copy.erofs_img = Some(normalize_artifact_path_for_seed(ep, cache_dir));
+    }
     copy.env = redact_env_map_with_keys(&copy.env, &mut redacted_keys);
+    let mut hdr_redacted = BTreeSet::new();
+    copy.headers = redact_env_map_with_keys(&copy.headers, &mut hdr_redacted);
     copy.args = redact_args_vec(&copy.args);
     copy.health = redact_query_string_secrets(&copy.health);
-    copy.program = redact_uri_userinfo(&copy.program);
+    copy.program = redact_raw_text_secrets(&copy.program);
     if let Some(rc) = &copy.ready_cmd {
         copy.ready_cmd = Some(redact_args_vec(rc));
     }
+    if let Some(sc) = &copy.setup_cmd {
+        copy.setup_cmd = Some(redact_args_vec(sc));
+    }
     for sc in &mut copy.sidecars {
+        if let Some(ep) = &sc.erofs_img {
+            sc.erofs_img = Some(normalize_artifact_path_for_seed(ep, cache_dir));
+        }
         sc.env = redact_env_map_with_keys(&sc.env, &mut redacted_keys);
         sc.args = redact_args_vec(&sc.args);
-        sc.program = redact_uri_userinfo(&sc.program);
+        sc.program = redact_raw_text_secrets(&sc.program);
         if let Some(rc) = &sc.ready_cmd {
             sc.ready_cmd = Some(redact_args_vec(rc));
         }
@@ -1256,26 +877,26 @@ fn redact_service_for_seed(svc: &HttpServiceSpec) -> (HttpServiceSpec, Vec<Strin
     (copy, redacted_keys.into_iter().collect())
 }
 
-fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt) -> TransferAttempt {
+fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt, redactor: &Redactor) -> TransferAttempt {
     let mut c = att.clone();
     match &mut c.outcome {
         TransferOutcome::Rejected { reason } | TransferOutcome::Indeterminate { reason } => {
-            *reason = cap_outcome_reason(reason);
+            *reason = redactor.cap_outcome_reason(reason);
         }
         TransferOutcome::Committed { tx_id } => {
             if let Some(id) = tx_id {
-                *id = cap_outcome_reason(id);
+                *id = redactor.cap_outcome_reason(id);
             }
         }
     }
     c
 }
 
-fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt) -> WebhookAttempt {
+fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: &Redactor) -> WebhookAttempt {
     let mut c = att.clone();
     match &mut c.outcome {
         WebhookOutcome::Rejected { reason } | WebhookOutcome::Indeterminate { reason } => {
-            *reason = cap_outcome_reason(reason);
+            *reason = redactor.cap_outcome_reason(reason);
         }
         WebhookOutcome::Committed => {}
     }
@@ -1283,9 +904,13 @@ fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt) -> WebhookAttempt {
 }
 
 fn has_redacted_request_fields(
+    svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
     wh: Option<&HttpWebhookWorkloadSpec>,
 ) -> bool {
+    if svc.headers.values().any(|v| v.contains("<REDACTED>")) {
+        return true;
+    }
     if let Some(w) = wh {
         w.mutate.contains("<REDACTED>")
             || w.body.contains("<REDACTED>")
@@ -1321,6 +946,7 @@ async fn start_service_stack(
     disks: &ResolvedServiceDisks,
     accel: VmAccel,
     probe_net_ip: bool,
+    run_setup: bool,
 ) -> Result<()> {
     let pod_hosts = build_pod_hosts(svc);
     let upper_mb = (svc.memory_mb / 4).clamp(32, 128);
@@ -1411,6 +1037,28 @@ async fn start_service_stack(
             svc.name, svc.port
         )
     })?;
+    if run_setup {
+        if let Some(cmd) = svc.setup_cmd.as_ref().filter(|c| !c.is_empty()) {
+            anyhow::ensure!(
+                disks.app_slot.is_some(),
+                "service.setup_cmd requires an OCI container (`image` / `erofs_img`)"
+            );
+            let setup_timeout = if accel.is_tcg() { 60_000 } else { 20_000 };
+            let (code, stdout, stderr) = vm
+                .container_exec(&svc.name, cmd.clone(), setup_timeout)
+                .await
+                .with_context(|| format!("failed to run service.setup_cmd in {}", svc.name))?;
+            if code != 0 {
+                let redactor = build_service_redactor(svc);
+                let out_s = redactor.cap_outcome_reason(&stdout);
+                let err_s = redactor.cap_outcome_reason(&stderr);
+                bail!(
+                    "service.setup_cmd exited with code {code} in {} (stdout={out_s:?}, stderr={err_s:?})",
+                    svc.name
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1436,10 +1084,12 @@ async fn send_http_via_vm(
     Ok((out, parsed))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_ledger_snapshot(
     caller_vm: &mut RunningVm,
     base_url: &str,
     endpoints: &HttpEndpointsSpec,
+    base_headers: &BTreeMap<String, String>,
     keys_to_lookup: &[String],
     snapshot_id: u64,
     phase: &str,
@@ -1448,7 +1098,7 @@ async fn query_ledger_snapshot(
     let (bal_method, bal_path) = parse_method_path(&endpoints.balances)?;
     let url = format!("{base_url}{bal_path}");
     let (out, parsed) =
-        send_http_via_vm(caller_vm, &bal_method, &url, &BTreeMap::new(), "", 1, 4_000).await?;
+        send_http_via_vm(caller_vm, &bal_method, &url, base_headers, "", 1, 4_000).await?;
     let resp = parsed.ok_or_else(|| {
         anyhow::anyhow!(
             "GET balances failed (ok={} timed_out={} err={:?}): {:?}",
@@ -1477,7 +1127,7 @@ async fn query_ledger_snapshot(
                 caller_vm,
                 &lk_method,
                 &lk_url,
-                &BTreeMap::new(),
+                base_headers,
                 "",
                 1,
                 3_000,
@@ -1597,7 +1247,9 @@ async fn run_http_service_gate_inner(
         return run_webhook_http_gate(assets, base_disk, cfg, wh, replay_target).await;
     }
     assets.validate()?;
-    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
+    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
     let tools_sha256 = resolved_disks.tools_sha256.clone();
     let transfers = plan_transfers(&cfg.workload)?;
     let ledger_spec = LedgerSpec {
@@ -1729,8 +1381,15 @@ async fn run_http_service_gate_inner(
 
     let live_res: Result<()> = async {
         // Start unmodified HTTP service + optional sidecars on Server VM 1.
-        start_service_stack(&mut srv_vm, &cfg.service, &resolved_disks, cfg.accel, use_two_vm_net)
-            .await?;
+        start_service_stack(
+            &mut srv_vm,
+            &cfg.service,
+            &resolved_disks,
+            cfg.accel,
+            use_two_vm_net,
+            true,
+        )
+        .await?;
 
         // Seed initial accounts cleanly before enabling NBD barrier recording.
         let (seed_method, seed_path) = parse_method_path(&cfg.workload.http.seed)?;
@@ -1745,7 +1404,7 @@ async fn run_http_service_gate_inner(
             );
             let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
             let (_, resp) =
-                send_http_via_vm(caller, &seed_method, &seed_url, &BTreeMap::new(), &body, 1, 5_000)
+                send_http_via_vm(caller, &seed_method, &seed_url, &cfg.service.headers, &body, 1, 5_000)
                     .await?;
             let ok = resp.as_ref().is_some_and(|r| matches!(r.status, Some(200..=299)));
             if !ok {
@@ -1776,7 +1435,7 @@ async fn run_http_service_gate_inner(
                     ("idempotency_key", pt.key.clone()),
                 ],
             );
-            let mut headers = BTreeMap::new();
+            let mut headers = cfg.service.headers.clone();
             headers.insert(cfg.workload.http.idempotency_header.clone(), pt.key.clone());
 
             let att_before = attempts.len();
@@ -1995,6 +1654,7 @@ async fn run_http_service_gate_inner(
                 caller,
                 &base_url,
                 &cfg.workload.http,
+                &cfg.service.headers,
                 &all_keys,
                 1,
                 "live",
@@ -2052,22 +1712,12 @@ async fn run_http_service_gate_inner(
         .collect::<BTreeSet<_>>()
         .len();
 
-    if live_committed > 0
-        && writes_after_workload == writes_before_workload
-        && live_violations.is_empty()
-    {
-        live_violations.push(Violation {
-            kind: ViolationKind::RecoveryHealthViolation,
-            message: format!(
-                "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`!)"
-            ),
-        });
-    }
-
+    let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
             base_disk,
+            cache_dir,
             &tools_sha256,
             live_violations,
             "live_network",
@@ -2080,75 +1730,68 @@ async fn run_http_service_gate_inner(
             &[],
             attempts.len(),
             live_committed,
+            nbd_writes_delta,
             0,
             0,
             srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
             start,
         );
     }
 
-    if !cfg.faults.power_cut {
-        let mut inconclusive_reason = None;
-        if live_committed == 0 {
-            live_budget_exceeded = true;
-            inconclusive_reason = Some(format!(
-                "0/{} live transfers committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
-                attempts.len()
-            ));
-        } else if srv_store.barriers_dropped() > 0 {
-            live_budget_exceeded = true;
-            inconclusive_reason = Some(format!(
-                "NBD dropped {} pre-flush barriers (exceeded cap) — refusing incomplete PASS",
-                srv_store.barriers_dropped()
-            ));
-        } else if srv_store.volatile_bytes_evicted() > 0 {
-            live_budget_exceeded = true;
-            inconclusive_reason = Some(format!(
-                "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
-                srv_store.volatile_bytes_evicted()
-            ));
-        }
-        return Ok(HttpGateReport {
-            passed: !live_budget_exceeded,
-            budget_exceeded: live_budget_exceeded,
-            inconclusive_reason,
-            service_name: cfg.service.name.clone(),
-            accel: cfg.accel,
-            live_transfers_attempted: attempts.len(),
-            live_transfers_committed: live_committed,
-            crash_states_evaluated: 0,
-            crash_states_failed: 0,
-            barriers_captured: srv_store.barriers().len(),
-            wall_ms: start.elapsed().as_millis() as u64,
-            violations: Vec::new(),
-            failure_signature: None,
-            saved_seed: None,
-            has_exact_disk_patch: false,
-        });
+    // Zero-Write Blindspot Guard (`RC-B`): MisconfiguredDataMount is `exit 3 INCONCLUSIVE`, NOT an app violation!
+    if live_committed > 0 && nbd_writes_delta == 0 {
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "live_network",
+            attempts.len(),
+            live_committed,
+            0,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            false,
+            0,
+            false,
+            Some(format!(
+                "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`)"
+            )),
+            start,
+        ));
     }
 
-    // Coverage precondition (`RC-1 / O-1`): refuse vacuous PASS when 0 transfers committed!
-    if live_committed == 0 {
-        return Ok(HttpGateReport {
-            passed: false,
-            budget_exceeded: true,
-            inconclusive_reason: Some(format!(
+    if !cfg.faults.power_cut || live_committed == 0 {
+        let explicit = if live_committed == 0 {
+            Some(format!(
                 "0/{} live transfers committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
                 attempts.len()
-            )),
-            service_name: cfg.service.name.clone(),
-            accel: cfg.accel,
-            live_transfers_attempted: attempts.len(),
-            live_transfers_committed: 0,
-            crash_states_evaluated: 0,
-            crash_states_failed: 0,
-            barriers_captured: srv_store.barriers().len(),
-            wall_ms: start.elapsed().as_millis() as u64,
-            violations: Vec::new(),
-            failure_signature: None,
-            saved_seed: None,
-            has_exact_disk_patch: false,
-        });
+            ))
+        } else {
+            None
+        };
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "live_network",
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            false,
+            0,
+            live_budget_exceeded,
+            explicit,
+            start,
+        ));
     }
 
     // Phase 2: Build deduplicated post-seed crash disks from NBD PreFlushBarriers + final cut!
@@ -2194,6 +1837,7 @@ async fn run_http_service_gate_inner(
 
     let mut applied_torn_4k = false;
     let mut applied_keep_all = false;
+    let mut total_volatile_ops_torn = 0usize;
     for &b_idx in &selected_indices {
         let bar = post_seed_barriers[b_idx];
         let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
@@ -2251,6 +1895,7 @@ async fn run_http_service_gate_inner(
                 policy,
                 seed,
             );
+            total_volatile_ops_torn += outcome.volatile_ops_torn;
             let sha = outcome.post_crash_disk_sha256;
             let outcome_digest = canonical_attempts_digest(&cut_attempts);
             if seen_disks.insert((sha, outcome_digest)) {
@@ -2403,6 +2048,7 @@ async fn run_http_service_gate_inner(
         return finalize_http_failure(
             cfg,
             base_disk,
+            cache_dir,
             &tools_sha256,
             viols,
             &cand.label,
@@ -2415,30 +2061,22 @@ async fn run_http_service_gate_inner(
             &[],
             attempts.len(),
             live_committed,
+            nbd_writes_delta,
             evaluated,
             failed,
             srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
             start,
         );
     }
 
-    let mut inconclusive_reason = None;
-    if srv_store.barriers_dropped() > 0 {
-        any_budget_exceeded = true;
-        inconclusive_reason = Some(format!(
-            "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
-            srv_store.barriers_dropped()
-        ));
-    } else if srv_store.volatile_bytes_evicted() > 0 {
-        any_budget_exceeded = true;
-        inconclusive_reason = Some(format!(
-            "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
-            srv_store.volatile_bytes_evicted()
-        ));
-    } else if let Some(rt) = replay_target {
+    let mut explicit_inconclusive = None;
+    let mut require_torn_ops = false;
+    if let Some(rt) = replay_target {
         if rt.expect_barrier_phase && post_seed_barriers.is_empty() {
-            any_budget_exceeded = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay captured 0 post-seed NBD flush barriers — cannot verify barrier_flush_* fix"
                     .to_string(),
             );
@@ -2446,47 +2084,43 @@ async fn run_http_service_gate_inner(
             .barrier_flush
             .filter(|_| !replay_target_found && selected_indices.len() < post_seed_barriers.len())
         {
-            any_budget_exceeded = true;
-            inconclusive_reason = Some(format!(
+            explicit_inconclusive = Some(format!(
                 "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
                 selected_indices.len(),
                 post_seed_barriers.len()
             ));
         } else if rt.require_torn_4k && !applied_torn_4k {
-            any_budget_exceeded = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
                     .to_string(),
             );
         } else if rt.require_keep_all && !applied_keep_all {
-            any_budget_exceeded = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
                     .to_string(),
             );
         }
-    }
-    if inconclusive_reason.is_none() && any_budget_exceeded {
-        inconclusive_reason = Some("ledger oracle subset-sum budget exceeded".to_string());
+        require_torn_ops = rt.require_torn_4k;
     }
 
-    Ok(HttpGateReport {
-        passed: !any_budget_exceeded,
-        budget_exceeded: any_budget_exceeded,
-        inconclusive_reason,
-        service_name: cfg.service.name.clone(),
-        accel: cfg.accel,
-        live_transfers_attempted: attempts.len(),
-        live_transfers_committed: live_committed,
-        crash_states_evaluated: evaluated,
-        crash_states_failed: failed,
-        barriers_captured: srv_store.barriers().len(),
-        wall_ms: start.elapsed().as_millis() as u64,
-        violations: Vec::new(),
-        failure_signature: None,
-        saved_seed: None,
-        has_exact_disk_patch: false,
-    })
+    Ok(finalize_http_non_failure(
+        cfg,
+        "barrier_sweep",
+        attempts.len(),
+        live_committed,
+        nbd_writes_delta,
+        srv_store.barriers().len(),
+        selected_indices.len(),
+        evaluated,
+        srv_store.barriers_dropped(),
+        srv_store.volatile_bytes_evicted(),
+        srv_store.trace_events_dropped(),
+        require_torn_ops,
+        total_volatile_ops_torn,
+        any_budget_exceeded,
+        explicit_inconclusive,
+        start,
+    ))
 }
 
 fn canonical_attempts_digest(cut_attempts: &[TransferAttempt]) -> String {
@@ -2568,7 +2202,17 @@ async fn evaluate_http_recovery_candidate(
 
         // Restart unmodified HTTP service / container pod on crashed disk BEFORE sqlite_verify
         // so UID-0 sqlite3 never creates root:root `-shm` files before non-root containers start!
-        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false).await {
+        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
+            if let Ok((ro, errs)) = vm.ext4_health().await {
+                if ro || errs > 0 {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "ext4 health degraded during restart at {phase} (remounted_ro={ro}, ext4_errors_count={errs})"
+                        ),
+                    });
+                }
+            }
             violations.push(Violation {
                 kind: ViolationKind::RecoveryHealthViolation,
                 message: format!("HTTP service failed to restart at {phase}: {e:#}"),
@@ -2585,7 +2229,18 @@ async fn evaluate_http_recovery_candidate(
             .collect();
         let t0 = Instant::now();
 
-        match query_ledger_snapshot(&mut vm, &base_url, &wl.http, &keys, 2, phase, t0).await {
+        match query_ledger_snapshot(
+            &mut vm,
+            &base_url,
+            &wl.http,
+            &svc.headers,
+            &keys,
+            2,
+            phase,
+            t0,
+        )
+        .await
+        {
             Ok(snap) => {
                 let v = evaluate_ledger_oracle(ledger_spec, &cut_attempts, &[], &[snap]);
                 budget_exceeded |= v.budget_exceeded;
@@ -2615,7 +2270,7 @@ async fn evaluate_http_recovery_candidate(
                         ("idempotency_key", retry_tx.key.clone()),
                     ],
                 );
-                let mut headers = BTreeMap::new();
+                let mut headers = svc.headers.clone();
                 headers.insert(wl.http.idempotency_header.clone(), retry_tx.key.clone());
                 let (_, r) =
                     send_http_via_vm(&mut vm, &tx_method, &tx_url, &headers, &body, 1, 5_000)
@@ -2643,6 +2298,7 @@ async fn evaluate_http_recovery_candidate(
                     &mut vm,
                     &base_url,
                     &wl.http,
+                    &svc.headers,
                     &keys,
                     3,
                     "post_crash_retry",
@@ -2736,9 +2392,100 @@ async fn evaluate_http_recovery_candidate(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finalize_http_non_failure(
+    cfg: &HttpGateConfig,
+    phase: &str,
+    live_attempted: usize,
+    live_committed: usize,
+    nbd_writes_delta: u64,
+    barriers_captured: usize,
+    barriers_evaluated: usize,
+    crash_states_evaluated: usize,
+    barriers_dropped: u64,
+    volatile_bytes_evicted: u64,
+    trace_events_dropped: u64,
+    require_torn_ops: bool,
+    volatile_ops_torn: usize,
+    oracle_budget_exceeded: bool,
+    explicit_inconclusive: Option<String>,
+    start: Instant,
+) -> HttpGateReport {
+    let wall_ms = start.elapsed().as_millis() as u64;
+    let cov = CoverageProof {
+        ops_attempted: live_attempted as u64,
+        ops_committed: live_committed as u64,
+        nbd_writes_workload: nbd_writes_delta,
+        barriers_captured,
+        barriers_evaluated,
+        barriers_dropped,
+        volatile_bytes_evicted,
+        trace_events_dropped,
+        crash_states_evaluated,
+        crash_states_failed: 0,
+        faults_expected: false,
+        faults_injected: 0,
+        freeze_expected: false,
+        frozen_by_barrier: false,
+        torn_required: require_torn_ops,
+        volatile_ops_torn,
+        oracle_budget_exceeded,
+        fiemap_quirk: false,
+        partial_coverage_note: tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+    };
+    let reqs = CoverageRequirements {
+        min_committed_ops: 1,
+        require_nbd_writes: live_committed > 0,
+        require_crash_states_evaluated: cfg.faults.power_cut && live_committed > 0,
+        require_faults_fired: false,
+        require_freeze_hit: false,
+        require_torn_ops,
+        accel_parity: None,
+    };
+    let (tv, _) = TrialVerdict::finalize(
+        cfg.service.name.clone(),
+        cfg.accel,
+        FsType::Ext4,
+        wall_ms,
+        Some(phase.to_string()),
+        Vec::new(),
+        explicit_inconclusive,
+        cov,
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    if let Some(out_dir) = &cfg.out_dir {
+        let redactor = build_service_redactor(&cfg.service);
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);
+    }
+    let passed = tv.is_pass();
+    let inconclusive_reason = tv.inconclusive_reason.clone();
+    let budget_exceeded = tv.is_inconclusive();
+    HttpGateReport {
+        passed,
+        budget_exceeded,
+        inconclusive_reason,
+        service_name: cfg.service.name.clone(),
+        accel: cfg.accel,
+        live_transfers_attempted: live_attempted,
+        live_transfers_committed: live_committed,
+        crash_states_evaluated,
+        crash_states_failed: 0,
+        barriers_captured,
+        wall_ms,
+        violations: Vec::new(),
+        failure_signature: None,
+        saved_seed: None,
+        has_exact_disk_patch: false,
+        trial_verdict: Some(tv),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_http_failure(
     cfg: &HttpGateConfig,
     base_disk: &Arc<BaseDisk>,
+    cache_dir: Option<&Path>,
     tools_sha256: &str,
     violations: Vec<Violation>,
     phase: &str,
@@ -2751,15 +2498,27 @@ fn finalize_http_failure(
     cut_webhook_attempts: &[WebhookAttempt],
     live_attempted: usize,
     live_committed: usize,
+    nbd_writes_delta: u64,
     evaluated: usize,
     failed: usize,
     barriers_captured: usize,
+    barriers_dropped: u64,
+    volatile_bytes_evicted: u64,
+    trace_events_dropped: u64,
     start: Instant,
 ) -> Result<HttpGateReport> {
-    let mut kinds: Vec<ViolationKind> = violations.iter().map(|v| v.kind).collect();
+    let redactor = build_service_redactor(&cfg.service);
+    let scrubbed_violations: Vec<Violation> = violations
+        .into_iter()
+        .map(|v| Violation {
+            kind: v.kind,
+            message: redactor.scrub_untrusted_output(&v.message),
+        })
+        .collect();
+    let mut kinds: Vec<ViolationKind> = scrubbed_violations.iter().map(|v| v.kind).collect();
     kinds.sort();
     kinds.dedup();
-    let first_msg = violations
+    let first_msg = scrubbed_violations
         .first()
         .map(|v| v.message.as_str())
         .unwrap_or("");
@@ -2770,37 +2529,33 @@ fn finalize_http_failure(
         failing_policy_torn_4k,
         failing_policy_keep_all,
         digest_sha256: compute_http_digest(&kinds, phase, first_msg),
+        barrier_anchor: None,
     };
 
     let mut saved_seed = None;
     let mut has_exact_disk_patch = false;
+    let mut exact_patch_path_str = None;
+    let mut trace_jsonl_path_str = None;
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
         let seed_path = out_dir.join("bug.seed");
-        let patch_file = if let Some(patch) = cow_patch {
-            let name = "bug.seed.cow.json".to_string();
-            std::fs::write(out_dir.join(&name), serde_json::to_string(&patch)?)?;
-            has_exact_disk_patch = true;
-            Some(name)
-        } else {
-            None
-        };
-        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service);
+        let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
+        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
         if !tools_sha256.is_empty() {
             svc_spec.tools_sha256 = Some(tools_sha256.to_string());
         }
-        let exact_disk_attempts: Vec<TransferAttempt> = if patch_file.is_some() {
+        let exact_disk_attempts: Vec<TransferAttempt> = if patch_name.is_some() {
             cut_attempts
                 .iter()
-                .map(sanitize_transfer_attempt_for_seed)
+                .map(|a| sanitize_transfer_attempt_for_seed(a, &redactor))
                 .collect()
         } else {
             Vec::new()
         };
-        let exact_disk_webhook_attempts: Vec<WebhookAttempt> = if patch_file.is_some() {
+        let exact_disk_webhook_attempts: Vec<WebhookAttempt> = if patch_name.is_some() {
             cut_webhook_attempts
                 .iter()
-                .map(sanitize_webhook_attempt_for_seed)
+                .map(|a| sanitize_webhook_attempt_for_seed(a, &redactor))
                 .collect()
         } else {
             Vec::new()
@@ -2810,18 +2565,22 @@ fn finalize_http_failure(
             kind: "http_service_seed".to_string(),
             nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
             service: svc_spec,
-            workload: redact_ledger_workload_for_seed(&cfg.workload),
-            webhook: cfg.webhook.as_ref().map(redact_webhook_for_seed),
+            workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
+            webhook: cfg
+                .webhook
+                .as_ref()
+                .map(|w| redact_webhook_for_seed(w, &redactor)),
             faults: cfg.faults.clone(),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
             accel: cfg.accel,
             base_disk_sha256: base_disk.sha256().to_string(),
             expected_failure: sig.clone(),
             post_crash_replay_key,
-            exact_disk_patch_file: patch_file,
+            exact_disk_patch_file: patch_name.clone(),
             exact_disk_attempts,
             exact_disk_webhook_attempts,
             needs_env,
+            fs_type: FsType::Ext4,
         };
         let pretty = serde_json::to_string_pretty(&seed)?;
         let mut encoded = if pretty.len() <= 4800 {
@@ -2829,16 +2588,101 @@ fn finalize_http_failure(
         } else {
             serde_json::to_string(&seed)?
         };
-        // Enforce `<5 KB` seed contract cleanly if an oversized attempt list ever exceeded 5120 B (`RC-3 / O-9`).
+        // Enforce `<5 KB` seed contract cleanly BEFORE writing `.cow.json` so zero orphan sidecars occur (`RC-A`).
         if encoded.len() > 5120 {
             seed.exact_disk_attempts.clear();
             seed.exact_disk_webhook_attempts.clear();
             seed.exact_disk_patch_file = None;
-            has_exact_disk_patch = false;
             encoded = serde_json::to_string(&seed)?;
+        }
+        if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
+            let p_path = out_dir.join(name);
+            std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
+            has_exact_disk_patch = true;
+            exact_patch_path_str = Some(p_path.display().to_string());
         }
         std::fs::write(&seed_path, encoded)?;
         saved_seed = Some(seed_path.display().to_string());
+
+        // Emit compact redacted `trace.jsonl` so CI artifacts & ICM repair stages have real attempt telemetry.
+        let trace_path = out_dir.join("trace.jsonl");
+        let mut trace_lines = Vec::new();
+        trace_lines.push(serde_json::to_string(&serde_json::json!({
+            "record": "http_gate_header",
+            "schema_version": SCHEMA_VERSION,
+            "service": cfg.service.name,
+            "accel": cfg.accel,
+            "phase": phase,
+            "failing_barrier_flush": failing_barrier_flush,
+        }))?);
+        for a in cut_attempts {
+            trace_lines.push(serde_json::to_string(&serde_json::json!({
+                "record": "transfer_attempt",
+                "attempt": sanitize_transfer_attempt_for_seed(a, &redactor),
+            }))?);
+        }
+        for a in cut_webhook_attempts {
+            trace_lines.push(serde_json::to_string(&serde_json::json!({
+                "record": "webhook_attempt",
+                "attempt": sanitize_webhook_attempt_for_seed(a, &redactor),
+            }))?);
+        }
+        trace_lines.push(serde_json::to_string(&serde_json::json!({
+            "record": "violations",
+            "violations": &scrubbed_violations,
+        }))?);
+        std::fs::write(&trace_path, format!("{}\n", trace_lines.join("\n")))?;
+        trace_jsonl_path_str = Some(trace_path.display().to_string());
+    }
+
+    let wall_ms = start.elapsed().as_millis() as u64;
+    let artifacts = ArtifactPaths {
+        bug_seed: saved_seed.clone(),
+        exact_disk_patch: exact_patch_path_str,
+        trace_jsonl: trace_jsonl_path_str,
+        repro_cmd: saved_seed.as_ref().map(|p| {
+            if has_exact_disk_patch {
+                format!("nemesis replay {p} --exact-disk")
+            } else {
+                format!("nemesis replay {p}")
+            }
+        }),
+        verify_fix_cmd: saved_seed.as_ref().map(|p| {
+            if cfg.service.has_containers() {
+                format!("nemesis replay {p} --image <patched.tar>")
+            } else {
+                format!("nemesis replay {p} --binary <patched-binary>")
+            }
+        }),
+    };
+    let (tv, _) = TrialVerdict::finalize(
+        cfg.service.name.clone(),
+        cfg.accel,
+        FsType::Ext4,
+        wall_ms,
+        Some(phase.to_string()),
+        scrubbed_violations.clone(),
+        None,
+        CoverageProof {
+            ops_attempted: live_attempted as u64,
+            ops_committed: live_committed as u64,
+            nbd_writes_workload: nbd_writes_delta,
+            barriers_captured,
+            barriers_evaluated: evaluated,
+            barriers_dropped,
+            volatile_bytes_evicted,
+            trace_events_dropped,
+            crash_states_evaluated: evaluated,
+            crash_states_failed: failed.max(1),
+            partial_coverage_note: tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+            ..Default::default()
+        },
+        &CoverageRequirements::default(),
+        artifacts,
+        None,
+    );
+    if let Some(out_dir) = &cfg.out_dir {
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);
     }
 
     Ok(HttpGateReport {
@@ -2852,11 +2696,12 @@ fn finalize_http_failure(
         crash_states_evaluated: evaluated,
         crash_states_failed: failed,
         barriers_captured,
-        wall_ms: start.elapsed().as_millis() as u64,
-        violations,
+        wall_ms,
+        violations: scrubbed_violations,
         failure_signature: Some(sig),
         saved_seed,
         has_exact_disk_patch,
+        trial_verdict: Some(tv),
     })
 }
 
@@ -2869,6 +2714,28 @@ pub async fn replay_http_service_seed(
     accel_override: Option<VmAccel>,
     service_override: Option<HttpServiceSpec>,
 ) -> Result<HttpReplayResult> {
+    replay_http_service_seed_with_sidecars(
+        assets,
+        base_disk,
+        seed_path,
+        exact_disk,
+        accel_override,
+        service_override,
+        BTreeMap::new(),
+    )
+    .await
+}
+
+/// Replay a saved `http_service_seed` with optional `--sidecar name=path` overrides (`RC-A`).
+pub async fn replay_http_service_seed_with_sidecars(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    seed_path: &Path,
+    exact_disk: bool,
+    accel_override: Option<VmAccel>,
+    service_override: Option<HttpServiceSpec>,
+    sidecar_overrides: BTreeMap<String, PathBuf>,
+) -> Result<HttpReplayResult> {
     let raw = std::fs::read_to_string(seed_path)
         .with_context(|| format!("failed to read HTTP service seed {}", seed_path.display()))?;
     let seed: HttpServiceSeed = serde_json::from_str(&raw)?;
@@ -2878,9 +2745,10 @@ pub async fn replay_http_service_seed(
         seed.kind
     );
     anyhow::ensure!(
-        seed.schema_version == SCHEMA_VERSION,
-        "unsupported http_service_seed schema_version {} (expected {})",
+        (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version),
+        "unsupported http_service_seed schema_version {} (supported {}..={})",
         seed.schema_version,
+        MIN_SUPPORTED_SCHEMA_VERSION,
         SCHEMA_VERSION
     );
 
@@ -2903,8 +2771,9 @@ pub async fn replay_http_service_seed(
         }
         matched.ok_or_else(|| {
             anyhow::anyhow!(
-                "base disk SHA-256 mismatch: http_service_seed expects {}, does not match local 32m or 256m base disks",
-                seed.base_disk_sha256
+                "base disk SHA-256 mismatch: http_service_seed expects {}, does not match local 32m or 256m base disks (ensure NEMESIS_VERSION matches seed nemesis_version={:?})",
+                seed.base_disk_sha256,
+                seed.nemesis_version
             )
         })?
     } else {
@@ -2914,9 +2783,20 @@ pub async fn replay_http_service_seed(
     let accel = accel_override.unwrap_or(seed.accel);
     let mut service = service_override.unwrap_or_else(|| seed.service.clone());
     let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
-    // Always verify SHA-256 on ALL disks (callers update the overridden binary/image SHA while
-    // keeping unchanged sidecar EROFS tamper checks strictly enforced!).
-    let resolved_disks = resolve_and_verify_service_disks(&service, Some(seed_dir), true)?;
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let resolver = ArtifactResolver::new(
+        cache_dir.map(Path::to_path_buf),
+        Some(seed_dir.to_path_buf()),
+    )
+    .with_sidecar_overrides(sidecar_overrides.clone());
+    // When a sidecar is explicitly overridden via `--sidecar`, clear its recorded SHA so the override works cleanly.
+    for sc in &mut service.sidecars {
+        if sidecar_overrides.contains_key(&sc.name) {
+            sc.erofs_sha256 = None;
+        }
+    }
+    // Always verify SHA-256 on ALL non-overridden disks!
+    let resolved_disks = resolve_and_verify_service_disks(&service, &resolver, true)?;
     if let Some(tp) = &resolved_disks.tools_disk {
         service.tools_img = tp.display().to_string();
     }
@@ -3001,55 +2881,109 @@ pub async fn replay_http_service_seed(
             )
             .await?
         };
+        let wall_ms = start.elapsed().as_millis() as u64;
         let reproduced = !viols.is_empty();
         let mut kinds: Vec<ViolationKind> = viols.iter().map(|v| v.kind).collect();
         kinds.sort();
         kinds.dedup();
         let kinds_match = reproduced && kinds == seed.expected_failure.violation_kinds;
+        let inconclusive_reason = if inconclusive {
+            Some("oracle budget or pagination truncation exceeded during exact-disk replay".to_string())
+        } else {
+            None
+        };
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            viols.clone(),
+            inconclusive_reason.clone(),
+            CoverageProof {
+                crash_states_evaluated: 1,
+                crash_states_failed: usize::from(reproduced),
+                oracle_budget_exceeded: inconclusive,
+                ..Default::default()
+            },
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
         return Ok(HttpReplayResult {
             reproduced_failure: reproduced,
             kinds_match,
             inconclusive,
-            inconclusive_reason: if inconclusive {
-                Some("oracle budget or pagination truncation exceeded during exact-disk replay".to_string())
-            } else {
-                None
-            },
-            wall_ms: start.elapsed().as_millis() as u64,
+            inconclusive_reason,
+            wall_ms,
             violations: viols,
+            trial_verdict: Some(tv),
         });
     }
 
-    // Refuse live replay if executable request payloads/URLs still contain `<REDACTED>` placeholders (`RC-1 / O-3`).
-    if has_redacted_request_fields(&seed.workload, seed.webhook.as_ref()) {
+    // Refuse live replay if executable request payloads/URLs/headers still contain `<REDACTED>` placeholders (`RC-1 / O-3`).
+    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref()) {
+        let reason =
+            "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify live replay cleanly"
+                .to_string();
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason.clone()),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
         return Ok(HttpReplayResult {
             reproduced_failure: false,
             kinds_match: false,
             inconclusive: true,
-            inconclusive_reason: Some(
-                "seed contains <REDACTED> in executable HTTP request path/body; cannot verify live replay cleanly"
-                    .to_string(),
-            ),
-            wall_ms: start.elapsed().as_millis() as u64,
+            inconclusive_reason: Some(reason),
+            wall_ms,
             violations: Vec::new(),
+            trial_verdict: Some(tv),
         });
     }
 
     let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
-    // Refuse cross-accelerator verify-fix on `barrier_flush_*` seeds (KVM samples up to 12 barriers
-    // while TCG samples 2, so timing/sampling drift can hide an unfixed bug -> `P1-1`).
-    if expect_barrier_phase && seed.accel.is_tcg() != accel.is_tcg() {
+    let expect_live_net_chaos =
+        seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
+    // Refuse cross-accelerator verify-fix on `barrier_flush_*` AND `live_network` (2-VM nemesis-net is disabled
+    // on TCG, so KVM->TCG verify-fix silently skips TCP blackholes/dup storms and can mint a false FIX VERIFIED!).
+    if (expect_barrier_phase || expect_live_net_chaos) && seed.accel.is_tcg() != accel.is_tcg() {
+        let reason = format!(
+            "seed failed at {} under {:?} but replay is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator or use --exact-disk",
+            seed.expected_failure.phase, seed.accel, accel
+        );
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason.clone()),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
         return Ok(HttpReplayResult {
             reproduced_failure: false,
             kinds_match: false,
             inconclusive: true,
-            inconclusive_reason: Some(format!(
-                "seed failed at {} under {:?} but replay is running under {:?} (KVM vs TCG barrier sampling mismatch); re-run on matching accelerator or use --exact-disk",
-                seed.expected_failure.phase, seed.accel, accel
-            )),
-            wall_ms: start.elapsed().as_millis() as u64,
+            inconclusive_reason: Some(reason),
+            wall_ms,
             violations: Vec::new(),
+            trial_verdict: Some(tv),
         });
     }
     let replay_target = HttpReplayTarget {
@@ -3103,6 +3037,7 @@ pub async fn replay_http_service_seed(
         inconclusive_reason,
         wall_ms: start.elapsed().as_millis() as u64,
         violations: report.violations,
+        trial_verdict: report.trial_verdict,
     })
 }
 
@@ -3156,13 +3091,14 @@ async fn query_webhook_observation(
     caller_vm: &mut RunningVm,
     base_url: &str,
     wh: &HttpWebhookWorkloadSpec,
+    base_headers: &BTreeMap<String, String>,
     event_ids: &[String],
 ) -> Result<WebhookListObservation> {
     if let Some(list_ep) = &wh.list {
         let (method, path) = parse_method_path(list_ep)?;
         let url = format!("{base_url}{path}");
         let (out, parsed) =
-            send_http_via_vm(caller_vm, &method, &url, &BTreeMap::new(), "", 1, 5_000).await?;
+            send_http_via_vm(caller_vm, &method, &url, base_headers, "", 1, 5_000).await?;
         let resp = parsed.ok_or_else(|| {
             anyhow::anyhow!(
                 "webhook list GET {url} failed (ok={} timed_out={} err={:?})",
@@ -3195,7 +3131,7 @@ async fn query_webhook_observation(
             );
             let url = format!("{base_url}{path}");
             let (out, parsed) =
-                send_http_via_vm(caller_vm, &method, &url, &BTreeMap::new(), "", 1, 4_000).await?;
+                send_http_via_vm(caller_vm, &method, &url, base_headers, "", 1, 4_000).await?;
             let resp = parsed.ok_or_else(|| {
                 anyhow::anyhow!(
                     "webhook lookup {url} failed (ok={} timed_out={} err={:?})",
@@ -3264,7 +3200,9 @@ async fn run_webhook_http_gate(
     replay_target: Option<&HttpReplayTarget>,
 ) -> Result<HttpGateReport> {
     assets.validate()?;
-    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
+    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
     let tools_sha256 = resolved_disks.tools_sha256.clone();
     let events = plan_webhook_events(cfg.workload.ops.max(1), wh);
     let can_test_idempotency = wh.idempotent
@@ -3395,6 +3333,7 @@ async fn run_webhook_http_gate(
             &resolved_disks,
             cfg.accel,
             use_two_vm_net,
+            true,
         )
         .await?;
 
@@ -3419,7 +3358,7 @@ async fn run_webhook_http_gate(
                 ],
             );
             let mut_url = format!("{base_url}{mut_path}");
-            let mut headers = BTreeMap::new();
+            let mut headers = cfg.service.headers.clone();
             headers.insert("Content-Type".to_string(), "application/json".to_string());
             if !wh.idempotency_header.trim().is_empty() {
                 headers.insert(wh.idempotency_header.clone(), ev.event_id.clone());
@@ -3617,7 +3556,7 @@ async fn run_webhook_http_gate(
         let all_ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
         let obs_res = {
             let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
-            query_webhook_observation(caller, &base_url, wh, &all_ids).await
+            query_webhook_observation(caller, &base_url, wh, &cfg.service.headers, &all_ids).await
         };
         match obs_res {
             Ok(obs) => {
@@ -3664,24 +3603,12 @@ async fn run_webhook_http_gate(
         .collect::<BTreeSet<_>>()
         .len();
 
-    // Zero-Write Blindspot Guard: if the app acknowledged >=1 write yet wrote 0 blocks to NBD ext4,
-    // fail loudly instead of giving a false green (catches apps writing SQLite/state into volatile tmpfs!).
-    if live_committed > 0
-        && writes_after_workload == writes_before_workload
-        && live_violations.is_empty()
-    {
-        live_violations.push(Violation {
-            kind: ViolationKind::RecoveryHealthViolation,
-            message: format!(
-                "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`!)"
-            ),
-        });
-    }
-
+    let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
             base_disk,
+            cache_dir,
             &tools_sha256,
             live_violations,
             "live_network",
@@ -3694,75 +3621,68 @@ async fn run_webhook_http_gate(
             &attempts,
             attempts.len(),
             live_committed,
+            nbd_writes_delta,
             0,
             0,
             srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
             start,
         );
     }
 
-    if !cfg.faults.power_cut {
-        let mut inconclusive_reason = None;
-        if live_committed == 0 {
-            live_inconclusive = true;
-            inconclusive_reason = Some(format!(
-                "0/{} live webhook events committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
-                attempts.len()
-            ));
-        } else if srv_store.barriers_dropped() > 0 {
-            live_inconclusive = true;
-            inconclusive_reason = Some(format!(
-                "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
-                srv_store.barriers_dropped()
-            ));
-        } else if srv_store.volatile_bytes_evicted() > 0 {
-            live_inconclusive = true;
-            inconclusive_reason = Some(format!(
-                "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
-                srv_store.volatile_bytes_evicted()
-            ));
-        }
-        return Ok(HttpGateReport {
-            passed: !live_inconclusive,
-            budget_exceeded: live_inconclusive,
-            inconclusive_reason,
-            service_name: cfg.service.name.clone(),
-            accel: cfg.accel,
-            live_transfers_attempted: attempts.len(),
-            live_transfers_committed: live_committed,
-            crash_states_evaluated: 0,
-            crash_states_failed: 0,
-            barriers_captured: srv_store.barriers().len(),
-            wall_ms: start.elapsed().as_millis() as u64,
-            violations: Vec::new(),
-            failure_signature: None,
-            saved_seed: None,
-            has_exact_disk_patch: false,
-        });
+    // Zero-Write Blindspot Guard (`RC-B`): MisconfiguredDataMount is `exit 3 INCONCLUSIVE`, NOT an app violation!
+    if live_committed > 0 && nbd_writes_delta == 0 {
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "live_network",
+            attempts.len(),
+            live_committed,
+            0,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            false,
+            0,
+            false,
+            Some(format!(
+                "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`)"
+            )),
+            start,
+        ));
     }
 
-    // Coverage precondition (`RC-1 / O-1`): refuse vacuous PASS when 0 webhook events committed!
-    if live_committed == 0 {
-        return Ok(HttpGateReport {
-            passed: false,
-            budget_exceeded: true,
-            inconclusive_reason: Some(format!(
+    if !cfg.faults.power_cut || live_committed == 0 {
+        let explicit = if live_committed == 0 {
+            Some(format!(
                 "0/{} live webhook events committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
                 attempts.len()
-            )),
-            service_name: cfg.service.name.clone(),
-            accel: cfg.accel,
-            live_transfers_attempted: attempts.len(),
-            live_transfers_committed: 0,
-            crash_states_evaluated: 0,
-            crash_states_failed: 0,
-            barriers_captured: srv_store.barriers().len(),
-            wall_ms: start.elapsed().as_millis() as u64,
-            violations: Vec::new(),
-            failure_signature: None,
-            saved_seed: None,
-            has_exact_disk_patch: false,
-        });
+            ))
+        } else {
+            None
+        };
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "live_network",
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            false,
+            0,
+            live_inconclusive,
+            explicit,
+            start,
+        ));
     }
 
     struct WebhookCrashCandidate {
@@ -3802,6 +3722,7 @@ async fn run_webhook_http_gate(
 
     let mut applied_torn_4k = false;
     let mut applied_keep_all = false;
+    let mut total_volatile_ops_torn = 0usize;
     for &b_idx in &selected_indices {
         let bar = post_init_barriers[b_idx];
         let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
@@ -3855,6 +3776,7 @@ async fn run_webhook_http_gate(
                 policy,
                 seed,
             );
+            total_volatile_ops_torn += outcome.volatile_ops_torn;
             let sha = outcome.post_crash_disk_sha256;
             let digest = canonical_webhook_attempts_digest(&cut_attempts);
             if seen_disks.insert((sha, digest)) {
@@ -3991,6 +3913,7 @@ async fn run_webhook_http_gate(
         return finalize_http_failure(
             cfg,
             base_disk,
+            cache_dir,
             &tools_sha256,
             viols,
             &cand.label,
@@ -4003,30 +3926,22 @@ async fn run_webhook_http_gate(
             &cand.attempts_at_cut,
             attempts.len(),
             live_committed,
+            nbd_writes_delta,
             evaluated,
             failed,
             srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
             start,
         );
     }
 
-    let mut inconclusive_reason = None;
-    if srv_store.barriers_dropped() > 0 {
-        any_inconc = true;
-        inconclusive_reason = Some(format!(
-            "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
-            srv_store.barriers_dropped()
-        ));
-    } else if srv_store.volatile_bytes_evicted() > 0 {
-        any_inconc = true;
-        inconclusive_reason = Some(format!(
-            "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
-            srv_store.volatile_bytes_evicted()
-        ));
-    } else if let Some(rt) = replay_target {
+    let mut explicit_inconclusive = None;
+    let mut require_torn_ops = false;
+    if let Some(rt) = replay_target {
         if rt.expect_barrier_phase && post_init_barriers.is_empty() {
-            any_inconc = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay captured 0 post-init NBD flush barriers — cannot verify barrier_flush_* fix"
                     .to_string(),
             );
@@ -4034,47 +3949,43 @@ async fn run_webhook_http_gate(
             .barrier_flush
             .filter(|_| !replay_target_found && selected_indices.len() < post_init_barriers.len())
         {
-            any_inconc = true;
-            inconclusive_reason = Some(format!(
+            explicit_inconclusive = Some(format!(
                 "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
                 selected_indices.len(),
                 post_init_barriers.len()
             ));
         } else if rt.require_torn_4k && !applied_torn_4k {
-            any_inconc = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
                     .to_string(),
             );
         } else if rt.require_keep_all && !applied_keep_all {
-            any_inconc = true;
-            inconclusive_reason = Some(
+            explicit_inconclusive = Some(
                 "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
                     .to_string(),
             );
         }
-    }
-    if inconclusive_reason.is_none() && any_inconc {
-        inconclusive_reason = Some("webhook list endpoint pagination truncated".to_string());
+        require_torn_ops = rt.require_torn_4k;
     }
 
-    Ok(HttpGateReport {
-        passed: !any_inconc,
-        budget_exceeded: any_inconc,
-        inconclusive_reason,
-        service_name: cfg.service.name.clone(),
-        accel: cfg.accel,
-        live_transfers_attempted: attempts.len(),
-        live_transfers_committed: live_committed,
-        crash_states_evaluated: evaluated,
-        crash_states_failed: failed,
-        barriers_captured: srv_store.barriers().len(),
-        wall_ms: start.elapsed().as_millis() as u64,
-        violations: Vec::new(),
-        failure_signature: None,
-        saved_seed: None,
-        has_exact_disk_patch: false,
-    })
+    Ok(finalize_http_non_failure(
+        cfg,
+        "barrier_sweep",
+        attempts.len(),
+        live_committed,
+        nbd_writes_delta,
+        srv_store.barriers().len(),
+        selected_indices.len(),
+        evaluated,
+        srv_store.barriers_dropped(),
+        srv_store.volatile_bytes_evicted(),
+        srv_store.trace_events_dropped(),
+        require_torn_ops,
+        total_volatile_ops_torn,
+        any_inconc,
+        explicit_inconclusive,
+        start,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4127,7 +4038,17 @@ async fn evaluate_webhook_recovery_candidate(
             return Ok(());
         }
 
-        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false).await {
+        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
+            if let Ok((ro, errs)) = vm.ext4_health().await {
+                if ro || errs > 0 {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "ext4 health degraded during restart at {phase} (remounted_ro={ro}, ext4_errors_count={errs})"
+                        ),
+                    });
+                }
+            }
             violations.push(Violation {
                 kind: ViolationKind::RecoveryHealthViolation,
                 message: format!("HTTP service failed to restart at {phase}: {e:#}"),
@@ -4143,7 +4064,7 @@ async fn evaluate_webhook_recovery_candidate(
             .into_iter()
             .collect();
 
-        match query_webhook_observation(&mut vm, &base_url, wh, &ids).await {
+        match query_webhook_observation(&mut vm, &base_url, wh, &svc.headers, &ids).await {
             Ok(obs) => {
                 let v = evaluate_webhook_oracle(
                     &cut_attempts,
@@ -4177,7 +4098,7 @@ async fn evaluate_webhook_recovery_candidate(
                     ],
                 );
                 let mut_url = format!("{base_url}{mut_path}");
-                let mut headers = BTreeMap::new();
+                let mut headers = svc.headers.clone();
                 headers.insert("Content-Type".to_string(), "application/json".to_string());
                 if !wh.idempotency_header.trim().is_empty() {
                     headers.insert(wh.idempotency_header.clone(), ev.event_id.clone());
@@ -4224,7 +4145,7 @@ async fn evaluate_webhook_recovery_candidate(
                     outcome: out,
                 });
 
-                match query_webhook_observation(&mut vm, &base_url, wh, &ids).await {
+                match query_webhook_observation(&mut vm, &base_url, wh, &svc.headers, &ids).await {
                     Ok(obs2) => {
                         let v2 = evaluate_webhook_oracle(
                             &cut_attempts,
@@ -4336,6 +4257,7 @@ fn select_evenly_spaced(len: usize, max_count: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::redact_json_string_secrets;
 
     #[test]
     fn secret_redaction_scrubs_urls_short_passwords_args_and_webhook_bodies() {
@@ -4412,7 +4334,7 @@ mod tests {
             body: r#"{"event_id":"{{event_id}}","api_key":"sk-live-xyz","seq":{{seq}}}"#.into(),
             ..Default::default()
         };
-        let wh_r = redact_webhook_for_seed(&wh);
+        let wh_r = redact_webhook_for_seed(&wh, &Redactor::default());
         assert!(!wh_r.body.contains("sk-live-xyz"));
         assert!(wh_r.body.contains("{{event_id}}"));
         assert!(wh_r.body.contains("{{seq}}"));
@@ -4456,6 +4378,8 @@ mod tests {
             data_mounts: vec!["/app/data".into(), "/app/data2".into(), "/mnt".into()],
             ready_cmd: None,
             ready_timeout_ms: None,
+            headers: BTreeMap::new(),
+            setup_cmd: None,
         };
         // Must NOT match `/app/data` and produce `vol-app-0/2/events.db`!
         assert_eq!(
@@ -4483,6 +4407,7 @@ mod tests {
             failing_policy_torn_4k: true,
             failing_policy_keep_all: false,
             digest_sha256: "def".into(),
+            barrier_anchor: None,
         };
         let encoded = serde_json::to_string(&torn).unwrap();
         assert!(encoded.contains("\"failing_policy_torn_4k\":true"));

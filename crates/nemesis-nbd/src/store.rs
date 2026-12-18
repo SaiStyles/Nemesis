@@ -424,6 +424,8 @@ pub struct PreFlushBarrier {
     pub volatile_before_flush: Vec<VolatileOp>,
     pub metrics_before_flush: StoreMetrics,
     pub trace_seq_before_flush: u64,
+    /// `true` when captured immediately prior to a multi-page or non-empty-volatile `NBD_CMD_FLAG_FUA` write.
+    pub is_fua: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +498,8 @@ pub struct StoreMetrics {
     pub barriers_dropped: u64,
     #[serde(default)]
     pub volatile_bytes_evicted: u64,
+    #[serde(default)]
+    pub trace_events_dropped: u64,
 }
 
 const MAX_VOLATILE_BYTES: usize = 128 * 1024 * 1024;
@@ -575,6 +579,10 @@ impl BlockStore {
         self.metrics.volatile_bytes_evicted
     }
 
+    pub fn trace_events_dropped(&self) -> u64 {
+        self.metrics.trace_events_dropped
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.durable.base().size_bytes()
     }
@@ -622,6 +630,9 @@ impl BlockStore {
                 seq: self.trace_seq,
                 kind,
             });
+        } else {
+            self.metrics.trace_events_dropped =
+                self.metrics.trace_events_dropped.saturating_add(1);
         }
     }
 
@@ -716,6 +727,48 @@ impl BlockStore {
 
         self.op_seq += 1;
         let seq = self.op_seq;
+
+        // Capture a pre-FUA barrier when a FUA write spans >1 4 KiB NVMe page (`count > 8`),
+        // because multi-page `O_DIRECT | O_DSYNC` / `FUA` writes bypass `NBD_CMD_FLUSH` yet remain
+        // tearable across 4 KiB physical pages on sudden power loss. Single-page (`<= 4 KiB`) FUA
+        // writes (such as ext4 `jbd2` commit blocks) are atomic at 4 KiB and do not flush `volatile`.
+        if fua && self.record_barriers && count > 8 {
+            let mut fua_sectors = Vec::with_capacity(count as usize);
+            for (i, &buf) in data.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
+                fua_sectors.push((start_sec + i as u64, buf));
+            }
+            let fua_mem = (count as usize).saturating_mul(SECTOR_SIZE);
+            let mut vol_snapshot = self.volatile.clone();
+            vol_snapshot.push(VolatileOp {
+                op_seq: seq,
+                flush_epoch: self.flush_epoch,
+                kind: VolatileOpKind::Write,
+                offset,
+                len,
+                payload: VolatilePayload::SectorData(fua_sectors),
+            });
+            let next_bytes = self
+                .barrier_bytes
+                .saturating_add(self.volatile_bytes)
+                .saturating_add(fua_mem);
+            if self.barriers.len() < MAX_RECORDED_BARRIERS && next_bytes <= MAX_BARRIER_BYTES {
+                let mut m = self.metrics.clone();
+                m.pending_volatile_ops = vol_snapshot.len();
+                m.durable_dirty_sectors = self.durable.dirty_sector_count();
+                self.barriers.push(PreFlushBarrier {
+                    flush_epoch_after: self.flush_epoch,
+                    durable_before_flush: self.durable.clone(),
+                    volatile_before_flush: vol_snapshot,
+                    metrics_before_flush: m,
+                    trace_seq_before_flush: self.trace_seq,
+                    is_fua: true,
+                });
+                self.barrier_bytes = next_bytes;
+            } else {
+                self.metrics.barriers_dropped += 1;
+            }
+        }
+
         let mut sector_writes = Vec::with_capacity(count as usize);
 
         for (i, &buf) in data.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
@@ -905,6 +958,7 @@ impl BlockStore {
                     volatile_before_flush: self.volatile.clone(),
                     metrics_before_flush: m,
                     trace_seq_before_flush: self.trace_seq,
+                    is_fua: false,
                 });
                 self.barrier_bytes = next_bytes;
             } else {
@@ -950,6 +1004,7 @@ impl BlockStore {
         }
         self.volatile.clear();
         self.volatile_bytes = 0;
+        self.barriers.clear();
         self.barrier_bytes = 0;
         self.op_seq = crashed.max_seq();
         self.flush_epoch = 0;

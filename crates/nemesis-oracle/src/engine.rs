@@ -1,9 +1,12 @@
+pub use crate::artifacts::compute_file_sha256;
+use crate::artifacts::ArtifactResolver;
 use crate::oracle::{evaluate_oracles_full, InFlightTx, OracleVerdict};
 use crate::schema::{
-    BugSeed, CrashSpec, NbdSummary, NestedCrashSpec, NestedCrashSummary, RunReport, SweepSummary,
-    TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
+    BugSeed, CrashSpec, FsType, NbdSummary, NestedCrashSpec, NestedCrashSummary, RunReport,
+    SweepSummary, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
 };
 use crate::shrink::ShrinkReport;
+use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashDecision, CrashOutcome, CrashPolicy,
@@ -16,10 +19,9 @@ use rand::{Rng, RngCore};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -218,59 +220,18 @@ pub fn reconstruct_in_flight(
     Some(InFlightTx { put, delete_key })
 }
 
-/// Stream-compute the lowercase hex SHA-256 digest of a file on disk.
-pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let f = File::open(path)
-        .with_context(|| format!("failed opening {} for SHA-256 verification", path.display()))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, f);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in &digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Ok(out)
-}
-
-/// Resolve a `GenericPack.tools_img` path: check as-is first, then relative to `seed_dir`,
-/// then rebase `.nemesis-cache/...` suffixes against the configured `cache_dir` (`NEMESIS_CACHE_DIR` / `--cache-dir`).
+/// Resolve a `GenericPack.tools_img` path via the shared content-addressed `ArtifactResolver` (`RC-A`).
 fn resolve_tools_img_path(
     raw: &str,
+    tools_sha256: Option<&str>,
     seed_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> PathBuf {
-    let direct = PathBuf::from(raw);
-    if direct.is_absolute() || direct.is_file() {
-        return direct;
-    }
-    if let Some(dir) = seed_dir {
-        let joined = dir.join(raw);
-        if joined.is_file() {
-            return joined;
-        }
-    }
-    if let Some(cdir) = cache_dir {
-        if let Some(suffix) = raw
-            .strip_prefix(".nemesis-cache/")
-            .or_else(|| raw.strip_prefix("./.nemesis-cache/"))
-        {
-            let rebased = cdir.join(suffix);
-            if rebased.is_file() {
-                return rebased;
-            }
-        }
-    }
-    direct
+    ArtifactResolver::new(
+        cache_dir.map(Path::to_path_buf),
+        seed_dir.map(Path::to_path_buf),
+    )
+    .resolve_path(raw, tools_sha256, None)
 }
 
 /// Validate all guest + target assets (including streaming `tools_sha256` verification for `GenericPack`!).
@@ -447,7 +408,7 @@ pub fn write_bug_seed_with_patch(
     } = to_write.target
     {
         if !config_json.trim().is_empty() {
-            *config_json = crate::http_gate::redact_json_string_secrets(config_json);
+            *config_json = crate::redact::redact_json_string_secrets(config_json);
         }
     }
     let mut patch_path_out = None;
@@ -618,13 +579,65 @@ impl TrialArtifacts {
 
         let nested_summary = nested.map(|(_, s)| s);
 
+        let nested_unhit = nested_summary
+            .as_ref()
+            .is_some_and(|ns| !ns.frozen_by_barrier);
+        let explicit_inconclusive = if nested_unhit {
+            Some("armed nested_crash recovery_flush barrier never fired during recovery".to_string())
+        } else {
+            None
+        };
+        let cov = CoverageProof {
+            ops_attempted: workload.crash_after_op,
+            ops_committed: acked_op_count + u64::from(bootstrap_completed),
+            nbd_writes_workload: nbd_metrics.writes,
+            barriers_captured: 0,
+            barriers_evaluated: 1,
+            barriers_dropped: nbd_metrics.barriers_dropped,
+            volatile_bytes_evicted: nbd_metrics.volatile_bytes_evicted,
+            trace_events_dropped: nbd_metrics.trace_events_dropped,
+            crash_states_evaluated: 1,
+            crash_states_failed: usize::from(!verdict.passed),
+            faults_expected: crash.fault_schedule.is_some(),
+            faults_injected: nbd_metrics.faults_injected,
+            freeze_expected: crash.freeze_before_flush.is_some(),
+            frozen_by_barrier,
+            torn_required: false,
+            volatile_ops_torn: crash_outcome.volatile_ops_torn,
+            oracle_budget_exceeded: false,
+            fiemap_quirk: false,
+            partial_coverage_note: None,
+        };
+        let reqs = CoverageRequirements {
+            min_committed_ops: if verdict.passed { 1 } else { 0 },
+            require_nbd_writes: false,
+            require_crash_states_evaluated: true,
+            require_faults_fired: crash.fault_schedule.is_some(),
+            require_freeze_hit: crash.freeze_before_flush.is_some(),
+            require_torn_ops: false,
+            accel_parity: None,
+        };
+        let (trial_verdict, _) = TrialVerdict::finalize(
+            target.short_name(),
+            crash.accel,
+            crash.fs_type,
+            total_wall_ms,
+            Some("recovery".to_string()),
+            verdict.violations.clone(),
+            explicit_inconclusive,
+            cov,
+            &reqs,
+            ArtifactPaths::default(),
+            None,
+        );
+
         let report = RunReport {
             schema_version: SCHEMA_VERSION,
             nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
             target,
             workload,
             crash,
-            passed: verdict.passed,
+            passed: trial_verdict.is_pass(),
             frozen_by_barrier,
             boot1_ms,
             boot2_ms,
@@ -640,6 +653,7 @@ impl TrialArtifacts {
             nested_summary,
             verdict,
             shrink,
+            trial_verdict: Some(trial_verdict),
         };
 
         Ok(Self {
@@ -1714,10 +1728,16 @@ pub struct ReplayResult {
     pub reproduced_failure: bool,
     pub exact_violation_kinds_match: bool,
     pub exact_digest_match: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
     pub wall_ms: u64,
     pub expected_kinds: Vec<crate::oracle::ViolationKind>,
     pub observed_kinds: Vec<crate::oracle::ViolationKind>,
     pub verdict: OracleVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 pub async fn replay_seed(
@@ -1758,8 +1778,18 @@ pub async fn replay_seed_with_overrides(
 
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let mut effective_target = target_override.unwrap_or_else(|| seed.target.clone());
-    if let TargetSpec::GenericPack { tools_img, .. } = &mut effective_target {
-        let resolved = resolve_tools_img_path(tools_img, seed_path.parent(), cache_dir);
+    if let TargetSpec::GenericPack {
+        tools_img,
+        tools_sha256,
+        ..
+    } = &mut effective_target
+    {
+        let resolved = resolve_tools_img_path(
+            tools_img,
+            tools_sha256.as_deref(),
+            seed_path.parent(),
+            cache_dir,
+        );
         *tools_img = resolved.display().to_string();
     }
     validate_target_assets(assets, &effective_target)?;
@@ -1797,15 +1827,28 @@ pub async fn replay_seed_with_overrides(
             let exact_digest_match = obs_sig
                 .map(|s| s.digest_sha256 == seed.expected_failure.digest_sha256)
                 .unwrap_or(false);
+            let inconclusive = trial
+                .report
+                .trial_verdict
+                .as_ref()
+                .is_some_and(|tv| tv.is_inconclusive());
+            let inconclusive_reason = trial
+                .report
+                .trial_verdict
+                .as_ref()
+                .and_then(|tv| tv.inconclusive_reason.clone());
             Ok(ReplayResult {
                 mode: "full_end_to_end".to_string(),
                 reproduced_failure,
                 exact_violation_kinds_match,
                 exact_digest_match,
+                inconclusive,
+                inconclusive_reason,
                 wall_ms,
                 expected_kinds: seed.expected_failure.violation_kinds,
                 observed_kinds: obs_sig.map(|s| s.violation_kinds.clone()).unwrap_or_default(),
                 verdict: trial.report.verdict,
+                trial_verdict: trial.report.trial_verdict,
             })
         }
         ReplayMode::ExactDisk => {
@@ -1866,15 +1909,37 @@ pub async fn replay_seed_with_overrides(
                 .map(|s| s.digest_sha256 == seed.expected_failure.digest_sha256)
                 .unwrap_or(false);
 
+            let (tv, _) = TrialVerdict::finalize(
+                effective_target.short_name(),
+                effective_crash.accel,
+                effective_crash.fs_type,
+                wall_ms,
+                Some("exact_disk".to_string()),
+                verdict.violations.clone(),
+                None,
+                CoverageProof {
+                    ops_attempted: seed.workload.crash_after_op,
+                    ops_committed: acked_ops + u64::from(seed.bootstrap_completed),
+                    crash_states_evaluated: 1,
+                    crash_states_failed: usize::from(reproduced_failure),
+                    ..Default::default()
+                },
+                &CoverageRequirements::default(),
+                ArtifactPaths::default(),
+                None,
+            );
             Ok(ReplayResult {
                 mode: "exact_disk".to_string(),
                 reproduced_failure,
                 exact_violation_kinds_match,
                 exact_digest_match,
+                inconclusive: false,
+                inconclusive_reason: None,
                 wall_ms,
                 expected_kinds: seed.expected_failure.violation_kinds,
                 observed_kinds: obs_sig.map(|s| s.violation_kinds.clone()).unwrap_or_default(),
                 verdict,
+                trial_verdict: Some(tv),
             })
         }
     }
@@ -2033,6 +2098,7 @@ pub async fn run_campaign(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
         };
 
         let trial = run_trial(assets, base_disk, cfg.target.clone(), workload.clone(), crash).await?;
@@ -2146,6 +2212,7 @@ pub async fn run_campaign(
                             fill_disk_after_op: None,
                             fill_disk_leave_bytes: None,
                             release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
                         };
                         let branch_art = TrialArtifacts::assemble_from_outcome(
                             cfg.target.clone(),
@@ -2443,6 +2510,7 @@ pub async fn run_barrier_sweep(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -2956,6 +3024,7 @@ pub async fn run_barrier_sweep(
                     fill_disk_after_op: None,
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
                 };
                 let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                 let art = TrialArtifacts::assemble_from_outcome(
@@ -3222,6 +3291,7 @@ pub async fn run_barrier_sweep(
                         fill_disk_after_op: None,
                         fill_disk_leave_bytes: None,
                         release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
                     };
                     let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                     let art = TrialArtifacts::assemble_from_outcome(
@@ -3271,6 +3341,45 @@ pub async fn run_barrier_sweep(
         bail!("barrier sweep evaluated 0 recovery states for a non-empty workload (cut_at={cut_at}, bootstrap_completed={bootstrap_completed})");
     }
 
+    let sweep_wall_ms = sweep_start.elapsed().as_millis() as u64;
+    let first_viols = first_failure
+        .as_ref()
+        .map(|a| a.report.verdict.violations.clone())
+        .unwrap_or_default();
+    let (sweep_verdict, _) = TrialVerdict::finalize(
+        cfg.target.short_name(),
+        cfg.accel,
+        FsType::Ext4,
+        sweep_wall_ms,
+        Some("sweep".to_string()),
+        first_viols,
+        None,
+        CoverageProof {
+            ops_attempted: cfg.workload.crash_after_op,
+            ops_committed: cut_at + u64::from(bootstrap_completed),
+            nbd_writes_workload: recording_metrics.writes,
+            barriers_captured,
+            barriers_evaluated: barriers_tested,
+            barriers_dropped: recording_metrics.barriers_dropped,
+            volatile_bytes_evicted: recording_metrics.volatile_bytes_evicted,
+            trace_events_dropped: recording_metrics.trace_events_dropped,
+            crash_states_evaluated: passed_states + failed_states,
+            crash_states_failed: failed_states,
+            ..Default::default()
+        },
+        &CoverageRequirements {
+            min_committed_ops: 1,
+            require_nbd_writes: false,
+            require_crash_states_evaluated: true,
+            ..Default::default()
+        },
+        ArtifactPaths {
+            bug_seed: first_bug_seed_path.clone(),
+            ..Default::default()
+        },
+        None,
+    );
+
     let summary = SweepSummary {
         schema_version: SCHEMA_VERSION,
         target: cfg.target,
@@ -3287,8 +3396,9 @@ pub async fn run_barrier_sweep(
         failed_states,
         deduped_snapshots_skipped,
         policy_counts,
-        total_wall_ms: sweep_start.elapsed().as_millis() as u64,
+        total_wall_ms: sweep_wall_ms,
         first_bug_seed_path,
+        trial_verdict: Some(sweep_verdict),
     };
 
     Ok((summary, first_failure))
@@ -3319,6 +3429,9 @@ pub struct GuidedSearchReport {
     pub total_wall_ms: u64,
     pub search_summary: nemesis_search::SearchSummary,
     pub first_bug_seed_path: Option<String>,
+    /// Canonical sealed v2 verdict (`RC-B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_verdict: Option<TrialVerdict>,
 }
 
 /// Week-3 Layer-3 UCB1 Guided Fault Optimizer (`nemesis search`):
@@ -3358,6 +3471,7 @@ pub async fn run_guided_search(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -3570,6 +3684,7 @@ pub async fn run_guided_search(
             volatile_before_flush: trailing_vol.clone(),
             metrics_before_flush: trailing_metrics.clone(),
             trace_seq_before_flush: trailing_seq,
+            is_fua: false,
         };
         let feat = analyze_barrier(&synth);
         cuts.push((
@@ -3578,7 +3693,7 @@ pub async fn run_guided_search(
                 frozen_by_barrier: false,
                 durable: trailing_dur,
                 volatile: trailing_vol,
-                metrics: trailing_metrics,
+                metrics: trailing_metrics.clone(),
                 trace_seq_cut: trailing_seq,
                 acked_op_count: cut_at,
                 in_flight_op: None,
@@ -3736,6 +3851,7 @@ pub async fn run_guided_search(
                     fill_disk_after_op: None,
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
                 };
                 let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                 let art = TrialArtifacts::assemble_from_outcome(
@@ -3791,6 +3907,45 @@ pub async fn run_guided_search(
         .filter(|(_, f)| f.class == BarrierClass::InPlaceMultiPage)
         .count();
 
+    let search_wall_ms = start.elapsed().as_millis() as u64;
+    let first_viols = first_failure
+        .as_ref()
+        .map(|a| a.report.verdict.violations.clone())
+        .unwrap_or_default();
+    let (search_verdict, _) = TrialVerdict::finalize(
+        cfg.target.short_name(),
+        cfg.accel,
+        FsType::Ext4,
+        search_wall_ms,
+        Some("guided_search".to_string()),
+        first_viols,
+        None,
+        CoverageProof {
+            ops_attempted: cfg.workload.crash_after_op,
+            ops_committed: cut_at + u64::from(bootstrap_completed),
+            nbd_writes_workload: trailing_metrics.writes,
+            barriers_captured: cuts.len(),
+            barriers_evaluated: evaluated,
+            barriers_dropped: trailing_metrics.barriers_dropped,
+            volatile_bytes_evicted: trailing_metrics.volatile_bytes_evicted,
+            trace_events_dropped: trailing_metrics.trace_events_dropped,
+            crash_states_evaluated: evaluated,
+            crash_states_failed: failed_states,
+            ..Default::default()
+        },
+        &CoverageRequirements {
+            min_committed_ops: 1,
+            require_nbd_writes: false,
+            require_crash_states_evaluated: true,
+            ..Default::default()
+        },
+        ArtifactPaths {
+            bug_seed: first_bug_seed_path.clone(),
+            ..Default::default()
+        },
+        None,
+    );
+
     let report = GuidedSearchReport {
         schema_version: SCHEMA_VERSION,
         target: cfg.target,
@@ -3800,9 +3955,10 @@ pub async fn run_guided_search(
         passed_states,
         failed_states,
         boots_to_first_bug,
-        total_wall_ms: start.elapsed().as_millis() as u64,
+        total_wall_ms: search_wall_ms,
         search_summary: sched.summary(),
         first_bug_seed_path,
+        trial_verdict: Some(search_verdict),
     };
 
     Ok((report, first_failure))
@@ -3942,12 +4098,14 @@ mod tests {
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: true,
+            fs_type: FsType::Ext4,
         };
         assert!(orphan_release.validate(&wl).is_err());
 
         let oob_fill = CrashSpec {
             fill_disk_after_op: Some(4),
             release_disk_before_crash: false,
+            fs_type: FsType::Ext4,
             ..orphan_release
         };
         assert!(oob_fill.validate(&wl).is_err());
