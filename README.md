@@ -1,97 +1,163 @@
 # Nemesis
 
-**Open-Core, Local-First, 100% Rootless Deterministic Crash-Consistency, Chaos-Replay & AI-Agent PR Verification Engine for Unmodified Linux Binaries & OCI Containers.**
+[![CI](https://github.com/SaiStyles/Nemesis/actions/workflows/ci.yml/badge.svg)](https://github.com/SaiStyles/Nemesis/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/SaiStyles/Nemesis)](https://github.com/SaiStyles/Nemesis/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-- **Zero `sudo`, zero Docker daemon inside Nemesis, zero host kernel patches, zero host `/dev/nbd0`.**
-- Runs unmodified Linux databases, static binaries, and **standard OCI/Docker containers (`python:3.12`, `node:22`, `postgres:18`, etc.)** inside fast **~305–390 ms KVM `microvm`** guests (or `TcgFast` / deterministic `TcgIcount` fallback on non-KVM CI) backed by a custom async Rust **NBD server over a local Unix socket**.
-- Captures **100% of `mmap(MAP_SHARED)` dirty flushes, `ext4` journal writes, and `fsync`/`fdatasync` (`NBD_CMD_FLUSH` / `NBD_CMD_FLAG_FUA`) barriers** as exact 512-byte sector operations, with strictly 4 KiB-page-atomic `TornWrite4K`, live `EIO`/`ENOSPC` block fault injection, and true guest-side ext4 `-ENOSPC` (`--fill-disk-after-op` / `FillDisk` + `ReleaseDisk`).
-- **5-Minute Python/Node/Postgres AI-PR Merge Gate (`nemesis init`, `nemesis oci-import`, `[workload.webhook]`, `[[service.sidecars]]`, `nemesis replay --image`):** rootlessly converts any `docker save` / `oci-archive` into deterministic LZ4 EROFS, boots multi-container pods (e.g. Node 22 + official Postgres 18 with auto-bound `PGDATA`), posts sticky PR comments with structured AI-agent repair instructions, and lets coding agents verify fixes locally in one command (`nemesis replay bug.seed --image fixed.tar`).
-- **Parallel KVM NBD-Barrier CoW Sweeps (`--jobs N`), UCB1 Guided Fault Search (`nemesis search`), Recursive Nested Recovery Crashes (`--nested-crash`), and Rootless Multi-Node Distributed Chaos (`nemesis cluster` + Wing-Gong/Porcupine Linearizability Oracle).**
+An open-source, rootless crash-consistency and chaos testing engine for unmodified Linux binaries, databases, and OCI containers.
 
-## Real Upstream Crash-Consistency Reproducers Caught Automatically
+Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file that replays the exact failure in under two seconds on any Linux laptop or in GitHub Actions.
 
-Across **6,800+ clean 4 KiB-atomic, `io_uring`, live-`EIO`, true-`-ENOSPC`, nested-recovery, and 3-node Raft verification states (`0` false positives)** across `SQLite 3.54.1`, `DuckDB v2.0.1`, `PostgreSQL 18.7`, `Qdrant v1.20.4`, `Prometheus TSDB v3.17.0`, `Garage v2.6.0`, `Meilisearch v1.60.2`, `Weaviate v1.41.3`, `etcd v3.7.5`, `Fjall 3.1.13`, `Redb 5.0.1`, `Valkey 9.2.2`, `Litestream v0.5.21`, `NATS Server v2.15.4`, `Tantivy v0.27.0`, and `Turso v0.8.4`, Nemesis independently caught **10 real crash-consistency & fault-handling bugs** — including **5 previously unfiled zero-days (`0` open/closed upstream issues)** plus **3 currently unfixed on upstream `main`** (`Turso v0.8.4` `fsyncgate`, `Valkey 9.2.2` `#1148`, `Tantivy v0.27.0` `#3276`) and **2 broken in latest stable releases** (`DuckDB v2.0.1` `#27837`, `Turso v0.8.4` MVCC `#7480`):
+## How it works
 
-| Target (Version) | Upstream Status (Verified Live 2026-12-18) | Fault Trigger | Replay (`--exact-disk` / live) | Reproducer (`<2.5 KB`) |
-|---|---|---|---|---|
-| **Qdrant `v1.20.4`** | **UNFILED ZERO-DAY** (`0` open/closed issues) — `Segment::flush_async` (`lib/wal/src/segment.rs:461,478`) advances `flush_offset` before `view.flush()`, skipping zeroed Page 0 on retries so `Wal::open` silently stops at `0x00` with 0 warnings (**4/4** acked points lost) | 1-shot `EIO` + abrupt crash (`0` dropped/torn) | `685 ms` (`--exact-disk`\*) | [qdrant-1.20.4-wal-flush-offset-eio.seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
-| **Prometheus TSDB `v3.17.0`** | **UNFILED ZERO-DAY** (`0` open/closed issues) — `WL.Close()` (`tsdb/wlog/wlog.go:863-872`) swallows `fsync` `EIO` & returns `nil`, promoting 100%-zeroed `checkpoint.00000006/00000000` (`131,072 B`) & deleting WAL `00000000..00000006` (**3/5** series silently lost, `integrity_ok=true`) | 1-shot `EIO` (clean `db.Close()`, `0` dropped/torn) | `446 ms` (`--exact-disk`\*) | [prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
-| **Garage `v2.6.0`** | **UNFILED ZERO-DAY** (`0` open/closed issues for `Persister` `O_TRUNC`) — `Persister::save_async` (`src/util/persister.rs:79-86`) uses `O_TRUNC` without temp/rename/`fsync` + `layout/manager.rs:235` swallows `ENOSPC` -> `cluster_layout` truncated at `4096 B`, reset to v0 (**HTTP 500 `Layout not ready`** outage, **5/5** S3 objects inaccessible) | True `-ENOSPC` (`FillDisk`, `SIGTERM` while full, `KeepAllUnflushed`) | `1.49 s` / **`3.04 s`** | [garage-2.6.0-persister-otrunc-enospc.seed](docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed) |
-| **Meilisearch `v1.60.2`** | **UNFILED ZERO-DAY** (`0` open/closed issues) — `process_batch.rs:746-747` (`POST /indexes/:uid/compact`; also `routes/tasks/compact.rs:174-179` by code reading) calls `file.persist(src_path)` before `file.sync_all()` -> `data.mdb` (`49,152 B`) left all-zeros on unwritten extent `(0-11[u])` (**HTTP 500 `invalid_store_file`**, **4/4** docs lost) | 1-shot `EIO` (`SIGTERM` + `KeepAllUnflushed`, `0` dropped/torn) | `490 ms` / **`1.34 s`** | [meilisearch-1.60.2-compact-persist-before-fsync-eio.seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
-| **Weaviate `v1.41.3`** | **UNFILED ZERO-DAY** (`0` open/closed issues) — `fsmSnapshot.Persist` (`cluster/store_snapshot.go:40-48`) `defer sink.Close()` discards `EIO` (making Raft's second `Close()` return `nil`) & omits `sink.Cancel()` -> Raft compacts logs `1..6` with empty `snapshots/` -> permanent `raft.NewRaft()` panic (`log not found`, **5/5** collections inaccessible) | 1-shot `EIO` (`SIGTERM` + `KeepAllUnflushed`, `0` dropped/torn) | `712 ms` / **`5.74 s`** | [weaviate-1.41.3-raft-snapshot-defer-close-eio.seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
-| **Turso `v0.8.4`** (`turso_core`) | **UNFIXED on `main` & broken in `v0.8.4`** — Linux `fsyncgate` 1-shot `EIO` during `PRAGMA wal_checkpoint(TRUNCATE)` zeroes pages 2–5 & truncates WAL (`Invalid page type: 0`, 4/4 lost); independently confirms open unmerged PRs [`#12816`](https://github.com/tursodatabase/turso/pull/12816) & [`#11877`](https://github.com/tursodatabase/turso/pull/11877) and notes 4 sync sites lacking fail-stop abort on `EIO` (code reading) | 1-shot `EIO` (`0.79 s`) | `402 ms` / `819 ms` | [turso-0.8.4-checkpoint-fsyncgate-eio.seed](docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed) |
-| **DuckDB `v2.0.1`** | **Broken in stable `v2.0.1`** ([`duckdb/duckdb#27837`](https://github.com/duckdb/duckdb/issues/27837), closed `2026-12-17`) — Block-0 in-place multi-page overwrite corruption (`TornWrite4K` `head_only`) | `TornWrite4K` (**1 boot** / `1.25 s`) | `494 ms` / `1.07 s` | [duckdb-v2.0.1-block0-inplace-corruption.seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
-| **Valkey `9.2.2`** | **OPEN** ([`valkey-io/valkey#1148`](https://github.com/valkey-io/valkey/issues/1148)) — ext4 `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof`, bricking boot (`Bad file format`) with 0 torn sectors | Power-cut (`6.88 s`) | `411 ms` (`--exact-disk`\*) | [valkey-9.2.2-aof-zero-pad-1148.seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
-| **Tantivy `v0.27.0`** | **OPEN** ([`quickwit-oss/tantivy#3276`](https://github.com/quickwit-oss/tantivy/issues/3276)) — `save_metas()` omits trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` docs on `DropAllUnflushed` | Power-cut (`24.7 s`) | `404 ms` / `801 ms` | [tantivy-0.27.0-save-metas-lost-commit-3276.seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
-| **Turso `v0.8.4`** | **Broken in stable `v0.8.4`** ([`tursodatabase/turso#7480`](https://github.com/tursodatabase/turso/issues/7480), fixed on `main`) — MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal`, bricking reopen on clean power-cut | Power-cut (`5.67 s`) | `427 ms` / `846 ms` | [turso-0.8.4-mvcc-truncate-ckpt-7480.seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+```text
+Host (100% rootless)                            Guest microVM (~350 ms KVM / TCG)
++------------------------------------+          +-----------------------------------+
+| nemesis-nbd (Unix socket NBD)      |  virtio  | Real Linux kernel + ext4 disk     |
+|  - 512B CoW snapshots & barriers   |<========>|  - unmodified binary or OCI pod   |
+|  - 4 KiB torn writes, EIO, ENOSPC  |   blk    |  - mmap(MAP_SHARED), fsync, WAL   |
++------------------------------------+          |  - optional multi-node clusters   |
+| nemesis-net (userspace L2 switch)  |<========>+-----------------------------------+
+|  - drops, reorders, partitions     |   eth0
++------------------------------------+
+                  |
+                  v
+    bug.seed (<5 KB) -> `nemesis replay bug.seed`
+```
 
-\*Valkey `#1148` (`BGREWRITEAOF` fork), Qdrant (async `create_collection` threads), and Prometheus TSDB (async `wlog.WL` flush actor goroutine) use `--exact-disk` (committed `.cow.json` crashed ext4 image) for 100% single-run determinism. Build the SHA-256-pinned target packs (`.nemesis-cache/packs/*.img`) once with `./scripts/build-packs.sh` (or `--all` for all 16 packs including Week-4/5 targets).
+Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device catches every sector write, `fsync` barrier, and FUA flag from the outside, with zero modifications to the program under test.
 
-Full forensic reports, byte-level `debugfs` evidence & disclosure drafts: [docs/WEEK2_DUCKDB_HUNT.md](docs/WEEK2_DUCKDB_HUNT.md), [docs/WEEK3_HUNT.md](docs/WEEK3_HUNT.md), [docs/WEEK4_HUNT.md](docs/WEEK4_HUNT.md), [docs/WEEK5_HUNT.md](docs/WEEK5_HUNT.md), and [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md).
+## Quickstart
 
-## Quickstart (Linux x86_64 with `/dev/kvm` or TCG)
+Requires Linux `x86_64` with `qemu-system-x86_64` and `zstd`. `/dev/kvm` is optional (Nemesis falls back to TCG automatically on non-KVM CI runners).
+
+### Install and scaffold a PR gate (60 seconds)
 
 ```bash
-# 1. Build reproducible, SHA-256 pinned rootless Alpine microvm guest + ext4 base disk + DuckDB v2.0.1 tools disk
+# Install the static musl binary and pinned guest kernel/rootfs
+curl -fsSL https://github.com/SaiStyles/Nemesis/releases/latest/download/install.sh | bash
+
+# Verify your environment
+nemesis doctor
+
+# Auto-detect your stack (Python, Node, Rust, Go, or Dockerfile) and generate nemesis.toml + workflow
+nemesis init
+```
+
+You can also drop the GitHub Action straight into `.github/workflows/nemesis-gate.yml`:
+
+```yaml
+name: Nemesis Crash Gate
+on: [pull_request]
+
+jobs:
+  crash-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+        with:
+          config: nemesis.toml
+          accel: auto
+          version: v0.1.0
+```
+
+When a PR fails, Nemesis posts a sticky PR comment with the violation, attaches the `<5 KB` `bug.seed` (with secrets scrubbed), and lets you or a coding agent verify the fix in one command:
+
+```bash
+docker save my-app:fixed | nemesis oci-import --name my-app-fixed
+nemesis replay bug.seed --image oci:my-app-fixed
+```
+
+### Build from source and replay a real database bug
+
+```bash
+# 1. Build the reproducible rootless Alpine guest kernel, ext4 base disk, and DuckDB disk
 ./scripts/build-guest.sh
 
 # 2. Build the CLI
-CARGO_BUILD_JOBS=2 cargo build --locked --release --bin nemesis
+cargo build --locked --release --bin nemesis
 
-# 3. Optional: build reproducible SHA-256-pinned target packs (use `--all` for all 16 packs incl. clusters & Week-5 targets)
-./scripts/build-packs.sh valkey tantivy turso etcd-cluster
+# 3. Replay a committed DuckDB v2.0.1 crash-corruption seed in ~0.5 s
+./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
+```
 
-# 4. UCB1 Guided Fault Search (catches DuckDB #27837 in 1 boot / ~1.3s under 4 KiB-page-atomic --torn-4k)
+<details>
+<summary>More examples: container pods, guided fault search, HTTP ledger gate, and 3-node clusters</summary>
+
+```bash
+# Run the full rootless OCI container suite (Python 3.12 + SQLite WAL, Node 22 + official Postgres 18)
+./scripts/verify-week6.sh
+
+# Guided UCB1 fault search (catches DuckDB #27837 in 1 boot / ~1.3 s under 4 KiB torn writes)
 ./target/release/nemesis search --target duckdb-wal-standard --ops 8 --checkpoint-every 2 --torn-4k --budget 20 --stop-on-fail
 
-# 5. Reproduce any bug.seed in one command (<1.5s live, or <0.5s bit-exact disk replay; works with --accel tcg too!)
-./target/release/nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk
-./target/release/nemesis replay docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed --exact-disk
-
-# 6. Parallel KVM NBD-Barrier CoW Sweep + Nested Recovery Crashes (0 FP on SQLite 3.54.1 WAL FULL)
+# Parallel KVM barrier sweep with nested crashes during recovery (0 false positives on SQLite 3.54.1)
 ./target/release/nemesis sweep --target sqlite-wal-full --bootstrap-durable --ops 12 --checkpoint-every 4 --torn-4k --nested-crash --jobs 6
 
-# 7. Boot a live 3-node rootless KVM cluster on nemesis-net (~360ms boot, asymmetric partition, duplication, dual power-cut reboot)
-./target/release/nemesis net-smoke
-
-# 8. Check host environment or auto-scaffold nemesis.toml + GitHub Actions PR gate (auto-detects Dockerfile, Python, Node, Rust, Go)
-./target/release/nemesis doctor
-./target/release/nemesis init
-
-# 9. Rootless OCI container & multi-container Pod PR gates (Python 3.12 + SQLite WAL, Node 22 + official Postgres 18)
-#    Run the complete self-contained rootless OCI example suite (zero Docker daemon required):
-./scripts/verify-week6.sh
-#    Or import any local Docker image directly and run a single gate + fix-verification replay:
-docker save my-app:latest | ./target/release/nemesis oci-import --name my-app
-./target/release/nemesis gate examples/python-fastapi-gate/nemesis-buggy-sync-off.toml --accel auto --out-dir /tmp/py-gate   # exits 2 + <5 KB seed (secrets redacted)
-./target/release/nemesis replay /tmp/py-gate/bug.seed --image oci:python-webhook-fixed                                      # exits 0: [FIX VERIFIED]
-./target/release/nemesis gate examples/node-postgres-gate/nemesis-fixed.toml --accel auto                                   # exits 0 (Node 22 + PG18 Pod in ~11s KVM)
-
-# 10. Zero-Adapter HTTP Payment Ledger AI-PR Merge Gate (unmodified static binary, 28-line nemesis.toml)
-./target/release/nemesis gate examples/ai-pr-ledger-gate/http-ledger/nemesis-pr-double-charge.toml --accel auto   # exits 2 + <5 KB bug.seed
+# Zero-adapter Rust HTTP Payment Ledger PR gate (build the sample static binary first)
+cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-ledger/ledger-api/Cargo.toml --target x86_64-unknown-linux-musl
+./target/release/nemesis gate examples/ai-pr-ledger-gate/http-ledger/nemesis-pr-double-charge.toml --accel auto   # exits 2 + bug.seed
 ./target/release/nemesis gate examples/ai-pr-ledger-gate/http-ledger/nemesis-fixed.toml --accel auto             # exits 0
 
-# 11. Run a live 3-node rootless KVM distributed cluster chaos trial + offline Porcupine history check
-./target/release/nemesis cluster --tools-img .nemesis-cache/packs/etcd-cluster.img --data-disk-img .nemesis-cache/base-ext4-256m.img --preset split-brain --cas-pct 20 --run-pack-verify
+# Live 3-node rootless KVM cluster chaos on etcd v3.7.5 with Porcupine linearizability verification
+./scripts/build-packs.sh etcd-cluster
+./target/release/nemesis cluster \
+  --tools-img .nemesis-cache/packs/etcd-cluster.img \
+  --data-disk-img .nemesis-cache/guest/base-ext4-256m.img \
+  --preset split-brain --cas-pct 20 --run-pack-verify
+
+# Offline linearizability history check and seed inspection
 ./target/release/nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed
 ./target/release/nemesis inspect docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed
 ```
 
-## Workspace Architecture
+</details>
 
-| Crate / Dir | Layer | Responsibility |
-|---|---|---|
-| `crates/nemesis-protocol` | Wire | Pure-Rust framed NDJSON `nemesis.ctl` v8 protocol shared by host & guest (`ContainerStart`/`ContainerExec`, true guest `-ENOSPC` `FillDisk`/`ReleaseDisk`) |
-| `crates/nemesis-oci` | OCI | Rootless `docker-archive`/`oci-archive` (file or stdin) -> deterministic LZ4 EROFS converter (`mkfs.erofs --tar=f`), zero host extraction, `$PGDATA`/volume inference |
-| `crates/nemesis-nbd` | Layer 1 | Async Unix-socket NBD server, 32 KiB `Arc`-chunked CoW 512B store, `TornWrite4K`, dynamic live `EIO`/`ENOSPC` fault schedule, `PreFlushBarrier` recorder |
-| `crates/nemesis-net` | Layer 2 | Rootless async Rust L2 Ethernet switch over Unix sockets (QEMU `-netdev stream` 4B-BE framing), asymmetric partitions, per-link impairments, duplication, jitter |
-| `crates/nemesis-vm` | Layer 2 | QEMU `microvm` (`KVM`, `TcgFast`, `TcgIcount`) launcher, `virtio-rng`, `serial=nemesis-c0..c3` container disks, `id`-demuxed `MultiplexedVm`, `SIGKILL` power-cut |
-| `crates/nemesis-guest-agent` | Guest | Static `x86_64-unknown-linux-musl` daemon (`CLONE_NEWNS|CLONE_NEWPID` EROFS+tmpfs+overlayfs container pods + `setns` exec, `ManagedService`, built-in `@http`, ext4 health) |
-| `crates/nemesis-search` | Layer 3 | UCB1 Guided Fault Optimizer (`BarrierClass` structural priors + novelty/violation rewards) |
-| `crates/nemesis-oracle` | Layer 4 | Versioned v1 schemas, Porcupine linearizability, Conservation/Idempotency ledger & 0-FP generic webhook oracles, `nemesis cluster`, OCI Pod HTTP gate, `ddmin` shrinker |
-| `crates/nemesis-cli` | CLI | `nemesis` binary (`run`, `campaign`, `sweep`, `search`, `cluster`, `pack`, `oci-import`, `gate`, `doctor`, `init`, `net-smoke`, `replay [--binary|--image]`, `inspect`) |
-| `nemesis-action/` & `examples/` | CI Gate | Composite GitHub Action (`/dev/kvm` unlock, prebuilt musl+guest download, sticky PR comment bot) + Python+SQLite, Node+Postgres 18, and Rust Ledger PR gates |
+## Real bugs found
+
+Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 10 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 restart durability bugs in Inngest `v1.57.0`.
+
+| Target | What breaks | Replay (`--exact-disk` / live) | Reproducer |
+|---|---|---|---|
+| **Qdrant `v1.20.4`** | New finding: `Segment::flush_async` advances `flush_offset` before `view.flush()`, silently losing 4/4 acknowledged points after a 1-shot `EIO` | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
+| **Prometheus TSDB `v3.17.0`** | New finding: `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
+| **Garage `v2.6.0`** | New finding: `Persister::save_async` uses `O_TRUNC` without temp/rename/`fsync`, wiping `cluster_layout` to v0 on `-ENOSPC` (HTTP 500 outage) | `1.49 s` / `3.04 s` | [seed](docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed) |
+| **Meilisearch `v1.60.2`** | New finding: index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
+| **Weaviate `v1.41.3`** | New finding: `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
+| **Turso `v0.8.4`** | Confirms open PR [`#12816`](https://github.com/tursodatabase/turso/pull/12816) (verified `0/36` single-attempt `TRUNCATE` failures on `5cc25a38`) and notes `data_sync_retry=off` / `AutoCheckpoint` gaps by code reading | `402 ms` / `819 ms` | [seed](docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed) |
+| **DuckDB `v2.0.1`** | Broken in `v2.0.1` ([`#27837`](https://github.com/duckdb/duckdb/issues/27837), fixed on `main`): in-place Block-0 overwrite corruption under 4 KiB torn writes | `494 ms` / `1.07 s` | [seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
+| **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
+| **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
+| **Turso `v0.8.4` (MVCC)** | Broken in `v0.8.4` ([`#7480`](https://github.com/tursodatabase/turso/issues/7480), fixed on `main`): MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal` | `427 ms` / `846 ms` | [seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+
+*\*Qdrant, Prometheus TSDB, and Valkey use background flush threads or forked rewrites whose block ordering can shift by 1 to 2 writes across live runs; `--exact-disk` replays the committed `.cow.json` crashed ext4 image deterministically. Build the pinned target packs once with `./scripts/build-packs.sh --all` to replay any pack seed locally.*
+
+Nemesis also reproduced two clean-restart durability bugs on the official **`inngest v1.57.0`** (`812aa64d1`, verified identical on `main`) release binary (full details in [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)):
+- Clean `SIGTERM` silently drops `HTTP 200 OK` events before SQLite persistence (confirms open [`inngest/inngest#5335`](https://github.com/inngest/inngest/issues/5335); `5/5` settled control passes).
+- Self-hosted `inngest start` never runs its advertised Redis snapshot backups (`singleNodeServiceOpts` is unassigned since PR `#2612`), permanently orphaning `step.sleep` runs and breaking idempotency across restarts.
+
+## Architecture
+
+| Crate / directory | Role |
+|---|---|
+| `crates/nemesis-nbd` | Async Unix-socket NBD server, 512B CoW block store, 4 KiB torn writes, live `EIO`/`ENOSPC` injection, flush-barrier recorder |
+| `crates/nemesis-net` | Userspace L2 Ethernet switch over Unix sockets for multi-node partitions, packet drops, duplication, and delay |
+| `crates/nemesis-vm` | Rootless QEMU `microvm` runner (`KVM`, `TcgFast`, `TcgIcount`) and `SIGKILL` power-cut harness |
+| `crates/nemesis-oci` | Rootless `docker save` / `oci-archive` converter to deterministic LZ4 EROFS images |
+| `crates/nemesis-guest-agent` | Static musl guest daemon managing container pods (`CLONE_NEWNS \| CLONE_NEWPID`), HTTP driver, `-ENOSPC` disk fill, and ext4 health checks |
+| `crates/nemesis-protocol` | Framed NDJSON control protocol shared between host and guest |
+| `crates/nemesis-search` | UCB1 guided fault optimizer prioritizing flush barriers and recovery windows |
+| `crates/nemesis-oracle` | Durability, Porcupine linearizability, payment-ledger conservation, and idempotent webhook/CRUD oracles plus `ddmin` shrinker |
+| `crates/nemesis-cli` | `nemesis` CLI (`init`, `doctor`, `oci-import`, `gate`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `nemesis-action/` & `examples/` | GitHub Action PR gate plus runnable Python+SQLite, Node+Postgres 18, and Rust HTTP ledger examples |
+
+## Documentation
+
+- Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Garage / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
+- Upstream disclosure drafts (including Inngest `v1.57.0`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
+- Workspace context map: [CONTEXT.md](CONTEXT.md)
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).

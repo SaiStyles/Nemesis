@@ -1,6 +1,6 @@
 # Upstream Disclosure Drafts (Week 5)
 
-All drafts below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Every claim is explicitly separated into **`[reproduced]`** (observed live in QEMU/NBD) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
+Sections 0–6 below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Section 7 documents live-reproduced findings on the official `inngest v1.57.0` release binary cross-checked against upstream `main`. Every claim is explicitly separated into **`[reproduced]`** (observed live in QEMU/NBD) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
 
 ## Shared Test Environment, Fault Model & Reproducibility
 
@@ -20,7 +20,7 @@ Include this context in each upstream report (or link back to it):
 
 **Target:** `https://github.com/tursodatabase/turso/pull/12816`
 
-```markdown
+````markdown
 Sharing empirical results from testing PR #12816 directly (built from head commit `5cc25a381907` / `turso_core 0.9.0-pre.7`, with default `PRAGMA data_sync_retry = OFF`) under live Linux ext4 block `EIO` fault injection (QEMU `virtio-blk` over userspace NBD, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`, `DropAllUnflushed` VM hard-stop + fresh-VM reboot).
 
 ### 1. Confirmed Fix: PR #12816 Fixes Single-Attempt Explicit `TRUNCATE` Checkpoints (`[reproduced]`)
@@ -36,7 +36,7 @@ While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed t
    - `core/mvcc/database/checkpoint.rs:3394-3431` (`CheckpointState::SyncDbFile` in MVCC checkpoint)
 
 *(Note: during retry testing on Linux `7.3.9-0-virt` ext4 we also observed a separate kernel-level behavior where ext4 left unwritten extents flagged `Uninit` even after Turso rewrote and flushed the correct physical block bytes — so we are not attributing that retry test failure to Turso.)*
-```
+````
 
 ---
 
@@ -44,7 +44,7 @@ While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed t
 
 **Title:** `WAL Segment::flush_async advances flush_offset before view.flush(), causing silent data loss after transient EIO`
 
-```markdown
+````markdown
 ### Summary
 In `lib/wal/src/segment.rs:451-489` (`Segment::flush_async`, `v1.20.4`), `self.flush_offset = end` is updated at lines `461` and `478` **before** spawning the flush thread that executes `view.restrict(start, end - start).and_then(|_| view.flush())` (`msync(MS_SYNC)`):
 
@@ -102,7 +102,7 @@ If the machine then reboots (or Page 0 is evicted from the page cache) before ba
 ### Suggested Fix (Sketch)
 1. **Treat a WAL `view.flush()` error as fatal for the active segment (primary fix):** Because Linux marks a page-cache folio clean after a failed `msync()` writeback while disk bytes remain stale/zeroed, simply re-calling `msync()` on the same range later is a no-op and cannot repair the zeroed page on disk. A failed WAL flush must poison/fail the active WAL segment (or re-dirty / rotate to a new segment after flushing in-memory state) rather than continuing to append and acknowledge HTTP `200 OK` writes past a zeroed page.
 2. **Do not advance `self.flush_offset` before `view.flush()` succeeds:** Return `(end, Result<()>)` from the `JoinHandle` (or update an `Arc<AtomicUsize>` inside the spawned thread only after `view.flush()` returns `Ok(())`) so `self.flush_offset` never claims unflushed bytes were synced.
-```
+````
 
 ---
 
@@ -110,7 +110,7 @@ If the machine then reboots (or Page 0 is evicted from the page cache) before ba
 
 **Title:** `tsdb/wlog: WL.Close() swallows fsync EIO and returns nil, promoting an all-zero checkpoint and deleting source WAL segments`
 
-```markdown
+````markdown
 ### Summary
 In `tsdb/wlog/wlog.go:837-873` (`v3.17.0`), `WL.Close()` logs an `fsync` error and unconditionally returns `nil`:
 
@@ -147,7 +147,7 @@ Both `tsdb/wlog/checkpoint.go:514-516` (`wlog.Checkpoint`) and `tsdb/agent/check
 
 ### Suggested Fix (Sketch)
 Propagate both `w.fsync(w.segment)` and `w.segment.Close()` errors from `WL.Close()` (e.g., via `errors.Join(syncErr, closeErr)` after unregistering metrics and marking `w.closed = true`) so `wlog.Checkpoint()` aborts and removes `cpdirtmp` without truncating source WAL segments.
-```
+````
 
 ---
 
@@ -155,7 +155,7 @@ Propagate both `w.fsync(w.segment)` and `w.segment.Close()` errors from `WL.Clos
 
 **Title:** `Persister::save / save_async uses O_TRUNC without temp-file/fsync/rename, wiping cluster_layout to version 0 on ENOSPC`
 
-```markdown
+````markdown
 ### Summary
 In Garage `v2.6.0`, `src/util/persister.rs:55-86` (`Persister::save` at lines `55-67` and `Persister::save_async` at lines `79-86`) overwrites critical metadata files (`cluster_layout`, `data_layout`, `peer_list`, `scrub_info`, `lifecycle_worker_state`) **in place** using `OpenOptions::truncate(true)` / `tokio::fs::File::create()` (`O_TRUNC`), without writing to a temporary file, calling `sync_all()`, or atomically renaming — even when `metadata_fsync = true` and `data_fsync = true` are set.
 
@@ -190,7 +190,7 @@ a temporary `-ENOSPC` during a layout update that grows past an allocated block 
 ### Suggested Fix (Sketch)
 1. In `Persister::save` and `Persister::save_async`, write to a sibling temporary file (`<file>.tmp`), call `file.sync_all()` when `metadata_fsync` is enabled, atomically `rename()` over `self.path`, and `sync_all()` the parent directory.
 2. Propagate `save_cluster_layout()` errors instead of silently returning success on layout mutations, and refuse to silently reset to an empty version-0 layout when a non-empty `cluster_layout` file exists on disk but fails decoding.
-```
+````
 
 ---
 
@@ -198,7 +198,7 @@ a temporary `-ENOSPC` during a layout update that grows past an allocated block 
 
 **Title:** `Index compaction (POST /indexes/:uid/compact) calls file.persist(src_path) before file.sync_all(), leaving data.mdb all-zeros on transient EIO`
 
-```markdown
+````markdown
 ### Summary
 In Meilisearch `v1.60.2`, index compaction (`POST /indexes/:uid/compact`, `crates/index-scheduler/src/scheduler/process_batch.rs:746-751`) atomically replaces the live LMDB `data.mdb` **before** calling `file.sync_all()` on the compacted temporary copy:
 
@@ -230,7 +230,7 @@ match file.persist(src_path) {
 1. Call `file.as_file().sync_all()?` **before** `file.persist(src_path)?` in `process_batch.rs:746` (and likewise in `routes/tasks/compact.rs:174`), followed by `File::open(parent_dir)?.sync_all()?`.
 2. In `routes/tasks/compact.rs`, propagate `sync_all()` errors before `persist()` instead of discarding them with `_ = file.sync_all();`.
 3. In `crates/meilisearch-types/src/versioning.rs:28`, replace `file.flush()?` with `file.as_file().sync_all()?` before `file.persist(version_path)?`, plus parent directory `sync_all()`.
-```
+````
 
 ---
 
@@ -238,7 +238,7 @@ match file.persist(src_path) {
 
 **Title:** `cluster: fsmSnapshot.Persist ignores sink.Close() errors and omits sink.Cancel(), causing Raft log compaction with empty snapshots/ and permanent boot panic (log not found)`
 
-```markdown
+````markdown
 ### Summary
 In `cluster/store_snapshot.go:40-48` (`v1.41.3`), `fsmSnapshot.Persist` uses `defer sink.Close()`, discarding its return value and never calling `sink.Cancel()` on encode failure:
 
@@ -299,7 +299,7 @@ if rn := st.raft.Load(); rn != nil {
 	}
 }
 ```
-```
+````
 
 ---
 
@@ -321,7 +321,7 @@ All findings below were verified against the official `inngest_1.57.0_linux_amd6
 
 **Target:** `https://github.com/inngest/inngest/issues/5335`
 
-```markdown
+````markdown
 Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`) under clean `SIGTERM` graceful shutdown (no crashes, no disk faults, `KeepAllUnflushed` retaining 100% of completed writes):
 
 ### Root Cause (`[reproduced]` + source verified)
@@ -340,13 +340,13 @@ Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`
 1. Pass a bounded shutdown-drain context (detached from the incoming-receive cancellation `ctx`, e.g. `context.WithoutCancel(ctx)` with a graceful shutdown timeout) to `run(...)` in `pkg/pubsub/broker.go:169`, drain buffered `mempubsub` items before stopping, and call `wg.Wait()` before returning from `Subscribe`.
 2. Log `err` when `run(...)` fails in `pkg/pubsub/broker.go:169-179` so `-ENOSPC` / DB write failures are observable.
 3. For strong durability on `/e/:eventKey`, persist events synchronously before returning `HTTP 200 OK` (or expose a synchronous-ingest option).
-```
+````
 
 ### 7b. New Issue — `inngest/inngest` (`v1.57.0` / `main`)
 
 **Title:** `Self-hosted 'inngest start' never runs advertised in-memory Redis snapshot backups (singleNodeServiceOpts is always nil since PR #2612), permanently losing step.sleep runs and breaking idempotency on clean SIGTERM`
 
-```markdown
+````markdown
 ### Summary
 `inngest start --help` explicitly documents self-contained in-memory Redis durability via periodic snapshot backups:
 
@@ -371,4 +371,4 @@ Running `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir /mnt/da
 ### Suggested Fix (Sketch)
 1. Either restore `SingleNodeServiceOpts` initialization (with a non-nil `PersistenceInterval` and `snapshotLock`) when `inngest start` runs without `--redis-uri` — AND extend `exportRedisSnapshot` / restore to cover **both** `p.Clients.unsharded` and `p.Clients.sharded` (or unify them onto one `miniredis` instance in single-node mode) —
 2. Or, if embedded Redis persistence is intentionally deprecated in favor of external `--redis-uri`, update `inngest start --help` and log a prominent startup warning that queue/sleep/idempotency state is ephemeral without `--redis-uri` (and remove the dead `singleNodeServiceOpts` / `exportRedisSnapshot` code).
-```
+````

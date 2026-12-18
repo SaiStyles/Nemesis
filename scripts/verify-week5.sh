@@ -58,11 +58,11 @@ echo "=== Gate 2/5: Protocol v7 FillDisk/ReleaseDisk true -ENOSPC 0-FP control (
   --fill-disk-after-op 2 --fill-disk-leave-bytes 4096 --release-disk-before-crash
 
 echo "=== Gate 3/5: 1:1 0-FP Negative Controls across all 5 Week-5 Targets ==="
-# 3a. Qdrant v1.20.4 negative control (exact 1:1 config & 32 KiB value_bytes matching bug seed, ZERO EIO)
+# 3a. Qdrant v1.20.4 negative control (exact 1:1 config, 32 KiB value_bytes & KeepAllUnflushed matching bug seed, ZERO EIO)
 "$NEMESIS" --cache-dir "$CACHE_DIR" run --target pack --tools-img "$CACHE_DIR/packs/qdrant.img" \
   --pack-name qdrant-w5-ctrl \
   --pack-config '{"wal_capacity_mb":1,"indexing_threshold":100000,"flush_interval_sec":5,"on_disk_payload":true,"payload_index":true,"retry_on_err":true}' \
-  --memory-mb 384 --ops 4 --value-bytes 32768 --crash-after 4 --policy drop-all --seed 42
+  --memory-mb 384 --ops 4 --value-bytes 32768 --crash-after 4 --policy keep-all --seed 42
 
 # 3b. Prometheus TSDB v3.17.0 negative control (ZERO EIO, Head.Truncate + clean db.Close)
 "$NEMESIS" --cache-dir "$CACHE_DIR" run --target pack --tools-img "$CACHE_DIR/packs/prometheus-tsdb.img" \

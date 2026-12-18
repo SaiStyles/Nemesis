@@ -10,7 +10,13 @@ examples/**/target
 /runs
 /dumps
 /tmp
-/NEMESIS_BLUEPRINT.md
+/dist
+**/nemesis-gate-out/
+.nemesis-app.tar
+*.oci.tar
+*.tar.zst
+.env
+.env.*
 **/*.rs.bk
 **/__pycache__/
 *.pyc

@@ -3,6 +3,9 @@ name = "nemesis-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Rootless deterministic crash-consistency, chaos-replay, and PR verification engine for unmodified Linux binaries and OCI containers"
 
 [[bin]]
 name = "nemesis"
