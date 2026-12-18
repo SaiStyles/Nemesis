@@ -27,6 +27,7 @@ export SOURCE_DATE_EPOCH=1765929600
 export E2FSPROGS_FAKE_TIME=1765929600
 BASE_EXT4_UUID="11111111-2222-4333-8444-555555555555"
 BASE_EXT4_HASH_SEED="22222222-3333-4444-8555-666666666666"
+BASE_XFS_UUID="55555555-6666-4777-8888-999999999999"
 DUCKDB_TOOLS_UUID="33333333-4444-4555-8666-777777777777"
 DUCKDB_TOOLS_HASH_SEED="44444444-5555-4666-8777-888888888888"
 
@@ -52,6 +53,9 @@ ARTIFACTS=(
   "community/x86_64/erofs-utils-1.9.4-r1.apk|0bc80820a2aa2bf4d87906df1c4a067cfbf4820215f84f05262dbd12613dc363"
   "main/x86_64/lz4-libs-1.10.0-r1.apk|fa9a17f0881ea53b8023db58ecfead825a425422649e159dde078c4a0c34b37d"
   "main/x86_64/zlib-1.4-r0.apk|c81f2e580754a6bebb9b3a17034082d35cfa275723d5a27c47e8bfdfab18aca7"
+  "main/x86_64/xfsprogs-7.3.0-r0.apk|383015d810f998162bdef79617b5bd53175bb4b5492920e22bd9bd3b662fc5e7"
+  "main/x86_64/userspace-rcu-0.15.3-r0.apk|181bc455d7b78b58ec566a01e1fcd689b573ca355345d9c776d39ec037df2916"
+  "main/x86_64/inih-62-r0.apk|deeae257a09d86956684a8a5381d05856bd5088100b56b76691a853d9c4b45e0"
 )
 
 verify_sha256() {
@@ -68,7 +72,7 @@ verify_sha256() {
   fi
 }
 
-echo "[1/6] Fetching and verifying 18 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
+echo "[1/6] Fetching and verifying 21 pinned Alpine v3.25.1 artifacts + official DuckDB v2.0.1..."
 for item in "${ARTIFACTS[@]}"; do
   rel="${item%%|*}"
   expected="${item##*|}"
@@ -133,9 +137,23 @@ for pkg in \
   libeconf-0.8.8-r0.apk \
   libuuid-2.42.4-r3.apk \
   libgcc-15.2.0-r9.apk \
-  libstdc++-15.2.0-r9.apk; do
+  libstdc++-15.2.0-r9.apk \
+  userspace-rcu-0.15.3-r0.apk \
+  inih-62-r0.apk; do
   extract_apk "$DL_DIR/$pkg" "$WORK_DIR"
 done
+
+# Extract xfsprogs to a staging dir: bundle only /sbin/xfs_repair in initramfs and /sbin/mkfs.xfs in host-tools.
+XFS_STAGE="$CACHE_DIR/work-xfs-tools"
+rm -rf "$XFS_STAGE"
+mkdir -p "$XFS_STAGE"
+extract_apk "$DL_DIR/xfsprogs-7.3.0-r0.apk" "$XFS_STAGE"
+if [[ -f "$XFS_STAGE/usr/sbin/xfs_repair" ]]; then
+  cp -a "$XFS_STAGE/usr/sbin/xfs_repair" "$WORK_DIR/sbin/xfs_repair"
+elif [[ -f "$XFS_STAGE/sbin/xfs_repair" ]]; then
+  cp -a "$XFS_STAGE/sbin/xfs_repair" "$WORK_DIR/sbin/xfs_repair"
+fi
+chmod 0755 "$WORK_DIR/sbin/xfs_repair"
 
 MOD_SRC="$CACHE_DIR/work-kernel/lib/modules/$KVER/kernel"
 MOD_DST="$WORK_DIR/lib/modules/nemesis"
@@ -147,6 +165,7 @@ MODULES=(
   "fs/mbcache.ko.gz"
   "fs/jbd2/jbd2.ko.gz"
   "fs/ext4/ext4.ko.gz"
+  "fs/xfs/xfs.ko.gz"
   "drivers/char/hw_random/rng-core.ko.gz"
   "drivers/char/hw_random/virtio-rng.ko.gz"
   "fs/erofs/erofs.ko.gz"
@@ -197,6 +216,7 @@ EXPECT_DATA2=0
 EXPECT_CONTAINERS=0
 NODE_ID=""
 RPC_TIMEOUT_MS=""
+FS_TYPE="ext4"
 case "$CMDLINE" in
   *" nemesis.expect_tools=1 "*) EXPECT_TOOLS=1 ;;
 esac
@@ -208,8 +228,18 @@ for tok in $CMDLINE; do
     nemesis.node_id=*) NODE_ID="${tok#nemesis.node_id=}" ;;
     nemesis.rpc_timeout_ms=*) RPC_TIMEOUT_MS="${tok#nemesis.rpc_timeout_ms=}" ;;
     nemesis.expect_containers=*) EXPECT_CONTAINERS="${tok#nemesis.expect_containers=}" ;;
+    nemesis.fs=*) FS_TYPE="${tok#nemesis.fs=}" ;;
   esac
 done
+
+# Load xfs.ko ONLY when nemesis.fs=xfs is requested (zero overhead on default ext4 boots).
+if [ "$FS_TYPE" = "xfs" ]; then
+  if ! insmod /lib/modules/nemesis/xfs.ko; then
+    echo "NEMESIS_INIT_FATAL: insmod xfs.ko failed"
+    reboot -f
+    exit 1
+  fi
+fi
 
 # Always bring up loopback for local daemons (e.g., Valkey/HTTP adapters)
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
@@ -352,7 +382,7 @@ if [ -z "$CTL_DEV" ]; then
 fi
 
 # Build properly-quoted argv via POSIX positional parameters (no word-splitting on mount errors!)
-set -- --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME"
+set -- --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" --fs-type "$FS_TYPE"
 if [ -n "$TOOLS_DEV" ]; then
   set -- "$@" --tools-mounted
 fi
@@ -365,9 +395,19 @@ fi
 if [ -n "$CONTAINER_DISKS" ]; then
   set -- "$@" --container-disks "$CONTAINER_DISKS"
 fi
+mount_data_fs() {
+  local dev="$1"
+  local mnt="$2"
+  if [ "$FS_TYPE" = "xfs" ]; then
+    # NEVER pass barrier=1 to XFS (removed in Linux 4.19+, fails with EINVAL; XFS always issues barriers on write-back disks).
+    mount -t xfs -o rw,relatime "$dev" "$mnt" 2>&1
+  else
+    mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$dev" "$mnt" 2>&1
+  fi
+}
 if [ -n "$DATA2_DEV" ]; then
   set -- "$@" --block-name2 "$DATA2_NAME"
-  DATA2_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA2_DEV" /mnt/data2 2>&1)"
+  DATA2_ERR="$(mount_data_fs "$DATA2_DEV" /mnt/data2)"
   DATA2_RC=$?
   if [ "$DATA2_RC" -eq 0 ]; then
     set -- "$@" --data2-mounted
@@ -376,7 +416,7 @@ if [ -n "$DATA2_DEV" ]; then
   fi
 fi
 
-MOUNT_ERR="$(mount -t ext4 -o barrier=1,data=ordered,errors=remount-ro "$DATA_DEV" /mnt/data 2>&1)"
+MOUNT_ERR="$(mount_data_fs "$DATA_DEV" /mnt/data)"
 MOUNT_RC=$?
 if [ "$MOUNT_RC" -ne 0 ]; then
   set -- "$@" --mount-failed "$MOUNT_ERR"
@@ -482,6 +522,28 @@ run_pinned_mke2fs \
   -F -q "$BASE256_TMP"
 mv "$BASE256_TMP" "$BASE256_IMG"
 
+# Create deterministic 320 MiB sparse XFS base disk (>= 300 MiB xfsprogs 6+/7+ floor, 4 AGs x 80 MiB, 64 MiB log -> 256 MiB data)
+MKFS_XFS_BIN="$XFS_STAGE/usr/sbin/mkfs.xfs"
+if [[ ! -f "$MKFS_XFS_BIN" ]]; then
+  MKFS_XFS_BIN="$XFS_STAGE/sbin/mkfs.xfs"
+fi
+BASE_XFS_IMG="$OUT_DIR/base-xfs-320m.img"
+BASE_XFS_TMP="$OUT_DIR/base-xfs-320m.img.tmp"
+rm -f "$BASE_XFS_TMP"
+truncate -s 320M "$BASE_XFS_TMP"
+SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" DETERMINISTIC_SEED=1 \
+  "$WORK_DIR/lib/ld-musl-x86_64.so.1" \
+  --library-path "$WORK_DIR/lib:$WORK_DIR/usr/lib" \
+  "$MKFS_XFS_BIN" \
+  -f -K \
+  -b size=4096 -s size=512 \
+  -d agcount=4 \
+  -l size=64m,version=2 \
+  -m "crc=1,finobt=1,reflink=1,rmapbt=1,uuid=$BASE_XFS_UUID" \
+  -n size=4096 -i size=512 \
+  -L nemesis-xfs -q "$BASE_XFS_TMP"
+mv "$BASE_XFS_TMP" "$BASE_XFS_IMG"
+
 echo "[5/6] Creating deterministic read-only DuckDB v2.0.1 tools disk (tools-duckdb.img)..."
 DUCK_STAGE="$CACHE_DIR/work-tools-duckdb"
 rm -rf "$DUCK_STAGE"
@@ -518,9 +580,10 @@ cp -a "$EROFS_STAGE/usr/lib"/libz.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
 cp -a "$EROFS_STAGE/lib"/libz.so* "$HOST_TOOLS_TMP/lib/" 2>/dev/null || true
 cp -a "$WORK_DIR/sbin/mke2fs" "$HOST_TOOLS_TMP/sbin/"
 cp -a "$DEBUGFS_BIN" "$HOST_TOOLS_TMP/sbin/debugfs"
+cp -a "$MKFS_XFS_BIN" "$HOST_TOOLS_TMP/sbin/mkfs.xfs"
 cp -a "$EROFS_STAGE/usr/bin/mkfs.erofs" "$HOST_TOOLS_TMP/bin/mkfs.erofs"
 cp -a "$WORK_DIR/etc/mke2fs.conf" "$HOST_TOOLS_TMP/etc/"
-rm -rf "$DEBUGFS_STAGE" "$EROFS_STAGE"
+rm -rf "$DEBUGFS_STAGE" "$EROFS_STAGE" "$XFS_STAGE"
 if [[ -e "$HOST_TOOLS" ]]; then
   mv "$HOST_TOOLS" "$HOST_TOOLS_OLD"
 fi
@@ -537,9 +600,9 @@ mv "$OUT_DIR/initramfs.cpio.tmp" "$OUT_DIR/initramfs.cpio"
 rm -rf "$WORK_DIR"
 
 echo "=== Guest Build Complete ==="
-ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img" "$OUT_DIR/base-ext4-256m.img" "$OUT_DIR/tools-duckdb.img"
+ls -lh "$OUT_DIR/vmlinuz-virt" "$OUT_DIR/initramfs.cpio" "$OUT_DIR/base-ext4-32m.img" "$OUT_DIR/base-ext4-256m.img" "$OUT_DIR/base-xfs-320m.img" "$OUT_DIR/tools-duckdb.img"
 (
   cd "$OUT_DIR"
-  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img base-ext4-256m.img tools-duckdb.img > manifest.sha256
+  sha256sum vmlinuz-virt initramfs.cpio base-ext4-32m.img base-ext4-256m.img base-xfs-320m.img tools-duckdb.img > manifest.sha256
   cat manifest.sha256
 )

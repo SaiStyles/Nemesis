@@ -96,8 +96,10 @@ jobs:
             .nemesis-cache/guest/initramfs.cpio \
             .nemesis-cache/guest/base-ext4-32m.img \
             .nemesis-cache/guest/base-ext4-256m.img \
+            .nemesis-cache/guest/base-xfs-320m.img \
             .nemesis-cache/host-tools/sbin/mke2fs \
             .nemesis-cache/host-tools/sbin/debugfs \
+            .nemesis-cache/host-tools/sbin/mkfs.xfs \
             .nemesis-cache/host-tools/bin/mkfs.erofs \
             .nemesis-cache/host-tools/lib/ld-musl-x86_64.so.1; do
             if [ ! -f "$req" ]; then
@@ -126,6 +128,7 @@ jobs:
           cp .nemesis-cache/guest/initramfs.cpio "$STAGE/guest-core/guest/"
           cp .nemesis-cache/guest/base-ext4-32m.img "$STAGE/guest-core/guest/"
           cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
+          cp --sparse=always .nemesis-cache/guest/base-xfs-320m.img "$STAGE/guest-core/guest/base-xfs-320m.img"
           cp -a .nemesis-cache/host-tools/. "$STAGE/guest-core/host-tools/"
           cp LICENSE "$STAGE/guest-core/LICENSE"
           cp THIRD_PARTY_NOTICES.txt "$STAGE/guest-core/THIRD_PARTY_NOTICES.txt"

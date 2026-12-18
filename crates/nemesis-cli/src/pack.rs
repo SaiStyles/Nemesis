@@ -1,10 +1,11 @@
 use anyhow::{bail, Context, Result};
 use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
 use nemesis_oracle::{
-    compute_file_sha256, resolve_confined_rel_path, HttpEndpointsSpec, HttpFaultsSpec,
+    compute_file_sha256, resolve_confined_rel_path, FsType, HttpEndpointsSpec, HttpFaultsSpec,
     HttpSidecarSpec, HttpWebhookWorkloadSpec,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
@@ -116,9 +117,12 @@ pub struct TomlService {
     pub size_mb: Option<u64>,
     #[serde(default)]
     pub sidecars: Vec<HttpSidecarSpec>,
+    /// Data filesystem type (`ext4` default, or `xfs`).
+    #[serde(default)]
+    pub fs: FsType,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct TomlOracle {
     #[serde(default)]
     pub sqlite_integrity_check: Option<String>,
@@ -142,9 +146,12 @@ pub struct TomlTarget {
     pub memory_mb: u32,
     #[serde(default)]
     pub size_mb: Option<u64>,
+    /// Data filesystem type (`ext4` default, or `xfs`).
+    #[serde(default)]
+    pub fs: FsType,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TomlWorkload {
     #[serde(default = "default_ops")]
     pub ops: u64,
@@ -197,7 +204,7 @@ impl Default for TomlWorkload {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TomlSweep {
     #[serde(default = "default_base_seed")]
     pub base_seed: u64,
@@ -249,6 +256,62 @@ fn default_nested() -> usize {
 }
 fn default_true() -> bool {
     true
+}
+
+impl NemesisToml {
+    /// Compute canonical SHA-256 over all **invariant** `nemesis.toml` fields (workload, sweep,
+    /// faults, oracle, service/target topology, data_mounts, header keys, sidecar names, fs),
+    /// strictly excluding mutable artifact paths (`binary`/`image`/`pack_dir`) and secret
+    /// env/header values so `nemesis verify-fix --config` blocks reward-hacking config edits
+    /// while permitting binary/image rebuilds and secret rotation.
+    pub fn compute_canonical_config_sha256(&self) -> Result<String> {
+        let svc_inv = self.service.as_ref().map(|s| {
+            let mut header_keys: Vec<&str> = s.headers.keys().map(String::as_str).collect();
+            header_keys.sort_unstable();
+            let mut sidecar_names: Vec<&str> =
+                s.sidecars.iter().map(|sc| sc.name.as_str()).collect();
+            sidecar_names.sort_unstable();
+            let mut data_mounts = s.data_mounts.clone();
+            data_mounts.sort();
+            serde_json::json!({
+                "name": &s.name,
+                "port": s.port,
+                "health": &s.health,
+                "args": &s.args,
+                "data_mounts": data_mounts,
+                "setup_cmd": &s.setup_cmd,
+                "ready_cmd": &s.ready_cmd,
+                "header_keys": header_keys,
+                "sidecar_names": sidecar_names,
+                "fs": s.fs,
+            })
+        });
+        let target_inv = self.target.as_ref().map(|t| {
+            serde_json::json!({
+                "name": &t.name,
+                "adapter": &t.adapter,
+                "config_json": &t.config_json,
+                "mix_deletes": t.mix_deletes,
+                "fs": t.fs,
+            })
+        });
+        let canonical = serde_json::json!({
+            "service": svc_inv,
+            "target": target_inv,
+            "workload": &self.workload,
+            "sweep": &self.sweep,
+            "faults": &self.faults,
+            "oracle": &self.oracle,
+        });
+        let bytes = serde_json::to_vec(&canonical)?;
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    }
 }
 
 /// Validate a gate `target.name` so it cannot perform path traversal when constructing `*.tools.img`.
@@ -1069,6 +1132,67 @@ mod tests {
         let mut unclosed = BTreeMap::new();
         unclosed.insert("X-Bad".into(), "Bearer ${UNCLOSED".into());
         assert!(expand_env_placeholders_with(&unclosed, |_| Some("x".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_config_sha_ignores_binary_path_and_secrets_but_catches_fault_weakening() -> Result<()> {
+        let base_toml = r#"
+[service]
+name = "demo"
+binary = "./buggy-app"
+port = 8080
+env = { API_KEY = "secret_v1" }
+
+[workload]
+ops = 8
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+"#;
+        let rebuilt_toml = r#"
+[service]
+name = "demo"
+binary = "./fixed-app"
+port = 8080
+env = { API_KEY = "rotated_secret_v2" }
+
+[workload]
+ops = 8
+
+[faults]
+power_cut = true
+network_chaos = true
+torn_4k = true
+"#;
+        let cheated_toml = r#"
+[service]
+name = "demo"
+binary = "./fixed-app"
+port = 8080
+env = { API_KEY = "rotated_secret_v2" }
+
+[workload]
+ops = 8
+
+[faults]
+power_cut = false
+network_chaos = true
+torn_4k = true
+"#;
+        let c1: NemesisToml = toml::from_str(base_toml)?;
+        let c2: NemesisToml = toml::from_str(rebuilt_toml)?;
+        let c3: NemesisToml = toml::from_str(cheated_toml)?;
+        assert_eq!(
+            c1.compute_canonical_config_sha256()?,
+            c2.compute_canonical_config_sha256()?
+        );
+        assert_ne!(
+            c1.compute_canonical_config_sha256()?,
+            c3.compute_canonical_config_sha256()?
+        );
         Ok(())
     }
 }

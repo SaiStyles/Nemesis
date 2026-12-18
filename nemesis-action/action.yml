@@ -137,8 +137,10 @@ runs:
             && [ -f "$INPUT_CACHE_DIR/guest/initramfs.cpio" ] \
             && [ -f "$INPUT_CACHE_DIR/guest/base-ext4-32m.img" ] \
             && [ -f "$INPUT_CACHE_DIR/guest/base-ext4-256m.img" ] \
+            && [ -f "$INPUT_CACHE_DIR/guest/base-xfs-320m.img" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/mke2fs" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/debugfs" ] \
+            && [ -f "$INPUT_CACHE_DIR/host-tools/sbin/mkfs.xfs" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/bin/mkfs.erofs" ] \
             && [ -f "$INPUT_CACHE_DIR/host-tools/lib/ld-musl-x86_64.so.1" ]
         }

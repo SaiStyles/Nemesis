@@ -2,7 +2,7 @@ use crate::protocol::MAX_BLOCK_IO_LEN;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -96,6 +96,13 @@ pub struct DurableSnapshot {
     base: BaseDisk,
     chunks: BTreeMap<u64, Arc<DurableChunk>>,
     dirty_count: usize,
+}
+
+/// Pre-mount superblock health read directly from raw disk sectors (ext4 or XFS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperblockHealth {
+    pub fs_type: &'static str,
+    pub error_count: u32,
 }
 
 impl DurableSnapshot {
@@ -266,21 +273,44 @@ impl DurableSnapshot {
         out
     }
 
+    /// Read on-disk filesystem superblock health directly BEFORE mounting the image in a recovery VM.
+    /// Supports both ext4 (`0xEF53` at sector 2 + `0x38`, returning `s_error_count` at `+0x194`)
+    /// and XFS (`b"XFSB"` at sector 0 + `0x00`, returning `error_count = 0`).
+    /// Returns `None` if the disk is too small or lacks valid ext4/XFS primary superblock magic.
+    pub fn read_fs_superblock_health(&self) -> Option<SuperblockHealth> {
+        let num_secs = self.base.num_sectors();
+        if num_secs > 2 {
+            let sb2 = self.read_sector(2);
+            let ext4_magic = u16::from_le_bytes([sb2[0x38], sb2[0x39]]);
+            if ext4_magic == 0xEF53 {
+                let err_cnt = u32::from_le_bytes([
+                    sb2[0x194], sb2[0x195], sb2[0x196], sb2[0x197],
+                ]);
+                return Some(SuperblockHealth {
+                    fs_type: "ext4",
+                    error_count: err_cnt,
+                });
+            }
+        }
+        if num_secs > 0 {
+            let sb0 = self.read_sector(0);
+            if &sb0[0..4] == b"XFSB" {
+                return Some(SuperblockHealth {
+                    fs_type: "xfs",
+                    error_count: 0,
+                });
+            }
+        }
+        None
+    }
+
     /// Read the on-disk ext4 superblock `s_error_count` directly from sector 2 (byte offset 1024)
     /// BEFORE mounting the image in a recovery VM, closing mount-time corruption blindspots.
     /// Returns `None` if the disk is too small or lacks ext4 superblock magic (`0xEF53` at +0x38).
     pub fn read_ext4_superblock_error_count(&self) -> Option<u32> {
-        if self.base.num_sectors() <= 2 {
-            return None;
-        }
-        let sb0 = self.read_sector(2); // bytes 1024..1536 (offsets 0x00..0x200 of superblock)
-        let magic = u16::from_le_bytes([sb0[0x38], sb0[0x39]]);
-        if magic != 0xEF53 {
-            return None;
-        }
-        Some(u32::from_le_bytes([
-            sb0[0x194], sb0[0x195], sb0[0x196], sb0[0x197],
-        ]))
+        self.read_fs_superblock_health()
+            .filter(|h| h.fs_type == "ext4")
+            .map(|h| h.error_count)
     }
 }
 
@@ -424,8 +454,12 @@ pub struct PreFlushBarrier {
     pub volatile_before_flush: Vec<VolatileOp>,
     pub metrics_before_flush: StoreMetrics,
     pub trace_seq_before_flush: u64,
-    /// `true` when captured immediately prior to a multi-page or non-empty-volatile `NBD_CMD_FLAG_FUA` write.
+    /// `true` when captured immediately prior to a multi-page `NBD_CMD_FLAG_FUA` write.
     pub is_fua: bool,
+    /// Active causal `OpMarker` label at barrier capture time (shift-immune anchor for Wave 2).
+    pub op_marker_id: Option<String>,
+    /// Optional numeric op index paired with `op_marker_id`.
+    pub op_index: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +504,19 @@ pub enum NbdEventKind {
         len: u32,
         error_code: u32,
         sticky: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        marker_id: Option<String>,
+    },
+    OpMarker {
+        marker_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_index: Option<u64>,
+        #[serde(default)]
+        quiesced: bool,
     },
 }
 
@@ -522,7 +569,34 @@ pub struct BlockStore {
     record_barriers: bool,
     barriers: Vec<PreFlushBarrier>,
     barrier_bytes: usize,
+    written_bitmap: Vec<u64>,
+    current_marker: Option<String>,
+    current_op_index: Option<u64>,
+    first_fault_op_seq: Option<u64>,
+    last_ok_barrier_op_seq: u64,
+    read_4k_blocks_by_marker: BTreeMap<String, BTreeSet<u64>>,
+    read_4k_blocks_tracked: usize,
     metrics: StoreMetrics,
+}
+
+fn build_written_bitmap(durable: &DurableSnapshot) -> Vec<u64> {
+    let total_secs = durable.base().num_sectors() as usize;
+    let words = total_secs.div_ceil(64);
+    let mut bm = vec![0u64; words];
+    let base_bytes = durable.base().as_bytes();
+    for sec in 0..total_secs {
+        let off = sec * SECTOR_SIZE;
+        if base_bytes[off..off + SECTOR_SIZE].iter().any(|&b| b != 0) {
+            bm[sec / 64] |= 1u64 << (sec % 64);
+        }
+    }
+    for (sec, _) in durable.iter_sectors() {
+        let s = sec as usize;
+        if s < total_secs {
+            bm[s / 64] |= 1u64 << (s % 64);
+        }
+    }
+    bm
 }
 
 impl BlockStore {
@@ -537,6 +611,7 @@ impl BlockStore {
         }
         let max_seq = durable.max_seq();
         let durable_dirty = durable.dirty_sector_count();
+        let written_bitmap = build_written_bitmap(&durable);
         Self {
             durable,
             live,
@@ -550,6 +625,13 @@ impl BlockStore {
             record_barriers: false,
             barriers: Vec::new(),
             barrier_bytes: 0,
+            written_bitmap,
+            current_marker: None,
+            current_op_index: None,
+            first_fault_op_seq: None,
+            last_ok_barrier_op_seq: max_seq,
+            read_4k_blocks_by_marker: BTreeMap::new(),
+            read_4k_blocks_tracked: 0,
             metrics: StoreMetrics {
                 durable_dirty_sectors: durable_dirty,
                 ..Default::default()
@@ -611,6 +693,74 @@ impl BlockStore {
         self.trace_seq
     }
 
+    pub fn current_marker(&self) -> Option<&str> {
+        self.current_marker.as_deref()
+    }
+
+    pub fn first_fault_op_seq(&self) -> Option<u64> {
+        self.first_fault_op_seq
+    }
+
+    pub fn last_ok_barrier_op_seq(&self) -> u64 {
+        self.last_ok_barrier_op_seq
+    }
+
+    pub fn read_4k_blocks_by_marker(&self) -> &BTreeMap<String, BTreeSet<u64>> {
+        &self.read_4k_blocks_by_marker
+    }
+
+    /// Record a causal operation boundary marker inside `BlockStore` trace and active barrier tagger.
+    pub fn set_op_marker(
+        &mut self,
+        marker_id: Option<String>,
+        op_index: Option<u64>,
+        quiesced: bool,
+    ) {
+        self.current_marker = marker_id.clone();
+        self.current_op_index = op_index;
+        if let Some(id) = marker_id {
+            self.push_trace(NbdEventKind::OpMarker {
+                marker_id: id,
+                op_index,
+                quiesced,
+            });
+        }
+    }
+
+    /// O(1)-per-sector in-place overwrite check via `written_bitmap` (true iff ANY sector in
+    /// `[start_sec, start_sec + count)` was previously written or non-zero in `BaseDisk`).
+    pub fn is_inplace(&self, start_sec: u64, count: u64) -> bool {
+        let total_secs = self.durable.base().num_sectors();
+        let end = start_sec.saturating_add(count).min(total_secs);
+        for sec in start_sec..end {
+            let s = sec as usize;
+            if (self.written_bitmap[s / 64] & (1u64 << (s % 64))) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_written_range(&mut self, start_sec: u64, count: u64) {
+        let total_secs = self.durable.base().num_sectors();
+        let end = start_sec.saturating_add(count).min(total_secs);
+        for sec in start_sec..end {
+            let s = sec as usize;
+            self.written_bitmap[s / 64] |= 1u64 << (s % 64);
+        }
+    }
+
+    #[inline]
+    fn clear_written_range(&mut self, start_sec: u64, count: u64) {
+        let total_secs = self.durable.base().num_sectors();
+        let end = start_sec.saturating_add(count).min(total_secs);
+        for sec in start_sec..end {
+            let s = sec as usize;
+            self.written_bitmap[s / 64] &= !(1u64 << (s % 64));
+        }
+    }
+
     pub fn trace(&self) -> &[NbdTraceEvent] {
         &self.trace
     }
@@ -655,13 +805,34 @@ impl BlockStore {
         error_code: u32,
         sticky: bool,
     ) {
+        self.record_fault_injected_detailed(cmd, offset, len, error_code, sticky, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fault_injected_detailed(
+        &mut self,
+        cmd: &str,
+        offset: u64,
+        len: u32,
+        error_code: u32,
+        sticky: bool,
+        rule_index: Option<usize>,
+        label: Option<String>,
+    ) {
+        if self.first_fault_op_seq.is_none() {
+            self.first_fault_op_seq = Some(self.op_seq);
+        }
         self.metrics.faults_injected += 1;
+        let marker_id = self.current_marker.clone();
         self.push_trace(NbdEventKind::FaultInjected {
             cmd: cmd.to_string(),
             offset,
             len,
             error_code,
             sticky,
+            rule_index,
+            label,
+            marker_id,
         });
     }
 
@@ -712,6 +883,25 @@ impl BlockStore {
 
         self.metrics.reads += 1;
         self.metrics.bytes_read += len as u64;
+        const MAX_TRACKED_READ_4K_BLOCKS: usize = 2048;
+        if self.read_4k_blocks_tracked < MAX_TRACKED_READ_4K_BLOCKS {
+            if let Some(marker) = self.current_marker.as_ref() {
+                let first_blk = start_sec / 8;
+                let last_blk = (start_sec + count.saturating_sub(1)) / 8;
+                let entry = self
+                    .read_4k_blocks_by_marker
+                    .entry(marker.clone())
+                    .or_default();
+                for blk in first_blk..=last_blk {
+                    if self.read_4k_blocks_tracked >= MAX_TRACKED_READ_4K_BLOCKS {
+                        break;
+                    }
+                    if entry.insert(blk) {
+                        self.read_4k_blocks_tracked += 1;
+                    }
+                }
+            }
+        }
         if self.record_reads_in_trace {
             self.push_trace(NbdEventKind::Read { offset, len });
         }
@@ -762,6 +952,8 @@ impl BlockStore {
                     metrics_before_flush: m,
                     trace_seq_before_flush: self.trace_seq,
                     is_fua: true,
+                    op_marker_id: self.current_marker.clone(),
+                    op_index: self.current_op_index,
                 });
                 self.barrier_bytes = next_bytes;
             } else {
@@ -780,6 +972,7 @@ impl BlockStore {
                 sector_writes.push((sec, buf));
             }
         }
+        self.mark_written_range(start_sec, count);
 
         if fua {
             // Prune any older volatile entries shadowed by this FUA write so no zombie ops remain.
@@ -787,6 +980,7 @@ impl BlockStore {
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
+            self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(seq);
         } else {
             let op_mem = (count as usize).saturating_mul(SECTOR_SIZE);
             self.volatile.push(VolatileOp {
@@ -851,11 +1045,18 @@ impl BlockStore {
             }
         }
 
+        if kind == VolatileOpKind::Trim {
+            self.clear_written_range(start_sec, count);
+        } else {
+            self.mark_written_range(start_sec, count);
+        }
+
         if fua {
             let end_sec = start_sec + count;
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
+            self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(seq);
         } else {
             self.volatile.push(VolatileOp {
                 op_seq: seq,
@@ -959,6 +1160,8 @@ impl BlockStore {
                     metrics_before_flush: m,
                     trace_seq_before_flush: self.trace_seq,
                     is_fua: false,
+                    op_marker_id: self.current_marker.clone(),
+                    op_index: self.current_op_index,
                 });
                 self.barrier_bytes = next_bytes;
             } else {
@@ -989,6 +1192,7 @@ impl BlockStore {
         self.volatile_bytes = 0;
 
         self.metrics.flushes += 1;
+        self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(self.op_seq);
         self.push_trace(NbdEventKind::Flush {
             flush_epoch: self.flush_epoch,
             committed_ops,
@@ -1006,7 +1210,14 @@ impl BlockStore {
         self.volatile_bytes = 0;
         self.barriers.clear();
         self.barrier_bytes = 0;
+        self.written_bitmap = build_written_bitmap(&crashed);
+        self.current_marker = None;
+        self.current_op_index = None;
+        self.first_fault_op_seq = None;
+        self.read_4k_blocks_by_marker.clear();
+        self.read_4k_blocks_tracked = 0;
         self.op_seq = crashed.max_seq();
+        self.last_ok_barrier_op_seq = self.op_seq;
         self.flush_epoch = 0;
         self.metrics.durable_dirty_sectors = crashed.dirty_sector_count();
         self.durable = crashed;

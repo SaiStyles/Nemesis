@@ -2,6 +2,7 @@ use crate::protocol::*;
 use crate::store::{BlockStore, SECTOR_SIZE};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,7 +34,111 @@ impl NbdErrKind {
     }
 }
 
-/// Optional live NBD I/O error injection schedule (models disk `EIO` / `ENOSPC` / `fsyncgate`).
+fn default_one() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NbdFaultCmd {
+    #[default]
+    Write,
+    Flush,
+    Read,
+    WriteZeroes,
+    Trim,
+    AnyMutation,
+}
+
+impl NbdFaultCmd {
+    fn matches(self, actual: FaultCmdClass) -> bool {
+        matches!(
+            (self, actual),
+            (NbdFaultCmd::Write, FaultCmdClass::DataWrite)
+                | (NbdFaultCmd::Flush, FaultCmdClass::Flush)
+                | (NbdFaultCmd::Read, FaultCmdClass::Read)
+                | (NbdFaultCmd::WriteZeroes, FaultCmdClass::WriteZeroes)
+                | (NbdFaultCmd::Trim, FaultCmdClass::Trim)
+                | (
+                    NbdFaultCmd::AnyMutation,
+                    FaultCmdClass::DataWrite | FaultCmdClass::WriteZeroes | FaultCmdClass::Trim
+                )
+        )
+    }
+}
+
+/// Causal & structural block-layer matcher for live `NBD` fault injection (Wave 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "match", rename_all = "snake_case")]
+pub enum NbdFaultMatcher {
+    NthCmd {
+        #[serde(default)]
+        cmd: NbdFaultCmd,
+        #[serde(default = "default_one")]
+        nth: u64,
+    },
+    WriteShape {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_marker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_len: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_len: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inplace: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fua: Option<bool>,
+        #[serde(default = "default_one")]
+        nth: u64,
+    },
+    OffsetRange {
+        #[serde(default)]
+        cmd: NbdFaultCmd,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_marker: Option<String>,
+        start_byte: u64,
+        /// Exclusive end byte offset; overlaps `[offset, offset + len)`.
+        end_byte: u64,
+        #[serde(default = "default_one")]
+        nth: u64,
+    },
+    ContentMagic {
+        #[serde(default)]
+        cmd: NbdFaultCmd,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_marker: Option<String>,
+        /// 1..=64 bytes hex-encoded magic pattern.
+        magic_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within_offset: Option<u32>,
+        /// When true, check `within_offset` inside every 4 KiB page of the I/O buffer.
+        #[serde(default)]
+        page_aligned: bool,
+        #[serde(default = "default_one")]
+        nth: u64,
+    },
+    FlushAfterMarker {
+        after_marker: String,
+        #[serde(default = "default_one")]
+        nth: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NbdFaultRule {
+    pub matcher: NbdFaultMatcher,
+    #[serde(default)]
+    pub error: NbdErrKind,
+    /// Exact burst count of consecutive matches to fail (`>= 1`).
+    #[serde(default = "default_one")]
+    pub count: u64,
+    #[serde(default)]
+    pub sticky: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Optional live NBD I/O error injection schedule (models disk `EIO` / `ENOSPC` / `fsyncgate` / read-EIO).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NbdFaultSchedule {
     /// Fail 1-based `NBD_CMD_WRITE` #N without applying it to the block store.
@@ -42,12 +147,162 @@ pub struct NbdFaultSchedule {
     /// Fail 1-based `NBD_CMD_FLUSH` #N without committing volatile writes to durable storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_flush_at: Option<u64>,
-    /// NBD wire error code to return (`Eio` = 5 or `Enospc` = 28).
+    /// Fail 1-based `NBD_CMD_READ` #N with zero payload bytes after the error reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_read_at: Option<u64>,
+    /// NBD wire error code to return for legacy `fail_*_at` triggers (`Eio` = 5 or `Enospc` = 28).
     #[serde(default)]
     pub error: NbdErrKind,
-    /// If true, once triggered, all subsequent writes/flushes also fail (dead/full disk).
+    /// If true, once a legacy trigger fires, subsequent writes/flushes (or reads for `fail_read_at`) also fail.
     #[serde(default)]
     pub sticky: bool,
+    /// Ordered causal/structural multi-fault rules evaluated in priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<NbdFaultRule>,
+}
+
+fn decode_hex_magic(hex: &str) -> Result<Vec<u8>> {
+    let clean = hex.trim();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        bail!("ContentMagic.magic_hex must be non-empty even-length hex (got {hex:?})");
+    }
+    let bytes_len = clean.len() / 2;
+    if bytes_len > 64 {
+        bail!("ContentMagic.magic_hex exceeds 64 bytes (got {bytes_len})");
+    }
+    let mut out = Vec::with_capacity(bytes_len);
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).context("invalid utf-8 in magic_hex")?;
+        let b = u8::from_str_radix(s, 16)
+            .with_context(|| format!("invalid hex byte {s:?} in magic_hex"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+impl NbdFaultSchedule {
+    pub fn is_empty(&self) -> bool {
+        self.fail_write_at.is_none()
+            && self.fail_flush_at.is_none()
+            && self.fail_read_at.is_none()
+            && self.rules.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.fail_write_at == Some(0) {
+            bail!("fault_schedule.fail_write_at is 1-based and cannot be 0");
+        }
+        if self.fail_flush_at == Some(0) {
+            bail!("fault_schedule.fail_flush_at is 1-based and cannot be 0");
+        }
+        if self.fail_read_at == Some(0) {
+            bail!("fault_schedule.fail_read_at is 1-based and cannot be 0");
+        }
+        for (i, rule) in self.rules.iter().enumerate() {
+            if rule.count == 0 {
+                bail!("fault_schedule.rules[{i}].count must be >= 1");
+            }
+            match &rule.matcher {
+                NbdFaultMatcher::NthCmd { nth, .. } => {
+                    if *nth == 0 {
+                        bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                }
+                NbdFaultMatcher::WriteShape {
+                    min_len,
+                    max_len,
+                    nth,
+                    ..
+                } => {
+                    if *nth == 0 {
+                        bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                    if let (Some(lo), Some(hi)) = (min_len, max_len) {
+                        if lo > hi {
+                            bail!(
+                                "fault_schedule.rules[{i}].matcher min_len ({lo}) > max_len ({hi})"
+                            );
+                        }
+                    }
+                }
+                NbdFaultMatcher::OffsetRange {
+                    start_byte,
+                    end_byte,
+                    nth,
+                    ..
+                } => {
+                    if *nth == 0 {
+                        bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                    if start_byte >= end_byte {
+                        bail!(
+                            "fault_schedule.rules[{i}].matcher start_byte ({start_byte}) must be < end_byte ({end_byte})"
+                        );
+                    }
+                }
+                NbdFaultMatcher::ContentMagic {
+                    cmd,
+                    magic_hex,
+                    nth,
+                    ..
+                } => {
+                    if *nth == 0 {
+                        bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                    if !matches!(cmd, NbdFaultCmd::Write | NbdFaultCmd::Read) {
+                        bail!(
+                            "fault_schedule.rules[{i}].matcher ContentMagic only supports Write or Read commands"
+                        );
+                    }
+                    let _ = decode_hex_magic(magic_hex)?;
+                }
+                NbdFaultMatcher::FlushAfterMarker { after_marker, nth } => {
+                    if *nth == 0 {
+                        bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                    if after_marker.trim().is_empty() {
+                        bail!("fault_schedule.rules[{i}].matcher.after_marker cannot be empty");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_rule_states(&self) -> Result<Vec<RuleRuntime>> {
+        let mut states = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let magic_bytes = match &rule.matcher {
+                NbdFaultMatcher::ContentMagic { magic_hex, .. } => Some(decode_hex_magic(magic_hex)?),
+                _ => None,
+            };
+            states.push(RuleRuntime {
+                matches_seen: 0,
+                fires_count: 0,
+                magic_bytes,
+            });
+        }
+        Ok(states)
+    }
+
+    fn has_read_content_magic_rule(&self) -> bool {
+        self.rules.iter().any(|r| {
+            matches!(
+                r.matcher,
+                NbdFaultMatcher::ContentMagic {
+                    cmd: NbdFaultCmd::Read,
+                    ..
+                }
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuleRuntime {
+    matches_seen: u64,
+    fires_count: u64,
+    magic_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,11 +333,16 @@ struct NbdSharedState {
     freeze_before_flush: Option<u64>,
     writes_seen: u64,
     flushes_seen: u64,
+    reads_seen: u64,
     faults_injected: u64,
-    sticky_fault_active: bool,
+    sticky_write_err: Option<u32>,
+    sticky_read_err: Option<u32>,
     one_shot_write_fired: bool,
     one_shot_flush_fired: bool,
+    one_shot_read_fired: bool,
+    active_markers: BTreeSet<String>,
     fault_schedule: Option<NbdFaultSchedule>,
+    rule_states: Vec<RuleRuntime>,
 }
 
 pub struct NbdServerHandle {
@@ -105,14 +365,12 @@ impl NbdServerHandle {
         if opts.freeze_before_flush == Some(0) {
             bail!("freeze_before_flush is 1-based and cannot be 0");
         }
-        if let Some(fs) = &opts.fault_schedule {
-            if fs.fail_write_at == Some(0) {
-                bail!("fault_schedule.fail_write_at is 1-based and cannot be 0");
-            }
-            if fs.fail_flush_at == Some(0) {
-                bail!("fault_schedule.fail_flush_at is 1-based and cannot be 0");
-            }
-        }
+        let rule_states = if let Some(fs) = &opts.fault_schedule {
+            fs.validate()?;
+            fs.build_rule_states()?
+        } else {
+            Vec::new()
+        };
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
@@ -130,11 +388,16 @@ impl NbdServerHandle {
             freeze_before_flush: opts.freeze_before_flush,
             writes_seen: 0,
             flushes_seen: 0,
+            reads_seen: 0,
             faults_injected: 0,
-            sticky_fault_active: false,
+            sticky_write_err: None,
+            sticky_read_err: None,
             one_shot_write_fired: false,
             one_shot_flush_fired: false,
+            one_shot_read_fired: false,
+            active_markers: BTreeSet::new(),
             fault_schedule: opts.fault_schedule.clone(),
+            rule_states,
         }));
         let (frozen_tx, frozen_rx) = watch::channel(false);
         let (flushes_tx, flushes_rx) = watch::channel(0u64);
@@ -224,6 +487,33 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    pub fn reads_seen(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().reads_seen)
+            .unwrap_or(0)
+    }
+
+    pub fn is_sticky_write_fault_active(&self) -> bool {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().sticky_write_err.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Atomically stamp a causal operation marker under `NbdSharedState` so every subsequent
+    /// write, flush, multi-page FUA barrier, and `NbdFaultMatcher { after_marker }` sees it
+    /// with strict happens-before ordering (zero TOCTOU race).
+    pub fn set_op_marker(&self, marker_id: Option<String>, op_index: Option<u64>, quiesced: bool) {
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            if let Some(id) = &marker_id {
+                guard.active_markers.insert(id.clone());
+            }
+            guard.store.set_op_marker(marker_id, op_index, quiesced);
+        }
+    }
+
     pub fn barriers_dropped(&self) -> u64 {
         self.state
             .as_ref()
@@ -256,45 +546,47 @@ impl NbdServerHandle {
 
     /// Dynamically arm, replace, or clear the live `EIO`/`ENOSPC` fault schedule on a running NBD server.
     pub fn set_fault_schedule(&self, schedule: Option<NbdFaultSchedule>) -> Result<()> {
-        if let Some(fs) = &schedule {
-            if fs.fail_write_at == Some(0) {
-                bail!("fault_schedule.fail_write_at is 1-based and cannot be 0");
-            }
-            if fs.fail_flush_at == Some(0) {
-                bail!("fault_schedule.fail_flush_at is 1-based and cannot be 0");
-            }
-        }
+        let rule_states = if let Some(fs) = &schedule {
+            fs.validate()?;
+            fs.build_rule_states()?
+        } else {
+            Vec::new()
+        };
         if let Some(arc) = &self.state {
             let mut guard = arc.lock().unwrap();
             guard.fault_schedule = schedule;
-            guard.sticky_fault_active = false;
+            guard.rule_states = rule_states;
+            guard.sticky_write_err = None;
+            guard.sticky_read_err = None;
             guard.one_shot_write_fired = false;
             guard.one_shot_flush_fired = false;
+            guard.one_shot_read_fired = false;
         }
         Ok(())
     }
 
-    /// Atomically arm a fault schedule relative to the live `writes_seen`/`flushes_seen` counters
+    /// Atomically arm a fault schedule relative to the live `writes_seen`/`flushes_seen`/`reads_seen` counters
     /// under a single mutex acquisition, eliminating TOCTOU missed-fault races.
     pub fn set_relative_fault_schedule(&self, rel: NbdFaultSchedule) -> Result<()> {
-        if rel.fail_write_at == Some(0) {
-            bail!("relative fail_write_at is 1-based and cannot be 0");
-        }
-        if rel.fail_flush_at == Some(0) {
-            bail!("relative fail_flush_at is 1-based and cannot be 0");
-        }
+        rel.validate()?;
+        let rule_states = rel.build_rule_states()?;
         if let Some(arc) = &self.state {
             let mut guard = arc.lock().unwrap();
             let abs = NbdFaultSchedule {
                 fail_write_at: rel.fail_write_at.map(|w| guard.writes_seen.saturating_add(w)),
                 fail_flush_at: rel.fail_flush_at.map(|f| guard.flushes_seen.saturating_add(f)),
+                fail_read_at: rel.fail_read_at.map(|r| guard.reads_seen.saturating_add(r)),
                 error: rel.error,
                 sticky: rel.sticky,
+                rules: rel.rules,
             };
             guard.fault_schedule = Some(abs);
-            guard.sticky_fault_active = false;
+            guard.rule_states = rule_states;
+            guard.sticky_write_err = None;
+            guard.sticky_read_err = None;
             guard.one_shot_write_fired = false;
             guard.one_shot_flush_fired = false;
+            guard.one_shot_read_fired = false;
         }
         Ok(())
     }
@@ -515,53 +807,242 @@ fn export_name_matches(requested: &str, configured: &str) -> bool {
     requested == configured || requested.is_empty()
 }
 
-/// Unified post-validation fault gate shared by WRITE, WRITE_ZEROES, TRIM, and FLUSH.
+/// Unified post-validation fault gate shared by READ, WRITE, WRITE_ZEROES, TRIM, and FLUSH.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FaultCmdClass {
     DataWrite,
-    ZeroOrTrim,
+    WriteZeroes,
+    Trim,
     Flush,
+    Read,
 }
 
+fn buffer_matches_magic(
+    payload: &[u8],
+    magic: &[u8],
+    within_offset: Option<u32>,
+    page_aligned: bool,
+) -> bool {
+    if magic.is_empty() || payload.len() < magic.len() {
+        return false;
+    }
+    if page_aligned {
+        const PAGE: usize = 4096;
+        let check_off = within_offset.unwrap_or(0) as usize;
+        for chunk in payload.chunks(PAGE) {
+            if check_off.saturating_add(magic.len()) <= chunk.len()
+                && &chunk[check_off..check_off + magic.len()] == magic
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some(off) = within_offset {
+        let start = off as usize;
+        return start.saturating_add(magic.len()) <= payload.len()
+            && &payload[start..start + magic.len()] == magic;
+    }
+    payload.windows(magic.len()).any(|w| w == magic)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn maybe_inject_fault(
     guard: &mut NbdSharedState,
     cmd_class: FaultCmdClass,
     cmd_name: &str,
     offset: u64,
     length: u32,
+    fua: bool,
+    payload: Option<&[u8]>,
 ) -> Option<u32> {
     let fs = guard.fault_schedule.as_ref()?.clone();
-    let triggered = guard.sticky_fault_active
-        || match cmd_class {
-            FaultCmdClass::Flush => {
-                !guard.one_shot_flush_fired
-                    && fs.fail_flush_at.is_some_and(|at| guard.flushes_seen >= at)
-            }
-            FaultCmdClass::DataWrite => {
-                !guard.one_shot_write_fired
-                    && fs.fail_write_at.is_some_and(|at| guard.writes_seen >= at)
-            }
-            // Never spend a one-shot `fail_write_at` on a TRIM/WRITE_ZEROES discard that ext4
-            // ignores; sticky faults still block them cleanly once active.
-            FaultCmdClass::ZeroOrTrim => false,
-        };
-    if triggered {
+
+    // 1. Sticky fault isolation: sticky write errors never fail reads; sticky read errors never fail writes.
+    let sticky_code = match cmd_class {
+        FaultCmdClass::Read => guard.sticky_read_err,
+        FaultCmdClass::DataWrite
+        | FaultCmdClass::Flush
+        | FaultCmdClass::WriteZeroes
+        | FaultCmdClass::Trim => guard.sticky_write_err,
+    };
+    if let Some(code) = sticky_code {
         guard.faults_injected += 1;
-        if fs.sticky {
-            guard.sticky_fault_active = true;
-        } else if cmd_class == FaultCmdClass::Flush {
-            guard.one_shot_flush_fired = true;
-        } else if cmd_class == FaultCmdClass::DataWrite {
-            guard.one_shot_write_fired = true;
-        }
-        let code = fs.error.wire_code();
         guard
             .store
-            .record_fault_injected(cmd_name, offset, length, code, fs.sticky);
-        Some(code)
-    } else {
-        None
+            .record_fault_injected_detailed(cmd_name, offset, length, code, true, None, None);
+        return Some(code);
     }
+
+    // 2. Legacy 1-based `fail_write_at` / `fail_flush_at` / `fail_read_at` triggers (100% v1/v2 back-compat).
+    let legacy_triggered = match cmd_class {
+        FaultCmdClass::Flush => {
+            !guard.one_shot_flush_fired
+                && fs.fail_flush_at.is_some_and(|at| guard.flushes_seen >= at)
+        }
+        FaultCmdClass::DataWrite => {
+            !guard.one_shot_write_fired
+                && fs.fail_write_at.is_some_and(|at| guard.writes_seen >= at)
+        }
+        FaultCmdClass::Read => {
+            !guard.one_shot_read_fired && fs.fail_read_at.is_some_and(|at| guard.reads_seen >= at)
+        }
+        FaultCmdClass::WriteZeroes | FaultCmdClass::Trim => false,
+    };
+    if legacy_triggered {
+        let code = fs.error.wire_code();
+        guard.faults_injected += 1;
+        if fs.sticky {
+            if cmd_class == FaultCmdClass::Read {
+                guard.sticky_read_err = Some(code);
+            } else {
+                guard.sticky_write_err = Some(code);
+            }
+        } else {
+            match cmd_class {
+                FaultCmdClass::Flush => guard.one_shot_flush_fired = true,
+                FaultCmdClass::DataWrite => guard.one_shot_write_fired = true,
+                FaultCmdClass::Read => guard.one_shot_read_fired = true,
+                FaultCmdClass::WriteZeroes | FaultCmdClass::Trim => {}
+            }
+        }
+        guard
+            .store
+            .record_fault_injected_detailed(cmd_name, offset, length, code, fs.sticky, None, None);
+        return Some(code);
+    }
+
+    // 3. Multi-rule causal/structural matcher evaluation (priority order; first triggering rule wins).
+    let end_byte_io = offset.saturating_add(length as u64);
+    let mut inplace_cache: Option<bool> = None;
+
+    for (idx, rule) in fs.rules.iter().enumerate() {
+        let Some(rt) = guard.rule_states.get(idx) else {
+            continue;
+        };
+        if !rule.sticky && rt.fires_count >= rule.count {
+            continue;
+        }
+        let (matched, nth_target) = match &rule.matcher {
+            NbdFaultMatcher::NthCmd { cmd, nth } => (cmd.matches(cmd_class), *nth),
+            NbdFaultMatcher::WriteShape {
+                after_marker,
+                min_len,
+                max_len,
+                inplace,
+                fua: want_fua,
+                nth,
+            } => {
+                let mut ok = cmd_class == FaultCmdClass::DataWrite;
+                if ok {
+                    if let Some(m) = after_marker {
+                        ok = guard.active_markers.contains(m);
+                    }
+                }
+                if ok {
+                    if let Some(lo) = min_len {
+                        ok = length >= *lo;
+                    }
+                }
+                if ok {
+                    if let Some(hi) = max_len {
+                        ok = length <= *hi;
+                    }
+                }
+                if ok {
+                    if let Some(wf) = want_fua {
+                        ok = fua == *wf;
+                    }
+                }
+                if ok {
+                    if let Some(want_in) = inplace {
+                        let is_in = *inplace_cache.get_or_insert_with(|| {
+                            guard.store.is_inplace(
+                                offset / SECTOR_SIZE as u64,
+                                (length as u64) / SECTOR_SIZE as u64,
+                            )
+                        });
+                        ok = is_in == *want_in;
+                    }
+                }
+                (ok, *nth)
+            }
+            NbdFaultMatcher::OffsetRange {
+                cmd,
+                after_marker,
+                start_byte,
+                end_byte,
+                nth,
+            } => {
+                let mut ok =
+                    cmd.matches(cmd_class) && offset < *end_byte && end_byte_io > *start_byte;
+                if ok {
+                    if let Some(m) = after_marker {
+                        ok = guard.active_markers.contains(m);
+                    }
+                }
+                (ok, *nth)
+            }
+            NbdFaultMatcher::ContentMagic {
+                cmd,
+                after_marker,
+                within_offset,
+                page_aligned,
+                nth,
+                ..
+            } => {
+                let mut ok = cmd.matches(cmd_class);
+                if ok {
+                    if let Some(m) = after_marker {
+                        ok = guard.active_markers.contains(m);
+                    }
+                }
+                if ok {
+                    ok = match (payload, rt.magic_bytes.as_deref()) {
+                        (Some(buf), Some(magic)) => {
+                            buffer_matches_magic(buf, magic, *within_offset, *page_aligned)
+                        }
+                        _ => false,
+                    };
+                }
+                (ok, *nth)
+            }
+            NbdFaultMatcher::FlushAfterMarker { after_marker, nth } => {
+                let ok = cmd_class == FaultCmdClass::Flush
+                    && guard.active_markers.contains(after_marker);
+                (ok, *nth)
+            }
+        };
+
+        if !matched {
+            continue;
+        }
+        let rt_mut = &mut guard.rule_states[idx];
+        rt_mut.matches_seen += 1;
+        if rt_mut.matches_seen >= nth_target && (rule.sticky || rt_mut.fires_count < rule.count) {
+            rt_mut.fires_count += 1;
+            let code = rule.error.wire_code();
+            guard.faults_injected += 1;
+            if rule.sticky {
+                if cmd_class == FaultCmdClass::Read {
+                    guard.sticky_read_err = Some(code);
+                } else {
+                    guard.sticky_write_err = Some(code);
+                }
+            }
+            guard.store.record_fault_injected_detailed(
+                cmd_name,
+                offset,
+                length,
+                code,
+                rule.sticky,
+                Some(idx),
+                rule.label.clone(),
+            );
+            return Some(code);
+        }
+    }
+    None
 }
 
 async fn handle_connection(
@@ -966,15 +1447,64 @@ async fn handle_connection_inner(
 
         match cmd {
             NBD_CMD_READ => {
-                let res = {
+                enum ReadReply {
+                    Data(Vec<u8>),
+                    ErrCode(u32),
+                }
+                let reply = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
-                    guard.store.read(offset, length)
+                    // Validate range BEFORE advancing `reads_seen` or checking fault rules (RFC discipline).
+                    if guard.store.validate_write_range(offset, length).is_err() {
+                        ReadReply::ErrCode(NBD_EINVAL)
+                    } else {
+                        guard.reads_seen += 1;
+                        let need_buf = guard
+                            .fault_schedule
+                            .as_ref()
+                            .is_some_and(|fs| fs.has_read_content_magic_rule());
+                        if need_buf {
+                            match guard.store.read(offset, length) {
+                                Ok(data) => {
+                                    if let Some(err_code) = maybe_inject_fault(
+                                        &mut guard,
+                                        FaultCmdClass::Read,
+                                        "read",
+                                        offset,
+                                        length,
+                                        false,
+                                        Some(&data),
+                                    ) {
+                                        ReadReply::ErrCode(err_code)
+                                    } else {
+                                        ReadReply::Data(data)
+                                    }
+                                }
+                                Err(_) => ReadReply::ErrCode(NBD_EINVAL),
+                            }
+                        } else if let Some(err_code) = maybe_inject_fault(
+                            &mut guard,
+                            FaultCmdClass::Read,
+                            "read",
+                            offset,
+                            length,
+                            false,
+                            None,
+                        ) {
+                            ReadReply::ErrCode(err_code)
+                        } else {
+                            match guard.store.read(offset, length) {
+                                Ok(data) => ReadReply::Data(data),
+                                Err(_) => ReadReply::ErrCode(NBD_EINVAL),
+                            }
+                        }
+                    }
                 };
-                let ok = match res {
-                    Ok(data) => {
+                // Per NBD RFC: non-zero error reply on NBD_CMD_READ MUST carry ZERO payload bytes (`data = None`).
+                let ok = match reply {
+                    ReadReply::Data(data) => {
                         write_simple_reply(
                             stream,
                             NBD_OK,
@@ -986,10 +1516,10 @@ async fn handle_connection_inner(
                         )
                         .await?
                     }
-                    Err(_) => {
+                    ReadReply::ErrCode(err_code) => {
                         write_simple_reply(
                             stream,
-                            NBD_EINVAL,
+                            err_code,
                             handle,
                             None,
                             &state,
@@ -1022,6 +1552,8 @@ async fn handle_connection_inner(
                             "write",
                             offset,
                             len_u32,
+                            fua,
+                            Some(&data),
                         ) {
                             err_code
                         } else if guard.store.write(offset, &data, fua).is_ok() {
@@ -1080,6 +1612,8 @@ async fn handle_connection_inner(
                         "flush",
                         0,
                         0,
+                        false,
+                        None,
                     ) {
                         (Ok(err_code), None)
                     } else {
@@ -1123,10 +1657,12 @@ async fn handle_connection_inner(
                     } else {
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            FaultCmdClass::ZeroOrTrim,
+                            FaultCmdClass::WriteZeroes,
                             "write_zeroes",
                             offset,
                             length,
+                            fua,
+                            None,
                         ) {
                             err_code
                         } else if guard.store.write_zeroes(offset, length, fua).is_ok() {
@@ -1161,10 +1697,12 @@ async fn handle_connection_inner(
                     } else {
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            FaultCmdClass::ZeroOrTrim,
+                            FaultCmdClass::Trim,
                             "trim",
                             offset,
                             length,
+                            fua,
+                            None,
                         ) {
                             err_code
                         } else if guard.store.trim(offset, length, fua).is_ok() {
@@ -1638,6 +2176,7 @@ mod tests {
                 fail_flush_at: Some(1),
                 error: NbdErrKind::Enospc,
                 sticky: false,
+                ..Default::default()
             }),
         };
         let handle = NbdServerHandle::start(sock.clone(), BlockStore::new(base), opts)
@@ -1772,6 +2311,7 @@ mod tests {
                 fail_flush_at: None,
                 error: NbdErrKind::Eio,
                 sticky: true,
+                ..Default::default()
             }),
         };
         let handle = NbdServerHandle::start(sock.clone(), BlockStore::new(base), opts)
@@ -1894,5 +2434,182 @@ mod tests {
         store.reset_to_durable(snap);
         assert!(store.barriers().is_empty());
         assert_eq!(store.trace_events_dropped(), 0);
+    }
+
+    #[test]
+    fn superblock_health_reads_ext4_xfs_and_corrupt_magic() {
+        let mut raw = vec![0u8; 4096];
+        // Corrupt/empty disk -> None
+        assert_eq!(
+            DurableSnapshot::from_base(BaseDisk::from_bytes(raw.clone()).unwrap())
+                .read_fs_superblock_health(),
+            None
+        );
+        // XFS magic `XFSB` at sector 0 + 0x00
+        raw[0..4].copy_from_slice(b"XFSB");
+        let xfs_h = DurableSnapshot::from_base(BaseDisk::from_bytes(raw.clone()).unwrap())
+            .read_fs_superblock_health()
+            .unwrap();
+        assert_eq!(xfs_h.fs_type, "xfs");
+        assert_eq!(xfs_h.error_count, 0);
+
+        // Ext4 magic `0xEF53` at sector 2 (offset 1024 + 0x38) and `s_error_count = 7` at +0x194
+        let mut ext4 = vec![0u8; 4096];
+        ext4[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        ext4[1024 + 0x194..1024 + 0x198].copy_from_slice(&7u32.to_le_bytes());
+        let ext4_h = DurableSnapshot::from_base(BaseDisk::from_bytes(ext4).unwrap())
+            .read_fs_superblock_health()
+            .unwrap();
+        assert_eq!(ext4_h.fs_type, "ext4");
+        assert_eq!(ext4_h.error_count, 7);
+    }
+
+    #[tokio::test]
+    async fn causal_fault_matchers_read_eio_and_sticky_isolation() -> Result<()> {
+        let sock = std::env::temp_dir().join(format!(
+            "nemesis-w2-matchers-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base = BaseDisk::zeroed(256 * 1024)?;
+        let store = BlockStore::new(base).with_barrier_recording(true);
+        let schedule = NbdFaultSchedule {
+            rules: vec![
+                // Rule 0: WriteShape matching in-place 8 KiB write AFTER marker "m2"
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::WriteShape {
+                        after_marker: Some("m2".into()),
+                        min_len: Some(8192),
+                        max_len: Some(8192),
+                        inplace: Some(true),
+                        fua: Some(false),
+                        nth: 1,
+                    },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: false,
+                    label: Some("inplace-8k".into()),
+                },
+                // Rule 1: ContentMagic on 4 KiB page-aligned offset +0x10 ("DEADBEEF")
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::ContentMagic {
+                        cmd: NbdFaultCmd::Write,
+                        after_marker: Some("m2".into()),
+                        magic_hex: "deadbeef".into(),
+                        within_offset: Some(0x10),
+                        page_aligned: true,
+                        nth: 1,
+                    },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: false,
+                    label: Some("magic-page".into()),
+                },
+                // Rule 2: Read EIO on OffsetRange [4096, 8192) after marker "m3"
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::OffsetRange {
+                        cmd: NbdFaultCmd::Read,
+                        after_marker: Some("m3".into()),
+                        start_byte: 4096,
+                        end_byte: 8192,
+                        nth: 1,
+                    },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: false,
+                    label: Some("read-eio".into()),
+                },
+                // Rule 3: Sticky FlushAfterMarker "m4" (MUST NOT fail subsequent reads!)
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::FlushAfterMarker {
+                        after_marker: "m4".into(),
+                        nth: 1,
+                    },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: true,
+                    label: Some("sticky-flush".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        schedule.validate()?;
+
+        let srv = NbdServerHandle::start(
+            sock.clone(),
+            store,
+            NbdServerOptions {
+                export_name: "main".into(),
+                freeze_before_flush: None,
+                fault_schedule: Some(schedule),
+            },
+        )
+        .await?;
+        let mut client = connect_and_go(&sock, "main").await?;
+
+        // Marker m1: fresh 8 KiB write at 0 -> succeeds (sets written_bitmap for sectors 0..16)
+        srv.set_op_marker(Some("m1".into()), Some(1), true);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 1, 0, 8192, Some(&[0xAA; 8192])).await?;
+        assert_eq!(err, NBD_OK);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 2, 0, 0, None).await?;
+        assert_eq!(err, NBD_OK);
+
+        // Marker m2: fresh 8 KiB write at 16384 -> inplace=false so Rule 0 skips it
+        srv.set_op_marker(Some("m2".into()), Some(2), true);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 3, 16384, 8192, Some(&[0xBB; 8192])).await?;
+        assert_eq!(err, NBD_OK);
+        // Now in-place 8 KiB overwrite at 0 -> Rule 0 triggers EIO!
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 4, 0, 8192, Some(&[0xCC; 8192])).await?;
+        assert_eq!(err, NBD_EIO);
+        // Next in-place write at 0 with ContentMagic at page #1 + 0x10 -> Rule 1 triggers EIO!
+        let mut magic_buf = vec![0u8; 8192];
+        magic_buf[4096 + 0x10..4096 + 0x14].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 5, 0, 8192, Some(&magic_buf)).await?;
+        assert_eq!(err, NBD_EIO);
+
+        // Marker m3: NBD_CMD_READ at 4096 -> Rule 2 returns NBD_EIO with ZERO payload bytes!
+        srv.set_op_marker(Some("m3".into()), Some(3), true);
+        let mut hdr = [0u8; 28];
+        hdr[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        hdr[4..6].copy_from_slice(&0u16.to_be_bytes());
+        hdr[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
+        hdr[8..16].copy_from_slice(&6u64.to_be_bytes());
+        hdr[16..24].copy_from_slice(&4096u64.to_be_bytes());
+        hdr[24..28].copy_from_slice(&4096u32.to_be_bytes());
+        client.write_all(&hdr).await?;
+        let mut rep = [0u8; 16];
+        client.read_exact(&mut rep).await?;
+        assert_eq!(u32::from_be_bytes(rep[0..4].try_into().unwrap()), NBD_SIMPLE_REPLY_MAGIC);
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), NBD_EIO);
+        assert_eq!(u64::from_be_bytes(rep[8..16].try_into().unwrap()), 6);
+
+        // Marker m4: flush triggers Rule 3 sticky write fault, then subsequent READ still returns NBD_OK + data!
+        srv.set_op_marker(Some("m4".into()), Some(4), true);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 7, 0, 0, None).await?;
+        assert_eq!(err, NBD_EIO);
+        assert!(srv.is_sticky_write_fault_active());
+        // Write now fails due to sticky write fault:
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 8, 32768, 4096, Some(&[0xDD; 4096])).await?;
+        assert_eq!(err, NBD_EIO);
+        // Read at 0 STILL succeeds (sticky write fault isolated from reads, and stream stayed in sync!):
+        hdr[8..16].copy_from_slice(&9u64.to_be_bytes());
+        hdr[16..24].copy_from_slice(&0u64.to_be_bytes());
+        hdr[24..28].copy_from_slice(&512u32.to_be_bytes());
+        client.write_all(&hdr).await?;
+        client.read_exact(&mut rep).await?;
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), NBD_OK);
+        let mut sec_buf = [0u8; 512];
+        client.read_exact(&mut sec_buf).await?;
+        assert_eq!(sec_buf, [0xAA; 512]);
+
+        let final_store = srv.shutdown().await?;
+        assert_eq!(final_store.barriers().len(), 1);
+        assert_eq!(final_store.barriers()[0].op_marker_id.as_deref(), Some("m1"));
+        assert!(final_store.first_fault_op_seq().is_some());
+        assert_eq!(final_store.metrics().faults_injected, 5);
+        Ok(())
     }
 }

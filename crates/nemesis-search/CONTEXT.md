@@ -1,16 +1,14 @@
 # `crates/nemesis-search`
 
-Lean UCB1 Guided Fault Optimizer (`Layer 3`) that prioritizes high-risk NBD flush barriers over blind linear sweeps.
+Multi-Modal Boot-Cost-Aware Bounded-Prior UCB1 Guided Fault Optimizer (`Layer 3`) spanning CoW Amnesia, Live Block `EIO` (`WriteEio`/`FlushEio`/`ReadEio`), and Live `-ENOSPC`.
 
 ## Responsibilities
-- Classify captured `PreFlushBarrier` windows via `analyze_barrier()` (iterating actual sector locations per op so non-4 KiB FUA pruning never misclassifies) into `BarrierClass`:
-  - `InPlaceMultiPage` (highest risk: an individual op spans >1 physical 4 KiB page and overwrites previously committed sectors — primary vector for torn-write & in-place block corruption).
-  - `FreshMultiPage` (>1 physical 4 KiB page fresh writes).
-  - `InPlaceSmall` (single-page in-place).
-  - `FreshSmall` (single-page fresh).
-- Exclude zero-fault `Torn4k*` families on `Small` barriers via `FaultFamily::is_applicable_to(class)`.
-- Maintain a deterministic Bayesian warm-start `Ucb1Scheduler` over `DiskFaultArm { barrier_class, fault_family }` arms using structural risk priors (`prior_for_disk_arm`) + UCB1 exploration + novelty/violation/recovery-flush rewards (`10.0` violation, `1.0` novel recovery signature/disk state, bounded `ln(1 + recovery_flushes)` bonus, `0.0` duplicate via `observe_dedup`), with finite non-neg sanitization and `f64::total_cmp`.
+- Classify captured `PreFlushBarrier` or arbitrary `(durable, volatile)` windows via `analyze_barrier()` / `analyze_volatile_window()` into `BarrierClass` (`InPlaceMultiPage`, `FreshMultiPage`, `InPlaceSmall`, `FreshSmall`) with `BarrierClass::as_str()` for `BarrierAnchor`.
+- Classify `/mnt/data` files via `classify_file_role()` into FIEMAP-guided surfaces (`FiemapWal`, `FiemapManifest`, `FiemapData`), pruning inapplicable `(TargetSurface, MultiModalFaultKind)` pairs (including excluding zero-fault `Torn4k*` on `*Small` barriers).
+- Schedule probes via `CostAwareUcb1Scheduler`:
+  - Strict bounded priors `p_a in [0.25, 0.95]` (`kappa = 2.0`), sub-linear boot-cost normalization (`cost^0.5`: 1 boot CoW vs 2 boots Live), `--live-budget-pct` cap (default 45%), cold-start modality floor (`+1.0` one-time bonus across `CowAmnesia`, `LiveIoFault`, `Enospc`), and `KernelFsQuirk` dampening (`1 / (1 + quirk_hits)`).
+- Preserve legacy `Ucb1Scheduler` + `DiskFaultArm` + `FaultFamily::KeepAll` APIs with finite non-neg sanitization and `f64::total_cmp`.
 
 ## Boundaries
 - Pure, deterministic scheduling math (`nemesis-nbd`, `serde`) — zero I/O, zero QEMU/oracle dependencies.
-- Consumed by `nemesis-oracle::run_guided_search` and exposed via `nemesis search`.
+- Consumed by `nemesis-oracle::run_guided_search`, `nemesis-oracle::verify_fix`, and exposed via `nemesis search --modes ... --live-budget-pct ...`.

@@ -1,18 +1,24 @@
 pub use crate::artifacts::compute_file_sha256;
 use crate::artifacts::ArtifactResolver;
-use crate::oracle::{evaluate_oracles_full, InFlightTx, OracleVerdict};
+use crate::oracle::{
+    attribute_fiemap_quirk, evaluate_oracles_with_ambiguous, FiemapAttribution, InFlightTx,
+    OracleVerdict, Violation, ViolationKind,
+};
 use crate::schema::{
-    BugSeed, CrashSpec, FsType, NbdSummary, NestedCrashSpec, NestedCrashSummary, RunReport,
-    SweepSummary, TargetSpec, TraceRecord, WorkloadSpec, SCHEMA_VERSION,
+    parse_op_marker_id, BarrierAnchor, BugSeed, CausalTarget, CrashSpec, FsType, NbdSummary,
+    NestedCrashSpec, NestedCrashSummary, RunReport, SweepSummary, TargetSpec, TraceRecord,
+    WorkloadSpec, SCHEMA_VERSION,
 };
 use crate::shrink::ShrinkReport;
 use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashDecision, CrashOutcome, CrashPolicy,
-    DurableSnapshot, NbdServerHandle, NbdServerOptions, OpCrashAction, PreFlushBarrier,
-    StoreMetrics, Tear4kPattern, VolatileOp,
+    DurableSnapshot, NbdErrKind, NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule,
+    NbdServerHandle, NbdServerOptions, OpCrashAction, PreFlushBarrier, StoreMetrics,
+    Tear4kPattern, VolatileOp,
 };
+use nemesis_protocol::{FsHealthInfo, MarkerFence};
 use nemesis_vm::{GuestAssets, RunningVm, VmAccel, VmConfig};
 use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
@@ -347,9 +353,11 @@ fn make_vm_config(
     nbd_sock: PathBuf,
     work_dir: &Path,
     accel: VmAccel,
+    fs_type: FsType,
     require_mount_ok: bool,
 ) -> VmConfig {
     let mut cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    cfg.fs_type = fs_type.as_str().to_string();
     cfg.require_mount_ok = require_mount_ok;
     match target {
         TargetSpec::DuckdbWal { .. } => {
@@ -367,6 +375,137 @@ fn make_vm_config(
         _ => {}
     }
     cfg
+}
+
+/// Emit a synchronized host-driven `OpMarker`: optionally quiesce guest in-flight block I/O
+/// before advancing the host `BlockStore` marker so causal NBD matchers & barrier anchors never race.
+pub(crate) async fn emit_op_marker(
+    vm: &mut RunningVm,
+    nbd: &NbdServerHandle,
+    trace_records: &mut Vec<TraceRecord>,
+    marker_id: &str,
+    op_index: Option<u64>,
+    fence: MarkerFence,
+) {
+    if nbd.is_frozen() {
+        return;
+    }
+    let quiesced = if fence != MarkerFence::None {
+        let res = tokio::select! {
+            biased;
+            _ = nbd.wait_until_frozen() => None,
+            r = vm.op_marker(marker_id, fence) => Some(r),
+        };
+        matches!(res, Some(Ok((_, true))))
+    } else {
+        false
+    };
+    if !nbd.is_frozen() {
+        nbd.set_op_marker(Some(marker_id.to_string()), op_index, quiesced);
+        trace_records.push(TraceRecord::OpMarker {
+            marker_id: marker_id.to_string(),
+            op_index,
+            quiesced,
+        });
+    }
+}
+
+/// Lazy post-failure read-only forensic `FS_IOC_FIEMAP` attribution (zero mutation of `snap`,
+/// zero overhead on passing trials). Runs ONLY when a trial fails on ext4 and mount succeeded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_forensic_fiemap_attribution(
+    assets: &GuestAssets,
+    accel: VmAccel,
+    fs_type: FsType,
+    snap: &DurableSnapshot,
+    faults_injected: u64,
+    first_fault_op_seq: Option<u64>,
+    last_ok_barrier_op_seq: u64,
+    mount_end_op_seq: u64,
+) -> Option<FiemapAttribution> {
+    if fs_type != FsType::Ext4 {
+        return Some(FiemapAttribution::ProvenAppBug {
+            row: 7,
+            note: "xfs filesystem: proven application bug".to_string(),
+        });
+    }
+    let tmp = TempDirGuard::new("fiemap-forensics").ok()?;
+    let nbd_sock = tmp.path().join("nbd-fiemap.sock");
+    let store = BlockStore::from_durable_snapshot(snap.clone().normalize_for_reboot());
+    let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default())
+        .await
+        .ok()?;
+    let mut cfg = VmConfig::new(assets.clone(), nbd_sock, tmp.path(), accel);
+    cfg.fs_type = fs_type.as_str().to_string();
+    cfg.require_mount_ok = false;
+    let mut vm = match RunningVm::boot(cfg).await {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = nbd.shutdown().await;
+            return None;
+        }
+    };
+    let files = if vm.ready_info().mount_ok {
+        vm.fiemap_scan(None, 512, true).await.ok().map(|(f, _)| f)
+    } else {
+        None
+    };
+    let _ = vm.kill_hard().await;
+    let _ = nbd.shutdown().await;
+    let files = files?;
+    Some(attribute_fiemap_quirk(
+        fs_type,
+        faults_injected,
+        first_fault_op_seq,
+        last_ok_barrier_op_seq,
+        mount_end_op_seq,
+        snap,
+        &files,
+    ))
+}
+
+/// Shared fs-neutral health check over `FsHealthInfo` (ext4 sysfs + XFS shutdown/syslog).
+pub(crate) fn check_post_fs_health(fh: &FsHealthInfo, allowed_baseline: u64) -> Option<String> {
+    fh.degraded_reason(allowed_baseline)
+}
+
+/// Auto-select the matching `BaseDisk` for `fs_type` and optional `expected_sha256`.
+pub fn select_base_disk_for_fs(
+    assets: &GuestAssets,
+    caller_disk: &BaseDisk,
+    fs_type: FsType,
+    expected_sha256: Option<&str>,
+) -> Result<BaseDisk> {
+    if let Some(exp) = expected_sha256 {
+        if caller_disk.sha256() == exp {
+            return Ok(caller_disk.clone());
+        }
+        let candidates = [
+            Some(assets.base_ext4.clone()),
+            assets.base_ext4_256m(),
+            Some(assets.base_xfs.clone()),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if cand.is_file() {
+                if let Ok(d) = BaseDisk::from_file(&cand) {
+                    if d.sha256() == exp {
+                        return Ok(d);
+                    }
+                }
+            }
+        }
+        bail!(
+            "base disk SHA-256 mismatch: seed expects {exp}, local base disk is {} (run `./scripts/build-guest.sh`)",
+            caller_disk.sha256()
+        );
+    }
+    match fs_type {
+        FsType::Ext4 => Ok(caller_disk.clone()),
+        FsType::Xfs => {
+            assets.validate_xfs()?;
+            BaseDisk::from_file(&assets.base_xfs)
+        }
+    }
 }
 
 /// Build compact `highlighted_decisions` that keep `BugSeed` strictly `<5 KB` and avoid duplicating `ExplicitMask`.
@@ -474,10 +613,12 @@ impl TrialArtifacts {
         acked_op_count: u64,
         bootstrap_completed: bool,
         frozen_by_barrier: bool,
-        verdict: OracleVerdict,
+        mut verdict: OracleVerdict,
         recovered: BTreeMap<String, String>,
         mut trace_records: Vec<TraceRecord>,
         shrink: Option<ShrinkReport>,
+        fiemap_attribution: Option<FiemapAttribution>,
+        barrier_op_marker_id: Option<String>,
     ) -> Result<Self> {
         let base_sha = pre_crash_durable.base().sha256().to_string();
         let final_snapshot = nested
@@ -488,6 +629,81 @@ impl TrialArtifacts {
             .as_ref()
             .map(|(n_out, _)| n_out.post_crash_disk_sha256.clone())
             .unwrap_or_else(|| crash_outcome.post_crash_disk_sha256.clone());
+
+        let mut fiemap_quirk = false;
+        let mut fiemap_inconclusive: Option<String> = None;
+        let mut partial_note: Option<String> = None;
+        if let Some(attr) = &fiemap_attribution {
+            match attr {
+                FiemapAttribution::KernelFsQuirk { reason, .. } => {
+                    fiemap_quirk = true;
+                    fiemap_inconclusive = Some(reason.clone());
+                    if !verdict
+                        .violations
+                        .iter()
+                        .any(|v| v.kind == ViolationKind::KernelFsQuirk)
+                    {
+                        verdict.violations.push(Violation {
+                            kind: ViolationKind::KernelFsQuirk,
+                            message: reason.clone(),
+                        });
+                    }
+                    if let Some(sig) = &mut verdict.failure_signature {
+                        if !sig.violation_kinds.contains(&ViolationKind::KernelFsQuirk) {
+                            sig.violation_kinds.push(ViolationKind::KernelFsQuirk);
+                            sig.violation_kinds.sort();
+                        }
+                    }
+                    trace_records.push(TraceRecord::FiemapForensics {
+                        fs_type: crash.fs_type,
+                        quirk_detected: true,
+                        detail: reason.clone(),
+                    });
+                }
+                FiemapAttribution::DioreadNolockSuspect { note, .. } => {
+                    partial_note = Some(note.clone());
+                    trace_records.push(TraceRecord::FiemapForensics {
+                        fs_type: crash.fs_type,
+                        quirk_detected: false,
+                        detail: note.clone(),
+                    });
+                }
+                FiemapAttribution::ProvenAppBug { row, note } => {
+                    trace_records.push(TraceRecord::FiemapForensics {
+                        fs_type: crash.fs_type,
+                        quirk_detected: false,
+                        detail: format!("row {row}: {note}"),
+                    });
+                }
+            }
+        }
+
+        // Compute semantic v2 BarrierAnchor for verify-fix replay stability.
+        if let Some(sig) = &mut verdict.failure_signature {
+            if sig.barrier_anchor.is_none() {
+                let anchor_marker = barrier_op_marker_id.or_else(|| {
+                    if let Some(op) = in_flight_op {
+                        Some(format!("op:{op}"))
+                    } else if acked_op_count > 0 {
+                        Some(format!("after_op:{acked_op_count}"))
+                    } else if bootstrap_completed {
+                        Some("init".to_string())
+                    } else {
+                        Some("post_workload".to_string())
+                    }
+                });
+                let feat = nemesis_search::analyze_volatile_window(
+                    crash.freeze_before_flush.unwrap_or(nbd_metrics.flushes),
+                    &pre_crash_durable,
+                    &volatile_ops,
+                );
+                sig.barrier_anchor = Some(BarrierAnchor {
+                    op_marker_id: anchor_marker,
+                    barrier_class: Some(feat.class.as_str().to_string()),
+                    extent_hash: Some(format!("{:016x}", feat.extent_hash)),
+                });
+            }
+        }
 
         let nbd_summary = NbdSummary {
             base_disk_sha256: base_sha,
@@ -556,7 +772,7 @@ impl TrialArtifacts {
 
         let (bug_seed, exact_disk_patch) = if let Some(sig) = &verdict.failure_signature {
             let highlighted = build_highlighted_decisions(&crash.policy, &crash_outcome.decisions);
-            let seed = BugSeed {
+            let mut seed = BugSeed {
                 schema_version: SCHEMA_VERSION,
                 nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
                 target: target.clone(),
@@ -570,7 +786,10 @@ impl TrialArtifacts {
                 nbd_summary: nbd_summary.clone(),
                 exact_disk_patch_file: None,
                 highlighted_decisions: highlighted,
+                config_sha256: None,
+                workload_sha256: None,
             };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
             let patch = CowDiskPatch::from_snapshot(final_snapshot)?;
             (Some(seed), Some(patch))
         } else {
@@ -582,7 +801,9 @@ impl TrialArtifacts {
         let nested_unhit = nested_summary
             .as_ref()
             .is_some_and(|ns| !ns.frozen_by_barrier);
-        let explicit_inconclusive = if nested_unhit {
+        let explicit_inconclusive = if let Some(reason) = fiemap_inconclusive {
+            Some(reason)
+        } else if nested_unhit {
             Some("armed nested_crash recovery_flush barrier never fired during recovery".to_string())
         } else {
             None
@@ -597,7 +818,7 @@ impl TrialArtifacts {
             volatile_bytes_evicted: nbd_metrics.volatile_bytes_evicted,
             trace_events_dropped: nbd_metrics.trace_events_dropped,
             crash_states_evaluated: 1,
-            crash_states_failed: usize::from(!verdict.passed),
+            crash_states_failed: usize::from(!verdict.passed && !fiemap_quirk),
             faults_expected: crash.fault_schedule.is_some(),
             faults_injected: nbd_metrics.faults_injected,
             freeze_expected: crash.freeze_before_flush.is_some(),
@@ -605,8 +826,9 @@ impl TrialArtifacts {
             torn_required: false,
             volatile_ops_torn: crash_outcome.volatile_ops_torn,
             oracle_budget_exceeded: false,
-            fiemap_quirk: false,
-            partial_coverage_note: None,
+            fiemap_quirk,
+            partial_coverage_note: partial_note,
+            ..Default::default()
         };
         let reqs = CoverageRequirements {
             min_committed_ops: if verdict.passed { 1 } else { 0 },
@@ -615,6 +837,8 @@ impl TrialArtifacts {
             require_faults_fired: crash.fault_schedule.is_some(),
             require_freeze_hit: crash.freeze_before_flush.is_some(),
             require_torn_ops: false,
+            require_exhaustive_window: false,
+            require_artifact_changed: false,
             accel_parity: None,
         };
         let (trial_verdict, _) = TrialVerdict::finalize(
@@ -713,6 +937,8 @@ impl TrialArtifacts {
             new_recovered,
             self.trace_records,
             Some(shrink_report),
+            None,
+            None,
         )
     }
 
@@ -793,6 +1019,7 @@ pub async fn verify_snapshot_recovery(
     assets: &GuestAssets,
     target: &TargetSpec,
     accel: VmAccel,
+    fs_type: FsType,
     crashed_snapshot: DurableSnapshot,
     acknowledged: &BTreeMap<String, String>,
     deleted: &BTreeSet<String>,
@@ -803,6 +1030,7 @@ pub async fn verify_snapshot_recovery(
         assets,
         target,
         accel,
+        fs_type,
         crashed_snapshot,
         acknowledged,
         deleted,
@@ -813,53 +1041,58 @@ pub async fn verify_snapshot_recovery(
     .await
 }
 
-/// Same as `verify_snapshot_recovery`, but allows pre-existing ext4 superblock `s_error_count`
-/// persisted during a live NBD `EIO`/`ENOSPC` trial (while still failing on `remounted_ro` or ANY
-/// *new* ext4 error count increase during recovery!).
+/// Same as `verify_snapshot_recovery`, but allows pre-existing filesystem superblock errors
+/// persisted during a live NBD `EIO`/`ENOSPC` trial (while still failing on `remounted_ro`,
+/// `shutdown`, or ANY *new* error count increase during recovery!).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_snapshot_recovery_with_fault_mode(
     assets: &GuestAssets,
     target: &TargetSpec,
     accel: VmAccel,
+    fs_type: FsType,
     crashed_snapshot: DurableSnapshot,
     acknowledged: &BTreeMap<String, String>,
     deleted: &BTreeSet<String>,
     in_flight: Option<&InFlightTx>,
     expected_db_exists: bool,
-    allow_preexisting_ext4_errors: bool,
+    allow_preexisting_fs_errors: bool,
 ) -> Result<(OracleVerdict, BTreeMap<String, String>, u64)> {
     let (verdict, recovered, boot_ms, _barriers, _metrics) = verify_snapshot_recovery_inner(
         assets,
         target,
         accel,
+        fs_type,
         crashed_snapshot,
         acknowledged,
         deleted,
         in_flight,
+        &[],
         expected_db_exists,
         false,
         false,
         false,
-        allow_preexisting_ext4_errors,
+        allow_preexisting_fs_errors,
     )
     .await?;
     Ok((verdict, recovered, boot_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn verify_snapshot_recovery_inner(
+pub(crate) async fn verify_snapshot_recovery_inner(
     assets: &GuestAssets,
     target: &TargetSpec,
     accel: VmAccel,
+    fs_type: FsType,
     crashed_snapshot: DurableSnapshot,
     acknowledged: &BTreeMap<String, String>,
     deleted: &BTreeSet<String>,
     in_flight: Option<&InFlightTx>,
+    ambiguous_ops: &[InFlightTx],
     expected_db_exists: bool,
     record_barriers: bool,
     include_mount_barriers: bool,
     force_recovery_checkpoint: bool,
-    allow_preexisting_ext4_errors: bool,
+    allow_preexisting_fs_errors: bool,
 ) -> Result<(
     OracleVerdict,
     BTreeMap<String, String>,
@@ -870,17 +1103,18 @@ async fn verify_snapshot_recovery_inner(
     let tmp = TempDirGuard::new("recover")?;
     let nbd_sock = tmp.path().join("nbd-recover.sock");
 
-    // Read ext4 superblock `s_error_count` directly from crashed disk BEFORE Recovery VM-2 mounts,
+    // Read superblock health directly from crashed disk BEFORE Recovery VM-2 mounts,
     // catching mount/journal-replay corruption even on live-EIO trials!
-    let pre_mount_ext4_errors = crashed_snapshot
-        .read_ext4_superblock_error_count()
-        .unwrap_or(0) as u64;
+    let pre_mount_fs_errors = crashed_snapshot
+        .read_fs_superblock_health()
+        .map(|h| u64::from(h.error_count))
+        .unwrap_or(0);
 
     let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot())
         .with_barrier_recording(record_barriers);
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
 
-    let cfg = make_vm_config(assets, target, nbd_sock, tmp.path(), accel, false);
+    let cfg = make_vm_config(assets, target, nbd_sock, tmp.path(), accel, fs_type, false);
 
     let mut vm = match RunningVm::boot(cfg).await {
         Ok(v) => v,
@@ -894,39 +1128,19 @@ async fn verify_snapshot_recovery_inner(
     let ready = vm.ready_info().clone();
     let mount_ok = ready.mount_ok;
     let mount_err = ready.mount_err.clone();
-    let boot_ext4_errors = ready.ext4_errors_count;
+    let boot_fs_health = ready.fs_health.clone();
 
-    // Single authoritative ext4 health policy:
-    // - Normal trials require `remounted_ro == false && ext4_errors_count == 0`.
-    // - Live NBD EIO/ENOSPC trials allow pre-existing superblock `s_error_count` recorded BEFORE mount
-    //   (`pre_mount_ext4_errors`), but STILL fail on `remounted_ro` OR ANY increase during mount or verify!
-    let allowed_baseline = if allow_preexisting_ext4_errors {
-        pre_mount_ext4_errors
+    let allowed_baseline = if allow_preexisting_fs_errors {
+        pre_mount_fs_errors
     } else {
         0
     };
-    let check_post_ext4 = |post_ro: bool, post_errs: u64| -> Option<String> {
-        if post_ro {
-            Some("ext4 remounted read-only".to_string())
-        } else if post_errs > allowed_baseline {
-            Some(format!(
-                "ext4 errors_count increased beyond baseline ({allowed_baseline} -> {post_errs})"
-            ))
-        } else {
-            None
-        }
-    };
-
-    let boot_ext4_degraded = ready.remounted_ro || boot_ext4_errors > allowed_baseline;
+    let boot_fs_degraded = check_post_fs_health(&boot_fs_health, allowed_baseline);
 
     let verify_res: Result<(bool, String, BTreeMap<String, String>)> = if !mount_ok {
         Ok((false, "mount_failed".to_string(), BTreeMap::new()))
-    } else if boot_ext4_degraded {
-        let msg = format!(
-            "ext4 degraded on boot: remounted_ro={} errors_count={} (pre_mount_baseline={})",
-            ready.remounted_ro, boot_ext4_errors, allowed_baseline
-        );
-        Ok((false, msg, BTreeMap::new()))
+    } else if let Some(msg) = boot_fs_degraded {
+        Ok((false, format!("data fs degraded on boot: {msg}"), BTreeMap::new()))
     } else {
         async {
             match target {
@@ -939,10 +1153,8 @@ async fn verify_snapshot_recovery_inner(
                     for cf in &state.corrupt_files {
                         diag.push(format!("{}: {}", cf.name, cf.reason));
                     }
-                    if let Some(ext4_msg) =
-                        check_post_ext4(state.remounted_ro, state.ext4_errors_count)
-                    {
-                        diag.push(ext4_msg);
+                    if let Some(fs_msg) = check_post_fs_health(&state.fs_health, allowed_baseline) {
+                        diag.push(fs_msg);
                     }
                     let ok = state.integrity_ok && diag.is_empty();
                     let out = if ok {
@@ -960,13 +1172,12 @@ async fn verify_snapshot_recovery_inner(
                     } else {
                         res.integrity_output
                     };
-                    if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count)
-                    {
+                    if let Some(fs_msg) = check_post_fs_health(&res.fs_health, allowed_baseline) {
                         ok = false;
                         out = if out == "ok" || out.is_empty() {
-                            ext4_msg
+                            fs_msg
                         } else {
-                            format!("{out}; {ext4_msg}")
+                            format!("{out}; {fs_msg}")
                         };
                     }
                     if !res.db_exists && expected_db_exists {
@@ -989,13 +1200,12 @@ async fn verify_snapshot_recovery_inner(
                     } else {
                         res.integrity_output
                     };
-                    if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count)
-                    {
+                    if let Some(fs_msg) = check_post_fs_health(&res.fs_health, allowed_baseline) {
                         ok = false;
                         out = if out == "ok" || out.is_empty() {
-                            ext4_msg
+                            fs_msg
                         } else {
-                            format!("{out}; {ext4_msg}")
+                            format!("{out}; {fs_msg}")
                         };
                     }
                     if !res.db_exists && expected_db_exists {
@@ -1018,13 +1228,12 @@ async fn verify_snapshot_recovery_inner(
                     } else {
                         res.integrity_output
                     };
-                    if let Some(ext4_msg) = check_post_ext4(res.remounted_ro, res.ext4_errors_count)
-                    {
+                    if let Some(fs_msg) = check_post_fs_health(&res.fs_health, allowed_baseline) {
                         ok = false;
                         out = if out == "ok" || out.is_empty() {
-                            ext4_msg
+                            fs_msg
                         } else {
-                            format!("{out}; {ext4_msg}")
+                            format!("{out}; {fs_msg}")
                         };
                     }
                     Ok((ok, out, res.entries))
@@ -1043,10 +1252,6 @@ async fn verify_snapshot_recovery_inner(
         }
     };
 
-    // Capture recovery barriers BEFORE clean shutdown/umount!
-    // Exclude ext4 mount() barriers (<= rec_mount_end_epoch) unless `include_mount_barriers` is set,
-    // because tearing ext4's unjournaled 1024B primary superblock (sectors 2..3) triggers EBADMSG
-    // on metadata_csum regardless of the database under test.
     let (recorded_barriers, metrics) = nbd.with_store(|st| {
         let b = if record_barriers {
             st.barriers()
@@ -1063,7 +1268,7 @@ async fn verify_snapshot_recovery_inner(
     let _ = vm.shutdown_graceful().await;
     let _ = nbd.shutdown().await;
 
-    let verdict = evaluate_oracles_full(
+    let verdict = evaluate_oracles_with_ambiguous(
         mount_ok,
         mount_err,
         integrity_ok,
@@ -1071,20 +1276,22 @@ async fn verify_snapshot_recovery_inner(
         acknowledged,
         deleted,
         in_flight,
+        ambiguous_ops,
         &recovered,
     );
     Ok((verdict, recovered, boot_ms, recorded_barriers, metrics))
 }
 
 /// Boot Recovery VM #1 on `snap1`, yank power (SIGKILL #2) right before `nested.recovery_flush`
-/// (mid-ext4-replay, mid-WAL-replay, or mid-recovery-CHECKPOINT), and apply Crash #2 amnesia -> `snap2`.
-async fn apply_nested_recovery_crash(
+/// (mid-fs-replay, mid-WAL-replay, or mid-recovery-CHECKPOINT), and apply Crash #2 amnesia -> `snap2`.
+pub(crate) async fn apply_nested_recovery_crash(
     assets: &GuestAssets,
     target: &TargetSpec,
     accel: VmAccel,
+    fs_type: FsType,
     snap1: DurableSnapshot,
     nested: &NestedCrashSpec,
-    allow_preexisting_ext4_errors: bool,
+    allow_preexisting_fs_errors: bool,
 ) -> Result<(CrashOutcome, NestedCrashSummary)> {
     let tmp = TempDirGuard::new("nested")?;
     let nbd_sock = tmp.path().join("nbd-nested.sock");
@@ -1097,7 +1304,7 @@ async fn apply_nested_recovery_crash(
     };
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, nbd_opts).await?;
 
-    let cfg = make_vm_config(assets, target, nbd_sock, tmp.path(), accel, false);
+    let cfg = make_vm_config(assets, target, nbd_sock, tmp.path(), accel, fs_type, false);
     let boot_start = Instant::now();
     let mut vm_opt = RunningVm::boot_cancellable(cfg, nbd.wait_until_frozen()).await?;
     let recovery_boot_ms = boot_start.elapsed().as_millis() as u64;
@@ -1105,8 +1312,9 @@ async fn apply_nested_recovery_crash(
     if let Some(mut vm) = vm_opt.take() {
         let ready = vm.ready_info().clone();
         if ready.mount_ok
-            && !ready.remounted_ro
-            && (allow_preexisting_ext4_errors || ready.ext4_errors_count == 0)
+            && !ready.fs_health.remounted_ro
+            && !ready.fs_health.fs_shutdown
+            && (allow_preexisting_fs_errors || ready.fs_health.fs_errors_count == 0)
             && !nbd.is_frozen()
         {
             let rec_res = tokio::select! {
@@ -1189,6 +1397,10 @@ pub async fn run_trial(
 ) -> Result<TrialArtifacts> {
     validate_target_assets(assets, &target)?;
     validate_workload_spec(&workload)?;
+    crash.validate(&workload)?;
+    if crash.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
 
     let total_start = Instant::now();
     let tmp = TempDirGuard::new("trial")?;
@@ -1222,6 +1434,7 @@ pub async fn run_trial(
         nbd_sock,
         tmp.path(),
         crash.accel,
+        crash.fs_type,
         require_clean_mount,
     );
     let boot_start = Instant::now();
@@ -1237,6 +1450,8 @@ pub async fn run_trial(
     let mut acked_op_count = 0u64;
     let mut in_flight: Option<InFlightTx> = None;
     let mut in_flight_op: Option<u64> = None;
+    let mut ambiguous_ops: Vec<InFlightTx> = Vec::new();
+    let mount_end_op_seq = nbd.with_store(|st| st.op_seq());
 
     if let Some(mut vm) = vm_opt.take() {
         let ready = vm.ready_info().clone();
@@ -1245,7 +1460,7 @@ pub async fn run_trial(
         guest_duckdb_version = ready.duckdb_version.clone();
 
         let mut fault_aborted = false;
-        if !ready.mount_ok || ready.remounted_ro {
+        if !ready.mount_ok || ready.fs_health.remounted_ro || ready.fs_health.fs_shutdown {
             if nbd.faults_injected() > 0 || nbd.is_frozen() {
                 // Live NBD fault injected during mount! Proceed cleanly to power-cut + recovery check.
                 fault_aborted = true;
@@ -1253,9 +1468,11 @@ pub async fn run_trial(
                 let _ = vm.kill_hard().await;
                 let _ = nbd.shutdown().await;
                 bail!(
-                    "guest failed clean rw mount of /dev/vda before any NBD fault: mount_ok={} remounted_ro={} err={:?}",
+                    "guest failed clean rw mount of /dev/vda before any NBD fault: mount_ok={} fs={} ro={} shutdown={} err={:?}",
                     ready.mount_ok,
-                    ready.remounted_ro,
+                    ready.fs_health.fs_type,
+                    ready.fs_health.remounted_ro,
+                    ready.fs_health.fs_shutdown,
                     ready.mount_err
                 );
             }
@@ -1263,6 +1480,15 @@ pub async fn run_trial(
 
         // 3. Initialize target inside guest (abort cleanly if freeze_before_flush or live NBD fault fires)
         if !fault_aborted {
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut trace_records,
+                "init",
+                None,
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
             let faults_before_open = nbd.faults_injected();
             match &target {
                 TargetSpec::Kv { .. } => {
@@ -1446,6 +1672,18 @@ pub async fn run_trial(
                 if op_idx > cut_at || nbd.is_frozen() {
                     break;
                 }
+                emit_op_marker(
+                    &mut vm,
+                    &nbd,
+                    &mut trace_records,
+                    &format!("op:{op_idx}"),
+                    Some(op_idx),
+                    MarkerFence::QuiesceInflight,
+                )
+                .await;
+                if nbd.is_frozen() {
+                    break;
+                }
                 let delete_key = delete_target_for_op(op_idx, &target);
                 let faults_before_op = nbd.faults_injected();
 
@@ -1486,12 +1724,27 @@ pub async fn run_trial(
                     }
                     Some(Ok(())) => {
                         acked_op_count = op_idx;
+                        ambiguous_ops.retain(|tx| {
+                            tx.put.0 != *k && tx.delete_key.as_deref() != Some(k.as_str())
+                        });
                         deleted.remove(k);
                         acknowledged.insert(k.clone(), v.clone());
                         if let Some(dk) = delete_key {
+                            ambiguous_ops.retain(|tx| {
+                                tx.put.0 != dk && tx.delete_key.as_deref() != Some(dk.as_str())
+                            });
                             acknowledged.remove(&dk);
                             deleted.insert(dk);
                         }
+                        emit_op_marker(
+                            &mut vm,
+                            &nbd,
+                            &mut trace_records,
+                            &format!("after_op:{op_idx}"),
+                            Some(op_idx),
+                            MarkerFence::QuiesceInflight,
+                        )
+                        .await;
                         let (nbd_trace_seq, nbd_op_seq, nbd_flush_epoch, nbd_pending_volatile) =
                             drain_nbd_trace(&nbd, &mut last_trace_len, &mut trace_records);
                         trace_records.push(TraceRecord::WorkloadAck {
@@ -1550,10 +1803,23 @@ pub async fn run_trial(
                             || faults_now > faults_before_op
                             || is_expected_fault_error(&e, faults_now, disk_filled)
                         {
-                            in_flight = Some(InFlightTx {
+                            let tx = InFlightTx {
                                 put: (k.clone(), v.clone()),
                                 delete_key,
-                            });
+                            };
+                            if crash.continue_after_fault && !nbd.is_frozen() {
+                                ambiguous_ops.push(tx);
+                                let msg_l = format!("{e:#}").to_ascii_lowercase();
+                                let adapter_exited = msg_l.contains("exited")
+                                    || msg_l.contains("broken pipe")
+                                    || msg_l.contains("unexpected eof");
+                                if adapter_exited {
+                                    fault_aborted = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            in_flight = Some(tx);
                             in_flight_op = Some(op_idx);
                             fault_aborted = true;
                             break;
@@ -1565,6 +1831,18 @@ pub async fn run_trial(
                     }
                 }
             }
+        }
+
+        if !nbd.is_frozen() {
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut trace_records,
+                "post_workload",
+                None,
+                MarkerFence::None,
+            )
+            .await;
         }
 
         // Optional release of ENOSPC filler before power-cut (uses RunningVm's accel-scaled rpc_timeout
@@ -1586,7 +1864,11 @@ pub async fn run_trial(
         }
 
         // Optional background writeback simulation (sync_file_range without fsync/FLUSH) before post-ACK power cut
-        if workload.trigger_writeback && !fault_aborted && !nbd.is_frozen() {
+        if workload.trigger_writeback
+            && (!fault_aborted || crash.continue_after_fault)
+            && !nbd.is_frozen()
+            && !nbd.is_sticky_write_fault_active()
+        {
             let faults_before_wb = nbd.faults_injected();
             let wb_res = tokio::select! {
                 biased;
@@ -1634,7 +1916,10 @@ pub async fn run_trial(
     }
 
     let nbd_metrics = final_store.metrics();
-    let allow_preexisting_ext4_errors = nbd_metrics.faults_injected > 0;
+    let first_fault_op_seq = final_store.first_fault_op_seq();
+    let last_ok_barrier_op_seq = final_store.last_ok_barrier_op_seq();
+    let final_marker_id = final_store.current_marker().map(str::to_string);
+    let allow_preexisting_fs_errors = nbd_metrics.faults_injected > 0;
     let pre_crash_durable = final_store.durable_snapshot().clone();
     let volatile_ops = final_store.volatile_ops().to_vec();
 
@@ -1653,9 +1938,10 @@ pub async fn run_trial(
                 assets,
                 &target,
                 crash.accel,
+                crash.fs_type,
                 crash_outcome.snapshot.clone(),
                 nested_spec,
-                allow_preexisting_ext4_errors,
+                allow_preexisting_fs_errors,
             )
             .await?,
         )
@@ -1670,18 +1956,41 @@ pub async fn run_trial(
 
     // 7. Boot fresh final verification microVM on the crashed disk snapshot & verify invariants
     let expected_db_exists = bootstrap_completed || acked_op_count > 0;
-    let (verdict, recovered, boot2_ms) = verify_snapshot_recovery_with_fault_mode(
-        assets,
-        &target,
-        crash.accel,
-        snap_to_verify,
-        &acknowledged,
-        &deleted,
-        in_flight.as_ref(),
-        expected_db_exists,
-        allow_preexisting_ext4_errors,
-    )
-    .await?;
+    let (verdict, recovered, boot2_ms, _rec_barriers, _rec_metrics) =
+        verify_snapshot_recovery_inner(
+            assets,
+            &target,
+            crash.accel,
+            crash.fs_type,
+            snap_to_verify.clone(),
+            &acknowledged,
+            &deleted,
+            in_flight.as_ref(),
+            &ambiguous_ops,
+            expected_db_exists,
+            false,
+            false,
+            false,
+            allow_preexisting_fs_errors,
+        )
+        .await?;
+
+    // 7b. Lazy post-failure read-only FIEMAP attribution (only on failed ext4 runs where mount succeeded)
+    let fiemap_attr = if !verdict.passed && verdict.mount_ok && crash.fs_type == FsType::Ext4 {
+        run_forensic_fiemap_attribution(
+            assets,
+            crash.accel,
+            crash.fs_type,
+            &snap_to_verify,
+            nbd_metrics.faults_injected,
+            first_fault_op_seq,
+            last_ok_barrier_op_seq,
+            mount_end_op_seq,
+        )
+        .await
+    } else {
+        None
+    };
 
     let total_wall_ms = total_start.elapsed().as_millis() as u64;
 
@@ -1711,6 +2020,8 @@ pub async fn run_trial(
         recovered,
         trace_records,
         None,
+        fiemap_attr,
+        final_marker_id,
     )
 }
 
@@ -1768,13 +2079,13 @@ pub async fn replay_seed_with_overrides(
     seed.validate()?;
     validate_workload_spec(&seed.workload)?;
 
-    if base_disk.sha256() != seed.nbd_summary.base_disk_sha256 {
-        bail!(
-            "base disk SHA-256 mismatch: bug.seed expects {}, local base disk is {} (run `./scripts/build-guest.sh`)",
-            seed.nbd_summary.base_disk_sha256,
-            base_disk.sha256()
-        );
-    }
+    let effective_base_disk = select_base_disk_for_fs(
+        assets,
+        base_disk,
+        seed.crash.fs_type,
+        Some(&seed.nbd_summary.base_disk_sha256),
+    )?;
+    let base_disk = &effective_base_disk;
 
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let mut effective_target = target_override.unwrap_or_else(|| seed.target.clone());
@@ -1890,6 +2201,7 @@ pub async fn replay_seed_with_overrides(
                 assets,
                 &effective_target,
                 effective_crash.accel,
+                effective_crash.fs_type,
                 crashed_snap,
                 &acknowledged,
                 &deleted,
@@ -1949,6 +2261,7 @@ pub async fn replay_seed_with_overrides(
 pub struct CampaignConfig {
     pub target: TargetSpec,
     pub accel: VmAccel,
+    pub fs_type: FsType,
     pub num_seeds: usize,
     pub base_seed: u64,
     pub ops_per_trial: u64,
@@ -2098,7 +2411,8 @@ pub async fn run_campaign(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+            fs_type: cfg.fs_type,
+            continue_after_fault: false,
         };
 
         let trial = run_trial(assets, base_disk, cfg.target.clone(), workload.clone(), crash).await?;
@@ -2182,6 +2496,7 @@ pub async fn run_campaign(
                     assets,
                     &cfg.target,
                     cfg.accel,
+                    cfg.fs_type,
                     b_outcome.snapshot.clone(),
                     &ack,
                     &del,
@@ -2212,7 +2527,8 @@ pub async fn run_campaign(
                             fill_disk_after_op: None,
                             fill_disk_leave_bytes: None,
                             release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+                            fs_type: cfg.fs_type,
+                            continue_after_fault: false,
                         };
                         let branch_art = TrialArtifacts::assemble_from_outcome(
                             cfg.target.clone(),
@@ -2239,6 +2555,8 @@ pub async fn run_campaign(
                             verdict,
                             recovered,
                             base_trace.clone(),
+                            None,
+                            None,
                             None,
                         )?;
                         if let Some(out_dir) = &cfg.output_dir {
@@ -2287,6 +2605,7 @@ pub async fn run_campaign(
 pub struct SweepConfig {
     pub target: TargetSpec,
     pub accel: VmAccel,
+    pub fs_type: FsType,
     pub workload: WorkloadSpec,
     pub base_seed: u64,
     /// Number of crash policies branched per captured NBD_CMD_FLUSH barrier (default 3).
@@ -2308,10 +2627,36 @@ pub struct SweepConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OpEpochSpan {
-    op_idx: u64,
-    start_epoch: u64,
-    end_epoch: u64,
+pub(crate) struct OpEpochSpan {
+    pub(crate) op_idx: u64,
+    pub(crate) start_epoch: u64,
+    pub(crate) end_epoch: u64,
+}
+
+/// Marker-first barrier attribution (fixes FUA multi-page barriers that do not increment `flush_epoch`),
+/// falling back cleanly to `map_barrier_to_workload_state` for legacy unmarked traces.
+pub(crate) fn map_barrier_with_marker(
+    barrier: &PreFlushBarrier,
+    ready_flush_epoch: u64,
+    has_bootstrap_durable: bool,
+    cut_at: u64,
+    spans: &[OpEpochSpan],
+) -> (u64, Option<u64>, bool) {
+    if let Some(marker) = &barrier.op_marker_id {
+        match parse_op_marker_id(marker) {
+            CausalTarget::Init => return (0, None, false),
+            CausalTarget::Op(k) => return (k.saturating_sub(1), Some(k), has_bootstrap_durable),
+            CausalTarget::AfterOp(k) => return (k, None, has_bootstrap_durable),
+            CausalTarget::PostWorkload => return (cut_at, None, has_bootstrap_durable),
+            _ => {}
+        }
+    }
+    map_barrier_to_workload_state(
+        barrier.flush_epoch_after,
+        ready_flush_epoch,
+        has_bootstrap_durable,
+        spans,
+    )
 }
 
 /// Pure, provably-sound mapping from a captured `PreFlushBarrier` (`flush_epoch_after = E`)
@@ -2451,13 +2796,16 @@ struct BarrierCutPoint {
     acked_op_count: u64,
     in_flight_op: Option<u64>,
     bootstrap_completed: bool,
+    op_marker_id: Option<String>,
 }
 
 fn truncate_trace_at_seq(base_trace: &[TraceRecord], max_seq: u64) -> Vec<TraceRecord> {
     base_trace
         .iter()
         .filter(|rec| match rec {
-            TraceRecord::Header { .. } => true,
+            TraceRecord::Header { .. }
+            | TraceRecord::OpMarker { .. }
+            | TraceRecord::FiemapForensics { .. } => true,
             TraceRecord::TargetReady { nbd_trace_seq, .. }
             | TraceRecord::WorkloadAck { nbd_trace_seq, .. }
             | TraceRecord::Writeback { nbd_trace_seq, .. }
@@ -2489,6 +2837,9 @@ pub async fn run_barrier_sweep(
 ) -> Result<(SweepSummary, Option<TrialArtifacts>)> {
     validate_target_assets(assets, &cfg.target)?;
     validate_workload_spec(&cfg.workload)?;
+    if cfg.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
 
     let sweep_start = Instant::now();
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.base_seed);
@@ -2510,7 +2861,8 @@ pub async fn run_barrier_sweep(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+            fs_type: cfg.fs_type,
+            continue_after_fault: false,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -2522,7 +2874,15 @@ pub async fn run_barrier_sweep(
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
     let mut last_trace_len = 0usize;
 
-    let vm_cfg = make_vm_config(assets, &cfg.target, nbd_sock, tmp.path(), cfg.accel, true);
+    let vm_cfg = make_vm_config(
+        assets,
+        &cfg.target,
+        nbd_sock,
+        tmp.path(),
+        cfg.accel,
+        cfg.fs_type,
+        true,
+    );
     let mut vm = match RunningVm::boot(vm_cfg).await {
         Ok(v) => v,
         Err(e) => {
@@ -2535,14 +2895,25 @@ pub async fn run_barrier_sweep(
     let guest_sv = vm.ready_info().sqlite_version.clone();
     let guest_dv = vm.ready_info().duckdb_version.clone();
 
-    let mount_end_flush_epoch = nbd.with_store(|st| st.flush_epoch());
+    let (mount_end_flush_epoch, mount_end_trace_seq) =
+        nbd.with_store(|st| (st.flush_epoch(), st.trace_seq()));
     let ops = generate_workload_ops(&cfg.workload);
     let cut_at = cfg.workload.crash_after_op.min(ops.len() as u64);
     let mut bootstrap_completed = false;
     let mut ready_flush_epoch = 0u64;
+    let mut ready_trace_seq = 0u64;
     let mut spans = Vec::with_capacity(cut_at as usize);
 
     let record_res: Result<()> = async {
+        emit_op_marker(
+            &mut vm,
+            &nbd,
+            &mut base_trace,
+            "init",
+            None,
+            MarkerFence::QuiesceInflight,
+        )
+        .await;
         match &cfg.target {
             TargetSpec::Kv { .. } => {
                 let (trace_seq, _, flush_epoch, _) =
@@ -2609,16 +2980,27 @@ pub async fn run_barrier_sweep(
             }
         }
 
-        ready_flush_epoch = nbd.with_store_mut(|st| {
+        let (re, rs) = nbd.with_store_mut(|st| {
             st.set_barrier_recording(true);
-            st.flush_epoch()
+            (st.flush_epoch(), st.trace_seq())
         });
+        ready_flush_epoch = re;
+        ready_trace_seq = rs;
 
         for (idx_zero, (k, v)) in ops.iter().enumerate() {
             let op_idx = (idx_zero as u64) + 1;
             if op_idx > cut_at {
                 break;
             }
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut base_trace,
+                &format!("op:{op_idx}"),
+                Some(op_idx),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
             let start_epoch = nbd.with_store(|st| st.flush_epoch());
             let delete_key = delete_target_for_op(op_idx, &cfg.target);
 
@@ -2642,6 +3024,15 @@ pub async fn run_barrier_sweep(
                 }
             }
 
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut base_trace,
+                &format!("after_op:{op_idx}"),
+                Some(op_idx),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
             let (nbd_trace_seq, nbd_op_seq, end_epoch, nbd_pending_volatile) =
                 drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
             spans.push(OpEpochSpan {
@@ -2660,6 +3051,15 @@ pub async fn run_barrier_sweep(
             });
         }
 
+        emit_op_marker(
+            &mut vm,
+            &nbd,
+            &mut base_trace,
+            "post_workload",
+            None,
+            MarkerFence::None,
+        )
+        .await;
         if cfg.workload.trigger_writeback {
             let (files_flushed, errors) = vm.trigger_writeback().await?;
             let (nbd_trace_seq, _, _, nbd_pending_volatile) =
@@ -2711,18 +3111,19 @@ pub async fn run_barrier_sweep(
         if b.volatile_before_flush.is_empty() {
             continue;
         }
-        if b.flush_epoch_after <= mount_end_flush_epoch {
+        if b.trace_seq_before_flush <= mount_end_trace_seq
+            && b.flush_epoch_after <= mount_end_flush_epoch
+        {
             continue;
         }
-        if !cfg.include_init_barriers && b.flush_epoch_after <= ready_flush_epoch {
+        if !cfg.include_init_barriers
+            && b.trace_seq_before_flush <= ready_trace_seq
+            && b.flush_epoch_after <= ready_flush_epoch
+        {
             continue;
         }
-        let (acked_op_count, in_flight_op, boot_done) = map_barrier_to_workload_state(
-            b.flush_epoch_after,
-            ready_flush_epoch,
-            bootstrap_completed,
-            &spans,
-        );
+        let (acked_op_count, in_flight_op, boot_done) =
+            map_barrier_with_marker(&b, ready_flush_epoch, bootstrap_completed, cut_at, &spans);
         cuts.push(BarrierCutPoint {
             freeze_before_flush: Some(b.flush_epoch_after),
             frozen_by_barrier: true,
@@ -2733,6 +3134,7 @@ pub async fn run_barrier_sweep(
             acked_op_count,
             in_flight_op,
             bootstrap_completed: boot_done,
+            op_marker_id: b.op_marker_id,
         });
     }
 
@@ -2751,6 +3153,7 @@ pub async fn run_barrier_sweep(
             acked_op_count: cut_at,
             in_flight_op: None,
             bootstrap_completed,
+            op_marker_id: Some("post_workload".to_string()),
         });
     }
 
@@ -2869,10 +3272,12 @@ pub async fn run_barrier_sweep(
                     assets,
                     &cfg.target,
                     cfg.accel,
+                    cfg.fs_type,
                     task.outcome.snapshot.clone(),
                     &task.acknowledged,
                     &task.deleted,
                     task.in_flight.as_ref(),
+                    &[],
                     task.expected_db_exists,
                     cfg.nested_crash,
                     false,
@@ -2940,25 +3345,28 @@ pub async fn run_barrier_sweep(
             let stop_c = Arc::clone(&stop_flag);
             let task_idx = task.task_idx;
 
-            join_set.spawn(async move {
-                let _permit = permit;
-                let v_start = Instant::now();
-                let (verdict, recovered, boot2_ms, rec_barriers, _rec_metrics) =
-                    verify_snapshot_recovery_inner(
-                        &assets_c,
-                        &target_c,
-                        accel,
-                        snap_c,
-                        &ack_c,
-                        &del_c,
-                        inf_c.as_ref(),
-                        exp_db,
-                        record_b,
-                        false,
-                        force_ckpt,
-                        false,
-                    )
-                    .await?;
+                let fs_type = cfg.fs_type;
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let v_start = Instant::now();
+                    let (verdict, recovered, boot2_ms, rec_barriers, _rec_metrics) =
+                        verify_snapshot_recovery_inner(
+                            &assets_c,
+                            &target_c,
+                            accel,
+                            fs_type,
+                            snap_c,
+                            &ack_c,
+                            &del_c,
+                            inf_c.as_ref(),
+                            &[],
+                            exp_db,
+                            record_b,
+                            false,
+                            force_ckpt,
+                            false,
+                        )
+                        .await?;
                 if !verdict.passed && stop_on_fail {
                     stop_c.store(true, Ordering::Relaxed);
                 }
@@ -3024,7 +3432,8 @@ pub async fn run_barrier_sweep(
                     fill_disk_after_op: None,
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+                    fs_type: cfg.fs_type,
+                    continue_after_fault: false,
                 };
                 let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                 let art = TrialArtifacts::assemble_from_outcome(
@@ -3053,6 +3462,8 @@ pub async fn run_barrier_sweep(
                     res.recovered,
                     cut_trace,
                     None,
+                    None,
+                    cut.op_marker_id.clone(),
                 )?;
                 if let Some(out_dir) = &cfg.output_dir {
                     fs::create_dir_all(out_dir)?;
@@ -3141,6 +3552,7 @@ pub async fn run_barrier_sweep(
                     assets,
                     &cfg.target,
                     cfg.accel,
+                    cfg.fs_type,
                     nt.n_outcome.snapshot.clone(),
                     &task.acknowledged,
                     &task.deleted,
@@ -3204,6 +3616,7 @@ pub async fn run_barrier_sweep(
                 let stop_c = Arc::clone(&stop_nested);
                 let nested_idx = nt.nested_idx;
 
+                let fs_type = cfg.fs_type;
                 join_set.spawn(async move {
                     let _permit = permit;
                     let nv_start = Instant::now();
@@ -3211,6 +3624,7 @@ pub async fn run_barrier_sweep(
                         &assets_c,
                         &target_c,
                         accel,
+                        fs_type,
                         snap_c,
                         &ack_c,
                         &del_c,
@@ -3291,7 +3705,8 @@ pub async fn run_barrier_sweep(
                         fill_disk_after_op: None,
                         fill_disk_leave_bytes: None,
                         release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+                        fs_type: cfg.fs_type,
+                        continue_after_fault: false,
                     };
                     let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                     let art = TrialArtifacts::assemble_from_outcome(
@@ -3320,6 +3735,8 @@ pub async fn run_barrier_sweep(
                         nres.recovered,
                         cut_trace,
                         None,
+                        None,
+                        cut.op_marker_id.clone(),
                     )?;
                     if let Some(out_dir) = &cfg.output_dir {
                         fs::create_dir_all(out_dir)?;
@@ -3349,7 +3766,7 @@ pub async fn run_barrier_sweep(
     let (sweep_verdict, _) = TrialVerdict::finalize(
         cfg.target.short_name(),
         cfg.accel,
-        FsType::Ext4,
+        cfg.fs_type,
         sweep_wall_ms,
         Some("sweep".to_string()),
         first_viols,
@@ -3404,14 +3821,40 @@ pub async fn run_barrier_sweep(
     Ok((summary, first_failure))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    Cow,
+    WriteEio,
+    FlushEio,
+    ReadEio,
+    Enospc,
+}
+
+impl SearchMode {
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::Cow,
+            Self::WriteEio,
+            Self::FlushEio,
+            Self::ReadEio,
+            Self::Enospc,
+        ]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GuidedSearchConfig {
     pub target: TargetSpec,
     pub accel: VmAccel,
+    pub fs_type: FsType,
     pub workload: WorkloadSpec,
     pub base_seed: u64,
     pub budget: usize,
     pub torn_4k_only: bool,
+    pub enabled_modes: Vec<SearchMode>,
+    pub live_budget_pct: u8,
+    pub continue_after_fault: bool,
     pub stop_on_first_failure: bool,
     pub output_dir: Option<PathBuf>,
 }
@@ -3428,29 +3871,89 @@ pub struct GuidedSearchReport {
     pub boots_to_first_bug: Option<usize>,
     pub total_wall_ms: u64,
     pub search_summary: nemesis_search::SearchSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multimodal_summary: Option<nemesis_search::MultiModalSearchSummary>,
     pub first_bug_seed_path: Option<String>,
     /// Canonical sealed v2 verdict (`RC-B`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_verdict: Option<TrialVerdict>,
 }
 
-/// Week-3 Layer-3 UCB1 Guided Fault Optimizer (`nemesis search`):
-/// Records one workload trace, classifies every `PreFlushBarrier` by structural risk
-/// (`InPlaceMultiPage` > `InPlaceSmall` > `FreshMultiPage` > `FreshSmall`), and schedules
-/// candidate crash-amnesia probes via `Ucb1Scheduler` so high-yield corruption bugs surface
-/// in a fraction of the recovery boots required by uniform random/linear sweeps.
+enum SearchCandidate {
+    Cow {
+        cut_idx: usize,
+        family: nemesis_search::FaultFamily,
+    },
+    LiveFault {
+        schedule: NbdFaultSchedule,
+        label: String,
+    },
+    Enospc {
+        after_op: u64,
+        release_before_crash: bool,
+    },
+}
+
+fn classify_sectors_via_fiemap(
+    extents: &[nemesis_search::FiemapExtentHint],
+    start_sec: u64,
+    len_secs: u64,
+) -> Option<nemesis_search::TargetSurface> {
+    let end_sec = start_sec.saturating_add(len_secs.max(1));
+    let mut best: Option<nemesis_search::TargetSurface> = None;
+    for e in extents {
+        let e_end = e.physical_start_sector.saturating_add(e.physical_len_sectors);
+        if start_sec < e_end && end_sec > e.physical_start_sector {
+            // Prioritize WAL > Manifest > Data
+            best = match (best, e.surface) {
+                (Some(nemesis_search::TargetSurface::FiemapWal), _) => {
+                    Some(nemesis_search::TargetSurface::FiemapWal)
+                }
+                (_, nemesis_search::TargetSurface::FiemapWal) => {
+                    Some(nemesis_search::TargetSurface::FiemapWal)
+                }
+                (Some(nemesis_search::TargetSurface::FiemapManifest), _) => {
+                    Some(nemesis_search::TargetSurface::FiemapManifest)
+                }
+                (_, nemesis_search::TargetSurface::FiemapManifest) => {
+                    Some(nemesis_search::TargetSurface::FiemapManifest)
+                }
+                _ => Some(e.surface),
+            };
+        }
+    }
+    best
+}
+
+/// Wave 2 Multi-Modal Boot-Cost-Aware Bounded-Prior UCB1 Guided Fault Optimizer (`nemesis search`):
+/// Stage 1 records ONE clean workload trace with `OpMarker` stamping + read-only `FS_IOC_FIEMAP`
+/// file-extent classification + 4 KiB read-block tracking, synthesizes deduplicated candidate queues
+/// across CoW Amnesia, Live `WriteEio`/`FlushEio`/`ReadEio`, and `Enospc` (filtering out
+/// unmapped/fs-metadata writes), and schedules probes via `CostAwareUcb1Scheduler`.
 pub async fn run_guided_search(
     assets: &GuestAssets,
     base_disk: &BaseDisk,
     cfg: GuidedSearchConfig,
 ) -> Result<(GuidedSearchReport, Option<TrialArtifacts>)> {
+    use nemesis_nbd::NbdEventKind;
+    use nemesis_protocol::FIEMAP_EXTENT_UNWRITTEN;
     use nemesis_search::{
-        analyze_barrier, prior_for_disk_arm, BarrierClass, DiskFaultArm, FaultFamily,
-        Ucb1Scheduler,
+        analyze_barrier, classify_file_role, prior_for_multimodal_arm, BarrierClass,
+        CostAwareUcb1Scheduler, FiemapExtentHint, MultiModalArm, MultiModalFaultKind,
+        ProbeOutcome, SearchSummary, TargetSurface,
     };
 
     validate_target_assets(assets, &cfg.target)?;
     validate_workload_spec(&cfg.workload)?;
+    if cfg.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
+
+    let enabled_modes: BTreeSet<SearchMode> = if cfg.enabled_modes.is_empty() {
+        SearchMode::all().into_iter().collect()
+    } else {
+        cfg.enabled_modes.iter().copied().collect()
+    };
 
     let start = Instant::now();
     let tmp = TempDirGuard::new("search")?;
@@ -3471,17 +3974,26 @@ pub async fn run_guided_search(
             fill_disk_after_op: None,
             fill_disk_leave_bytes: None,
             release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+            fs_type: cfg.fs_type,
+            continue_after_fault: cfg.continue_after_fault,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
 
-    // Stage 1: Record workload barriers once (defer barrier snapshot cloning until after TargetReady)
+    // Stage 1: Single clean Boot-1 recording with OpMarker + FIEMAP + read-extent capture
     let store = BlockStore::new(base_disk.clone()).with_barrier_recording(false);
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
     let mut last_trace_len = 0usize;
 
-    let vm_cfg = make_vm_config(assets, &cfg.target, nbd_sock, tmp.path(), cfg.accel, true);
+    let vm_cfg = make_vm_config(
+        assets,
+        &cfg.target,
+        nbd_sock,
+        tmp.path(),
+        cfg.accel,
+        cfg.fs_type,
+        true,
+    );
     let mut vm = match RunningVm::boot(vm_cfg).await {
         Ok(v) => v,
         Err(e) => {
@@ -3493,15 +4005,47 @@ pub async fn run_guided_search(
     let guest_wc = vm.ready_info().write_cache.clone();
     let guest_sv = vm.ready_info().sqlite_version.clone();
     let guest_dv = vm.ready_info().duckdb_version.clone();
-    let mount_end_flush_epoch = nbd.with_store(|st| st.flush_epoch());
+    let (mount_end_flush_epoch, mount_end_trace_seq) =
+        nbd.with_store(|st| (st.flush_epoch(), st.trace_seq()));
 
     let ops = generate_workload_ops(&cfg.workload);
     let cut_at = cfg.workload.crash_after_op.min(ops.len() as u64);
     let mut bootstrap_completed = false;
     let mut ready_flush_epoch = 0u64;
+    let mut ready_trace_seq = 0u64;
     let mut spans = Vec::with_capacity(cut_at as usize);
+    let mut op_bytes_written: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut fiemap_hints: Vec<FiemapExtentHint> = Vec::new();
+
+    let ingest_fiemap = |files: Vec<nemesis_protocol::FileExtentMap>,
+                         out: &mut Vec<FiemapExtentHint>| {
+        for f in files {
+            let surface = classify_file_role(&f.rel_path, f.size_bytes);
+            for ext in f.extents {
+                if ext.length == 0 || (ext.flags & FIEMAP_EXTENT_UNWRITTEN) != 0 {
+                    continue;
+                }
+                out.push(FiemapExtentHint {
+                    rel_path: f.rel_path.clone(),
+                    surface,
+                    logical_offset: ext.logical_offset,
+                    physical_start_sector: ext.physical_offset / 512,
+                    physical_len_sectors: ext.length.div_ceil(512),
+                });
+            }
+        }
+    };
 
     let record_res: Result<()> = async {
+        emit_op_marker(
+            &mut vm,
+            &nbd,
+            &mut base_trace,
+            "init",
+            None,
+            MarkerFence::QuiesceInflight,
+        )
+        .await;
         match &cfg.target {
             TargetSpec::Kv { .. } => {
                 let (trace_seq, _, flush_epoch, _) =
@@ -3564,17 +4108,33 @@ pub async fn run_guided_search(
             }
         }
 
-        ready_flush_epoch = nbd.with_store_mut(|st| {
+        if let Ok((files, _)) = vm.fiemap_scan(None, 256, false).await {
+            ingest_fiemap(files, &mut fiemap_hints);
+        }
+
+        let (re, rs) = nbd.with_store_mut(|st| {
             st.set_barrier_recording(true);
-            st.flush_epoch()
+            (st.flush_epoch(), st.trace_seq())
         });
+        ready_flush_epoch = re;
+        ready_trace_seq = rs;
 
         for (idx_zero, (k, v)) in ops.iter().enumerate() {
             let op_idx = (idx_zero as u64) + 1;
             if op_idx > cut_at {
                 break;
             }
-            let start_epoch = nbd.with_store(|st| st.flush_epoch());
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut base_trace,
+                &format!("op:{op_idx}"),
+                Some(op_idx),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+            let (start_epoch, bytes_before) =
+                nbd.with_store(|st| (st.flush_epoch(), st.metrics().bytes_written));
             let delete_key = delete_target_for_op(op_idx, &cfg.target);
             match &cfg.target {
                 TargetSpec::Kv { mode } => vm.kv_put(*mode, k, v).await?,
@@ -3592,6 +4152,17 @@ pub async fn run_guided_search(
                 }
                 TargetSpec::GenericPack { .. } => vm.pack_step(op_idx, k, v, delete_key).await?,
             }
+            emit_op_marker(
+                &mut vm,
+                &nbd,
+                &mut base_trace,
+                &format!("after_op:{op_idx}"),
+                Some(op_idx),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+            let bytes_after = nbd.with_store(|st| st.metrics().bytes_written);
+            op_bytes_written.insert(op_idx, bytes_after.saturating_sub(bytes_before));
             let (nbd_trace_seq, nbd_op_seq, end_epoch, nbd_pending_volatile) =
                 drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
             spans.push(OpEpochSpan {
@@ -3609,6 +4180,20 @@ pub async fn run_guided_search(
                 nbd_pending_volatile,
             });
         }
+
+        if let Ok((files, _)) = vm.fiemap_scan(None, 256, false).await {
+            ingest_fiemap(files, &mut fiemap_hints);
+        }
+
+        emit_op_marker(
+            &mut vm,
+            &nbd,
+            &mut base_trace,
+            "post_workload",
+            None,
+            MarkerFence::None,
+        )
+        .await;
         if cfg.workload.trigger_writeback {
             let (files_flushed, errors) = vm.trigger_writeback().await?;
             let (nbd_trace_seq, _, _, nbd_pending_volatile) =
@@ -3630,36 +4215,45 @@ pub async fn run_guided_search(
         return Err(e);
     }
 
-    let (recorded_barriers, trailing_dur, trailing_vol, trailing_metrics, trailing_seq) =
-        nbd.with_store_mut(|st| {
-            (
-                st.take_barriers(),
-                st.durable_snapshot().clone(),
-                st.volatile_ops().to_vec(),
-                st.metrics(),
-                st.trace_seq(),
-            )
-        });
+    let (
+        recorded_barriers,
+        trailing_dur,
+        trailing_vol,
+        trailing_metrics,
+        trailing_seq,
+        read_blocks_by_marker,
+        full_nbd_trace,
+    ) = nbd.with_store_mut(|st| {
+        (
+            st.take_barriers(),
+            st.durable_snapshot().clone(),
+            st.volatile_ops().to_vec(),
+            st.metrics(),
+            st.trace_seq(),
+            st.read_4k_blocks_by_marker().clone(),
+            st.trace().to_vec(),
+        )
+    });
     drain_nbd_trace(&nbd, &mut last_trace_len, &mut base_trace);
     let _ = vm.shutdown_graceful().await;
     let _ = nbd.shutdown().await;
 
-    // Stage 2: Extract structural features & group candidate cuts by `BarrierClass`
+    // Stage 2: Extract structural CoW barrier cuts + synthesize FIEMAP-guided live fault queues
     let mut cuts: Vec<(BarrierCutPoint, nemesis_search::BarrierFeatures)> = Vec::new();
+    let mut barrier_is_fua: Vec<bool> = Vec::new();
     for b in recorded_barriers {
         if b.volatile_before_flush.is_empty()
-            || b.flush_epoch_after <= mount_end_flush_epoch
-            || b.flush_epoch_after <= ready_flush_epoch
+            || (b.trace_seq_before_flush <= mount_end_trace_seq
+                && b.flush_epoch_after <= mount_end_flush_epoch)
+            || (b.trace_seq_before_flush <= ready_trace_seq
+                && b.flush_epoch_after <= ready_flush_epoch)
         {
             continue;
         }
         let feat = analyze_barrier(&b);
-        let (acked, inflight, boot_done) = map_barrier_to_workload_state(
-            b.flush_epoch_after,
-            ready_flush_epoch,
-            bootstrap_completed,
-            &spans,
-        );
+        let (acked, inflight, boot_done) =
+            map_barrier_with_marker(&b, ready_flush_epoch, bootstrap_completed, cut_at, &spans);
+        barrier_is_fua.push(b.is_fua);
         cuts.push((
             BarrierCutPoint {
                 freeze_before_flush: Some(b.flush_epoch_after),
@@ -3671,12 +4265,11 @@ pub async fn run_guided_search(
                 acked_op_count: acked,
                 in_flight_op: inflight,
                 bootstrap_completed: boot_done,
+                op_marker_id: b.op_marker_id,
             },
             feat,
         ));
     }
-    // ALWAYS append the final post-workload cut whenever ops were acked (or bootstrap ran),
-    // even when `trailing_vol` is empty (`--no-writeback` or target wrote to `:memory:`/`/tmp`!).
     if !trailing_vol.is_empty() || cut_at > 0 || bootstrap_completed {
         let synth = PreFlushBarrier {
             flush_epoch_after: trailing_metrics.flushes + 1,
@@ -3685,8 +4278,11 @@ pub async fn run_guided_search(
             metrics_before_flush: trailing_metrics.clone(),
             trace_seq_before_flush: trailing_seq,
             is_fua: false,
+            op_marker_id: Some("post_workload".to_string()),
+            op_index: None,
         };
         let feat = analyze_barrier(&synth);
+        barrier_is_fua.push(false);
         cuts.push((
             BarrierCutPoint {
                 freeze_before_flush: None,
@@ -3698,67 +4294,313 @@ pub async fn run_guided_search(
                 acked_op_count: cut_at,
                 in_flight_op: None,
                 bootstrap_completed,
+                op_marker_id: Some("post_workload".to_string()),
             },
             feat,
         ));
     }
 
-    // Sort highest-prior cuts first within each BarrierClass (largest in-place overwrites first!)
-    let mut class_queues: BTreeMap<BarrierClass, Vec<usize>> = BTreeMap::new();
-    for (idx, (_, feat)) in cuts.iter().enumerate() {
-        class_queues.entry(feat.class).or_default().push(idx);
-    }
-    for idxs in class_queues.values_mut() {
-        idxs.sort_by(|&a, &b| {
-            cuts[b]
-                .1
-                .prior_score
-                .total_cmp(&cuts[a].1.prior_score)
-                .then_with(|| cuts[b].1.max_write_bytes.cmp(&cuts[a].1.max_write_bytes))
-                .then_with(|| a.cmp(&b))
-        });
+    let mut arm_queues: BTreeMap<MultiModalArm, Vec<SearchCandidate>> = BTreeMap::new();
+
+    // 2a. CoW Amnesia candidates
+    if enabled_modes.contains(&SearchMode::Cow) {
+        let mut class_queues: BTreeMap<BarrierClass, Vec<usize>> = BTreeMap::new();
+        for (idx, (_, feat)) in cuts.iter().enumerate() {
+            class_queues.entry(feat.class).or_default().push(idx);
+        }
+        for idxs in class_queues.values_mut() {
+            idxs.sort_by(|&a, &b| {
+                cuts[b]
+                    .1
+                    .prior_score
+                    .total_cmp(&cuts[a].1.prior_score)
+                    .then_with(|| cuts[b].1.max_write_bytes.cmp(&cuts[a].1.max_write_bytes))
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        let cow_faults: Vec<MultiModalFaultKind> = if cfg.torn_4k_only {
+            vec![
+                MultiModalFaultKind::Torn4kHead,
+                MultiModalFaultKind::Torn4kTail,
+                MultiModalFaultKind::Torn4kPrefix,
+                MultiModalFaultKind::DropAll,
+                MultiModalFaultKind::KeepAll,
+                MultiModalFaultKind::Reorder,
+            ]
+        } else {
+            vec![
+                MultiModalFaultKind::Torn4kHead,
+                MultiModalFaultKind::Torn4kTail,
+                MultiModalFaultKind::Torn4kPrefix,
+                MultiModalFaultKind::DropAll,
+                MultiModalFaultKind::KeepAll,
+                MultiModalFaultKind::Reorder,
+                MultiModalFaultKind::Torn512,
+            ]
+        };
+        for (&class, q) in &class_queues {
+            let surface = TargetSurface::from(class);
+            for &fault in &cow_faults {
+                if !fault.is_applicable_to(surface) {
+                    continue;
+                }
+                let Some(fam) = fault.to_cow_family() else {
+                    continue;
+                };
+                let arm = MultiModalArm { surface, fault };
+                let entry = arm_queues.entry(arm).or_default();
+                for &cut_idx in q {
+                    entry.push(SearchCandidate::Cow {
+                        cut_idx,
+                        family: fam,
+                    });
+                }
+            }
+        }
     }
 
-    let families: Vec<FaultFamily> = if cfg.torn_4k_only {
-        vec![
-            FaultFamily::Torn4kHead,
-            FaultFamily::Torn4kTail,
-            FaultFamily::Torn4kPrefix,
-            FaultFamily::DropAll,
-            FaultFamily::Reorder,
-        ]
-    } else {
-        vec![
-            FaultFamily::Torn4kHead,
-            FaultFamily::Torn4kTail,
-            FaultFamily::Torn4kPrefix,
-            FaultFamily::DropAll,
-            FaultFamily::Reorder,
-            FaultFamily::Torn512,
-        ]
-    };
+    // 2b. Live WriteEio candidates (FIEMAP-filtered to drop UnmappedOrFsMeta!)
+    if enabled_modes.contains(&SearchMode::WriteEio) {
+        let mut active_marker: Option<String> = None;
+        let mut seen_write_shapes: BTreeSet<(Option<String>, TargetSurface, u32, bool)> =
+            BTreeSet::new();
+        let has_fiemap = !fiemap_hints.is_empty();
+        for ev in &full_nbd_trace {
+            if let NbdEventKind::OpMarker { marker_id, .. } = &ev.kind {
+                active_marker = Some(marker_id.clone());
+                continue;
+            }
+            if ev.seq <= ready_trace_seq {
+                continue;
+            }
+            if let NbdEventKind::Write {
+                offset, len, fua, ..
+            } = &ev.kind
+            {
+                let start_sec = offset / 512;
+                let len_secs = u64::from(*len).div_ceil(512);
+                let surface = if has_fiemap {
+                    match classify_sectors_via_fiemap(&fiemap_hints, start_sec, len_secs) {
+                        Some(s) => s,
+                        None => continue, // Drop UnmappedOrFsMeta (jbd2/xfs log/superblock)
+                    }
+                } else if *len > 4096 {
+                    TargetSurface::InPlaceMultiPage
+                } else {
+                    TargetSurface::InPlaceSmall
+                };
+                let len_bucket = if *len > 4096 { 8192 } else { 4096 };
+                let marker = active_marker
+                    .clone()
+                    .filter(|m| m.starts_with("op:") || m.starts_with("after_op:"));
+                if !seen_write_shapes.insert((marker.clone(), surface, len_bucket, *fua)) {
+                    continue;
+                }
+                let (min_len, max_len) = if *len > 4096 {
+                    (Some(4097), None)
+                } else {
+                    (Some(512), Some(4096))
+                };
+                let label = format!(
+                    "write_eio:{:?}:{}",
+                    surface,
+                    marker.as_deref().unwrap_or("any")
+                );
+                let schedule = NbdFaultSchedule {
+                    fail_write_at: None,
+                    fail_flush_at: None,
+                    fail_read_at: None,
+                    error: NbdErrKind::Eio,
+                    sticky: false,
+                    rules: vec![NbdFaultRule {
+                        matcher: NbdFaultMatcher::WriteShape {
+                            after_marker: marker,
+                            min_len,
+                            max_len,
+                            inplace: None,
+                            fua: Some(*fua),
+                            nth: 1,
+                        },
+                        error: NbdErrKind::Eio,
+                        count: 1,
+                        sticky: false,
+                        label: Some(label.clone()),
+                    }],
+                };
+                arm_queues
+                    .entry(MultiModalArm {
+                        surface,
+                        fault: MultiModalFaultKind::WriteEio,
+                    })
+                    .or_default()
+                    .push(SearchCandidate::LiveFault { schedule, label });
+            }
+        }
+    }
+
+    // 2c. Live FlushEio (fsyncgate) candidates (non-sticky first, then sticky)
+    if enabled_modes.contains(&SearchMode::FlushEio) {
+        let mut seen_flush_markers: BTreeSet<(Option<String>, TargetSurface, bool)> =
+            BTreeSet::new();
+        for (idx, (cut, feat)) in cuts.iter().enumerate() {
+            if !cut.frozen_by_barrier || barrier_is_fua.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let marker = cut.op_marker_id.clone();
+            let mut dominant: Option<TargetSurface> = None;
+            if !fiemap_hints.is_empty() {
+                for op in &cut.volatile {
+                    let s = classify_sectors_via_fiemap(
+                        &fiemap_hints,
+                        op.offset / 512,
+                        u64::from(op.len).div_ceil(512),
+                    );
+                    if let Some(cand) = s {
+                        dominant = match (dominant, cand) {
+                            (Some(TargetSurface::FiemapWal), _) | (_, TargetSurface::FiemapWal) => {
+                                Some(TargetSurface::FiemapWal)
+                            }
+                            (Some(TargetSurface::FiemapManifest), _)
+                            | (_, TargetSurface::FiemapManifest) => {
+                                Some(TargetSurface::FiemapManifest)
+                            }
+                            _ => Some(cand),
+                        };
+                    }
+                }
+            }
+            let surface = dominant.unwrap_or(match feat.class {
+                BarrierClass::InPlaceMultiPage => TargetSurface::InPlaceMultiPage,
+                BarrierClass::InPlaceSmall => TargetSurface::InPlaceSmall,
+                BarrierClass::FreshMultiPage | BarrierClass::FreshSmall => {
+                    TargetSurface::FreshMultiPage
+                }
+            });
+            for sticky in [false, true] {
+                if !seen_flush_markers.insert((marker.clone(), surface, sticky)) {
+                    continue;
+                }
+                let Some(marker_str) = marker.clone() else {
+                    continue;
+                };
+                let label = format!("flush_eio:{surface:?}:{marker_str}:sticky={sticky}");
+                let schedule = NbdFaultSchedule {
+                    fail_write_at: None,
+                    fail_flush_at: None,
+                    fail_read_at: None,
+                    error: NbdErrKind::Eio,
+                    sticky,
+                    rules: vec![NbdFaultRule {
+                        matcher: NbdFaultMatcher::FlushAfterMarker {
+                            after_marker: marker_str,
+                            nth: 1,
+                        },
+                        error: NbdErrKind::Eio,
+                        count: 1,
+                        sticky,
+                        label: Some(label.clone()),
+                    }],
+                };
+                arm_queues
+                    .entry(MultiModalArm {
+                        surface,
+                        fault: MultiModalFaultKind::FlushEio,
+                    })
+                    .or_default()
+                    .push(SearchCandidate::LiveFault { schedule, label });
+            }
+        }
+    }
+
+    // 2d. Live ReadEio candidates (ONLY when Boot-1 reads overlapped FIEMAPWal/FIEMAPData!)
+    if enabled_modes.contains(&SearchMode::ReadEio) && !fiemap_hints.is_empty() {
+        let mut seen_read_targets: BTreeSet<(String, TargetSurface)> = BTreeSet::new();
+        for (marker, blocks) in &read_blocks_by_marker {
+            if !marker.starts_with("op:") && !marker.starts_with("after_op:") {
+                continue;
+            }
+            for &blk in blocks {
+                let start_sec = blk * 8;
+                let Some(surface) = classify_sectors_via_fiemap(&fiemap_hints, start_sec, 8) else {
+                    continue;
+                };
+                if !MultiModalFaultKind::ReadEio.is_applicable_to(surface) {
+                    continue;
+                }
+                if !seen_read_targets.insert((marker.clone(), surface)) {
+                    continue;
+                }
+                let start_off = blk * 4096;
+                let label = format!("read_eio:{surface:?}:{marker}");
+                let schedule = NbdFaultSchedule {
+                    fail_write_at: None,
+                    fail_flush_at: None,
+                    fail_read_at: None,
+                    error: NbdErrKind::Eio,
+                    sticky: false,
+                    rules: vec![NbdFaultRule {
+                        matcher: NbdFaultMatcher::OffsetRange {
+                            cmd: NbdFaultCmd::Read,
+                            after_marker: Some(marker.clone()),
+                            start_byte: start_off,
+                            end_byte: start_off + 4096,
+                            nth: 1,
+                        },
+                        error: NbdErrKind::Eio,
+                        count: 1,
+                        sticky: false,
+                        label: Some(label.clone()),
+                    }],
+                };
+                arm_queues
+                    .entry(MultiModalArm {
+                        surface,
+                        fault: MultiModalFaultKind::ReadEio,
+                    })
+                    .or_default()
+                    .push(SearchCandidate::LiveFault { schedule, label });
+            }
+        }
+    }
+
+    // 2e. Live ENOSPC candidates (ranked by bytes written by the immediately following op!)
+    if enabled_modes.contains(&SearchMode::Enospc) && cut_at >= 1 {
+        let mut boundaries: Vec<(u64, u64)> = (0..cut_at)
+            .map(|after_op| {
+                let next_bytes = op_bytes_written.get(&(after_op + 1)).copied().unwrap_or(0);
+                (after_op, next_bytes)
+            })
+            .collect();
+        boundaries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let arm = MultiModalArm {
+            surface: TargetSurface::WorkloadOp,
+            fault: MultiModalFaultKind::Enospc,
+        };
+        let entry = arm_queues.entry(arm).or_default();
+        for (i, (after_op, _)) in boundaries.into_iter().enumerate() {
+            entry.push(SearchCandidate::Enospc {
+                after_op,
+                release_before_crash: i % 2 == 0,
+            });
+        }
+    }
 
     let mut arm_priors = Vec::new();
-    let mut arm_cursor: BTreeMap<DiskFaultArm, usize> = BTreeMap::new();
-    for (&class, q) in &class_queues {
+    let mut arm_cursor: BTreeMap<MultiModalArm, usize> = BTreeMap::new();
+    for (&arm, q) in &arm_queues {
         if q.is_empty() {
             continue;
         }
-        for &ff in &families {
-            // Exclude zero-fault Torn4k* families on single-page (`Small`) barriers!
-            if !ff.is_applicable_to(class) {
-                continue;
-            }
-            let arm = DiskFaultArm {
-                barrier_class: class,
-                fault_family: ff,
-            };
-            arm_priors.push((arm, prior_for_disk_arm(class, ff)));
-            arm_cursor.insert(arm, 0);
-        }
+        arm_priors.push((arm, prior_for_multimodal_arm(arm.surface, arm.fault)));
+        arm_cursor.insert(arm, 0);
     }
 
-    let mut sched = Ucb1Scheduler::new(arm_priors, 1.414);
+    let mut sched = CostAwareUcb1Scheduler::new(
+        arm_priors,
+        cfg.budget as u64,
+        cfg.live_budget_pct,
+        1.414,
+    );
     let mut seen_keys: BTreeSet<(String, u64, Option<u64>, bool)> = BTreeSet::new();
     let mut evaluated = 0usize;
     let mut passed_states = 0usize;
@@ -3768,133 +4610,297 @@ pub async fn run_guided_search(
     let mut first_bug_seed_path: Option<String> = None;
     let mut step_seq = 0u64;
 
-    // Stage 3: UCB1-guided probe loop up to `cfg.budget`
-    while evaluated < cfg.budget {
-        let available: Vec<DiskFaultArm> = arm_cursor
+    // Stage 3: Multi-modal Cost-Aware UCB1 probe loop up to `cfg.budget` boots
+    while sched.remaining_boots() > 0 {
+        let available: Vec<MultiModalArm> = arm_cursor
             .iter()
             .filter_map(|(&arm, &cur)| {
-                let qlen = class_queues.get(&arm.barrier_class).map(|v| v.len()).unwrap_or(0);
-                if cur < qlen { Some(arm) } else { None }
+                let qlen = arm_queues.get(&arm).map(|v| v.len()).unwrap_or(0);
+                if cur < qlen {
+                    Some(arm)
+                } else {
+                    None
+                }
             })
             .collect();
         let Some(arm) = sched.select(Some(&available)) else {
             break;
         };
         let cur = arm_cursor.get_mut(&arm).unwrap();
-        let cut_idx = class_queues[&arm.barrier_class][*cur];
+        let cand_idx = *cur;
         *cur += 1;
-
-        let (cut, feat) = &cuts[cut_idx];
         step_seq += 1;
         let crash_seed = cfg.base_seed.wrapping_add(step_seq * 104729 + 19);
-        let policy = arm.fault_family.to_policy(crash_seed);
-        let outcome = apply_crash(&cut.durable, &cut.volatile, &policy, crash_seed);
 
-        let key = (
-            outcome.post_crash_disk_sha256.clone(),
-            cut.acked_op_count,
-            cut.in_flight_op,
-            cut.bootstrap_completed,
-        );
-        if !seen_keys.insert(key) {
-            sched.observe_dedup(&arm);
-            continue;
-        }
+        match &arm_queues[&arm][cand_idx] {
+            SearchCandidate::Cow { cut_idx, family } => {
+                let (cut, feat) = &cuts[*cut_idx];
+                let policy = family.to_policy(crash_seed);
+                let outcome = apply_crash(&cut.durable, &cut.volatile, &policy, crash_seed);
 
-        let (acknowledged, deleted) = reconstruct_expected_state(
-            &cfg.target,
-            &cfg.workload,
-            cut.acked_op_count,
-            cut.bootstrap_completed,
-        );
-        let in_flight = reconstruct_in_flight(&cfg.target, &cfg.workload, cut.in_flight_op);
-        let expected_db_exists = cut.bootstrap_completed || cut.acked_op_count > 0;
+                let key = (
+                    outcome.post_crash_disk_sha256.clone(),
+                    cut.acked_op_count,
+                    cut.in_flight_op,
+                    cut.bootstrap_completed,
+                );
+                if !seen_keys.insert(key) {
+                    sched.observe(&arm, ProbeOutcome::Deduped);
+                    continue;
+                }
 
-        let v_start = Instant::now();
-        let (verdict, recovered, boot2_ms, _rec_b, _rec_metrics) = verify_snapshot_recovery_inner(
-            assets,
-            &cfg.target,
-            cfg.accel,
-            outcome.snapshot.clone(),
-            &acknowledged,
-            &deleted,
-            in_flight.as_ref(),
-            expected_db_exists,
-            false,
-            false,
-            false,
-            false,
-        )
-        .await?;
+                let (acknowledged, deleted) = reconstruct_expected_state(
+                    &cfg.target,
+                    &cfg.workload,
+                    cut.acked_op_count,
+                    cut.bootstrap_completed,
+                );
+                let in_flight = reconstruct_in_flight(&cfg.target, &cfg.workload, cut.in_flight_op);
+                let expected_db_exists = cut.bootstrap_completed || cut.acked_op_count > 0;
 
-        evaluated += 1;
-        // Use purely deterministic crash-outcome structural features (never jbd2-timer-dependent
-        // recovery flush counts!) so UCB1 exploration rewards stay deterministic across runs.
-        let faulted_ops = (outcome.volatile_ops_dropped + outcome.volatile_ops_torn) as u64;
-        let novelty_hash = feat.extent_hash
-            ^ ((arm.fault_family as u64).wrapping_mul(0x517cc1b727220a95))
-            ^ (faulted_ops.wrapping_mul(0x9e3779b97f4a7c15));
-        let bug = !verdict.passed;
-        sched.observe(&arm, novelty_hash, faulted_ops, bug);
+                let v_start = Instant::now();
+                let (verdict, recovered, boot2_ms, _rec_b, _rec_metrics) =
+                    verify_snapshot_recovery_inner(
+                        assets,
+                        &cfg.target,
+                        cfg.accel,
+                        cfg.fs_type,
+                        outcome.snapshot.clone(),
+                        &acknowledged,
+                        &deleted,
+                        in_flight.as_ref(),
+                        &[],
+                        expected_db_exists,
+                        false,
+                        false,
+                        false,
+                        false,
+                    )
+                    .await?;
 
-        if bug {
-            failed_states += 1;
-            if first_failure.is_none() {
-                boots_to_first_bug = Some(evaluated);
+                evaluated += 1;
+                let faulted_ops = (outcome.volatile_ops_dropped + outcome.volatile_ops_torn) as u64;
+                let novelty_hash = feat.extent_hash
+                    ^ ((*family as u64).wrapping_mul(0x517cc1b727220a95))
+                    ^ (faulted_ops.wrapping_mul(0x9e3779b97f4a7c15));
+                let bug = !verdict.passed;
+                sched.observe(
+                    &arm,
+                    ProbeOutcome::Evaluated {
+                        novelty_hash,
+                        structural_signal: faulted_ops,
+                        bug_found: bug,
+                        boot_cost: 1,
+                    },
+                );
+
+                if bug {
+                    failed_states += 1;
+                    if first_failure.is_none() {
+                        boots_to_first_bug = Some(sched.boots_spent() as usize);
+                        let crash_spec = CrashSpec {
+                            seed: crash_seed,
+                            policy,
+                            accel: cfg.accel,
+                            freeze_before_flush: cut.freeze_before_flush,
+                            fault_schedule: None,
+                            nested_crash: None,
+                            fill_disk_after_op: None,
+                            fill_disk_leave_bytes: None,
+                            release_disk_before_crash: false,
+                            fs_type: cfg.fs_type,
+                            continue_after_fault: false,
+                        };
+                        let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
+                        let art = TrialArtifacts::assemble_from_outcome(
+                            cfg.target.clone(),
+                            cfg.workload.clone(),
+                            crash_spec,
+                            recording_boot_ms,
+                            boot2_ms,
+                            v_start.elapsed().as_millis() as u64,
+                            guest_wc.clone(),
+                            guest_sv.clone(),
+                            guest_dv.clone(),
+                            cut.metrics.clone(),
+                            cut.durable.clone(),
+                            cut.volatile.clone(),
+                            outcome,
+                            None,
+                            acknowledged,
+                            deleted,
+                            in_flight,
+                            cut.in_flight_op,
+                            cut.acked_op_count,
+                            cut.bootstrap_completed,
+                            cut.frozen_by_barrier,
+                            verdict,
+                            recovered,
+                            cut_trace,
+                            None,
+                            None,
+                            cut.op_marker_id.clone(),
+                        )?;
+                        if let Some(out_dir) = &cfg.output_dir {
+                            fs::create_dir_all(out_dir)?;
+                            let sp = out_dir.join("bug.seed");
+                            art.write_bug_seed(&sp, true)?;
+                            art.write_trace_jsonl(&out_dir.join("trace.jsonl"))?;
+                            first_bug_seed_path = Some(sp.display().to_string());
+                        }
+                        first_failure = Some(art);
+                        if cfg.stop_on_first_failure {
+                            break;
+                        }
+                    }
+                } else {
+                    passed_states += 1;
+                }
+            }
+            SearchCandidate::LiveFault { schedule, label } => {
                 let crash_spec = CrashSpec {
                     seed: crash_seed,
-                    policy,
+                    policy: CrashPolicy::DropAllUnflushed,
                     accel: cfg.accel,
-                    freeze_before_flush: cut.freeze_before_flush,
-                    fault_schedule: None,
+                    freeze_before_flush: None,
+                    fault_schedule: Some(schedule.clone()),
                     nested_crash: None,
                     fill_disk_after_op: None,
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
-            fs_type: FsType::Ext4,
+                    fs_type: cfg.fs_type,
+                    continue_after_fault: cfg.continue_after_fault,
                 };
-                let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
-                let art = TrialArtifacts::assemble_from_outcome(
+                let trial = run_trial(
+                    assets,
+                    base_disk,
                     cfg.target.clone(),
                     cfg.workload.clone(),
                     crash_spec,
-                    recording_boot_ms,
-                    boot2_ms,
-                    v_start.elapsed().as_millis() as u64,
-                    guest_wc.clone(),
-                    guest_sv.clone(),
-                    guest_dv.clone(),
-                    cut.metrics.clone(),
-                    cut.durable.clone(),
-                    cut.volatile.clone(),
-                    outcome,
-                    None,
-                    acknowledged,
-                    deleted,
-                    in_flight,
-                    cut.in_flight_op,
-                    cut.acked_op_count,
-                    cut.bootstrap_completed,
-                    cut.frozen_by_barrier,
-                    verdict,
-                    recovered,
-                    cut_trace,
-                    None,
-                )?;
-                if let Some(out_dir) = &cfg.output_dir {
-                    fs::create_dir_all(out_dir)?;
-                    let sp = out_dir.join("bug.seed");
-                    art.write_bug_seed(&sp, true)?;
-                    art.write_trace_jsonl(&out_dir.join("trace.jsonl"))?;
-                    first_bug_seed_path = Some(sp.display().to_string());
+                )
+                .await?;
+                evaluated += 1;
+                let tv_ref = trial.report.trial_verdict.as_ref();
+                let is_quirk = tv_ref.is_some_and(|tv| tv.coverage.fiemap_quirk);
+                let is_inc = tv_ref.is_some_and(|tv| tv.is_inconclusive());
+                if is_quirk || is_inc {
+                    sched.observe(
+                        &arm,
+                        ProbeOutcome::Inconclusive {
+                            boot_cost: 2,
+                            is_kernel_quirk: is_quirk,
+                        },
+                    );
+                    continue;
                 }
-                first_failure = Some(art);
-                if cfg.stop_on_first_failure {
-                    break;
+                let bug = !trial.report.verdict.passed;
+                let mut novelty_hash: u64 = 0xcbf29ce484222325;
+                for b in label.as_bytes() {
+                    novelty_hash ^= u64::from(*b);
+                    novelty_hash = novelty_hash.wrapping_mul(0x100000001b3);
+                }
+                novelty_hash ^= trial.report.nbd_summary.faults_injected.wrapping_mul(0x9e3779b97f4a7c15);
+                sched.observe(
+                    &arm,
+                    ProbeOutcome::Evaluated {
+                        novelty_hash,
+                        structural_signal: trial.report.nbd_summary.faults_injected,
+                        bug_found: bug,
+                        boot_cost: 2,
+                    },
+                );
+                if bug {
+                    failed_states += 1;
+                    if first_failure.is_none() {
+                        boots_to_first_bug = Some(sched.boots_spent() as usize);
+                        if let Some(out_dir) = &cfg.output_dir {
+                            fs::create_dir_all(out_dir)?;
+                            let sp = out_dir.join("bug.seed");
+                            trial.write_bug_seed(&sp, true)?;
+                            trial.write_trace_jsonl(&out_dir.join("trace.jsonl"))?;
+                            first_bug_seed_path = Some(sp.display().to_string());
+                        }
+                        first_failure = Some(trial);
+                        if cfg.stop_on_first_failure {
+                            break;
+                        }
+                    }
+                } else {
+                    passed_states += 1;
                 }
             }
-        } else {
-            passed_states += 1;
+            SearchCandidate::Enospc {
+                after_op,
+                release_before_crash,
+            } => {
+                let crash_spec = CrashSpec {
+                    seed: crash_seed,
+                    policy: CrashPolicy::DropAllUnflushed,
+                    accel: cfg.accel,
+                    freeze_before_flush: None,
+                    fault_schedule: None,
+                    nested_crash: None,
+                    fill_disk_after_op: Some(*after_op),
+                    fill_disk_leave_bytes: Some(4096),
+                    release_disk_before_crash: *release_before_crash,
+                    fs_type: cfg.fs_type,
+                    continue_after_fault: cfg.continue_after_fault,
+                };
+                let trial = run_trial(
+                    assets,
+                    base_disk,
+                    cfg.target.clone(),
+                    cfg.workload.clone(),
+                    crash_spec,
+                )
+                .await?;
+                evaluated += 1;
+                let tv_ref = trial.report.trial_verdict.as_ref();
+                let is_quirk = tv_ref.is_some_and(|tv| tv.coverage.fiemap_quirk);
+                let is_inc = tv_ref.is_some_and(|tv| tv.is_inconclusive());
+                if is_quirk || is_inc {
+                    sched.observe(
+                        &arm,
+                        ProbeOutcome::Inconclusive {
+                            boot_cost: 2,
+                            is_kernel_quirk: is_quirk,
+                        },
+                    );
+                    continue;
+                }
+                let bug = !trial.report.verdict.passed;
+                let novelty_hash = (*after_op)
+                    .wrapping_mul(0x517cc1b727220a95)
+                    ^ u64::from(*release_before_crash);
+                sched.observe(
+                    &arm,
+                    ProbeOutcome::Evaluated {
+                        novelty_hash,
+                        structural_signal: 1,
+                        bug_found: bug,
+                        boot_cost: 2,
+                    },
+                );
+                if bug {
+                    failed_states += 1;
+                    if first_failure.is_none() {
+                        boots_to_first_bug = Some(sched.boots_spent() as usize);
+                        if let Some(out_dir) = &cfg.output_dir {
+                            fs::create_dir_all(out_dir)?;
+                            let sp = out_dir.join("bug.seed");
+                            trial.write_bug_seed(&sp, true)?;
+                            trial.write_trace_jsonl(&out_dir.join("trace.jsonl"))?;
+                            first_bug_seed_path = Some(sp.display().to_string());
+                        }
+                        first_failure = Some(trial);
+                        if cfg.stop_on_first_failure {
+                            break;
+                        }
+                    }
+                } else {
+                    passed_states += 1;
+                }
+            }
         }
     }
 
@@ -3915,7 +4921,7 @@ pub async fn run_guided_search(
     let (search_verdict, _) = TrialVerdict::finalize(
         cfg.target.short_name(),
         cfg.accel,
-        FsType::Ext4,
+        cfg.fs_type,
         search_wall_ms,
         Some("guided_search".to_string()),
         first_viols,
@@ -3946,6 +4952,13 @@ pub async fn run_guided_search(
         None,
     );
 
+    let mm_sum = sched.summary();
+    let legacy_summary = SearchSummary {
+        total_pulls: mm_sum.total_pulls,
+        unique_novelties: mm_sum.unique_novelties,
+        bugs_found: mm_sum.bugs_found,
+        arm_pulls: mm_sum.arm_pulls.clone(),
+    };
     let report = GuidedSearchReport {
         schema_version: SCHEMA_VERSION,
         target: cfg.target,
@@ -3956,7 +4969,8 @@ pub async fn run_guided_search(
         failed_states,
         boots_to_first_bug,
         total_wall_ms: search_wall_ms,
-        search_summary: sched.summary(),
+        search_summary: legacy_summary,
+        multimodal_summary: Some(mm_sum),
         first_bug_seed_path,
         trial_verdict: Some(search_verdict),
     };
@@ -4099,6 +5113,7 @@ mod tests {
             fill_disk_leave_bytes: None,
             release_disk_before_crash: true,
             fs_type: FsType::Ext4,
+            continue_after_fault: false,
         };
         assert!(orphan_release.validate(&wl).is_err());
 

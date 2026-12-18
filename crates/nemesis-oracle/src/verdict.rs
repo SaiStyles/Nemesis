@@ -75,6 +75,21 @@ pub struct CoverageProof {
     pub fiemap_quirk: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_coverage_note: Option<String>,
+    /// Number of barriers in the anchored causal window (verify-fix).
+    #[serde(default)]
+    pub anchored_window_captured: usize,
+    /// Number of barriers actually evaluated from the anchored causal window.
+    #[serde(default)]
+    pub anchored_window_evaluated: usize,
+    /// Number of multi-page (>4 KiB) volatile ops observed in the evaluated window (`None` = legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_multipage_ops: Option<usize>,
+    /// Number of FUA writes observed inside the evaluated window.
+    #[serde(default)]
+    pub fua_writes_in_window: u64,
+    /// Whether the candidate artifact SHA-256 differs from the failing seed (`Some(false)` = identical binary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +100,10 @@ pub struct CoverageRequirements {
     pub require_faults_fired: bool,
     pub require_freeze_hit: bool,
     pub require_torn_ops: bool,
+    /// Require 100% of `anchored_window_captured` barriers to be evaluated (zero subsampling).
+    pub require_exhaustive_window: bool,
+    /// Refuse flaky `Pass` when `artifact_changed == Some(false)` (identical binary SHA-256).
+    pub require_artifact_changed: bool,
     /// Optional `(seed_accel, replay_accel, phase_label)` parity check refusing silent KVM↔TCG downgrades.
     pub accel_parity: Option<(VmAccel, VmAccel, String)>,
 }
@@ -101,6 +120,10 @@ pub struct ArtifactPaths {
     pub repro_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_fix_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
 }
 
 /// Sealed proof token — private field ensures `PassProof` can ONLY be minted inside `TrialVerdict::finalize`.
@@ -449,9 +472,26 @@ fn check_preconditions(cov: &CoverageProof, reqs: &CoverageRequirements) -> Opti
             "armed freeze_before_flush barrier never fired before workload completed".to_string(),
         );
     }
-    if reqs.require_torn_ops && cov.torn_required && cov.volatile_ops_torn == 0 {
+    if reqs.require_torn_ops
+        && cov.torn_required
+        && cov.window_multipage_ops.is_none_or(|n| n > 0)
+        && cov.volatile_ops_torn == 0
+    {
         return Some(
             "required TornWrite4K policy tore 0 volatile ops during crash evaluation".to_string(),
+        );
+    }
+    if reqs.require_exhaustive_window
+        && cov.anchored_window_evaluated < cov.anchored_window_captured
+    {
+        return Some(format!(
+            "anchored causal barrier window incomplete ({}/{} evaluated); refusing partial-window PASS",
+            cov.anchored_window_evaluated, cov.anchored_window_captured
+        ));
+    }
+    if reqs.require_artifact_changed && cov.artifact_changed == Some(false) {
+        return Some(
+            "candidate artifact SHA-256 matches failing seed — refusing flaky PASS".to_string(),
         );
     }
     None
@@ -522,6 +562,8 @@ mod tests {
             require_faults_fired: true,
             require_freeze_hit: true,
             require_torn_ops: true,
+            require_exhaustive_window: false,
+            require_artifact_changed: false,
             accel_parity: None,
         };
 

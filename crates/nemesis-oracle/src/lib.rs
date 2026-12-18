@@ -9,6 +9,7 @@ pub mod redact;
 pub mod schema;
 pub mod shrink;
 pub mod verdict;
+pub mod verify_fix;
 pub mod webhook;
 
 pub use artifacts::{
@@ -23,15 +24,15 @@ pub use cluster::{
 };
 pub use engine::{
     replay_seed, replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep,
-    run_campaign, run_guided_search, run_trial, validate_target_assets, CampaignConfig,
-    CampaignSummary, GuidedSearchConfig, GuidedSearchReport, ReplayMode, ReplayResult, SweepConfig,
-    TrialArtifacts,
+    run_campaign, run_guided_search, run_trial, select_base_disk_for_fs, validate_target_assets,
+    CampaignConfig, CampaignSummary, GuidedSearchConfig, GuidedSearchReport, ReplayMode,
+    ReplayResult, SearchMode, SweepConfig, TrialArtifacts,
 };
 pub use http_gate::{
     cap_jobs_for_memory, replay_http_service_seed, replay_http_service_seed_with_sidecars,
-    run_http_service_gate, HttpEndpointsSpec, HttpFailureSignature, HttpFaultsSpec, HttpGateConfig,
-    HttpGateReport, HttpLedgerWorkloadSpec, HttpReplayResult, HttpServiceSeed, HttpServiceSpec,
-    HttpSidecarSpec,
+    run_http_service_gate, verify_fix_http_service_seed, HttpEndpointsSpec, HttpFailureSignature,
+    HttpFaultsSpec, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec, HttpReplayResult,
+    HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
 };
 pub use ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerOracleVerdict, LedgerSpec, TransferAttempt,
@@ -42,8 +43,9 @@ pub use linearizability::{
     LinearizabilityConfig, LinearizabilityVerdict, OpOutcome,
 };
 pub use oracle::{
-    evaluate_oracles, evaluate_oracles_full, InFlightTx, OracleVerdict, ValueMismatch, Violation,
-    ViolationKind,
+    attribute_fiemap_quirk, evaluate_oracles, evaluate_oracles_full,
+    evaluate_oracles_with_ambiguous, FiemapAttribution, FiemapEvidence, InFlightTx, OracleVerdict,
+    ValueMismatch, Violation, ViolationKind,
 };
 pub use redact::{
     redact_args_vec, redact_env_map_with_keys, redact_json_string_secrets,
@@ -51,14 +53,19 @@ pub use redact::{
     Redactor,
 };
 pub use schema::{
-    ArtifactRef, BarrierAnchor, BugSeed, CrashSpec, FailureSignature, FsType, NbdSummary,
-    NestedCrashSpec, NestedCrashSummary, RunReport, SweepSummary, TargetSpec, TraceRecord,
-    WorkloadSpec, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
+    parse_op_marker_id, ArtifactRef, BarrierAnchor, BugSeed, CausalTarget, CrashSpec,
+    FailureSignature, FsType, NbdSummary, NestedCrashSpec, NestedCrashSummary, RunReport,
+    SweepSummary, TargetSpec, TraceRecord, WorkloadSpec, MIN_SUPPORTED_SCHEMA_VERSION,
+    SCHEMA_VERSION,
 };
 pub use shrink::{shrink_crash, ShrinkReport};
 pub use verdict::{
     write_check_md_atomic, write_verdict_json_atomic, ArtifactPaths, CoverageProof,
     CoverageRequirements, PassProof, TrialVerdict, VerdictStatus, MAX_CHECK_MD_BYTES,
+};
+pub use verify_fix::{
+    match_barrier_window, verify_fix_bug_seed, VerifyFixConfig, VerifyFixReport,
+    MAX_VERIFY_WINDOW_BARRIERS,
 };
 pub use webhook::{
     evaluate_webhook_oracle, parse_webhook_list_json, HttpWebhookWorkloadSpec, WebhookAttempt,

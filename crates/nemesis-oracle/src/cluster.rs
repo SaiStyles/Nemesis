@@ -340,6 +340,7 @@ pub struct ClusterTrialConfig {
     pub workload: ClusterWorkloadSpec,
     pub fault_schedule: ClusterFaultSchedule,
     pub accel: VmAccel,
+    pub fs_type: FsType,
     pub out_dir: Option<PathBuf>,
 }
 
@@ -531,8 +532,10 @@ pub fn preset_cluster_schedule(preset: &str, seed: u64, total_ops: usize) -> Res
                         schedule: NbdFaultSchedule {
                             fail_write_at: None,
                             fail_flush_at: Some(1), // relative +1 when applied dynamically!
+                            fail_read_at: None,
                             error: nemesis_nbd::NbdErrKind::Eio,
                             sticky: false,
+                            rules: Vec::new(),
                         },
                     },
                 },
@@ -693,6 +696,7 @@ async fn boot_server_node(
     sw_sock: PathBuf,
     work_root: PathBuf,
     accel: VmAccel,
+    fs_type: FsType,
     memory_mb: u32,
     require_mount_ok: bool,
 ) -> Result<LiveServerNode> {
@@ -717,6 +721,7 @@ async fn boot_server_node(
 
     let mut cfg = VmConfig::new(assets, nbd_sock, &dir, accel);
     cfg.memory_mb = memory_mb;
+    cfg.fs_type = fs_type.as_str().to_string();
     cfg.tools_disk = Some(tools_path);
     cfg.require_mount_ok = require_mount_ok;
     cfg.net = Some(VmNetConfig {
@@ -732,7 +737,7 @@ async fn boot_server_node(
             return Err(e).with_context(|| format!("failed to boot server node {node_id} gen {gen}"));
         }
     };
-    let boot_ext4_errors = vm.ready_info().ext4_errors_count;
+    let boot_ext4_errors = vm.ready_info().fs_health.fs_errors_count;
 
     if vm.ready_info().mount_ok {
         // Remove any leftover `.nemesis-enospc-filler` from a prior FillDisk crash so
@@ -770,6 +775,7 @@ async fn boot_client_vm(
     sw_sock: &Path,
     work_root: &Path,
     accel: VmAccel,
+    fs_type: FsType,
     memory_mb: u32,
 ) -> Result<(Arc<MultiplexedVm>, NbdServerHandle)> {
     let dir = work_root.join(format!("c{client_node}"));
@@ -784,6 +790,7 @@ async fn boot_client_vm(
 
     let mut cfg = VmConfig::new(assets.clone(), nbd_sock, &dir, accel);
     cfg.memory_mb = memory_mb;
+    cfg.fs_type = fs_type.as_str().to_string();
     cfg.tools_disk = tools_path.map(|p| p.to_path_buf());
     cfg.net = Some(VmNetConfig {
         node_id: client_node,
@@ -1056,6 +1063,7 @@ pub async fn run_cluster_trial(
             sw_sock,
             work_root.clone(),
             cfg.accel,
+            cfg.fs_type,
             cfg.topology.server_memory_mb,
             true,
         ));
@@ -1076,6 +1084,7 @@ pub async fn run_cluster_trial(
         &client_sw_sock,
         &work_root,
         cfg.accel,
+        cfg.fs_type,
         cfg.topology.client_memory_mb,
     );
 
@@ -1224,6 +1233,7 @@ pub async fn run_cluster_trial(
             &cfg.target,
             &work_root,
             cfg.accel,
+            cfg.fs_type,
             cfg.topology.server_memory_mb,
         )
         .await
@@ -1286,6 +1296,7 @@ pub async fn run_cluster_trial(
             &cfg.target,
             &work_root,
             cfg.accel,
+            cfg.fs_type,
             cfg.topology.server_memory_mb,
         )
         .await
@@ -1380,7 +1391,7 @@ pub async fn run_cluster_trial(
                 violations.push(Violation {
                     kind: ViolationKind::MountFailure,
                     message: format!(
-                        "node {nid} failed ext4 mount after crash: {:?}",
+                        "node {nid} failed data fs mount after crash: {:?}",
                         vm.ready_info().mount_err
                     ),
                 });
@@ -1392,18 +1403,19 @@ pub async fn run_cluster_trial(
                     .await
                 {
                     Ok(pv) => {
-                        let bad_ext4 = pv.remounted_ro
-                            || if node.allow_preexisting_ext4_errors {
-                                pv.ext4_errors_count > node.boot_ext4_errors
-                            } else {
-                                pv.ext4_errors_count > 0
-                            };
-                        if !pv.integrity_ok || bad_ext4 {
+                        let fh = &pv.fs_health;
+                        let baseline = if node.allow_preexisting_ext4_errors {
+                            node.boot_ext4_errors
+                        } else {
+                            0
+                        };
+                        let bad_fs = fh.degraded_reason(baseline);
+                        if !pv.integrity_ok || bad_fs.is_some() {
                             violations.push(Violation {
                                 kind: ViolationKind::IntegrityCorruption,
                                 message: format!(
-                                    "node {nid} pack_verify failed: {} (remounted_ro={} ext4_errs={})",
-                                    pv.integrity_output, pv.remounted_ro, pv.ext4_errors_count
+                                    "node {nid} pack_verify failed: {} (fs_health={:?})",
+                                    pv.integrity_output, bad_fs
                                 ),
                             });
                         }
@@ -1416,27 +1428,24 @@ pub async fn run_cluster_trial(
                     }
                 }
             } else {
-                match vm.ext4_health().await {
-                    Ok((ro, errs)) => {
-                        let bad_ext4 = ro
-                            || if node.allow_preexisting_ext4_errors {
-                                errs > node.boot_ext4_errors
-                            } else {
-                                errs > 0
-                            };
-                        if bad_ext4 {
+                match vm.fs_health().await {
+                    Ok(fh) => {
+                        let baseline = if node.allow_preexisting_ext4_errors {
+                            node.boot_ext4_errors
+                        } else {
+                            0
+                        };
+                        if let Some(reason) = fh.degraded_reason(baseline) {
                             violations.push(Violation {
                                 kind: ViolationKind::IntegrityCorruption,
-                                message: format!(
-                                    "node {nid} ext4 health degraded (remounted_ro={ro}, ext4_errors_count={errs})"
-                                ),
+                                message: format!("node {nid} {reason}"),
                             });
                         }
                     }
                     Err(e) => {
                         violations.push(Violation {
                             kind: ViolationKind::RecoveryHealthViolation,
-                            message: format!("node {nid} ext4_health RPC failed: {e:#}"),
+                            message: format!("node {nid} fs_health RPC failed: {e:#}"),
                         });
                     }
                 }
@@ -1504,7 +1513,7 @@ pub async fn run_cluster_trial(
     let (cluster_verdict, _) = TrialVerdict::finalize(
         cfg.target.name.clone(),
         cfg.accel,
-        FsType::Ext4,
+        cfg.fs_type,
         total_wall_ms,
         Some("cluster".to_string()),
         violations.clone(),
@@ -1606,7 +1615,7 @@ pub async fn run_cluster_trial(
                 summary: summary.clone(),
                 exact_disks_patch_file: sidecar_name,
                 recorded_history_file: Some(hist_name),
-                fs_type: FsType::Ext4,
+                fs_type: cfg.fs_type,
             };
             std::fs::write(&seed_path, serde_json::to_string_pretty(&seed)?)?;
             saved_seed = Some(seed_path.display().to_string());
@@ -1720,6 +1729,7 @@ async fn execute_cluster_fault_action(
     target: &ClusterTargetSpec,
     work_root: &Path,
     accel: VmAccel,
+    fs_type: FsType,
     server_memory_mb: u32,
 ) -> Result<()> {
     match action {
@@ -1942,6 +1952,7 @@ async fn execute_cluster_fault_action(
                         sw_sock,
                         work_root.to_path_buf(),
                         accel,
+                        fs_type,
                         server_memory_mb,
                         false,
                     ));
@@ -2059,6 +2070,7 @@ pub async fn replay_cluster_seed(
                     workload: seed.workload.clone(),
                     fault_schedule: seed.fault_schedule.clone(),
                     accel,
+                    fs_type: seed.fs_type,
                     out_dir: None,
                 };
                 let report = run_cluster_trial(assets, base_disk, &cfg).await?;
@@ -2156,6 +2168,7 @@ pub async fn replay_cluster_seed(
                     sw_sock,
                     work_root.clone(),
                     accel,
+                    seed.fs_type,
                     seed.topology.server_memory_mb,
                     false,
                 ));
@@ -2197,12 +2210,13 @@ pub async fn replay_cluster_seed(
                             .pack_verify(&seed.target.adapter, &seed.target.server_config_json)
                             .await
                         {
-                            Ok(pv) if !pv.integrity_ok || pv.remounted_ro || pv.ext4_errors_count > 0 => {
+                            Ok(pv) if !pv.integrity_ok || pv.fs_health.degraded_reason(0).is_some() => {
                                 violations.push(Violation {
                                     kind: ViolationKind::IntegrityCorruption,
                                     message: format!(
-                                        "node {nid} exact-disk pack_verify failed: {} (remounted_ro={} ext4_errs={})",
-                                        pv.integrity_output, pv.remounted_ro, pv.ext4_errors_count
+                                        "node {nid} exact-disk pack_verify failed: {} (fs_health={:?})",
+                                        pv.integrity_output,
+                                        pv.fs_health.degraded_reason(0)
                                     ),
                                 });
                             }
@@ -2215,19 +2229,20 @@ pub async fn replay_cluster_seed(
                             _ => {}
                         }
                     } else {
-                        match vm.ext4_health().await {
-                            Ok((ro, errs)) if ro || errs > 0 => {
+                        match vm.fs_health().await {
+                            Ok(fh) if fh.degraded_reason(0).is_some() => {
                                 violations.push(Violation {
                                     kind: ViolationKind::IntegrityCorruption,
                                     message: format!(
-                                        "node {nid} exact-disk ext4 degraded: remounted_ro={ro}, ext4_errors_count={errs}"
+                                        "node {nid} exact-disk {}",
+                                        fh.degraded_reason(0).unwrap_or_default()
                                     ),
                                 });
                             }
                             Err(e) => {
                                 violations.push(Violation {
                                     kind: ViolationKind::RecoveryHealthViolation,
-                                    message: format!("node {nid} exact-disk ext4_health err: {e:#}"),
+                                    message: format!("node {nid} exact-disk fs_health err: {e:#}"),
                                 });
                             }
                             _ => {}

@@ -11,31 +11,42 @@
 //!   crashed disk, checks conservation / non-negativity / durability / ext4 health, and replays
 //!   the last acknowledged `Idempotency-Key` after reboot to kill in-memory idempotency caches.
 
-use crate::artifacts::{normalize_artifact_path_for_seed, ArtifactResolver};
-use crate::engine::{resolve_confined_rel_path, TempDirGuard};
+use crate::artifacts::{compute_file_sha256, normalize_artifact_path_for_seed, ArtifactResolver};
+use crate::engine::{
+    check_post_fs_health, resolve_confined_rel_path, run_forensic_fiemap_attribution,
+    select_base_disk_for_fs, TempDirGuard,
+};
 use crate::ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerSpec, TransferAttempt, TransferOutcome,
 };
-use crate::oracle::{Violation, ViolationKind};
+use crate::oracle::{FiemapAttribution, Violation, ViolationKind};
 use crate::redact::{
     redact_args_vec, redact_env_map_with_keys, redact_query_string_secrets,
     redact_raw_text_secrets, Redactor,
 };
-use crate::schema::{BarrierAnchor, FsType, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
+use crate::schema::{
+    parse_op_marker_id, BarrierAnchor, CausalTarget, FsType, MIN_SUPPORTED_SCHEMA_VERSION,
+    SCHEMA_VERSION,
+};
 use crate::verdict::{
     write_verdict_json_atomic, ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict,
+};
+use crate::verify_fix::{
+    match_barrier_window, VerifyFixConfig, VerifyFixReport, MAX_VERIFY_WINDOW_BARRIERS,
 };
 use crate::webhook::{
     evaluate_webhook_oracle, json_get_path, parse_webhook_list_json, HttpWebhookWorkloadSpec,
     WebhookAttempt, WebhookListObservation, WebhookOutcome,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use nemesis_nbd::{
-    apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot, NbdServerHandle,
-    NbdServerOptions, Tear4kPattern,
+    apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot, NbdErrKind,
+    NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule, NbdServerHandle, NbdServerOptions,
+    Tear4kPattern,
 };
 use nemesis_net::{NetSwitchConfig, NetSwitchHandle};
-use nemesis_protocol::{ContainerSpec, ContainerVolumeMount};
+use nemesis_protocol::{ContainerSpec, ContainerVolumeMount, MarkerFence};
+use nemesis_search::{analyze_barrier, analyze_volatile_window};
 use nemesis_vm::{ClientOpOutcome, GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -251,6 +262,10 @@ impl Default for HttpLedgerWorkloadSpec {
     }
 }
 
+fn is_false_http(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpFaultsSpec {
     #[serde(default = "default_true")]
@@ -267,6 +282,15 @@ pub struct HttpFaultsSpec {
     pub branches_per_barrier: usize,
     #[serde(default = "default_base_seed")]
     pub base_seed: u64,
+    /// Enable live block-layer `-EIO` fault injection during the HTTP workload (1-shot causal write EIO).
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub disk_eio: bool,
+    /// Optional explicit NBD causal fault schedule (overrides default 1-shot `disk_eio` rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbd_fault_schedule: Option<NbdFaultSchedule>,
+    /// Optional 0-based op index at which `disk_eio` arms its causal matcher (default `ops / 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eio_at_op: Option<usize>,
 }
 
 fn default_enospc_leave_bytes() -> u64 {
@@ -287,6 +311,9 @@ impl Default for HttpFaultsSpec {
             enospc_leave_bytes: 4096,
             branches_per_barrier: 2,
             base_seed: 4000,
+            disk_eio: false,
+            nbd_fault_schedule: None,
+            eio_at_op: None,
         }
     }
 }
@@ -300,7 +327,10 @@ pub struct HttpGateConfig {
     pub faults: HttpFaultsSpec,
     pub sqlite_integrity_check: Option<String>,
     pub accel: VmAccel,
+    pub fs_type: FsType,
     pub jobs: usize,
+    /// Optional canonical SHA-256 of invariant `nemesis.toml` fields stamped into `bug.seed` for anti-cheat `verify-fix`.
+    pub config_sha256: Option<String>,
     pub out_dir: Option<PathBuf>,
 }
 
@@ -350,6 +380,47 @@ pub struct HttpServiceSeed {
     pub needs_env: Vec<String>,
     #[serde(default, skip_serializing_if = "FsType::is_default")]
     pub fs_type: FsType,
+    /// Canonical SHA-256 of invariant `nemesis.toml` fields (anti-cheat lock for `verify-fix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
+    /// Self-integrity SHA-256 over the seed's invariant workload/faults/oracle parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_sha256: Option<String>,
+    /// Exact committed op count observed during the failing capture (anti-cheat floor for `verify-fix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_committed_count: Option<u64>,
+}
+
+impl HttpServiceSeed {
+    pub fn compute_workload_sha256(&self) -> Result<String> {
+        let payload = serde_json::json!({
+            "workload": &self.workload,
+            "webhook": &self.webhook,
+            "faults": &self.faults,
+            "sqlite_integrity_check": &self.sqlite_integrity_check,
+            "fs_type": &self.fs_type,
+            "expected_failure": &self.expected_failure,
+        });
+        let bytes = serde_json::to_vec(&payload)?;
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    }
+
+    pub fn validate_workload_hash(&self) -> Result<()> {
+        if let Some(expected) = &self.workload_sha256 {
+            let actual = self.compute_workload_sha256()?;
+            ensure!(
+                actual == *expected,
+                "WORKLOAD_HASH_MISMATCH: http_service_seed invariant workload/fault parameters were modified (expected {expected}, got {actual})"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1221,9 +1292,73 @@ fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>>
 #[derive(Debug, Clone, Default)]
 struct HttpReplayTarget {
     barrier_flush: Option<u64>,
+    barrier_anchor: Option<BarrierAnchor>,
     expect_barrier_phase: bool,
     require_torn_4k: bool,
     require_keep_all: bool,
+    verify_fix_mode: bool,
+    max_window_barriers: usize,
+    min_committed_ops: Option<u64>,
+    artifact_changed: Option<bool>,
+    seed_sha256: Option<String>,
+    config_sha256: Option<String>,
+    partial_coverage_note_extra: Option<String>,
+}
+
+fn build_http_fault_schedule(
+    faults: &HttpFaultsSpec,
+    prefix: &str,
+    total_ops: usize,
+) -> Result<(Option<NbdFaultSchedule>, Option<usize>)> {
+    if let Some(sched) = &faults.nbd_fault_schedule {
+        sched.validate()?;
+        return Ok((Some(sched.clone()), faults.eio_at_op));
+    }
+    if faults.disk_eio && total_ops > 0 {
+        let target_idx = faults
+            .eio_at_op
+            .unwrap_or(total_ops / 2)
+            .min(total_ops.saturating_sub(1));
+        let marker = format!("{prefix}:{target_idx}");
+        let sched = NbdFaultSchedule {
+            fail_write_at: None,
+            fail_flush_at: None,
+            fail_read_at: None,
+            error: NbdErrKind::Eio,
+            sticky: false,
+            rules: vec![NbdFaultRule {
+                matcher: NbdFaultMatcher::WriteShape {
+                    after_marker: Some(marker),
+                    min_len: Some(4096),
+                    max_len: None,
+                    inplace: None,
+                    fua: None,
+                    nth: 1,
+                },
+                error: NbdErrKind::Eio,
+                count: 1,
+                sticky: false,
+                label: Some(format!("http_disk_eio:{prefix}:{target_idx}")),
+            }],
+        };
+        return Ok((Some(sched), Some(target_idx)));
+    }
+    Ok((None, None))
+}
+
+async fn stamp_http_marker(
+    srv_vm: &mut RunningVm,
+    srv_nbd: &NbdServerHandle,
+    marker_id: &str,
+    op_index: Option<u64>,
+    fence: MarkerFence,
+) {
+    let quiesced = if fence != MarkerFence::None {
+        matches!(srv_vm.op_marker(marker_id, fence).await, Ok((_, true)))
+    } else {
+        false
+    };
+    srv_nbd.set_op_marker(Some(marker_id.to_string()), op_index, quiesced);
 }
 
 /// Execute the full Zero-Adapter HTTP Service Merge Gate (supports both Payment Ledger
@@ -1247,11 +1382,16 @@ async fn run_http_service_gate_inner(
         return run_webhook_http_gate(assets, base_disk, cfg, wh, replay_target).await;
     }
     assets.validate()?;
+    if cfg.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
     let tools_sha256 = resolved_disks.tools_sha256.clone();
     let transfers = plan_transfers(&cfg.workload)?;
+    let (effective_fault_schedule, eio_target_idx) =
+        build_http_fault_schedule(&cfg.faults, "tx", transfers.len())?;
     let ledger_spec = LedgerSpec {
         initial_balances: cfg
             .workload
@@ -1290,11 +1430,16 @@ async fn run_http_service_gate_inner(
     let srv_nbd = NbdServerHandle::start(
         srv_nbd_sock.clone(),
         srv_store,
-        NbdServerOptions::default(),
+        NbdServerOptions {
+            export_name: "main".to_string(),
+            freeze_before_flush: None,
+            fault_schedule: effective_fault_schedule.clone(),
+        },
     )
     .await?;
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
@@ -1317,6 +1462,7 @@ async fn run_http_service_gate_inner(
         )
         .await?;
         let mut cli_vm_cfg = VmConfig::new(assets.clone(), cli_nbd_sock, &cli_dir, cfg.accel);
+        cli_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
         cli_vm_cfg.memory_mb = 128;
         cli_vm_cfg.net = Some(VmNetConfig {
             node_id: 10,
@@ -1372,14 +1518,23 @@ async fn run_http_service_gate_inner(
     // Execute live phase inside a closure-equivalent async block so ANY early `?` error
     // tears down Server VM, Client VM, NBD servers, and net switch cleanly!
     let mut attempts: Vec<TransferAttempt> = Vec::new();
-    let mut op_flush_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
-    let mut post_seed_flush_epoch = 0u64;
+    let mut op_trace_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
+    let mut post_seed_trace_seq = 0u64;
+    let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
     let mut live_violations = Vec::new();
     let mut live_budget_exceeded = false;
 
     let live_res: Result<()> = async {
+        stamp_http_marker(
+            &mut srv_vm,
+            &srv_nbd,
+            "seed",
+            None,
+            MarkerFence::QuiesceInflight,
+        )
+        .await;
         // Start unmodified HTTP service + optional sidecars on Server VM 1.
         start_service_stack(
             &mut srv_vm,
@@ -1413,19 +1568,33 @@ async fn run_http_service_gate_inner(
         }
 
         let _ = srv_vm.trigger_writeback().await;
-        post_seed_flush_epoch = srv_nbd.flushes_seen();
+        post_seed_trace_seq = srv_nbd.with_store(|st| st.trace_seq());
         writes_before_workload = srv_nbd.writes_seen();
         if cfg.faults.power_cut {
             srv_nbd.set_barrier_recording(true);
         }
 
         // Execute transfers with network chaos (TCP-payload response blackhole + retry,
-        // concurrent duplicate storm) and record flush-epoch progress per transfer.
+        // concurrent duplicate storm) and record causal OpMarker + trace_seq progress per transfer.
         let (tx_method, tx_path) = parse_method_path(&cfg.workload.http.transfer)?;
         let tx_url = format!("{base_url}{tx_path}");
         let mut attempt_seq = 1u64;
 
         for (idx, pt) in transfers.iter().enumerate() {
+            let fence = if eio_target_idx == Some(idx) {
+                MarkerFence::DrainDataWriteback
+            } else {
+                MarkerFence::QuiesceInflight
+            };
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                &format!("tx:{idx}"),
+                Some(idx as u64),
+                fence,
+            )
+            .await;
+
             let body = render_template(
                 &cfg.workload.http.transfer_body,
                 &[
@@ -1439,7 +1608,7 @@ async fn run_http_service_gate_inner(
             headers.insert(cfg.workload.http.idempotency_header.clone(), pt.key.clone());
 
             let att_before = attempts.len();
-            let flush_before = srv_nbd.flushes_seen();
+            let trace_before = srv_nbd.with_store(|st| st.trace_seq());
 
             let do_enospc = cfg.faults.enospc && transfers.len() >= 3 && idx + 1 == transfers.len();
             if do_enospc {
@@ -1643,9 +1812,26 @@ async fn run_http_service_gate_inner(
                     .context("ledger gate ENOSPC release_disk failed")?;
             }
 
-            let flush_after = srv_nbd.flushes_seen();
-            op_flush_milestones.push((flush_before, flush_after, att_before, attempts.len()));
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                &format!("after_tx:{idx}"),
+                Some(idx as u64),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+            let trace_after = srv_nbd.with_store(|st| st.trace_seq());
+            op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
+
+        stamp_http_marker(
+            &mut srv_vm,
+            &srv_nbd,
+            "post_workload",
+            None,
+            MarkerFence::None,
+        )
+        .await;
 
         let all_keys: Vec<String> = transfers.iter().map(|t| t.key.clone()).collect();
         let live_snap = {
@@ -1681,7 +1867,9 @@ async fn run_http_service_gate_inner(
             }
         }
 
-        let _ = srv_vm.trigger_writeback().await;
+        if !srv_nbd.is_sticky_write_fault_active() {
+            let _ = srv_vm.trigger_writeback().await;
+        }
         if writes_after_workload == 0 {
             writes_after_workload = srv_nbd.writes_seen();
         }
@@ -1713,6 +1901,10 @@ async fn run_http_service_gate_inner(
         .len();
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
+    let live_faults_expected = effective_fault_schedule.is_some();
+    let live_faults_injected = srv_store.metrics().faults_injected;
+    let first_fault_op_seq = srv_store.first_fault_op_seq();
+    let last_ok_barrier_op_seq = srv_store.last_ok_barrier_op_seq();
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
@@ -1721,6 +1913,7 @@ async fn run_http_service_gate_inner(
             &tools_sha256,
             live_violations,
             "live_network",
+            None,
             None,
             false,
             false,
@@ -1737,6 +1930,10 @@ async fn run_http_service_gate_inner(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            None,
+            replay_target,
             start,
         );
     }
@@ -1755,12 +1952,20 @@ async fn run_http_service_gate_inner(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
             false,
+            0,
+            None,
+            0,
+            0,
             0,
             false,
             Some(format!(
-                "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`)"
+                "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD {} data disk (ensure DB/state path is listed in `data_mounts`)",
+                cfg.fs_type.as_str()
             )),
+            replay_target,
             start,
         ));
     }
@@ -1786,10 +1991,17 @@ async fn run_http_service_gate_inner(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
             false,
+            0,
+            None,
+            0,
+            0,
             0,
             live_budget_exceeded,
             explicit,
+            replay_target,
             start,
         ));
     }
@@ -1803,58 +2015,150 @@ async fn run_http_service_gate_inner(
         snapshot: DurableSnapshot,
         attempts_at_cut: Vec<TransferAttempt>,
         do_post_crash_retry: bool,
+        barrier_anchor: Option<BarrierAnchor>,
     }
 
     let mut candidates: Vec<CrashCandidate> = Vec::new();
     let mut seen_disks: BTreeSet<(String, String)> = BTreeSet::new();
 
+    // Filter by `trace_seq_before_flush > post_seed_trace_seq` (fixes Wave 1 FUA-only barrier drop on tx #0!).
     let post_seed_barriers: Vec<_> = srv_store
         .barriers()
         .iter()
-        .filter(|b| b.flush_epoch_after > post_seed_flush_epoch)
+        .filter(|b| b.trace_seq_before_flush > post_seed_trace_seq)
         .collect();
 
-    let max_barriers = if cfg.accel.is_tcg() {
-        2usize
-    } else {
-        12usize
-    };
-    let mut selected_indices = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
-    // Replay fidelity (`RC-1 / B-2`): always include the recorded failing barrier index even under TCG!
+    let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
     let mut replay_target_found = false;
-    if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
-        if let Some(pos) = post_seed_barriers
-            .iter()
-            .position(|b| b.flush_epoch_after == target_f)
-        {
-            replay_target_found = true;
-            if !selected_indices.contains(&pos) {
-                selected_indices.push(pos);
-                selected_indices.sort_unstable();
+    let mut window_overflowed = false;
+    let mut anchored_window_captured = 0usize;
+    let mut selected_indices = if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
+        let max_win = if rt.max_window_barriers == 0 {
+            MAX_VERIFY_WINDOW_BARRIERS
+        } else {
+            rt.max_window_barriers
+        };
+        let (win, over) = match_barrier_window(
+            &post_seed_barriers,
+            rt.barrier_anchor.as_ref(),
+            None,
+            rt.barrier_flush,
+            max_win,
+        );
+        anchored_window_captured = win.len();
+        window_overflowed = over;
+        replay_target_found = !win.is_empty();
+        win
+    } else {
+        let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 12usize };
+        let mut sel = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
+        if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
+            if let Some(pos) = post_seed_barriers
+                .iter()
+                .position(|b| b.flush_epoch_after == target_f)
+            {
+                replay_target_found = true;
+                if !sel.contains(&pos) {
+                    sel.push(pos);
+                    sel.sort_unstable();
+                }
             }
         }
+        sel
+    };
+
+    if is_verify_fix && window_overflowed {
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "verify_fix_window",
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            anchored_window_captured,
+            0,
+            false,
+            Some(format!(
+                "anchored causal window captured {anchored_window_captured} barriers (exceeds --max-window-barriers); refusing to subsample verify-fix"
+            )),
+            replay_target,
+            start,
+        ));
     }
 
     let mut applied_torn_4k = false;
     let mut applied_keep_all = false;
     let mut total_volatile_ops_torn = 0usize;
+    let mut window_multipage_ops = 0usize;
+    let mut fua_writes_in_window = 0u64;
     for &b_idx in &selected_indices {
         let bar = post_seed_barriers[b_idx];
-        let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
-        // Map barrier flush_epoch back to attempts already completed vs in-flight at that exact flush!
+        let feat = analyze_barrier(bar);
+        if feat.max_write_bytes > 4096 {
+            window_multipage_ops += 1;
+        }
+        if bar.is_fua {
+            fua_writes_in_window += 1;
+        }
+        let anchor = BarrierAnchor {
+            op_marker_id: bar.op_marker_id.clone(),
+            barrier_class: Some(feat.class.as_str().to_string()),
+            extent_hash: Some(format!("{:016x}", feat.extent_hash)),
+        };
+
+        // Map barrier marker / trace_seq back to completed vs in-flight attempts (works for FLUSH AND FUA!).
         let mut cut_attempts = Vec::new();
-        for &(f_before, f_after, a_before, a_after) in &op_flush_milestones {
-            if f_after <= flush_before_bar {
-                // Fully completed BEFORE this flush barrier -> keep original outcomes!
-                cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
-            } else if f_before <= flush_before_bar {
-                // In-flight DURING this flush barrier -> mark Indeterminate so 0 or 1 is valid!
-                for a in &attempts[a_before..a_after] {
-                    let mut c = a.clone();
-                    c.outcome = TransferOutcome::Indeterminate {
-                        reason: format!("in-flight at NBD flush barrier #{}", bar.flush_epoch_after),
-                    };
-                    cut_attempts.push(c);
+        let marker_cut = bar.op_marker_id.as_deref().map(parse_op_marker_id);
+        match marker_cut {
+            Some(CausalTarget::Tx(tx_idx)) => {
+                for (m_idx, &(_, _, a_before, a_after)) in op_trace_milestones.iter().enumerate() {
+                    if m_idx < tx_idx {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    } else if m_idx == tx_idx {
+                        for a in &attempts[a_before..a_after] {
+                            let mut c = a.clone();
+                            c.outcome = TransferOutcome::Indeterminate {
+                                reason: format!("in-flight at NBD barrier #{} ({})", bar.flush_epoch_after, bar.op_marker_id.as_deref().unwrap_or("tx")),
+                            };
+                            cut_attempts.push(c);
+                        }
+                    }
+                }
+            }
+            Some(CausalTarget::AfterTx(tx_idx)) => {
+                for (m_idx, &(_, _, a_before, a_after)) in op_trace_milestones.iter().enumerate() {
+                    if m_idx <= tx_idx {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    }
+                }
+            }
+            Some(CausalTarget::PostWorkload) => {
+                cut_attempts.extend(attempts.iter().cloned());
+            }
+            _ => {
+                for &(t_before, t_after, a_before, a_after) in &op_trace_milestones {
+                    if t_after <= bar.trace_seq_before_flush {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    } else if t_before < bar.trace_seq_before_flush {
+                        for a in &attempts[a_before..a_after] {
+                            let mut c = a.clone();
+                            c.outcome = TransferOutcome::Indeterminate {
+                                reason: format!("in-flight at NBD flush barrier #{}", bar.flush_epoch_after),
+                            };
+                            cut_attempts.push(c);
+                        }
+                    }
                 }
             }
         }
@@ -1887,7 +2191,6 @@ async fn run_http_service_gate_inner(
                 CrashPolicy::KeepAllUnflushed => 2,
                 _ => p_idx as u64,
             };
-            // Key tear RNG on `bar.flush_epoch_after` + policy tag so KVM vs TCG sampling produces identical cuts (`B-2`).
             let seed = cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag;
             let outcome = apply_crash(
                 &bar.durable_before_flush,
@@ -1907,6 +2210,7 @@ async fn run_http_service_gate_inner(
                     snapshot: outcome.snapshot,
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
+                    barrier_anchor: Some(anchor.clone()),
                 });
             }
         }
@@ -1914,6 +2218,14 @@ async fn run_http_service_gate_inner(
 
     // ALWAYS include the final post-workload cut (even if zero flushes happened -> catches sync-off!)
     // AND run post-crash reboot retry on it to kill in-memory idempotency caches!
+    let final_feat = analyze_volatile_window(
+        srv_store.metrics().flushes + 1,
+        srv_store.durable_snapshot(),
+        srv_store.volatile_ops(),
+    );
+    if final_feat.max_write_bytes > 4096 {
+        window_multipage_ops += 1;
+    }
     let final_outcome = apply_crash(
         srv_store.durable_snapshot(),
         srv_store.volatile_ops(),
@@ -1928,7 +2240,13 @@ async fn run_http_service_gate_inner(
         snapshot: final_outcome.snapshot,
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: cfg.faults.network_chaos,
+        barrier_anchor: Some(BarrierAnchor {
+            op_marker_id: Some("post_workload".to_string()),
+            barrier_class: Some(final_feat.class.as_str().to_string()),
+            extent_hash: Some(format!("{:016x}", final_feat.extent_hash)),
+        }),
     });
+    let _ = &mut selected_indices;
 
     // Pick the last committed transfer for post-crash idempotency retry test.
     let last_committed_tx: Option<PlannedTransfer> = transfers
@@ -1965,6 +2283,8 @@ async fn run_http_service_gate_inner(
         let disks_c = Arc::clone(&disks_arc);
         let sq_check_c = cfg.sqlite_integrity_check.clone();
         let accel_c = cfg.accel;
+        let fs_type_c = cfg.fs_type;
+        let allow_pre_err = live_faults_injected > 0;
         let retry_tx_c = if cand.do_post_crash_retry {
             last_committed_tx.as_ref().map(|pt| PlannedTransfer {
                 key: pt.key.clone(),
@@ -1987,6 +2307,8 @@ async fn run_http_service_gate_inner(
                 &disks_c,
                 sq_check_c.as_deref(),
                 accel_c,
+                fs_type_c,
+                allow_pre_err,
                 &work_dir,
                 cand.snapshot.clone(),
                 cand.attempts_at_cut.clone(),
@@ -2040,6 +2362,23 @@ async fn run_http_service_gate_inner(
     }
 
     if let Some((cand, retry_key, viols)) = first_fail {
+        let mount_failed = viols.iter().any(|v| v.kind == ViolationKind::MountFailure);
+        let fiemap_attr = if !mount_failed && cfg.fs_type == FsType::Ext4 && live_faults_injected > 0
+        {
+            run_forensic_fiemap_attribution(
+                assets,
+                cfg.accel,
+                cfg.fs_type,
+                &cand.snapshot,
+                live_faults_injected,
+                first_fault_op_seq,
+                last_ok_barrier_op_seq,
+                mount_end_op_seq,
+            )
+            .await
+        } else {
+            None
+        };
         let patch = if cand.snapshot.dirty_sector_count() <= 150_000 {
             Some(CowDiskPatch::from_snapshot(&cand.snapshot)?)
         } else {
@@ -2053,6 +2392,7 @@ async fn run_http_service_gate_inner(
             viols,
             &cand.label,
             Some(cand.flush_num),
+            cand.barrier_anchor,
             cand.is_torn_4k,
             cand.is_keep_all,
             patch,
@@ -2068,6 +2408,10 @@ async fn run_http_service_gate_inner(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            fiemap_attr,
+            replay_target,
             start,
         );
     }
@@ -2080,21 +2424,24 @@ async fn run_http_service_gate_inner(
                 "replay captured 0 post-seed NBD flush barriers — cannot verify barrier_flush_* fix"
                     .to_string(),
             );
-        } else if let Some(target_f) = rt
-            .barrier_flush
-            .filter(|_| !replay_target_found && selected_indices.len() < post_seed_barriers.len())
-        {
-            explicit_inconclusive = Some(format!(
-                "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
-                selected_indices.len(),
-                post_seed_barriers.len()
-            ));
-        } else if rt.require_torn_4k && !applied_torn_4k {
+        } else if !rt.verify_fix_mode {
+            if let Some(target_f) = rt
+                .barrier_flush
+                .filter(|_| !replay_target_found && selected_indices.len() < post_seed_barriers.len())
+            {
+                explicit_inconclusive = Some(format!(
+                    "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
+                    selected_indices.len(),
+                    post_seed_barriers.len()
+                ));
+            }
+        }
+        if explicit_inconclusive.is_none() && rt.require_torn_4k && !applied_torn_4k {
             explicit_inconclusive = Some(
                 "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
                     .to_string(),
             );
-        } else if rt.require_keep_all && !applied_keep_all {
+        } else if explicit_inconclusive.is_none() && rt.require_keep_all && !applied_keep_all {
             explicit_inconclusive = Some(
                 "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
                     .to_string(),
@@ -2115,10 +2462,17 @@ async fn run_http_service_gate_inner(
         srv_store.barriers_dropped(),
         srv_store.volatile_bytes_evicted(),
         srv_store.trace_events_dropped(),
+        live_faults_expected,
+        live_faults_injected,
         require_torn_ops,
         total_volatile_ops_torn,
+        Some(window_multipage_ops),
+        fua_writes_in_window,
+        anchored_window_captured,
+        selected_indices.len(),
         any_budget_exceeded,
         explicit_inconclusive,
+        replay_target,
         start,
     ))
 }
@@ -2158,6 +2512,8 @@ async fn evaluate_http_recovery_candidate(
     disks: &ResolvedServiceDisks,
     sqlite_integrity_check: Option<&str>,
     accel: VmAccel,
+    fs_type: FsType,
+    allow_preexisting_fs_errors: bool,
     work_dir: &Path,
     crashed_snapshot: DurableSnapshot,
     mut cut_attempts: Vec<TransferAttempt>,
@@ -2166,10 +2522,20 @@ async fn evaluate_http_recovery_candidate(
 ) -> Result<(Vec<Violation>, bool)> {
     std::fs::create_dir_all(work_dir)?;
     let nbd_sock = work_dir.join("nbd.sock");
+    let pre_mount_fs_errors = crashed_snapshot
+        .read_fs_superblock_health()
+        .map(|h| u64::from(h.error_count))
+        .unwrap_or(0);
+    let allowed_baseline = if allow_preexisting_fs_errors {
+        pre_mount_fs_errors
+    } else {
+        0
+    };
     let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot());
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
 
     let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
     vm_cfg.tools_disk = disks.tools_disk.clone();
     vm_cfg.container_disks = disks.container_disks.clone();
@@ -2193,7 +2559,8 @@ async fn evaluate_http_recovery_candidate(
             violations.push(Violation {
                 kind: ViolationKind::MountFailure,
                 message: format!(
-                    "ext4 mount failed after power-cut at {phase}: {:?}",
+                    "{} mount failed after power-cut at {phase}: {:?}",
+                    fs_type.as_str(),
                     ready.mount_err
                 ),
             });
@@ -2203,13 +2570,11 @@ async fn evaluate_http_recovery_candidate(
         // Restart unmodified HTTP service / container pod on crashed disk BEFORE sqlite_verify
         // so UID-0 sqlite3 never creates root:root `-shm` files before non-root containers start!
         if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
-            if let Ok((ro, errs)) = vm.ext4_health().await {
-                if ro || errs > 0 {
+            if let Ok(fh) = vm.fs_health().await {
+                if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {
                         kind: ViolationKind::IntegrityCorruption,
-                        message: format!(
-                            "ext4 health degraded during restart at {phase} (remounted_ro={ro}, ext4_errors_count={errs})"
-                        ),
+                        message: format!("data fs degraded during restart at {phase}: {msg}"),
                     });
                 }
             }
@@ -2333,16 +2698,13 @@ async fn evaluate_http_recovery_candidate(
                 .any(|a| matches!(a.outcome, TransferOutcome::Committed { .. }));
             match vm.sqlite_verify_integrity_only(&db_rel).await {
                 Ok(sv) => {
-                    if (has_committed && !sv.db_exists)
-                        || !sv.integrity_ok
-                        || sv.remounted_ro
-                        || sv.ext4_errors_count > 0
-                    {
+                    let bad_fs = check_post_fs_health(&sv.fs_health, allowed_baseline);
+                    if (has_committed && !sv.db_exists) || !sv.integrity_ok || bad_fs.is_some() {
                         violations.push(Violation {
                             kind: ViolationKind::IntegrityCorruption,
                             message: format!(
-                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} remounted_ro={} ext4_errs={}",
-                                sv.db_exists, sv.integrity_output, sv.remounted_ro, sv.ext4_errors_count
+                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} fs_health={:?}",
+                                sv.db_exists, sv.integrity_output, bad_fs
                             ),
                         });
                     }
@@ -2358,21 +2720,19 @@ async fn evaluate_http_recovery_candidate(
             }
         }
 
-        match vm.ext4_health().await {
-            Ok((ro, errs)) => {
-                if ro || errs > 0 {
+        match vm.fs_health().await {
+            Ok(fh) => {
+                if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {
                         kind: ViolationKind::IntegrityCorruption,
-                        message: format!(
-                            "ext4 health degraded at {phase}: remounted_ro={ro}, ext4_errors_count={errs}"
-                        ),
+                        message: format!("data fs health degraded at {phase}: {msg}"),
                     });
                 }
             }
             Err(e) => {
                 violations.push(Violation {
                     kind: ViolationKind::RecoveryHealthViolation,
-                    message: format!("ext4_health RPC failed at {phase}: {e:#}"),
+                    message: format!("fs_health RPC failed at {phase}: {e:#}"),
                 });
             }
         }
@@ -2404,13 +2764,30 @@ fn finalize_http_non_failure(
     barriers_dropped: u64,
     volatile_bytes_evicted: u64,
     trace_events_dropped: u64,
+    faults_expected: bool,
+    faults_injected: u64,
     require_torn_ops: bool,
     volatile_ops_torn: usize,
+    window_multipage_ops: Option<usize>,
+    fua_writes_in_window: u64,
+    anchored_window_captured: usize,
+    anchored_window_evaluated: usize,
     oracle_budget_exceeded: bool,
     explicit_inconclusive: Option<String>,
+    replay_target: Option<&HttpReplayTarget>,
     start: Instant,
 ) -> HttpGateReport {
     let wall_ms = start.elapsed().as_millis() as u64;
+    let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+    let partial_note = match (
+        tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+        replay_target.and_then(|rt| rt.partial_coverage_note_extra.clone()),
+    ) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let cov = CoverageProof {
         ops_attempted: live_attempted as u64,
         ops_committed: live_committed as u64,
@@ -2422,36 +2799,54 @@ fn finalize_http_non_failure(
         trace_events_dropped,
         crash_states_evaluated,
         crash_states_failed: 0,
-        faults_expected: false,
-        faults_injected: 0,
+        faults_expected,
+        faults_injected,
         freeze_expected: false,
         frozen_by_barrier: false,
         torn_required: require_torn_ops,
         volatile_ops_torn,
         oracle_budget_exceeded,
         fiemap_quirk: false,
-        partial_coverage_note: tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+        partial_coverage_note: partial_note,
+        anchored_window_captured,
+        anchored_window_evaluated,
+        window_multipage_ops,
+        fua_writes_in_window,
+        artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
     };
+    let min_committed = replay_target
+        .and_then(|rt| rt.min_committed_ops)
+        .unwrap_or(1)
+        .max(1);
     let reqs = CoverageRequirements {
-        min_committed_ops: 1,
+        min_committed_ops: min_committed,
         require_nbd_writes: live_committed > 0,
         require_crash_states_evaluated: cfg.faults.power_cut && live_committed > 0,
-        require_faults_fired: false,
+        require_faults_fired: faults_expected,
         require_freeze_hit: false,
         require_torn_ops,
+        require_exhaustive_window: is_verify_fix,
+        require_artifact_changed: is_verify_fix
+            && replay_target.is_some_and(|rt| rt.artifact_changed.is_some()),
         accel_parity: None,
     };
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
         cfg.accel,
-        FsType::Ext4,
+        cfg.fs_type,
         wall_ms,
         Some(phase.to_string()),
         Vec::new(),
         explicit_inconclusive,
         cov,
         &reqs,
-        ArtifactPaths::default(),
+        ArtifactPaths {
+            seed_sha256: replay_target.and_then(|rt| rt.seed_sha256.clone()),
+            config_sha256: replay_target
+                .and_then(|rt| rt.config_sha256.clone())
+                .or_else(|| cfg.config_sha256.clone()),
+            ..Default::default()
+        },
         None,
     );
     if let Some(out_dir) = &cfg.out_dir {
@@ -2490,6 +2885,7 @@ fn finalize_http_failure(
     violations: Vec<Violation>,
     phase: &str,
     failing_barrier_flush: Option<u64>,
+    barrier_anchor: Option<BarrierAnchor>,
     failing_policy_torn_4k: bool,
     failing_policy_keep_all: bool,
     cow_patch: Option<CowDiskPatch>,
@@ -2505,16 +2901,42 @@ fn finalize_http_failure(
     barriers_dropped: u64,
     volatile_bytes_evicted: u64,
     trace_events_dropped: u64,
+    faults_expected: bool,
+    faults_injected: u64,
+    fiemap_attr: Option<FiemapAttribution>,
+    replay_target: Option<&HttpReplayTarget>,
     start: Instant,
 ) -> Result<HttpGateReport> {
     let redactor = build_service_redactor(&cfg.service);
-    let scrubbed_violations: Vec<Violation> = violations
+    let mut scrubbed_violations: Vec<Violation> = violations
         .into_iter()
         .map(|v| Violation {
             kind: v.kind,
             message: redactor.scrub_untrusted_output(&v.message),
         })
         .collect();
+    let mut fiemap_quirk = false;
+    let mut fiemap_inconclusive: Option<String> = None;
+    let mut partial_note = tcg_partial_coverage_note(cfg.accel, &cfg.faults);
+    if let Some(attr) = &fiemap_attr {
+        match attr {
+            FiemapAttribution::KernelFsQuirk { reason, .. } => {
+                fiemap_quirk = true;
+                fiemap_inconclusive = Some(reason.clone());
+                scrubbed_violations.push(Violation {
+                    kind: ViolationKind::KernelFsQuirk,
+                    message: redactor.scrub_untrusted_output(reason),
+                });
+            }
+            FiemapAttribution::DioreadNolockSuspect { note, .. } => {
+                partial_note = Some(match partial_note {
+                    Some(prev) => format!("{prev}; {note}"),
+                    None => note.clone(),
+                });
+            }
+            FiemapAttribution::ProvenAppBug { .. } => {}
+        }
+    }
     let mut kinds: Vec<ViolationKind> = scrubbed_violations.iter().map(|v| v.kind).collect();
     kinds.sort();
     kinds.dedup();
@@ -2529,7 +2951,7 @@ fn finalize_http_failure(
         failing_policy_torn_4k,
         failing_policy_keep_all,
         digest_sha256: compute_http_digest(&kinds, phase, first_msg),
-        barrier_anchor: None,
+        barrier_anchor,
     };
 
     let mut saved_seed = None;
@@ -2580,8 +3002,12 @@ fn finalize_http_failure(
             exact_disk_attempts,
             exact_disk_webhook_attempts,
             needs_env,
-            fs_type: FsType::Ext4,
+            fs_type: cfg.fs_type,
+            config_sha256: cfg.config_sha256.clone(),
+            workload_sha256: None,
+            live_committed_count: Some(live_committed as u64),
         };
+        seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
         let pretty = serde_json::to_string_pretty(&seed)?;
         let mut encoded = if pretty.len() <= 4800 {
             pretty
@@ -2612,6 +3038,7 @@ fn finalize_http_failure(
             "schema_version": SCHEMA_VERSION,
             "service": cfg.service.name,
             "accel": cfg.accel,
+            "fs_type": cfg.fs_type,
             "phase": phase,
             "failing_barrier_flush": failing_barrier_flush,
         }))?);
@@ -2649,20 +3076,24 @@ fn finalize_http_failure(
         }),
         verify_fix_cmd: saved_seed.as_ref().map(|p| {
             if cfg.service.has_containers() {
-                format!("nemesis replay {p} --image <patched.tar>")
+                format!("nemesis verify-fix {p} --image <patched.tar>")
             } else {
-                format!("nemesis replay {p} --binary <patched-binary>")
+                format!("nemesis verify-fix {p} --binary <patched-binary>")
             }
         }),
+        seed_sha256: replay_target.and_then(|rt| rt.seed_sha256.clone()),
+        config_sha256: replay_target
+            .and_then(|rt| rt.config_sha256.clone())
+            .or_else(|| cfg.config_sha256.clone()),
     };
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
         cfg.accel,
-        FsType::Ext4,
+        cfg.fs_type,
         wall_ms,
         Some(phase.to_string()),
         scrubbed_violations.clone(),
-        None,
+        fiemap_inconclusive.clone(),
         CoverageProof {
             ops_attempted: live_attempted as u64,
             ops_committed: live_committed as u64,
@@ -2673,8 +3104,12 @@ fn finalize_http_failure(
             volatile_bytes_evicted,
             trace_events_dropped,
             crash_states_evaluated: evaluated,
-            crash_states_failed: failed.max(1),
-            partial_coverage_note: tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+            crash_states_failed: if fiemap_quirk { 0 } else { failed.max(1) },
+            faults_expected,
+            faults_injected,
+            fiemap_quirk,
+            partial_coverage_note: partial_note,
+            artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
             ..Default::default()
         },
         &CoverageRequirements::default(),
@@ -2687,8 +3122,8 @@ fn finalize_http_failure(
 
     Ok(HttpGateReport {
         passed: false,
-        budget_exceeded: false,
-        inconclusive_reason: None,
+        budget_exceeded: fiemap_quirk,
+        inconclusive_reason: fiemap_inconclusive,
         service_name: cfg.service.name.clone(),
         accel: cfg.accel,
         live_transfers_attempted: live_attempted,
@@ -2752,30 +3187,14 @@ pub async fn replay_http_service_seed_with_sidecars(
         SCHEMA_VERSION
     );
 
-    // Auto-select matching base disk (checks caller disk, 32m base_ext4, and 256m base_ext4_256m).
-    let effective_base_disk = if !seed.base_disk_sha256.is_empty()
-        && base_disk.sha256() != seed.base_disk_sha256
-    {
-        let mut matched = None;
-        let d32 = Arc::new(BaseDisk::from_file(&assets.base_ext4)?);
-        if d32.sha256() == seed.base_disk_sha256 {
-            matched = Some(d32);
-        }
-        if matched.is_none() {
-            if let Some(p256) = assets.base_ext4_256m() {
-                let d256 = Arc::new(BaseDisk::from_file(&p256)?);
-                if d256.sha256() == seed.base_disk_sha256 {
-                    matched = Some(d256);
-                }
-            }
-        }
-        matched.ok_or_else(|| {
-            anyhow::anyhow!(
-                "base disk SHA-256 mismatch: http_service_seed expects {}, does not match local 32m or 256m base disks (ensure NEMESIS_VERSION matches seed nemesis_version={:?})",
-                seed.base_disk_sha256,
-                seed.nemesis_version
-            )
-        })?
+    // Auto-select matching base disk (checks caller disk, 32m base_ext4, 256m base_ext4_256m, and 320m base_xfs).
+    let effective_base_disk = if !seed.base_disk_sha256.is_empty() {
+        Arc::new(select_base_disk_for_fs(
+            assets,
+            base_disk.as_ref(),
+            seed.fs_type,
+            Some(&seed.base_disk_sha256),
+        )?)
     } else {
         Arc::clone(base_disk)
     };
@@ -2842,6 +3261,8 @@ pub async fn replay_http_service_seed_with_sidecars(
                 &resolved_disks,
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
+                seed.fs_type,
+                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
                 tmp.path(),
                 snap,
                 seed.exact_disk_webhook_attempts.clone(),
@@ -2873,6 +3294,8 @@ pub async fn replay_http_service_seed_with_sidecars(
                 &resolved_disks,
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
+                seed.fs_type,
+                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
                 tmp.path(),
                 snap,
                 seed.exact_disk_attempts.clone(),
@@ -2992,10 +3415,18 @@ pub async fn replay_http_service_seed_with_sidecars(
         } else {
             None
         },
+        barrier_anchor: seed.expected_failure.barrier_anchor.clone(),
         expect_barrier_phase,
         require_torn_4k: seed.expected_failure.failing_policy_torn_4k
             || seed.expected_failure.phase.contains("torn"),
         require_keep_all: seed.expected_failure.failing_policy_keep_all,
+        verify_fix_mode: false,
+        max_window_barriers: MAX_VERIFY_WINDOW_BARRIERS,
+        min_committed_ops: None,
+        artifact_changed: None,
+        seed_sha256: None,
+        config_sha256: seed.config_sha256.clone(),
+        partial_coverage_note_extra: None,
     };
     let cfg = HttpGateConfig {
         service,
@@ -3004,7 +3435,9 @@ pub async fn replay_http_service_seed_with_sidecars(
         faults: seed.faults,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
+        fs_type: seed.fs_type,
         jobs: safe_jobs,
+        config_sha256: seed.config_sha256,
         out_dir: None,
     };
     let report = run_http_service_gate_inner(
@@ -3038,6 +3471,302 @@ pub async fn replay_http_service_seed_with_sidecars(
         wall_ms: start.elapsed().as_millis() as u64,
         violations: report.violations,
         trial_verdict: report.trial_verdict,
+    })
+}
+
+/// First-class `nemesis verify-fix` for `HttpServiceSeed` (ledger + webhook, binary + OCI container pods).
+/// Enforces workload hash integrity, optional canonical `nemesis.toml` config hash lock,
+/// identical-artifact flaky-PASS refusal, zero subsampling over the `±1` op causal window,
+/// accelerator parity, and sealed `TrialVerdict`.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_fix_http_service_seed(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    seed_path: &Path,
+    cfg: &VerifyFixConfig,
+    service_override: Option<HttpServiceSpec>,
+    sidecar_overrides: BTreeMap<String, PathBuf>,
+) -> Result<VerifyFixReport> {
+    let start = Instant::now();
+    let seed_sha256 = compute_file_sha256(seed_path)?;
+    let raw = std::fs::read_to_string(seed_path)
+        .with_context(|| format!("failed to read HTTP service seed {}", seed_path.display()))?;
+    let seed: HttpServiceSeed = serde_json::from_str(&raw)?;
+    ensure!(
+        seed.kind == "http_service_seed",
+        "expected http_service_seed, got {:?}",
+        seed.kind
+    );
+    ensure!(
+        (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version),
+        "unsupported http_service_seed schema_version {} (supported {}..={})",
+        seed.schema_version,
+        MIN_SUPPORTED_SCHEMA_VERSION,
+        SCHEMA_VERSION
+    );
+    seed.validate_workload_hash()?;
+
+    if let (Some(seed_cfg_sha), Some(actual_cfg_sha)) =
+        (&seed.config_sha256, &cfg.expected_config_sha256)
+    {
+        ensure!(
+            seed_cfg_sha == actual_cfg_sha,
+            "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing http_service_seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
+        );
+    }
+
+    let effective_base_disk = if !seed.base_disk_sha256.is_empty() {
+        Arc::new(select_base_disk_for_fs(
+            assets,
+            base_disk.as_ref(),
+            seed.fs_type,
+            Some(&seed.base_disk_sha256),
+        )?)
+    } else {
+        Arc::clone(base_disk)
+    };
+
+    let accel = cfg.accel_override.unwrap_or(seed.accel);
+    let mut service = service_override.unwrap_or_else(|| seed.service.clone());
+    let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let resolver = ArtifactResolver::new(
+        cache_dir.map(Path::to_path_buf),
+        Some(seed_dir.to_path_buf()),
+    )
+    .with_sidecar_overrides(sidecar_overrides.clone());
+    for sc in &mut service.sidecars {
+        if sidecar_overrides.contains_key(&sc.name) {
+            sc.erofs_sha256 = None;
+        }
+    }
+    let resolved_disks = resolve_and_verify_service_disks(&service, &resolver, true)?;
+    if let Some(tp) = &resolved_disks.tools_disk {
+        service.tools_img = tp.display().to_string();
+    }
+    for (idx, slot_opt) in resolved_disks.sidecar_slots.iter().enumerate() {
+        if let Some(slot) = slot_opt {
+            if let Some(cidx) = slot.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
+                if let Some(ep) = resolved_disks.container_disks.get(cidx) {
+                    service.sidecars[idx].erofs_img = Some(ep.display().to_string());
+                }
+            }
+        }
+    }
+    if let Some(slot) = &resolved_disks.app_slot {
+        if let Some(cidx) = slot.strip_prefix('c').and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(ep) = resolved_disks.container_disks.get(cidx) {
+                service.erofs_img = Some(ep.display().to_string());
+            }
+        }
+    }
+
+    // Detect candidate artifact SHA-256 vs failing seed SHA-256 (anti-flake identical-artifact guard).
+    let (candidate_artifact_sha256, artifact_changed) = if let Some(slot) = &resolved_disks.app_slot
+    {
+        let cand_sha = slot
+            .strip_prefix('c')
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|cidx| resolved_disks.container_disks.get(cidx))
+            .and_then(|p| compute_file_sha256(p).ok());
+        let changed = match (&cand_sha, &seed.service.erofs_sha256) {
+            (Some(c), Some(orig)) => Some(c != orig || !sidecar_overrides.is_empty()),
+            _ => None,
+        };
+        (cand_sha, changed)
+    } else if !resolved_disks.tools_sha256.is_empty() {
+        let cand_sha = Some(resolved_disks.tools_sha256.clone());
+        let changed = match (&cand_sha, &seed.service.tools_sha256) {
+            (Some(c), Some(orig)) => Some(c != orig || !sidecar_overrides.is_empty()),
+            _ => None,
+        };
+        (cand_sha, changed)
+    } else {
+        (None, None)
+    };
+
+    let effective_cfg_sha = cfg
+        .expected_config_sha256
+        .clone()
+        .or_else(|| seed.config_sha256.clone());
+
+    // Refuse verify-fix if executable HTTP request fields still contain `<REDACTED>`.
+    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref()) {
+        let reason =
+            "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify fix cleanly"
+                .to_string();
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths {
+                bug_seed: Some(seed_path.display().to_string()),
+                seed_sha256: Some(seed_sha256.clone()),
+                config_sha256: effective_cfg_sha.clone(),
+                ..Default::default()
+            },
+            None,
+        );
+        return Ok(VerifyFixReport {
+            schema_version: SCHEMA_VERSION,
+            seed_kind: "http_service_seed".to_string(),
+            seed_sha256,
+            config_sha256: effective_cfg_sha,
+            candidate_artifact_sha256,
+            artifact_changed,
+            fix_verified: false,
+            original_kinds_match: false,
+            anchored_window_captured: 0,
+            anchored_window_evaluated: 0,
+            wall_ms,
+            expected_kinds: seed.expected_failure.violation_kinds,
+            observed_kinds: Vec::new(),
+            violations: Vec::new(),
+            trial_verdict: tv,
+        });
+    }
+
+    let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
+    let expect_live_net_chaos =
+        seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
+    if (expect_barrier_phase || expect_live_net_chaos) && seed.accel.is_tcg() != accel.is_tcg() {
+        let reason = format!(
+            "seed failed at {} under {:?} but verify-fix is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator",
+            seed.expected_failure.phase, seed.accel, accel
+        );
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths {
+                bug_seed: Some(seed_path.display().to_string()),
+                seed_sha256: Some(seed_sha256.clone()),
+                config_sha256: effective_cfg_sha.clone(),
+                ..Default::default()
+            },
+            None,
+        );
+        return Ok(VerifyFixReport {
+            schema_version: SCHEMA_VERSION,
+            seed_kind: "http_service_seed".to_string(),
+            seed_sha256,
+            config_sha256: effective_cfg_sha,
+            candidate_artifact_sha256,
+            artifact_changed,
+            fix_verified: false,
+            original_kinds_match: false,
+            anchored_window_captured: 0,
+            anchored_window_evaluated: 0,
+            wall_ms,
+            expected_kinds: seed.expected_failure.violation_kinds,
+            observed_kinds: Vec::new(),
+            violations: Vec::new(),
+            trial_verdict: tv,
+        });
+    }
+
+    let safe_jobs = cap_jobs_for_memory(cfg.jobs.max(1), service.memory_mb);
+    let replay_target = HttpReplayTarget {
+        barrier_flush: if expect_barrier_phase {
+            seed.expected_failure.failing_barrier_flush
+        } else {
+            None
+        },
+        barrier_anchor: seed.expected_failure.barrier_anchor.clone(),
+        expect_barrier_phase,
+        require_torn_4k: seed.expected_failure.failing_policy_torn_4k
+            || seed.expected_failure.phase.contains("torn"),
+        require_keep_all: seed.expected_failure.failing_policy_keep_all,
+        verify_fix_mode: true,
+        max_window_barriers: cfg.max_window_barriers.max(1),
+        min_committed_ops: Some(seed.live_committed_count.unwrap_or(1).max(1)),
+        artifact_changed: if cfg.allow_env_fix {
+            // Allow env-fix overrides to pass even when binary SHA didn't change
+            Some(true)
+        } else {
+            artifact_changed
+        },
+        seed_sha256: Some(seed_sha256.clone()),
+        config_sha256: effective_cfg_sha.clone(),
+        partial_coverage_note_extra: if cfg.allow_env_fix {
+            Some("env_override_fix_enabled".to_string())
+        } else {
+            None
+        },
+    };
+    let gate_cfg = HttpGateConfig {
+        service,
+        workload: seed.workload,
+        webhook: seed.webhook,
+        faults: seed.faults,
+        sqlite_integrity_check: seed.sqlite_integrity_check,
+        accel,
+        fs_type: seed.fs_type,
+        jobs: safe_jobs,
+        config_sha256: effective_cfg_sha.clone(),
+        out_dir: None,
+    };
+
+    let report = run_http_service_gate_inner(
+        assets,
+        &effective_base_disk,
+        &gate_cfg,
+        Some(&replay_target),
+    )
+    .await?;
+
+    let wall_ms = start.elapsed().as_millis() as u64;
+    let observed_kinds = report
+        .failure_signature
+        .as_ref()
+        .map(|s| s.violation_kinds.clone())
+        .unwrap_or_default();
+    let original_kinds_match =
+        !report.violations.is_empty() && observed_kinds == seed.expected_failure.violation_kinds;
+    let mut tv = report.trial_verdict.unwrap_or_else(|| {
+        TrialVerdict::harness_error(
+            report.service_name.clone(),
+            accel,
+            wall_ms,
+            "missing TrialVerdict from HTTP gate",
+        )
+    });
+    tv.artifacts.bug_seed = Some(seed_path.display().to_string());
+    tv.artifacts.seed_sha256 = Some(seed_sha256.clone());
+    tv.artifacts.config_sha256 = effective_cfg_sha.clone();
+    let anchored_captured = tv.coverage.anchored_window_captured;
+    let anchored_evaluated = tv.coverage.anchored_window_evaluated;
+
+    Ok(VerifyFixReport {
+        schema_version: SCHEMA_VERSION,
+        seed_kind: "http_service_seed".to_string(),
+        seed_sha256,
+        config_sha256: effective_cfg_sha,
+        candidate_artifact_sha256,
+        artifact_changed,
+        fix_verified: tv.is_pass(),
+        original_kinds_match,
+        anchored_window_captured: anchored_captured,
+        anchored_window_evaluated: anchored_evaluated,
+        wall_ms,
+        expected_kinds: seed.expected_failure.violation_kinds,
+        observed_kinds,
+        violations: report.violations,
+        trial_verdict: tv,
     })
 }
 
@@ -3235,15 +3964,22 @@ async fn run_webhook_http_gate(
     let srv_dir = work_root.join("srv1");
     std::fs::create_dir_all(&srv_dir)?;
     let srv_nbd_sock = srv_dir.join("nbd.sock");
+    let (effective_fault_schedule, eio_target_idx) =
+        build_http_fault_schedule(&cfg.faults, "wh", events.len())?;
     let srv_store = BlockStore::new(base_disk.as_ref().clone()).with_barrier_recording(false);
     let srv_nbd = NbdServerHandle::start(
         srv_nbd_sock.clone(),
         srv_store,
-        NbdServerOptions::default(),
+        NbdServerOptions {
+            export_name: "main".to_string(),
+            freeze_before_flush: None,
+            fault_schedule: effective_fault_schedule.clone(),
+        },
     )
     .await?;
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
@@ -3266,6 +4002,7 @@ async fn run_webhook_http_gate(
         )
         .await?;
         let mut cli_vm_cfg = VmConfig::new(assets.clone(), cli_nbd_sock, &cli_dir, cfg.accel);
+        cli_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
         cli_vm_cfg.memory_mb = 128;
         cli_vm_cfg.net = Some(VmNetConfig {
             node_id: 10,
@@ -3319,14 +4056,23 @@ async fn run_webhook_http_gate(
     };
 
     let mut attempts: Vec<WebhookAttempt> = Vec::new();
-    let mut op_flush_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
-    let mut post_init_flush_epoch = 0u64;
+    let mut op_trace_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
+    let mut post_init_trace_seq = 0u64;
+    let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
     let mut live_violations = Vec::new();
     let mut live_inconclusive = false;
 
     let live_res: Result<()> = async {
+        stamp_http_marker(
+            &mut srv_vm,
+            &srv_nbd,
+            "seed",
+            None,
+            MarkerFence::QuiesceInflight,
+        )
+        .await;
         start_service_stack(
             &mut srv_vm,
             &cfg.service,
@@ -3338,7 +4084,7 @@ async fn run_webhook_http_gate(
         .await?;
 
         let _ = srv_vm.trigger_writeback().await;
-        post_init_flush_epoch = srv_nbd.flushes_seen();
+        post_init_trace_seq = srv_nbd.with_store(|st| st.trace_seq());
         writes_before_workload = srv_nbd.writes_seen();
         if cfg.faults.power_cut {
             srv_nbd.set_barrier_recording(true);
@@ -3348,6 +4094,20 @@ async fn run_webhook_http_gate(
         let mut attempt_seq = 1u64;
 
         for (idx, ev) in events.iter().enumerate() {
+            let fence = if eio_target_idx == Some(idx) {
+                MarkerFence::DrainDataWriteback
+            } else {
+                MarkerFence::QuiesceInflight
+            };
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                &format!("wh:{idx}"),
+                Some(idx as u64),
+                fence,
+            )
+            .await;
+
             let mut_path = render_template(
                 &mut_path_tpl,
                 &[
@@ -3377,7 +4137,7 @@ async fn run_webhook_http_gate(
             }
 
             let att_before = attempts.len();
-            let flush_before = srv_nbd.flushes_seen();
+            let trace_before = srv_nbd.with_store(|st| st.trace_seq());
 
             let do_blackhole =
                 !do_enospc && can_test_idempotency && cfg.faults.network_chaos && idx == 1;
@@ -3549,9 +4309,26 @@ async fn run_webhook_http_gate(
                     .context("webhook gate ENOSPC release_disk failed")?;
             }
 
-            let flush_after = srv_nbd.flushes_seen();
-            op_flush_milestones.push((flush_before, flush_after, att_before, attempts.len()));
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                &format!("after_wh:{idx}"),
+                Some(idx as u64),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+            let trace_after = srv_nbd.with_store(|st| st.trace_seq());
+            op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
+
+        stamp_http_marker(
+            &mut srv_vm,
+            &srv_nbd,
+            "post_workload",
+            None,
+            MarkerFence::None,
+        )
+        .await;
 
         let all_ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
         let obs_res = {
@@ -3573,7 +4350,9 @@ async fn run_webhook_http_gate(
             }
         }
 
-        let _ = srv_vm.trigger_writeback().await;
+        if !srv_nbd.is_sticky_write_fault_active() {
+            let _ = srv_vm.trigger_writeback().await;
+        }
         if writes_after_workload == 0 {
             writes_after_workload = srv_nbd.writes_seen();
         }
@@ -3604,6 +4383,10 @@ async fn run_webhook_http_gate(
         .len();
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
+    let live_faults_expected = effective_fault_schedule.is_some();
+    let live_faults_injected = srv_store.metrics().faults_injected;
+    let first_fault_op_seq = srv_store.first_fault_op_seq();
+    let last_ok_barrier_op_seq = srv_store.last_ok_barrier_op_seq();
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
@@ -3612,6 +4395,7 @@ async fn run_webhook_http_gate(
             &tools_sha256,
             live_violations,
             "live_network",
+            None,
             None,
             false,
             false,
@@ -3628,6 +4412,10 @@ async fn run_webhook_http_gate(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            None,
+            replay_target,
             start,
         );
     }
@@ -3646,12 +4434,20 @@ async fn run_webhook_http_gate(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
             false,
+            0,
+            None,
+            0,
+            0,
             0,
             false,
             Some(format!(
-                "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD ext4 data disk (ensure DB/state path is listed in `data_mounts`)"
+                "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD {} data disk (ensure DB/state path is listed in `data_mounts`)",
+                cfg.fs_type.as_str()
             )),
+            replay_target,
             start,
         ));
     }
@@ -3677,10 +4473,17 @@ async fn run_webhook_http_gate(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
             false,
+            0,
+            None,
+            0,
+            0,
             0,
             live_inconclusive,
             explicit,
+            replay_target,
             start,
         ));
     }
@@ -3693,50 +4496,149 @@ async fn run_webhook_http_gate(
         snapshot: DurableSnapshot,
         attempts_at_cut: Vec<WebhookAttempt>,
         do_post_crash_retry: bool,
+        barrier_anchor: Option<BarrierAnchor>,
     }
 
     let mut candidates: Vec<WebhookCrashCandidate> = Vec::new();
     let mut seen_disks: BTreeSet<(String, String)> = BTreeSet::new();
 
+    // Filter by `trace_seq_before_flush > post_init_trace_seq` (fixes Wave 1 FUA-only barrier drop on wh #0!).
     let post_init_barriers: Vec<_> = srv_store
         .barriers()
         .iter()
-        .filter(|b| b.flush_epoch_after > post_init_flush_epoch)
+        .filter(|b| b.trace_seq_before_flush > post_init_trace_seq)
         .collect();
 
-    let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
-    let mut selected_indices = select_evenly_spaced(post_init_barriers.len(), max_barriers);
+    let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
     let mut replay_target_found = false;
-    if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
-        if let Some(pos) = post_init_barriers
-            .iter()
-            .position(|b| b.flush_epoch_after == target_f)
-        {
-            replay_target_found = true;
-            if !selected_indices.contains(&pos) {
-                selected_indices.push(pos);
-                selected_indices.sort_unstable();
+    let mut window_overflowed = false;
+    let mut anchored_window_captured = 0usize;
+    let mut selected_indices = if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
+        let max_win = if rt.max_window_barriers == 0 {
+            MAX_VERIFY_WINDOW_BARRIERS
+        } else {
+            rt.max_window_barriers
+        };
+        let (win, over) = match_barrier_window(
+            &post_init_barriers,
+            rt.barrier_anchor.as_ref(),
+            None,
+            rt.barrier_flush,
+            max_win,
+        );
+        anchored_window_captured = win.len();
+        window_overflowed = over;
+        replay_target_found = !win.is_empty();
+        win
+    } else {
+        let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
+        let mut sel = select_evenly_spaced(post_init_barriers.len(), max_barriers);
+        if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
+            if let Some(pos) = post_init_barriers
+                .iter()
+                .position(|b| b.flush_epoch_after == target_f)
+            {
+                replay_target_found = true;
+                if !sel.contains(&pos) {
+                    sel.push(pos);
+                    sel.sort_unstable();
+                }
             }
         }
+        sel
+    };
+
+    if is_verify_fix && window_overflowed {
+        return Ok(finalize_http_non_failure(
+            cfg,
+            "verify_fix_window",
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            srv_store.barriers().len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            anchored_window_captured,
+            0,
+            false,
+            Some(format!(
+                "anchored causal window captured {anchored_window_captured} barriers (exceeds --max-window-barriers); refusing to subsample verify-fix"
+            )),
+            replay_target,
+            start,
+        ));
     }
 
     let mut applied_torn_4k = false;
     let mut applied_keep_all = false;
     let mut total_volatile_ops_torn = 0usize;
+    let mut window_multipage_ops = 0usize;
+    let mut fua_writes_in_window = 0u64;
     for &b_idx in &selected_indices {
         let bar = post_init_barriers[b_idx];
-        let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
+        let feat = analyze_barrier(bar);
+        if feat.max_write_bytes > 4096 {
+            window_multipage_ops += 1;
+        }
+        if bar.is_fua {
+            fua_writes_in_window += 1;
+        }
+        let anchor = BarrierAnchor {
+            op_marker_id: bar.op_marker_id.clone(),
+            barrier_class: Some(feat.class.as_str().to_string()),
+            extent_hash: Some(format!("{:016x}", feat.extent_hash)),
+        };
+
         let mut cut_attempts = Vec::new();
-        for &(f_before, f_after, a_before, a_after) in &op_flush_milestones {
-            if f_after <= flush_before_bar {
-                cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
-            } else if f_before <= flush_before_bar {
-                for a in &attempts[a_before..a_after] {
-                    let mut c = a.clone();
-                    c.outcome = WebhookOutcome::Indeterminate {
-                        reason: format!("in-flight at NBD flush barrier #{}", bar.flush_epoch_after),
-                    };
-                    cut_attempts.push(c);
+        let marker_cut = bar.op_marker_id.as_deref().map(parse_op_marker_id);
+        match marker_cut {
+            Some(CausalTarget::Wh(wh_idx)) => {
+                for (m_idx, &(_, _, a_before, a_after)) in op_trace_milestones.iter().enumerate() {
+                    if m_idx < wh_idx {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    } else if m_idx == wh_idx {
+                        for a in &attempts[a_before..a_after] {
+                            let mut c = a.clone();
+                            c.outcome = WebhookOutcome::Indeterminate {
+                                reason: format!("in-flight at NBD barrier #{} ({})", bar.flush_epoch_after, bar.op_marker_id.as_deref().unwrap_or("wh")),
+                            };
+                            cut_attempts.push(c);
+                        }
+                    }
+                }
+            }
+            Some(CausalTarget::AfterWh(wh_idx)) => {
+                for (m_idx, &(_, _, a_before, a_after)) in op_trace_milestones.iter().enumerate() {
+                    if m_idx <= wh_idx {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    }
+                }
+            }
+            Some(CausalTarget::PostWorkload) => {
+                cut_attempts.extend(attempts.iter().cloned());
+            }
+            _ => {
+                for &(t_before, t_after, a_before, a_after) in &op_trace_milestones {
+                    if t_after <= bar.trace_seq_before_flush {
+                        cut_attempts.extend(attempts[a_before..a_after].iter().cloned());
+                    } else if t_before < bar.trace_seq_before_flush {
+                        for a in &attempts[a_before..a_after] {
+                            let mut c = a.clone();
+                            c.outcome = WebhookOutcome::Indeterminate {
+                                reason: format!("in-flight at NBD flush barrier #{}", bar.flush_epoch_after),
+                            };
+                            cut_attempts.push(c);
+                        }
+                    }
                 }
             }
         }
@@ -3788,11 +4690,20 @@ async fn run_webhook_http_gate(
                     snapshot: outcome.snapshot,
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
+                    barrier_anchor: Some(anchor.clone()),
                 });
             }
         }
     }
 
+    let final_feat = analyze_volatile_window(
+        srv_store.metrics().flushes + 1,
+        srv_store.durable_snapshot(),
+        srv_store.volatile_ops(),
+    );
+    if final_feat.max_write_bytes > 4096 {
+        window_multipage_ops += 1;
+    }
     let final_outcome = apply_crash(
         srv_store.durable_snapshot(),
         srv_store.volatile_ops(),
@@ -3807,7 +4718,13 @@ async fn run_webhook_http_gate(
         snapshot: final_outcome.snapshot,
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: can_test_idempotency,
+        barrier_anchor: Some(BarrierAnchor {
+            op_marker_id: Some("post_workload".to_string()),
+            barrier_class: Some(final_feat.class.as_str().to_string()),
+            extent_hash: Some(format!("{:016x}", final_feat.extent_hash)),
+        }),
     });
+    let _ = &mut selected_indices;
 
     let last_committed_evt: Option<PlannedWebhookEvent> = events
         .iter()
@@ -3837,6 +4754,8 @@ async fn run_webhook_http_gate(
         let disks_c = Arc::clone(&disks_arc);
         let sq_check_c = cfg.sqlite_integrity_check.clone();
         let accel_c = cfg.accel;
+        let fs_type_c = cfg.fs_type;
+        let allow_pre_err = live_faults_injected > 0;
         let retry_c = if cand.do_post_crash_retry {
             last_committed_evt.clone()
         } else {
@@ -3853,6 +4772,8 @@ async fn run_webhook_http_gate(
                 &disks_c,
                 sq_check_c.as_deref(),
                 accel_c,
+                fs_type_c,
+                allow_pre_err,
                 &work_dir,
                 cand.snapshot.clone(),
                 cand.attempts_at_cut.clone(),
@@ -3905,6 +4826,23 @@ async fn run_webhook_http_gate(
     }
 
     if let Some((cand, retry_key, viols)) = first_fail {
+        let mount_failed = viols.iter().any(|v| v.kind == ViolationKind::MountFailure);
+        let fiemap_attr = if !mount_failed && cfg.fs_type == FsType::Ext4 && live_faults_injected > 0
+        {
+            run_forensic_fiemap_attribution(
+                assets,
+                cfg.accel,
+                cfg.fs_type,
+                &cand.snapshot,
+                live_faults_injected,
+                first_fault_op_seq,
+                last_ok_barrier_op_seq,
+                mount_end_op_seq,
+            )
+            .await
+        } else {
+            None
+        };
         let patch = if cand.snapshot.dirty_sector_count() <= 150_000 {
             Some(CowDiskPatch::from_snapshot(&cand.snapshot)?)
         } else {
@@ -3918,6 +4856,7 @@ async fn run_webhook_http_gate(
             viols,
             &cand.label,
             Some(cand.flush_num),
+            cand.barrier_anchor,
             cand.is_torn_4k,
             cand.is_keep_all,
             patch,
@@ -3933,6 +4872,10 @@ async fn run_webhook_http_gate(
             srv_store.barriers_dropped(),
             srv_store.volatile_bytes_evicted(),
             srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            fiemap_attr,
+            replay_target,
             start,
         );
     }
@@ -3945,21 +4888,24 @@ async fn run_webhook_http_gate(
                 "replay captured 0 post-init NBD flush barriers — cannot verify barrier_flush_* fix"
                     .to_string(),
             );
-        } else if let Some(target_f) = rt
-            .barrier_flush
-            .filter(|_| !replay_target_found && selected_indices.len() < post_init_barriers.len())
-        {
-            explicit_inconclusive = Some(format!(
-                "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
-                selected_indices.len(),
-                post_init_barriers.len()
-            ));
-        } else if rt.require_torn_4k && !applied_torn_4k {
+        } else if !rt.verify_fix_mode {
+            if let Some(target_f) = rt
+                .barrier_flush
+                .filter(|_| !replay_target_found && selected_indices.len() < post_init_barriers.len())
+            {
+                explicit_inconclusive = Some(format!(
+                    "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
+                    selected_indices.len(),
+                    post_init_barriers.len()
+                ));
+            }
+        }
+        if explicit_inconclusive.is_none() && rt.require_torn_4k && !applied_torn_4k {
             explicit_inconclusive = Some(
                 "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
                     .to_string(),
             );
-        } else if rt.require_keep_all && !applied_keep_all {
+        } else if explicit_inconclusive.is_none() && rt.require_keep_all && !applied_keep_all {
             explicit_inconclusive = Some(
                 "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
                     .to_string(),
@@ -3980,10 +4926,17 @@ async fn run_webhook_http_gate(
         srv_store.barriers_dropped(),
         srv_store.volatile_bytes_evicted(),
         srv_store.trace_events_dropped(),
+        live_faults_expected,
+        live_faults_injected,
         require_torn_ops,
         total_volatile_ops_torn,
+        Some(window_multipage_ops),
+        fua_writes_in_window,
+        anchored_window_captured,
+        selected_indices.len(),
         any_inconc,
         explicit_inconclusive,
+        replay_target,
         start,
     ))
 }
@@ -3996,6 +4949,8 @@ async fn evaluate_webhook_recovery_candidate(
     disks: &ResolvedServiceDisks,
     sqlite_integrity_check: Option<&str>,
     accel: VmAccel,
+    fs_type: FsType,
+    allow_preexisting_fs_errors: bool,
     work_dir: &Path,
     crashed_snapshot: DurableSnapshot,
     mut cut_attempts: Vec<WebhookAttempt>,
@@ -4004,10 +4959,20 @@ async fn evaluate_webhook_recovery_candidate(
 ) -> Result<(Vec<Violation>, bool)> {
     std::fs::create_dir_all(work_dir)?;
     let nbd_sock = work_dir.join("nbd.sock");
+    let pre_mount_fs_errors = crashed_snapshot
+        .read_fs_superblock_health()
+        .map(|h| u64::from(h.error_count))
+        .unwrap_or(0);
+    let allowed_baseline = if allow_preexisting_fs_errors {
+        pre_mount_fs_errors
+    } else {
+        0
+    };
     let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot());
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
 
     let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
     vm_cfg.tools_disk = disks.tools_disk.clone();
     vm_cfg.container_disks = disks.container_disks.clone();
@@ -4031,7 +4996,8 @@ async fn evaluate_webhook_recovery_candidate(
             violations.push(Violation {
                 kind: ViolationKind::MountFailure,
                 message: format!(
-                    "ext4 mount failed after power-cut at {phase}: {:?}",
+                    "{} mount failed after power-cut at {phase}: {:?}",
+                    fs_type.as_str(),
                     ready.mount_err
                 ),
             });
@@ -4039,13 +5005,11 @@ async fn evaluate_webhook_recovery_candidate(
         }
 
         if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
-            if let Ok((ro, errs)) = vm.ext4_health().await {
-                if ro || errs > 0 {
+            if let Ok(fh) = vm.fs_health().await {
+                if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {
                         kind: ViolationKind::IntegrityCorruption,
-                        message: format!(
-                            "ext4 health degraded during restart at {phase} (remounted_ro={ro}, ext4_errors_count={errs})"
-                        ),
+                        message: format!("data fs degraded during restart at {phase}: {msg}"),
                     });
                 }
             }
@@ -4176,16 +5140,13 @@ async fn evaluate_webhook_recovery_candidate(
                 .any(|a| matches!(a.outcome, WebhookOutcome::Committed));
             match vm.sqlite_verify_integrity_only(&db_rel).await {
                 Ok(sv) => {
-                    if (has_committed && !sv.db_exists)
-                        || !sv.integrity_ok
-                        || sv.remounted_ro
-                        || sv.ext4_errors_count > 0
-                    {
+                    let bad_fs = check_post_fs_health(&sv.fs_health, allowed_baseline);
+                    if (has_committed && !sv.db_exists) || !sv.integrity_ok || bad_fs.is_some() {
                         violations.push(Violation {
                             kind: ViolationKind::IntegrityCorruption,
                             message: format!(
-                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} remounted_ro={} ext4_errs={}",
-                                sv.db_exists, sv.integrity_output, sv.remounted_ro, sv.ext4_errors_count
+                                "sqlite PRAGMA integrity_check failed for {db_rel:?} at {phase}: db_exists={} out={} fs_health={:?}",
+                                sv.db_exists, sv.integrity_output, bad_fs
                             ),
                         });
                     }
@@ -4201,21 +5162,19 @@ async fn evaluate_webhook_recovery_candidate(
             }
         }
 
-        match vm.ext4_health().await {
-            Ok((ro, errs)) => {
-                if ro || errs > 0 {
+        match vm.fs_health().await {
+            Ok(fh) => {
+                if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {
                         kind: ViolationKind::IntegrityCorruption,
-                        message: format!(
-                            "ext4 health degraded at {phase}: remounted_ro={ro}, ext4_errors_count={errs}"
-                        ),
+                        message: format!("data fs health degraded at {phase}: {msg}"),
                     });
                 }
             }
             Err(e) => {
                 violations.push(Violation {
                     kind: ViolationKind::RecoveryHealthViolation,
-                    message: format!("ext4_health RPC failed at {phase}: {e:#}"),
+                    message: format!("fs_health RPC failed at {phase}: {e:#}"),
                 });
             }
         }

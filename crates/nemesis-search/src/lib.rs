@@ -1,4 +1,4 @@
-use nemesis_nbd::{CrashPolicy, PreFlushBarrier, Tear4kPattern};
+use nemesis_nbd::{CrashPolicy, DurableSnapshot, PreFlushBarrier, Tear4kPattern, VolatileOp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
@@ -20,6 +20,17 @@ pub enum BarrierClass {
     FreshSmall,
 }
 
+impl BarrierClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BarrierClass::InPlaceMultiPage => "in_place_multi_page",
+            BarrierClass::FreshMultiPage => "fresh_multi_page",
+            BarrierClass::InPlaceSmall => "in_place_small",
+            BarrierClass::FreshSmall => "fresh_small",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultFamily {
@@ -27,6 +38,7 @@ pub enum FaultFamily {
     Torn4kTail,
     Torn4kPrefix,
     DropAll,
+    KeepAll,
     Reorder,
     Torn512,
 }
@@ -42,7 +54,10 @@ impl FaultFamily {
                     BarrierClass::InPlaceMultiPage | BarrierClass::FreshMultiPage
                 )
             }
-            FaultFamily::DropAll | FaultFamily::Reorder | FaultFamily::Torn512 => true,
+            FaultFamily::DropAll
+            | FaultFamily::KeepAll
+            | FaultFamily::Reorder
+            | FaultFamily::Torn512 => true,
         }
     }
 
@@ -65,6 +80,7 @@ impl FaultFamily {
                 pattern: Tear4kPattern::InOrderPrefix,
             },
             FaultFamily::DropAll => CrashPolicy::DropAllUnflushed,
+            FaultFamily::KeepAll => CrashPolicy::KeepAllUnflushed,
             FaultFamily::Reorder => CrashPolicy::ReorderSubset { keep_prob_pct: p },
             FaultFamily::Torn512 => CrashPolicy::TornWrite {
                 keep_prob_pct: 75,
@@ -96,6 +112,20 @@ pub struct BarrierFeatures {
 }
 
 pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
+    analyze_volatile_window(
+        barrier.flush_epoch_after,
+        &barrier.durable_before_flush,
+        &barrier.volatile_before_flush,
+    )
+}
+
+/// Analyze any `(durable_snapshot, volatile_ops)` window — works identically for captured
+/// `PreFlushBarrier`s and trailing post-workload volatile tails.
+pub fn analyze_volatile_window(
+    flush_epoch_after: u64,
+    durable_snap: &DurableSnapshot,
+    volatile_ops: &[VolatileOp],
+) -> BarrierFeatures {
     let mut max_write_bytes = 0u32;
     let mut total_write_bytes = 0u64;
     let mut inplace_sectors = 0usize;
@@ -105,8 +135,7 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
     let mut has_any_multipage = false;
     let mut has_any_inplace = false;
 
-    let durable_snap = &barrier.durable_before_flush;
-    for op in &barrier.volatile_before_flush {
+    for op in volatile_ops {
         // Inspect ACTUAL remaining sectors via `for_each_sector` (immune to stale `op.offset`/`op.len`
         // after FUA `prune_range()`!) and evaluate multi-page & in-place properties PER-OP.
         let mut op_sectors = 0usize;
@@ -177,7 +206,7 @@ pub fn analyze_barrier(barrier: &PreFlushBarrier) -> BarrierFeatures {
     };
 
     BarrierFeatures {
-        flush_epoch_after: barrier.flush_epoch_after,
+        flush_epoch_after,
         class,
         max_write_bytes,
         total_write_bytes,
@@ -369,10 +398,466 @@ pub fn prior_for_disk_arm(class: BarrierClass, fault: FaultFamily) -> f64 {
         FaultFamily::Torn4kHead | FaultFamily::Torn4kTail => 2.5,
         FaultFamily::Torn4kPrefix => 2.0,
         FaultFamily::DropAll => 1.8,
+        FaultFamily::KeepAll => 1.5,
         FaultFamily::Reorder => 1.2,
         FaultFamily::Torn512 => 1.0,
     };
     class_w * fault_w
+}
+
+// =============================================================================
+// Wave 2: Multi-Modal Cost-Aware Bounded-Prior UCB1 Scheduler
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultModality {
+    CowAmnesia,
+    LiveIoFault,
+    Enospc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSurface {
+    InPlaceMultiPage,
+    FreshMultiPage,
+    InPlaceSmall,
+    FreshSmall,
+    FiemapWal,
+    FiemapManifest,
+    FiemapData,
+    WorkloadOp,
+}
+
+impl From<BarrierClass> for TargetSurface {
+    fn from(c: BarrierClass) -> Self {
+        match c {
+            BarrierClass::InPlaceMultiPage => TargetSurface::InPlaceMultiPage,
+            BarrierClass::FreshMultiPage => TargetSurface::FreshMultiPage,
+            BarrierClass::InPlaceSmall => TargetSurface::InPlaceSmall,
+            BarrierClass::FreshSmall => TargetSurface::FreshSmall,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiModalFaultKind {
+    Torn4kHead,
+    Torn4kTail,
+    Torn4kPrefix,
+    DropAll,
+    KeepAll,
+    Reorder,
+    Torn512,
+    WriteEio,
+    FlushEio,
+    ReadEio,
+    Enospc,
+}
+
+impl MultiModalFaultKind {
+    pub fn modality(self) -> FaultModality {
+        match self {
+            Self::Torn4kHead
+            | Self::Torn4kTail
+            | Self::Torn4kPrefix
+            | Self::DropAll
+            | Self::KeepAll
+            | Self::Reorder
+            | Self::Torn512 => FaultModality::CowAmnesia,
+            Self::WriteEio | Self::FlushEio | Self::ReadEio => FaultModality::LiveIoFault,
+            Self::Enospc => FaultModality::Enospc,
+        }
+    }
+
+    /// Expected VM boots consumed by executing a probe of this fault kind.
+    pub fn boot_cost(self) -> u64 {
+        match self.modality() {
+            FaultModality::CowAmnesia => 1,
+            FaultModality::LiveIoFault | FaultModality::Enospc => 2,
+        }
+    }
+
+    pub fn to_cow_family(self) -> Option<FaultFamily> {
+        match self {
+            Self::Torn4kHead => Some(FaultFamily::Torn4kHead),
+            Self::Torn4kTail => Some(FaultFamily::Torn4kTail),
+            Self::Torn4kPrefix => Some(FaultFamily::Torn4kPrefix),
+            Self::DropAll => Some(FaultFamily::DropAll),
+            Self::KeepAll => Some(FaultFamily::KeepAll),
+            Self::Reorder => Some(FaultFamily::Reorder),
+            Self::Torn512 => Some(FaultFamily::Torn512),
+            Self::WriteEio | Self::FlushEio | Self::ReadEio | Self::Enospc => None,
+        }
+    }
+
+    pub fn is_applicable_to(self, surface: TargetSurface) -> bool {
+        match self {
+            Self::Torn4kHead | Self::Torn4kTail | Self::Torn4kPrefix => {
+                matches!(
+                    surface,
+                    TargetSurface::InPlaceMultiPage | TargetSurface::FreshMultiPage
+                )
+            }
+            Self::DropAll | Self::KeepAll | Self::Reorder | Self::Torn512 => matches!(
+                surface,
+                TargetSurface::InPlaceMultiPage
+                    | TargetSurface::FreshMultiPage
+                    | TargetSurface::InPlaceSmall
+                    | TargetSurface::FreshSmall
+            ),
+            Self::WriteEio | Self::FlushEio => matches!(
+                surface,
+                TargetSurface::FiemapWal
+                    | TargetSurface::FiemapManifest
+                    | TargetSurface::FiemapData
+                    | TargetSurface::InPlaceMultiPage
+                    | TargetSurface::InPlaceSmall
+                    | TargetSurface::FreshMultiPage
+            ),
+            Self::ReadEio => matches!(
+                surface,
+                TargetSurface::FiemapWal | TargetSurface::FiemapData
+            ),
+            Self::Enospc => matches!(surface, TargetSurface::WorkloadOp),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MultiModalArm {
+    pub surface: TargetSurface,
+    pub fault: MultiModalFaultKind,
+}
+
+impl SearchArm for MultiModalArm {}
+
+/// Lightweight FIEMAP physical extent hint for classifying Boot-1 writes & reads by file role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiemapExtentHint {
+    pub rel_path: String,
+    pub surface: TargetSurface,
+    pub logical_offset: u64,
+    pub physical_start_sector: u64,
+    pub physical_len_sectors: u64,
+}
+
+/// Classify a file path inside `/mnt/data` into its semantic storage role.
+pub fn classify_file_role(rel_path: &str, size_bytes: u64) -> TargetSurface {
+    let lower = rel_path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.contains("pg_wal/")
+        || lower.contains("wal")
+        || lower.ends_with(".journal")
+        || lower.ends_with("-journal")
+        || lower.ends_with(".log")
+        || lower.contains("/log/")
+    {
+        return TargetSurface::FiemapWal;
+    }
+    if base.starts_with("manifest")
+        || base == "current"
+        || base.ends_with(".meta")
+        || base.ends_with(".control")
+        || base == "pg_control"
+        || base.ends_with("lock")
+        || (size_bytes > 0 && size_bytes <= 8192 && base.contains("meta"))
+    {
+        return TargetSurface::FiemapManifest;
+    }
+    TargetSurface::FiemapData
+}
+
+/// Strictly bounded prior `p_a in [0.25, 0.95]` (returns `0.0` for inapplicable pairs).
+pub fn prior_for_multimodal_arm(surface: TargetSurface, fault: MultiModalFaultKind) -> f64 {
+    if !fault.is_applicable_to(surface) {
+        return 0.0;
+    }
+    let raw: f64 = match (surface, fault) {
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::Torn4kHead) => 0.95,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::Torn4kTail) => 0.93,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::Torn4kPrefix) => 0.90,
+        (TargetSurface::FiemapWal, MultiModalFaultKind::FlushEio) => 0.90,
+        (TargetSurface::FiemapManifest, MultiModalFaultKind::FlushEio) => 0.88,
+        (TargetSurface::FiemapData, MultiModalFaultKind::WriteEio) => 0.85,
+        (TargetSurface::FiemapWal, MultiModalFaultKind::WriteEio) => 0.84,
+        (TargetSurface::FiemapManifest, MultiModalFaultKind::WriteEio) => 0.82,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::DropAll) => 0.82,
+        (TargetSurface::WorkloadOp, MultiModalFaultKind::Enospc) => 0.80,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::DropAll) => 0.78,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::KeepAll) => 0.75,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::Torn4kHead) => 0.74,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::Torn4kTail) => 0.72,
+        (TargetSurface::FiemapData, MultiModalFaultKind::ReadEio) => 0.70,
+        (TargetSurface::FiemapWal, MultiModalFaultKind::ReadEio) => 0.68,
+        (TargetSurface::FiemapData, MultiModalFaultKind::FlushEio) => 0.68,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::WriteEio) => 0.75,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::FlushEio) => 0.78,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::WriteEio) => 0.70,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::FlushEio) => 0.72,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::WriteEio) => 0.64,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::FlushEio) => 0.66,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::Torn4kPrefix) => 0.65,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::DropAll) => 0.62,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::KeepAll) => 0.58,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::KeepAll) => 0.55,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::Torn512) => 0.52,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::Reorder) => 0.50,
+        (TargetSurface::InPlaceMultiPage, MultiModalFaultKind::Torn512) => 0.48,
+        (TargetSurface::FreshSmall, MultiModalFaultKind::DropAll) => 0.45,
+        (TargetSurface::InPlaceSmall, MultiModalFaultKind::Reorder) => 0.42,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::Reorder) => 0.40,
+        (TargetSurface::FreshMultiPage, MultiModalFaultKind::Torn512) => 0.38,
+        (TargetSurface::FreshSmall, MultiModalFaultKind::KeepAll) => 0.35,
+        (TargetSurface::FreshSmall, MultiModalFaultKind::Torn512) => 0.32,
+        (TargetSurface::FreshSmall, MultiModalFaultKind::Reorder) => 0.30,
+        _ => 0.30,
+    };
+    raw.clamp(0.25, 0.95)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProbeOutcome {
+    Evaluated {
+        novelty_hash: u64,
+        structural_signal: u64,
+        bug_found: bool,
+        boot_cost: u64,
+    },
+    Deduped,
+    Inconclusive {
+        boot_cost: u64,
+        is_kernel_quirk: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultiModalArmStats {
+    pub pulls: u64,
+    pub total_reward: f64,
+    pub prior: f64,
+    pub bugs_found: u64,
+    pub quirk_hits: u64,
+    pub boots_spent: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiModalSearchSummary {
+    pub total_pulls: u64,
+    pub boots_spent: u64,
+    pub live_boots_spent: u64,
+    pub unique_novelties: usize,
+    pub bugs_found: u64,
+    pub quirk_hits: u64,
+    pub modality_pulls: BTreeMap<String, u64>,
+    pub arm_pulls: BTreeMap<String, u64>,
+}
+
+/// Boot-Cost-Aware Bounded-Prior UCB1 Scheduler with live-modality budget cap,
+/// anti-starvation cold-start floor, and `KernelFsQuirk` dampening.
+pub struct CostAwareUcb1Scheduler {
+    arms: Vec<MultiModalArm>,
+    stats: HashMap<MultiModalArm, MultiModalArmStats>,
+    modality_pulls: HashMap<FaultModality, u64>,
+    seen_novelties: BTreeSet<u64>,
+    total_budget_boots: u64,
+    live_budget_boots: u64,
+    boots_spent: u64,
+    live_boots_spent: u64,
+    total_pulls: u64,
+    bugs_found: u64,
+    quirk_hits: u64,
+    exploration_c: f64,
+    kappa: f64,
+    cost_alpha: f64,
+}
+
+impl CostAwareUcb1Scheduler {
+    pub fn new(
+        arms_with_priors: Vec<(MultiModalArm, f64)>,
+        total_budget_boots: u64,
+        live_budget_pct: u8,
+        exploration_c: f64,
+    ) -> Self {
+        let mut arms = Vec::with_capacity(arms_with_priors.len());
+        let mut stats = HashMap::with_capacity(arms_with_priors.len());
+        for (arm, raw_prior) in arms_with_priors {
+            let prior = sanitize_nonneg_finite(raw_prior, 0.30).clamp(0.25, 0.95);
+            if let std::collections::hash_map::Entry::Vacant(e) = stats.entry(arm) {
+                arms.push(arm);
+                e.insert(MultiModalArmStats {
+                    prior,
+                    ..Default::default()
+                });
+            }
+        }
+        let pct = u64::from(live_budget_pct.min(100));
+        let live_budget_boots = (total_budget_boots * pct) / 100;
+        Self {
+            arms,
+            stats,
+            modality_pulls: HashMap::new(),
+            seen_novelties: BTreeSet::new(),
+            total_budget_boots,
+            live_budget_boots,
+            boots_spent: 0,
+            live_boots_spent: 0,
+            total_pulls: 0,
+            bugs_found: 0,
+            quirk_hits: 0,
+            exploration_c: sanitize_nonneg_finite(exploration_c, 1.414),
+            kappa: 2.0,
+            cost_alpha: 0.5,
+        }
+    }
+
+    pub fn remaining_boots(&self) -> u64 {
+        self.total_budget_boots.saturating_sub(self.boots_spent)
+    }
+
+    pub fn remaining_live_boots(&self) -> u64 {
+        self.live_budget_boots.saturating_sub(self.live_boots_spent)
+    }
+
+    pub fn boots_spent(&self) -> u64 {
+        self.boots_spent
+    }
+
+    pub fn select(&self, available: Option<&[MultiModalArm]>) -> Option<MultiModalArm> {
+        let candidates: &[MultiModalArm] = available.unwrap_or(&self.arms);
+        if candidates.is_empty() {
+            return None;
+        }
+        let rem_total = self.remaining_boots();
+        if rem_total == 0 {
+            return None;
+        }
+        let rem_live = self.remaining_live_boots();
+        let ln_total = ((self.boots_spent + 2) as f64).ln();
+        let cold_window_limit = (self.total_budget_boots / 2).min(12);
+        let cold_active = self.total_budget_boots >= 10 && self.boots_spent < cold_window_limit;
+
+        let mut best: Option<(MultiModalArm, f64)> = None;
+        for &arm in candidates {
+            let cost = arm.fault.boot_cost();
+            if cost > rem_total {
+                continue;
+            }
+            let modality = arm.fault.modality();
+            if modality != FaultModality::CowAmnesia && cost > rem_live {
+                continue;
+            }
+            let Some(st) = self.stats.get(&arm) else {
+                continue;
+            };
+            let denom = (st.pulls as f64) + self.kappa;
+            let mu_post = (self.kappa * st.prior + st.total_reward) / denom;
+            let ucb = self.exploration_c * (ln_total / denom).sqrt();
+            let beta_cold = if cold_active
+                && self.modality_pulls.get(&modality).copied().unwrap_or(0) == 0
+            {
+                1.0
+            } else {
+                0.0
+            };
+            let cost_denom = (cost as f64).powf(self.cost_alpha);
+            let quirk_damp = 1.0 / (1.0 + st.quirk_hits as f64);
+            let score = ((mu_post + ucb + beta_cold) / cost_denom) * quirk_damp;
+
+            if best.is_none_or(|(b_arm, b_s)| match score.total_cmp(&b_s) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => arm < b_arm,
+                std::cmp::Ordering::Less => false,
+            }) {
+                best = Some((arm, score));
+            }
+        }
+        best.map(|(a, _)| a)
+    }
+
+    pub fn observe(&mut self, arm: &MultiModalArm, outcome: ProbeOutcome) -> f64 {
+        if !self.stats.contains_key(arm) {
+            return 0.0;
+        }
+        let modality = arm.fault.modality();
+        let (reward, boot_cost, bug_found, is_quirk) = match outcome {
+            ProbeOutcome::Evaluated {
+                novelty_hash,
+                structural_signal,
+                bug_found,
+                boot_cost,
+            } => {
+                let mut r = 0.0;
+                if self.seen_novelties.insert(novelty_hash) {
+                    r += 1.0;
+                }
+                if structural_signal > 0 {
+                    r += (0.25 * (structural_signal as f64).ln_1p()).min(0.75);
+                }
+                if bug_found {
+                    r += 5.0;
+                }
+                (r, boot_cost, bug_found, false)
+            }
+            ProbeOutcome::Deduped => (0.0, 0, false, false),
+            ProbeOutcome::Inconclusive {
+                boot_cost,
+                is_kernel_quirk,
+            } => (0.0, boot_cost, false, is_kernel_quirk),
+        };
+
+        self.total_pulls += 1;
+        self.boots_spent += boot_cost;
+        if modality != FaultModality::CowAmnesia {
+            self.live_boots_spent += boot_cost;
+        }
+        if boot_cost > 0 {
+            *self.modality_pulls.entry(modality).or_insert(0) += 1;
+        }
+        if bug_found {
+            self.bugs_found += 1;
+        }
+        if is_quirk {
+            self.quirk_hits += 1;
+        }
+        if let Some(st) = self.stats.get_mut(arm) {
+            st.pulls += 1;
+            st.total_reward += reward;
+            st.boots_spent += boot_cost;
+            if bug_found {
+                st.bugs_found += 1;
+            }
+            if is_quirk {
+                st.quirk_hits += 1;
+            }
+        }
+        reward
+    }
+
+    pub fn summary(&self) -> MultiModalSearchSummary {
+        let mut arm_pulls = BTreeMap::new();
+        for (arm, st) in &self.stats {
+            if st.pulls > 0 {
+                arm_pulls.insert(format!("{:?}/{:?}", arm.surface, arm.fault), st.pulls);
+            }
+        }
+        let mut modality_pulls = BTreeMap::new();
+        for (m, c) in &self.modality_pulls {
+            modality_pulls.insert(format!("{m:?}"), *c);
+        }
+        MultiModalSearchSummary {
+            total_pulls: self.total_pulls,
+            boots_spent: self.boots_spent,
+            live_boots_spent: self.live_boots_spent,
+            unique_novelties: self.seen_novelties.len(),
+            bugs_found: self.bugs_found,
+            quirk_hits: self.quirk_hits,
+            modality_pulls,
+            arm_pulls,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +957,84 @@ mod tests {
             sched.observe_dedup(&a_high);
         }
         assert_eq!(sched.select(None), Some(a_low));
+    }
+
+    #[test]
+    fn multimodal_ucb1_cost_budget_antistarvation_and_quirk_dampening() {
+        let cow = MultiModalArm {
+            surface: TargetSurface::InPlaceMultiPage,
+            fault: MultiModalFaultKind::Torn4kHead,
+        };
+        let eio = MultiModalArm {
+            surface: TargetSurface::FiemapWal,
+            fault: MultiModalFaultKind::FlushEio,
+        };
+        let enospc = MultiModalArm {
+            surface: TargetSurface::WorkloadOp,
+            fault: MultiModalFaultKind::Enospc,
+        };
+        assert_eq!(
+            prior_for_multimodal_arm(TargetSurface::InPlaceSmall, MultiModalFaultKind::Torn4kHead),
+            0.0
+        );
+        assert!(prior_for_multimodal_arm(cow.surface, cow.fault) <= 0.95);
+        assert!(prior_for_multimodal_arm(enospc.surface, enospc.fault) >= 0.25);
+
+        let mut sched = CostAwareUcb1Scheduler::new(
+            vec![
+                (cow, prior_for_multimodal_arm(cow.surface, cow.fault)),
+                (eio, prior_for_multimodal_arm(eio.surface, eio.fault)),
+                (enospc, prior_for_multimodal_arm(enospc.surface, enospc.fault)),
+            ],
+            12,
+            45, // floor(12 * 45 / 100) = 5 live boots max -> at most 2 two-boot live trials!
+            1.414,
+        );
+
+        let mut seen_modalities = BTreeSet::new();
+        for step in 0..6 {
+            let arm = sched.select(None).unwrap();
+            seen_modalities.insert(arm.fault.modality());
+            if arm == eio {
+                // Simulate repeated ext4 KernelFsQuirk on eio -> must dampen and never count as bug
+                sched.observe(
+                    &arm,
+                    ProbeOutcome::Inconclusive {
+                        boot_cost: arm.fault.boot_cost(),
+                        is_kernel_quirk: true,
+                    },
+                );
+            } else {
+                sched.observe(
+                    &arm,
+                    ProbeOutcome::Evaluated {
+                        novelty_hash: 100 + step,
+                        structural_signal: 1,
+                        bug_found: false,
+                        boot_cost: arm.fault.boot_cost(),
+                    },
+                );
+            }
+        }
+        // All 3 modalities got probed during cold start!
+        assert_eq!(seen_modalities.len(), 3);
+        let sum = sched.summary();
+        assert!(sum.live_boots_spent <= 5);
+        assert_eq!(sum.bugs_found, 0);
+        assert!(sum.quirk_hits >= 1);
+        // Once live budget is exhausted (4 spent, 1 left < 2 boot cost), scheduler only picks CoW arms!
+        while let Some(arm) = sched.select(None) {
+            assert_eq!(arm.fault.modality(), FaultModality::CowAmnesia);
+            sched.observe(
+                &arm,
+                ProbeOutcome::Evaluated {
+                    novelty_hash: 500 + sched.boots_spent(),
+                    structural_signal: 0,
+                    bug_found: false,
+                    boot_cost: 1,
+                },
+            );
+        }
+        assert_eq!(sched.remaining_boots(), 0);
     }
 }

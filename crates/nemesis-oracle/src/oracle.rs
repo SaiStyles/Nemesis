@@ -1,4 +1,9 @@
-use crate::schema::FailureSignature;
+use crate::schema::{FailureSignature, FsType};
+use nemesis_nbd::DurableSnapshot;
+use nemesis_protocol::{
+    FileExtentMap, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_UNKNOWN,
+    FIEMAP_EXTENT_UNWRITTEN,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +109,31 @@ pub fn evaluate_oracles_full(
     in_flight: Option<&InFlightTx>,
     recovered: &BTreeMap<String, String>,
 ) -> OracleVerdict {
+    evaluate_oracles_with_ambiguous(
+        mount_ok,
+        mount_err,
+        integrity_ok,
+        integrity_output,
+        acknowledged,
+        deleted,
+        in_flight,
+        &[],
+        recovered,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_oracles_with_ambiguous(
+    mount_ok: bool,
+    mount_err: Option<String>,
+    integrity_ok: bool,
+    integrity_output: String,
+    acknowledged: &BTreeMap<String, String>,
+    deleted: &BTreeSet<String>,
+    in_flight: Option<&InFlightTx>,
+    ambiguous_ops: &[InFlightTx],
+    recovered: &BTreeMap<String, String>,
+) -> OracleVerdict {
     let mut violations = Vec::new();
     let mut missing_keys = Vec::new();
     let mut mismatched_values = Vec::new();
@@ -115,7 +145,7 @@ pub fn evaluate_oracles_full(
         violations.push(Violation {
             kind: ViolationKind::MountFailure,
             message: format!(
-                "ext4 mount failed after power-cut: {}",
+                "data filesystem mount failed after power-cut: {}",
                 mount_err.as_deref().unwrap_or("unknown error")
             ),
         });
@@ -128,20 +158,25 @@ pub fn evaluate_oracles_full(
         }
 
         let in_flight_del = in_flight.and_then(|tx| tx.delete_key.as_deref());
+        let is_ambiguous_del = |k: &str| {
+            in_flight_del == Some(k)
+                || ambiguous_ops
+                    .iter()
+                    .any(|tx| tx.delete_key.as_deref() == Some(k))
+        };
+        let matches_ambiguous_put = |k: &str, actual_v: &str| {
+            in_flight.is_some_and(|tx| tx.put.0 == k && tx.put.1 == actual_v)
+                || ambiguous_ops
+                    .iter()
+                    .any(|tx| tx.put.0 == k && tx.put.1 == actual_v)
+        };
 
         for (k, expected_v) in acknowledged {
-            // An interrupted in-flight overwrite of an existing durable key may legally recover
-            // as EITHER the prior acknowledged value OR the new in-flight value (never missing or torn).
-            let in_flight_alt = in_flight
-                .filter(|tx| tx.put.0 == *k)
-                .map(|tx| tx.put.1.as_str());
-
-            // If this key is being deleted by an interrupted in-flight transaction, it may legally
-            // be absent (tx committed) OR retain its prior acknowledged value (tx rolled back)
-            // OR hold `in_flight_alt` when the same tx both put and deleted `k`.
-            if in_flight_del == Some(k.as_str()) {
+            // If this key is being deleted by an interrupted in-flight or EIO-ambiguous tx,
+            // it may legally be absent OR retain its prior acknowledged value OR hold a candidate value.
+            if is_ambiguous_del(k) {
                 if let Some(actual_v) = recovered.get(k) {
-                    if actual_v != expected_v && Some(actual_v.as_str()) != in_flight_alt {
+                    if actual_v != expected_v && !matches_ambiguous_put(k, actual_v) {
                         mismatched_values.push(make_mismatch(k, expected_v, actual_v));
                     }
                 }
@@ -151,7 +186,7 @@ pub fn evaluate_oracles_full(
             match recovered.get(k) {
                 None => missing_keys.push(k.clone()),
                 Some(actual_v)
-                    if actual_v != expected_v && Some(actual_v.as_str()) != in_flight_alt =>
+                    if actual_v != expected_v && !matches_ambiguous_put(k, actual_v) =>
                 {
                     mismatched_values.push(make_mismatch(k, expected_v, actual_v));
                 }
@@ -159,26 +194,18 @@ pub fn evaluate_oracles_full(
             }
         }
 
-        // If an in-flight write targeted a brand-new key not in `acknowledged`, it may be absent
-        // OR equal to `tx.put.1`, but if present with torn/corrupted bytes, flag it!
-        if let Some(tx) = in_flight {
+        // Check brand-new keys targeted by in_flight or ambiguous_ops (may be absent OR exact candidate, never torn).
+        let mut check_ambiguous_tx = |tx: &InFlightTx, check_atomicity: bool| {
             let (ik, iv) = &tx.put;
             if !acknowledged.contains_key(ik) {
                 if let Some(actual_v) = recovered.get(ik) {
-                    if actual_v != iv {
+                    if !matches_ambiguous_put(ik, actual_v) {
                         mismatched_values.push(make_mismatch(ik, iv, actual_v));
                     }
                 }
             }
 
-            // Multi-statement SQL transaction atomicity check: if a transaction both inserts/updates `ik`
-            // (with a distinguishable new value) AND deletes an existing acknowledged key `dk != ik`,
-            // both effects must be all-or-nothing after recovery!
-            // Guard:
-            // - `put_applied && !del_applied` is always a real half-commit whenever DB opened/returned rows.
-            // - `!put_applied && del_applied` is gated on `integrity_ok && missing_keys.is_empty()` so
-            //   broader durability loss (`LostAcknowledgedWrite`) or corruption isn't misclassified as NonAtomicTransaction.
-            if integrity_ok || !recovered.is_empty() {
+            if check_atomicity && (integrity_ok || !recovered.is_empty()) {
                 if let Some(dk) = &tx.delete_key {
                     if dk != ik && acknowledged.contains_key(dk) {
                         let put_distinguishable = acknowledged
@@ -199,11 +226,19 @@ pub fn evaluate_oracles_full(
                     }
                 }
             }
+        };
+        if let Some(tx) = in_flight {
+            check_ambiguous_tx(tx, true);
+        }
+        for tx in ambiguous_ops {
+            check_ambiguous_tx(tx, false);
         }
 
-        // Durably deleted keys (that are not currently being re-inserted in-flight) must never resurrect!
+        // Durably deleted keys (that are not currently being re-inserted in-flight/ambiguous) must never resurrect!
         for dk in deleted {
-            if in_flight.is_some_and(|tx| tx.put.0 == *dk) {
+            if in_flight.is_some_and(|tx| tx.put.0 == *dk)
+                || ambiguous_ops.iter().any(|tx| tx.put.0 == *dk)
+            {
                 continue;
             }
             if recovered.contains_key(dk) {
@@ -216,6 +251,7 @@ pub fn evaluate_oracles_full(
             for rk in recovered.keys() {
                 let is_expected = acknowledged.contains_key(rk)
                     || in_flight.is_some_and(|tx| tx.put.0 == *rk)
+                    || ambiguous_ops.iter().any(|tx| tx.put.0 == *rk)
                     || deleted.contains(rk);
                 if !is_expected {
                     phantoms.push(rk.clone());
@@ -400,6 +436,198 @@ fn compute_failure_digest(
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+// =============================================================================
+// Wave 2: 7-Row FIEMAP + Physical-Sector Causal KernelFsQuirk Attribution
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiemapEvidence {
+    pub rel_path: String,
+    pub logical_offset: u64,
+    pub physical_offset: u64,
+    pub length: u64,
+    pub nonzero_sectors: usize,
+    pub max_sector_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FiemapAttribution {
+    /// Row 1: Proven post-EIO ext4 stuck unwritten `[u]` extent where non-zero bytes were
+    /// flushed after `first_fault_op_seq` and `<= last_ok_barrier_op_seq`, yet VFS reads zeros.
+    KernelFsQuirk {
+        reason: String,
+        evidence: Vec<FiemapEvidence>,
+    },
+    /// Row 5: `faults_injected == 0` ext4 unwritten `[u]` with flushed post-mount non-zero sectors
+    /// (`dioread_nolock` suspect). Remains `Fail` (exit 2) unless independently verified on XFS!
+    DioreadNolockSuspect {
+        note: String,
+        evidence: Vec<FiemapEvidence>,
+    },
+    /// Rows 2, 3, 4, 6, 7: Proven application durability/error-handling bug (`Fail`, exit 2).
+    ProvenAppBug {
+        row: u8,
+        note: String,
+    },
+}
+
+/// Evaluate the exact 7-row FIEMAP + host NBD provenance decision table.
+/// Pure function over read-only guest FIEMAP extents and the host `DurableSnapshot` that
+/// Recovery VM booted from (zero mutation, zero false `Inconclusive` on `NaiveNoFsync` or Meilisearch).
+pub fn attribute_fiemap_quirk(
+    fs_type: FsType,
+    faults_injected: u64,
+    first_fault_op_seq: Option<u64>,
+    last_ok_barrier_op_seq: u64,
+    mount_end_op_seq: u64,
+    snap: &DurableSnapshot,
+    files: &[FileExtentMap],
+) -> FiemapAttribution {
+    let mut row1_evidence = Vec::new();
+    let mut row5_evidence = Vec::new();
+    let mut saw_unwritten_in_isize = false;
+    let mut saw_unwritten_nonzero = false;
+
+    for f in files {
+        if f.size_bytes == 0 {
+            continue;
+        }
+        let isize_aligned = f.size_bytes.div_ceil(512) * 512;
+        for ext in &f.extents {
+            let flags = ext.flags;
+            let is_unwritten = (flags & FIEMAP_EXTENT_UNWRITTEN) != 0;
+            let is_unmapped = (flags
+                & (FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DATA_INLINE))
+                != 0;
+            // Strictly ignore tail preallocation at or past EOF (`FALLOC_FL_KEEP_SIZE`, Row 6).
+            if !is_unwritten || is_unmapped || ext.logical_offset >= f.size_bytes || ext.length == 0 {
+                continue;
+            }
+            saw_unwritten_in_isize = true;
+
+            let clamped_end = ext.logical_offset.saturating_add(ext.length).min(isize_aligned);
+            let covered_bytes = clamped_end.saturating_sub(ext.logical_offset);
+            let p_start = ext.physical_offset / 512;
+            let num_secs = covered_bytes.div_ceil(512);
+
+            let mut nonzero_sectors = 0usize;
+            let mut max_seq = 0u64;
+            let mut post_fault_flushed_nonzero = 0usize;
+            let mut post_mount_flushed_nonzero = 0usize;
+
+            for delta in 0..num_secs {
+                let sec = p_start.saturating_add(delta);
+                if let Some(dur) = snap.get_sector(sec) {
+                    if dur.data.iter().any(|&b| b != 0) {
+                        nonzero_sectors += 1;
+                        if dur.seq > max_seq {
+                            max_seq = dur.seq;
+                        }
+                        if let Some(ff) = first_fault_op_seq {
+                            if dur.seq > ff && dur.seq <= last_ok_barrier_op_seq {
+                                post_fault_flushed_nonzero += 1;
+                            }
+                        }
+                        if dur.seq > mount_end_op_seq && dur.seq <= last_ok_barrier_op_seq {
+                            post_mount_flushed_nonzero += 1;
+                        }
+                    }
+                }
+            }
+
+            if nonzero_sectors > 0 {
+                saw_unwritten_nonzero = true;
+            }
+            let vfs_zero = ext.vfs_all_zero == Some(true);
+            if faults_injected > 0 && post_fault_flushed_nonzero > 0 && vfs_zero {
+                row1_evidence.push(FiemapEvidence {
+                    rel_path: f.rel_path.clone(),
+                    logical_offset: ext.logical_offset,
+                    physical_offset: ext.physical_offset,
+                    length: covered_bytes,
+                    nonzero_sectors: post_fault_flushed_nonzero,
+                    max_sector_seq: max_seq,
+                });
+            } else if faults_injected == 0 && post_mount_flushed_nonzero > 0 && vfs_zero {
+                row5_evidence.push(FiemapEvidence {
+                    rel_path: f.rel_path.clone(),
+                    logical_offset: ext.logical_offset,
+                    physical_offset: ext.physical_offset,
+                    length: covered_bytes,
+                    nonzero_sectors: post_mount_flushed_nonzero,
+                    max_sector_seq: max_seq,
+                });
+            }
+        }
+    }
+
+    // Row 7: XFS converts unwritten extents transactionally via log intents — never auto-downgrade.
+    if fs_type == FsType::Xfs {
+        let note = if !row1_evidence.is_empty() {
+            format!(
+                "xfs_unexpected_unwritten_nonzero: {} unwritten extent(s) with flushed non-zero physical sectors on XFS (still treated as app failure)",
+                row1_evidence.len()
+            )
+        } else {
+            "xfs filesystem: proven application bug".to_string()
+        };
+        return FiemapAttribution::ProvenAppBug { row: 7, note };
+    }
+
+    // Row 6: No in-range `[u]` extents within `[0, i_size)`.
+    if !saw_unwritten_in_isize {
+        return FiemapAttribution::ProvenAppBug {
+            row: 6,
+            note: "no unwritten [u] extents within [0, i_size)".to_string(),
+        };
+    }
+
+    if faults_injected > 0 {
+        // Row 1: Proven post-EIO ext4 stuck unwritten `[u]` extent.
+        if !row1_evidence.is_empty() {
+            let first = &row1_evidence[0];
+            return FiemapAttribution::KernelFsQuirk {
+                reason: format!(
+                    "KernelFsQuirk: ext4 left unwritten [u] extent on {:?} (logical={} phys={} len={} nonzero_sectors={}) after NBD EIO despite flushed post-fault non-zero sectors; VFS reads zeros (re-test with --fs xfs)",
+                    first.rel_path,
+                    first.logical_offset,
+                    first.physical_offset,
+                    first.length,
+                    first.nonzero_sectors
+                ),
+                evidence: row1_evidence,
+            };
+        }
+        // Row 2 vs Row 3
+        if !saw_unwritten_nonzero {
+            return FiemapAttribution::ProvenAppBug {
+                row: 2,
+                note: "post-EIO unwritten [u] extent has all-zero physical sectors (data never persisted to disk)".to_string(),
+            };
+        }
+        return FiemapAttribution::ProvenAppBug {
+            row: 3,
+            note: "post-EIO unwritten [u] extent non-zero sectors were pre-fault/stale or never flushed before crash".to_string(),
+        };
+    }
+
+    // faults_injected == 0: Row 5 (dioread_nolock suspect, still Fail!) vs Row 4 (all-zero/unflushed)
+    if !row5_evidence.is_empty() {
+        let first = &row5_evidence[0];
+        return FiemapAttribution::DioreadNolockSuspect {
+            note: format!(
+                "dioread_nolock_suspect: ext4 unwritten [u] extent on {:?} (logical={} nonzero_sectors={}) has flushed non-zero sectors without EIO; re-test with --fs xfs to rule out kernel extent conversion quirk",
+                first.rel_path, first.logical_offset, first.nonzero_sectors
+            ),
+            evidence: row5_evidence,
+        };
+    }
+    FiemapAttribution::ProvenAppBug {
+        row: 4,
+        note: "unwritten [u] extent with faults_injected=0 has all-zero or unflushed physical sectors (missing fsync)".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +833,88 @@ mod tests {
             v.failure_signature.unwrap().violation_kinds,
             vec![ViolationKind::LostAcknowledgedWrite]
         );
+    }
+
+    #[test]
+    fn fiemap_seven_row_decision_table_all_rows_verified() {
+        use nemesis_nbd::{BaseDisk, DurableSector};
+        use nemesis_protocol::FileExtent;
+
+        let base = BaseDisk::zeroed(64 * 4096).unwrap();
+        let make_file = |logical: u64, physical: u64, len: u64, size: u64, flags: u32, vfs_zero: Option<bool>| {
+            vec![FileExtentMap {
+                rel_path: "data.mdb".into(),
+                size_bytes: size,
+                extents: vec![FileExtent {
+                    logical_offset: logical,
+                    physical_offset: physical,
+                    length: len,
+                    flags,
+                    vfs_all_zero: vfs_zero,
+                }],
+            }]
+        };
+        let mut nonzero_sec = [0u8; 512];
+        nonzero_sec[0] = 0xAB;
+
+        // Row 1: Ext4 + faults>0 + [u] in [0, i_size) + non-zero dur.seq > first_fault && <= last_ok_barrier + vfs_all_zero -> KernelFsQuirk!
+        let mut secs = BTreeMap::new();
+        secs.insert(16, DurableSector { data: nonzero_sec, seq: 50 });
+        let snap1 = DurableSnapshot::from_sectors(base.clone(), secs).unwrap();
+        let f1 = make_file(0, 16 * 512, 4096, 4096, FIEMAP_EXTENT_UNWRITTEN, Some(true));
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap1, &f1),
+            FiemapAttribution::KernelFsQuirk { .. }
+        ));
+
+        // Row 2: Ext4 + faults>0 + [u] in [0, i_size) + all-zero physical sectors (Meilisearch #6813) -> ProvenAppBug row 2
+        let snap_zero = DurableSnapshot::from_base(base.clone());
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap_zero, &f1),
+            FiemapAttribution::ProvenAppBug { row: 2, .. }
+        ));
+
+        // Row 3a: Ext4 + faults>0 + non-zero sector BEFORE fault (seq 20 <= 30, recycled block spoofing) -> ProvenAppBug row 3
+        let mut secs3a = BTreeMap::new();
+        secs3a.insert(16, DurableSector { data: nonzero_sec, seq: 20 });
+        let snap3a = DurableSnapshot::from_sectors(base.clone(), secs3a).unwrap();
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap3a, &f1),
+            FiemapAttribution::ProvenAppBug { row: 3, .. }
+        ));
+
+        // Row 3b: Ext4 + faults>0 + non-zero sector AFTER last_ok_barrier (seq 70 > 60, unflushed retry) -> ProvenAppBug row 3
+        let mut secs3b = BTreeMap::new();
+        secs3b.insert(16, DurableSector { data: nonzero_sec, seq: 70 });
+        let snap3b = DurableSnapshot::from_sectors(base.clone(), secs3b).unwrap();
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap3b, &f1),
+            FiemapAttribution::ProvenAppBug { row: 3, .. }
+        ));
+
+        // Row 4: Ext4 + faults==0 + all-zero -> ProvenAppBug row 4
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 0, None, 60, 10, &snap_zero, &f1),
+            FiemapAttribution::ProvenAppBug { row: 4, .. }
+        ));
+
+        // Row 5: Ext4 + faults==0 + flushed post-mount non-zero + vfs_all_zero -> DioreadNolockSuspect (NOT KernelFsQuirk!)
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 0, None, 60, 10, &snap1, &f1),
+            FiemapAttribution::DioreadNolockSuspect { .. }
+        ));
+
+        // Row 6: Ext4 + [u] strictly past EOF (logical 4096 >= size 4096, FALLOC_FL_KEEP_SIZE) -> ProvenAppBug row 6
+        let f6 = make_file(4096, 16 * 512, 4096, 4096, FIEMAP_EXTENT_UNWRITTEN, Some(true));
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap1, &f6),
+            FiemapAttribution::ProvenAppBug { row: 6, .. }
+        ));
+
+        // Row 7: Xfs -> always ProvenAppBug row 7 (never auto-downgraded)
+        assert!(matches!(
+            attribute_fiemap_quirk(FsType::Xfs, 1, Some(30), 60, 10, &snap1, &f1),
+            FiemapAttribution::ProvenAppBug { row: 7, .. }
+        ));
     }
 }

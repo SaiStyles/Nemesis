@@ -2,8 +2,10 @@ mod client_ops;
 mod container;
 
 use nemesis_protocol::{
-    CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
-    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    CorruptFileEntry, DuckdbVerifyResult, FileExtent, FileExtentMap, FsHealthInfo, GuestRequest,
+    GuestResponse, KvSyncMode, KvVerifyResult, MarkerFence, PackVerifyResult, ReadyInfo,
+    RpcRequest, RpcResponse, SqliteVerifyResult, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_UNWRITTEN,
+    PROTOCOL_VERSION,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -877,28 +879,461 @@ fn read_write_cache(block_name: &str) -> String {
         .unwrap_or_else(|e| format!("unreadable: {e}"))
 }
 
-fn read_ext4_health(mount_point: &Path, block_name: &str) -> (bool, u64) {
+const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32 as libc::Ioctl;
+const XFS_IOC_FSCOUNTS: libc::Ioctl = 0x8020_5871_u32 as libc::Ioctl;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FiemapExtentRaw {
+    fe_logical: u64,
+    fe_physical: u64,
+    fe_length: u64,
+    fe_reserved64: [u64; 2],
+    fe_flags: u32,
+    fe_reserved: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FiemapHeaderRaw {
+    fm_start: u64,
+    fm_length: u64,
+    fm_flags: u32,
+    fm_mapped_extents: u32,
+    fm_extent_count: u32,
+    fm_reserved: u32,
+}
+
+#[repr(C)]
+struct FiemapBatchRaw {
+    header: FiemapHeaderRaw,
+    extents: [FiemapExtentRaw; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<FiemapHeaderRaw>() == 32);
+const _: () = assert!(std::mem::size_of::<FiemapExtentRaw>() == 56);
+
+fn merge_fs_health(dst: &mut FsHealthInfo, other: &FsHealthInfo) {
+    dst.remounted_ro |= other.remounted_ro;
+    dst.fs_shutdown |= other.fs_shutdown;
+    dst.fs_errors_count = dst.fs_errors_count.max(other.fs_errors_count);
+    if dst.detail.is_none() {
+        dst.detail = other.detail.clone();
+    }
+}
+
+fn sum_fs_health(dst: &mut FsHealthInfo, other: &FsHealthInfo) {
+    dst.remounted_ro |= other.remounted_ro;
+    dst.fs_shutdown |= other.fs_shutdown;
+    dst.fs_errors_count = dst.fs_errors_count.saturating_add(other.fs_errors_count);
+    if dst.detail.is_none() {
+        dst.detail = other.detail.clone();
+    }
+}
+
+fn read_xfs_klog_errors(block_name: &str) -> (bool, u64, Option<String>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    // SYSLOG_ACTION_READ_ALL (3): non-destructive read of kernel ring buffer.
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_syslog,
+            3 as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len() as libc::c_int,
+        )
+    };
+    if n <= 0 {
+        return (false, 0, None);
+    }
+    let text = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]);
+    let prefix = format!("XFS ({block_name})");
+    let mut shutdown = false;
+    let mut count = 0u64;
+    let mut last_line: Option<String> = None;
+    for line in text.lines() {
+        if !line.contains(&prefix) {
+            continue;
+        }
+        let is_shutdown =
+            line.contains("Shutting down filesystem") || line.contains("xfs_do_force_shutdown");
+        let is_err = is_shutdown
+            || line.contains("Corruption")
+            || line.contains("Metadata CRC error")
+            || line.contains("Log I/O Error")
+            || line.contains("I/O error");
+        if is_shutdown {
+            shutdown = true;
+        }
+        if is_err {
+            count = count.saturating_add(1);
+            last_line = Some(line.trim().to_string());
+        }
+    }
+    (shutdown, count, last_line)
+}
+
+fn probe_xfs_shutdown_ioctl(mount_point: &Path) -> Option<String> {
+    let Ok(c_path) = std::ffi::CString::new(mount_point.to_string_lossy().as_bytes()) else {
+        return None;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EIO | libc::EUCLEAN | libc::ESHUTDOWN)) {
+            return Some(format!("open({}): {err}", mount_point.display()));
+        }
+        return None;
+    }
+    let mut counts = [0u64; 4];
+    let rc_ioctl = unsafe { libc::ioctl(fd, XFS_IOC_FSCOUNTS, counts.as_mut_ptr()) };
+    let ioctl_err = if rc_ioctl < 0 {
+        io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc_stat = unsafe { libc::fstatvfs(fd, &mut svfs) };
+    let stat_err = if rc_stat < 0 {
+        io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    unsafe {
+        libc::close(fd);
+    }
+    for code in [ioctl_err, stat_err].into_iter().flatten() {
+        if matches!(code, libc::EIO | libc::EUCLEAN | libc::ESHUTDOWN) {
+            return Some(format!("xfs ioctl/fstatvfs errno={code}"));
+        }
+    }
+    None
+}
+
+fn read_fs_health(mount_point: &Path, block_name: &str, fs_type: &str) -> FsHealthInfo {
     let mp = mount_point.to_string_lossy();
+    let mut actual_fs = fs_type.to_string();
     let remounted_ro = fs::read_to_string("/proc/mounts")
         .map(|content| {
             content.lines().any(|line| {
                 let mut cols = line.split_whitespace();
                 let _dev = cols.next();
                 let target = cols.next();
-                let _fstype = cols.next();
+                let fstype = cols.next();
                 let opts = cols.next();
-                target == Some(mp.as_ref())
-                    && opts.is_some_and(|o| o.split(',').any(|tok| tok == "ro"))
+                if target == Some(mp.as_ref()) {
+                    if let Some(ft) = fstype {
+                        actual_fs = ft.to_string();
+                    }
+                    opts.is_some_and(|o| o.split(',').any(|tok| tok == "ro"))
+                } else {
+                    false
+                }
             })
         })
         .unwrap_or(false);
 
-    let errors_count = fs::read_to_string(format!("/sys/fs/ext4/{block_name}/errors_count"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    if actual_fs == "xfs" {
+        let ioctl_shutdown = probe_xfs_shutdown_ioctl(mount_point);
+        let (klog_shutdown, klog_errs, klog_detail) = read_xfs_klog_errors(block_name);
+        let fs_shutdown = remounted_ro || ioctl_shutdown.is_some() || klog_shutdown;
+        let fs_errors_count = if fs_shutdown {
+            klog_errs.max(1)
+        } else {
+            klog_errs
+        };
+        let detail = ioctl_shutdown.or(klog_detail);
+        FsHealthInfo {
+            fs_type: "xfs".to_string(),
+            remounted_ro,
+            fs_shutdown,
+            fs_errors_count,
+            detail,
+        }
+    } else {
+        let errors_count = fs::read_to_string(format!("/sys/fs/ext4/{block_name}/errors_count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        FsHealthInfo {
+            fs_type: actual_fs,
+            remounted_ro,
+            fs_shutdown: remounted_ro,
+            fs_errors_count: errors_count,
+            detail: None,
+        }
+    }
+}
 
-    (remounted_ro, errors_count)
+fn quiesce_block_inflight(block_name: &str) -> bool {
+    let path = format!("/sys/block/{block_name}/inflight");
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return true;
+        };
+        let writes = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if writes == 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn check_fd_range_all_zero(fd: libc::c_int, start: u64, end: u64) -> Option<bool> {
+    if end <= start {
+        return Some(true);
+    }
+    let mut buf = [0u8; 4096];
+    let mut pos = start;
+    while pos < end {
+        let to_read = ((end - pos) as usize).min(buf.len());
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                to_read,
+                pos as libc::off_t,
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        if buf[..(n as usize)].iter().any(|&b| b != 0) {
+            return Some(false);
+        }
+        pos = pos.saturating_add(n as u64);
+    }
+    Some(true)
+}
+
+fn scan_file_fiemap(
+    path: &Path,
+    rel_path: String,
+    probe_unwritten_zeros: bool,
+) -> Option<FileExtentMap> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let size_bytes = meta.len();
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOATIME,
+        )
+    };
+    if fd < 0 {
+        fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+    }
+    if fd < 0 {
+        return None;
+    }
+
+    let mut extents = Vec::new();
+    let mut next_start: u64 = 0;
+    const MAX_EXTENTS_PER_FILE: usize = 256;
+    while extents.len() < MAX_EXTENTS_PER_FILE {
+        let mut batch = FiemapBatchRaw {
+            header: FiemapHeaderRaw {
+                fm_start: next_start,
+                fm_length: u64::MAX.saturating_sub(next_start),
+                // NEVER set FIEMAP_FLAG_SYNC: read extent tree strictly read-only.
+                fm_flags: 0,
+                fm_mapped_extents: 0,
+                fm_extent_count: 64,
+                fm_reserved: 0,
+            },
+            extents: [FiemapExtentRaw::default(); 64],
+        };
+        let rc = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP, &mut batch as *mut FiemapBatchRaw) };
+        if rc < 0 {
+            break;
+        }
+        let mapped = (batch.header.fm_mapped_extents as usize).min(64);
+        if mapped == 0 {
+            break;
+        }
+        let mut hit_last = false;
+        let mut advanced_end = next_start;
+        for raw in &batch.extents[..mapped] {
+            let vfs_all_zero = if probe_unwritten_zeros
+                && (raw.fe_flags & FIEMAP_EXTENT_UNWRITTEN) != 0
+                && raw.fe_logical < size_bytes
+            {
+                let end = raw
+                    .fe_logical
+                    .saturating_add(raw.fe_length)
+                    .min(size_bytes);
+                check_fd_range_all_zero(fd, raw.fe_logical, end)
+            } else {
+                None
+            };
+            extents.push(FileExtent {
+                logical_offset: raw.fe_logical,
+                physical_offset: raw.fe_physical,
+                length: raw.fe_length,
+                flags: raw.fe_flags,
+                vfs_all_zero,
+            });
+            advanced_end = raw.fe_logical.saturating_add(raw.fe_length);
+            if (raw.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
+                hit_last = true;
+                break;
+            }
+            if extents.len() >= MAX_EXTENTS_PER_FILE {
+                break;
+            }
+        }
+        if hit_last || advanced_end <= next_start {
+            break;
+        }
+        next_start = advanced_end;
+    }
+
+    unsafe {
+        libc::close(fd);
+    }
+    Some(FileExtentMap {
+        rel_path,
+        size_bytes,
+        extents,
+    })
+}
+
+fn collect_fiemap_dir(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    probe_unwritten_zeros: bool,
+    out: &mut Vec<FileExtentMap>,
+    truncated: &mut bool,
+    depth: usize,
+) {
+    if depth > 16 || out.len() >= max_files {
+        if out.len() >= max_files {
+            *truncated = true;
+        }
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= max_files {
+            *truncated = true;
+            return;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == "lost+found" || name == ".nemesis-enospc-filler" {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_fiemap_dir(
+                root,
+                &p,
+                max_files,
+                probe_unwritten_zeros,
+                out,
+                truncated,
+                depth + 1,
+            );
+        } else if meta.file_type().is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| name.to_string());
+            if let Some(map) = scan_file_fiemap(&p, rel, probe_unwritten_zeros) {
+                out.push(map);
+            }
+        }
+    }
+}
+
+fn handle_fiemap_scan(
+    data_dir: &Path,
+    rel_path: Option<&str>,
+    max_files: usize,
+    probe_unwritten_zeros: bool,
+) -> GuestResponse {
+    let cap = max_files.clamp(1, 512);
+    let mut files = Vec::new();
+    let mut truncated = false;
+    if let Some(rel) = rel_path {
+        let trimmed = rel.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return GuestResponse::FiemapResult {
+                ok: false,
+                files: Vec::new(),
+                truncated: false,
+                error: Some(format!("invalid fiemap rel_path: {rel:?}")),
+            };
+        }
+        let target = data_dir.join(trimmed);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_dir() {
+                collect_fiemap_dir(
+                    data_dir,
+                    &target,
+                    cap,
+                    probe_unwritten_zeros,
+                    &mut files,
+                    &mut truncated,
+                    0,
+                );
+            } else if meta.file_type().is_file() {
+                if let Some(m) = scan_file_fiemap(&target, trimmed.to_string(), probe_unwritten_zeros) {
+                    files.push(m);
+                }
+            }
+        }
+    } else {
+        collect_fiemap_dir(
+            data_dir,
+            data_dir,
+            cap,
+            probe_unwritten_zeros,
+            &mut files,
+            &mut truncated,
+            0,
+        );
+    }
+    GuestResponse::FiemapResult {
+        ok: true,
+        files,
+        truncated,
+        error: None,
+    }
 }
 
 fn read_cmd_version(bin: &str) -> Option<String> {
@@ -984,8 +1419,8 @@ fn handle_kv_put(data_dir: &Path, mode: KvSyncMode, key: &str, value: &str) -> R
     Ok(())
 }
 
-fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
-    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
+fn handle_kv_read_all(data_dir: &Path, block_name: &str, fs_type: &str) -> KvVerifyResult {
+    let mut fs_health = read_fs_health(data_dir, block_name, fs_type);
     let kv_dir = data_dir.join("kv");
     let mut entries = BTreeMap::new();
     let mut corrupt_files = Vec::new();
@@ -1068,21 +1503,20 @@ fn handle_kv_read_all(data_dir: &Path, block_name: &str) -> KvVerifyResult {
         }
     }
 
-    // Re-read ext4 health AFTER scanning kv_dir so read-triggered ext4 errors are captured.
-    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
-    let final_ro = remounted_ro || post_ro;
-    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+    // Re-read filesystem health AFTER scanning kv_dir so read-triggered errors are captured.
+    let post_health = read_fs_health(data_dir, block_name, fs_type);
+    merge_fs_health(&mut fs_health, &post_health);
 
-    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
-    let integrity_ok = error.is_none() && corrupt_files.is_empty() && !final_ro;
+    // Report raw `fs_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
+    let integrity_ok =
+        error.is_none() && corrupt_files.is_empty() && !fs_health.remounted_ro && !fs_health.fs_shutdown;
 
     KvVerifyResult {
         dir_exists,
         integrity_ok,
         corrupt_files,
         entries,
-        remounted_ro: final_ro,
-        ext4_errors_count: final_ext4_err,
+        fs_health,
         error,
     }
 }
@@ -1112,12 +1546,13 @@ fn handle_sqlite_verify(
     db: &str,
     integrity_only: bool,
     block_name: &str,
+    fs_type: &str,
     timeout: Duration,
 ) -> GuestResponse {
     if let Err(e) = validate_safe_rel_db_path(db) {
         return GuestResponse::Error { ok: false, error: e };
     }
-    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
+    let mut fs_health = read_fs_health(data_dir, block_name, fs_type);
     let db_path = data_dir.join(db);
     if db_path.exists() {
         if let (Ok(canon_root), Ok(canon_db)) =
@@ -1140,7 +1575,7 @@ fn handle_sqlite_verify(
     let db_meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let integrity_ok = !remounted_ro && !wal_exists;
+            let integrity_ok = !fs_health.remounted_ro && !fs_health.fs_shutdown && !wal_exists;
             let err = if wal_exists {
                 Some("orphaned -wal file present while main database file is missing".to_string())
             } else {
@@ -1158,8 +1593,7 @@ fn handle_sqlite_verify(
                     "db_missing".to_string()
                 },
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: err,
             });
         }
@@ -1172,8 +1606,7 @@ fn handle_sqlite_verify(
                 integrity_ok: false,
                 integrity_output: format!("stat db failed: {e}"),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: Some(format!("stat db failed: {e}")),
             });
         }
@@ -1209,7 +1642,8 @@ fn handle_sqlite_verify(
             };
         }
         Err(OneshotErr::TimedOut) => {
-            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let post = read_fs_health(data_dir, block_name, fs_type);
+            merge_fs_health(&mut fs_health, &post);
             let msg = format!("sqlite3 verify timed out after {}ms", timeout.as_millis());
             return GuestResponse::SqliteState(SqliteVerifyResult {
                 db_exists: true,
@@ -1219,13 +1653,13 @@ fn handle_sqlite_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro: remounted_ro || post_ro,
-                ext4_errors_count: ext4_errors_count.max(post_err),
+                fs_health,
                 error: Some(msg),
             });
         }
         Err(OneshotErr::Io(e)) => {
-            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let post = read_fs_health(data_dir, block_name, fs_type);
+            merge_fs_health(&mut fs_health, &post);
             let msg = format!("sqlite3 verify failed: {e}");
             return GuestResponse::SqliteState(SqliteVerifyResult {
                 db_exists: true,
@@ -1235,8 +1669,7 @@ fn handle_sqlite_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro: remounted_ro || post_ro,
-                ext4_errors_count: ext4_errors_count.max(post_err),
+                fs_health,
                 error: Some(msg),
             });
         }
@@ -1296,17 +1729,16 @@ fn handle_sqlite_verify(
     let query_failed = !out.status.success() && !no_such_table;
     let unexpected_stderr = !stderr.is_empty() && !no_such_table;
 
-    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
-    let final_ro = remounted_ro || post_ro;
-    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+    let post = read_fs_health(data_dir, block_name, fs_type);
+    merge_fs_health(&mut fs_health, &post);
 
     let ic_passed = saw_ic_end && ic_text == "ok";
-    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
     let integrity_ok = ic_passed
         && !query_failed
         && !unexpected_stderr
         && parse_err.is_none()
-        && !final_ro;
+        && !fs_health.remounted_ro
+        && !fs_health.fs_shutdown;
 
     let mut diag_parts = Vec::new();
     if !ic_text.is_empty() && ic_text != "ok" {
@@ -1318,8 +1750,8 @@ fn handle_sqlite_verify(
     if let Some(pe) = parse_err {
         diag_parts.push(pe);
     }
-    if final_ro {
-        diag_parts.push("ext4 remounted read-only".to_string());
+    if fs_health.remounted_ro || fs_health.fs_shutdown {
+        diag_parts.push(format!("{} filesystem degraded/read-only", fs_health.fs_type));
     }
 
     let error = if integrity_ok {
@@ -1344,8 +1776,7 @@ fn handle_sqlite_verify(
         integrity_ok,
         integrity_output,
         entries,
-        remounted_ro: final_ro,
-        ext4_errors_count: final_ext4_err,
+        fs_health,
         error,
     })
 }
@@ -1356,6 +1787,7 @@ fn handle_duckdb_verify(
     run_checkpoint: bool,
     fsync_mode: Option<&str>,
     block_name: &str,
+    fs_type: &str,
     timeout: Duration,
 ) -> GuestResponse {
     if let Err(e) = validate_safe_name(db) {
@@ -1368,7 +1800,7 @@ fn handle_duckdb_verify(
         },
         None => None,
     };
-    let (remounted_ro, ext4_errors_count) = read_ext4_health(data_dir, block_name);
+    let mut fs_health = read_fs_health(data_dir, block_name, fs_type);
     let db_path = data_dir.join(db);
     let wal_path = data_dir.join(format!("{db}.wal"));
 
@@ -1380,7 +1812,7 @@ fn handle_duckdb_verify(
     let db_meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let integrity_ok = !remounted_ro && !wal_exists;
+            let integrity_ok = !fs_health.remounted_ro && !fs_health.fs_shutdown && !wal_exists;
             let err = if wal_exists {
                 Some("orphaned .wal file present while main DuckDB file is missing".to_string())
             } else {
@@ -1398,8 +1830,7 @@ fn handle_duckdb_verify(
                     "db_missing".to_string()
                 },
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: err,
             });
         }
@@ -1412,8 +1843,7 @@ fn handle_duckdb_verify(
                 integrity_ok: false,
                 integrity_output: format!("stat duckdb failed: {e}"),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: Some(format!("stat duckdb failed: {e}")),
             });
         }
@@ -1453,7 +1883,8 @@ fn handle_duckdb_verify(
             };
         }
         Err(OneshotErr::TimedOut) => {
-            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let post = read_fs_health(data_dir, block_name, fs_type);
+            merge_fs_health(&mut fs_health, &post);
             let msg = format!("duckdb verify timed out after {}ms", timeout.as_millis());
             return GuestResponse::DuckdbState(DuckdbVerifyResult {
                 db_exists: true,
@@ -1463,13 +1894,13 @@ fn handle_duckdb_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro: remounted_ro || post_ro,
-                ext4_errors_count: ext4_errors_count.max(post_err),
+                fs_health,
                 error: Some(msg),
             });
         }
         Err(OneshotErr::Io(e)) => {
-            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
+            let post = read_fs_health(data_dir, block_name, fs_type);
+            merge_fs_health(&mut fs_health, &post);
             let msg = format!("duckdb verify failed: {e}");
             return GuestResponse::DuckdbState(DuckdbVerifyResult {
                 db_exists: true,
@@ -1479,8 +1910,7 @@ fn handle_duckdb_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro: remounted_ro || post_ro,
-                ext4_errors_count: ext4_errors_count.max(post_err),
+                fs_health,
                 error: Some(msg),
             });
         }
@@ -1582,18 +2012,17 @@ fn handle_duckdb_verify(
     let query_failed = !out.status.success() && !no_such_table;
     let unexpected_stderr = !stderr.is_empty() && !no_such_table;
 
-    let (post_ro, post_ext4_err) = read_ext4_health(data_dir, block_name);
-    let final_ro = remounted_ro || post_ro;
-    let final_ext4_err = ext4_errors_count.max(post_ext4_err);
+    let post = read_fs_health(data_dir, block_name, fs_type);
+    merge_fs_health(&mut fs_health, &post);
 
     let structural_ok = (saw_end && saw_ckpt) || no_such_table;
-    // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
     let integrity_ok = structural_ok
         && !query_failed
         && !unexpected_stderr
         && count_mismatch.is_none()
         && parse_err.is_none()
-        && !final_ro;
+        && !fs_health.remounted_ro
+        && !fs_health.fs_shutdown;
 
     let mut diag_parts = Vec::new();
     if query_failed {
@@ -1612,8 +2041,8 @@ fn handle_duckdb_verify(
             "duckdb verification incomplete (saw_end={saw_end}, saw_ckpt={saw_ckpt})"
         ));
     }
-    if final_ro {
-        diag_parts.push("ext4 remounted read-only".to_string());
+    if fs_health.remounted_ro || fs_health.fs_shutdown {
+        diag_parts.push(format!("{} filesystem degraded/read-only", fs_health.fs_type));
     }
 
     let error = if integrity_ok {
@@ -1638,8 +2067,7 @@ fn handle_duckdb_verify(
         integrity_ok,
         integrity_output,
         entries,
-        remounted_ro: final_ro,
-        ext4_errors_count: final_ext4_err,
+        fs_health,
         error,
     })
 }
@@ -2274,6 +2702,7 @@ fn handle_pack_verify(
     config_json: &str,
     block_name: &str,
     block_name2: Option<&str>,
+    fs_type: &str,
     data2_mounted: bool,
     data2_mount_err: Option<&str>,
     node_id: Option<u8>,
@@ -2283,8 +2712,8 @@ fn handle_pack_verify(
         Ok(p) => p,
         Err(error) => return GuestResponse::Error { ok: false, error },
     };
-    let (mut remounted_ro, mut err1) = read_ext4_health(data_dir, block_name);
-    let mut err2 = 0u64;
+    let mut h1 = read_fs_health(data_dir, block_name, fs_type);
+    let mut h2_opt: Option<FsHealthInfo> = None;
     if let Some(b2) = block_name2 {
         if !data2_mounted {
             let msg = format!(
@@ -2295,15 +2724,20 @@ fn handle_pack_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count: err1,
+                fs_health: h1,
                 error: Some(msg),
             });
         }
-        let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-        remounted_ro |= ro2;
-        err2 = err2.max(e2);
+        h2_opt = Some(read_fs_health(Path::new("/mnt/data2"), b2, fs_type));
     }
+
+    let combine_h = |h1: &FsHealthInfo, h2_opt: &Option<FsHealthInfo>| -> FsHealthInfo {
+        let mut out = h1.clone();
+        if let Some(h2) = h2_opt {
+            sum_fs_health(&mut out, h2);
+        }
+        out
+    };
 
     let mut cmd = Command::new(&bin);
     cmd.args(["verify", "--data"])
@@ -2328,14 +2762,14 @@ fn handle_pack_verify(
             };
         }
         Err(OneshotErr::TimedOut) => {
-            let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
-            remounted_ro |= post_ro;
-            err1 = err1.max(post_err);
+            let p1 = read_fs_health(data_dir, block_name, fs_type);
+            merge_fs_health(&mut h1, &p1);
             if data2_mounted {
                 if let Some(b2) = block_name2 {
-                    let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-                    remounted_ro |= ro2;
-                    err2 = err2.max(e2);
+                    let p2 = read_fs_health(Path::new("/mnt/data2"), b2, fs_type);
+                    if let Some(h2) = h2_opt.as_mut() {
+                        merge_fs_health(h2, &p2);
+                    }
                 }
             }
             let msg = format!(
@@ -2347,8 +2781,7 @@ fn handle_pack_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count: err1.saturating_add(err2),
+                fs_health: combine_h(&h1, &h2_opt),
                 error: Some(msg),
             });
         }
@@ -2358,24 +2791,23 @@ fn handle_pack_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count: err1.saturating_add(err2),
+                fs_health: combine_h(&h1, &h2_opt),
                 error: Some(msg),
             });
         }
     };
 
-    let (post_ro, post_err) = read_ext4_health(data_dir, block_name);
-    remounted_ro |= post_ro;
-    err1 = err1.max(post_err);
+    let p1 = read_fs_health(data_dir, block_name, fs_type);
+    merge_fs_health(&mut h1, &p1);
     if data2_mounted {
         if let Some(b2) = block_name2 {
-            let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-            remounted_ro |= ro2;
-            err2 = err2.max(e2);
+            let p2 = read_fs_health(Path::new("/mnt/data2"), b2, fs_type);
+            if let Some(h2) = h2_opt.as_mut() {
+                merge_fs_health(h2, &p2);
+            }
         }
     }
-    let ext4_errors_count = err1.saturating_add(err2);
+    let fs_health = combine_h(&h1, &h2_opt);
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2395,11 +2827,13 @@ fn handle_pack_verify(
             if !out.status.success() && parsed.integrity_ok {
                 diag.push(format!("adapter exited {:?}: {stderr}", out.status));
             }
-            if remounted_ro {
-                diag.push("ext4 remounted read-only".to_string());
+            if fs_health.remounted_ro || fs_health.fs_shutdown {
+                diag.push(format!("{} filesystem degraded/read-only", fs_health.fs_type));
             }
-            // Report raw `ext4_errors_count` separately; nemesis-oracle enforces == 0 (or delta == 0 after live EIO).
-            let ok = parsed.integrity_ok && out.status.success() && !remounted_ro;
+            let ok = parsed.integrity_ok
+                && out.status.success()
+                && !fs_health.remounted_ro
+                && !fs_health.fs_shutdown;
             let out_msg = if ok {
                 if parsed.integrity_output.is_empty() {
                     "ok".to_string()
@@ -2413,8 +2847,7 @@ fn handle_pack_verify(
                 integrity_ok: ok,
                 integrity_output: out_msg.clone(),
                 entries: parsed.entries,
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: if ok { None } else { Some(out_msg) },
             })
         }
@@ -2427,8 +2860,7 @@ fn handle_pack_verify(
                 integrity_ok: false,
                 integrity_output: msg.clone(),
                 entries: BTreeMap::new(),
-                remounted_ro,
-                ext4_errors_count,
+                fs_health,
                 error: Some(msg),
             })
         }
@@ -2440,6 +2872,7 @@ struct AgentArgs {
     data: PathBuf,
     block_name: String,
     block_name2: Option<String>,
+    fs_type: String,
     tools_mounted: bool,
     data2_mounted: bool,
     data2_mount_err: Option<String>,
@@ -2456,6 +2889,7 @@ fn parse_args() -> AgentArgs {
         data: PathBuf::from("/mnt/data"),
         block_name: "vda".to_string(),
         block_name2: None,
+        fs_type: "ext4".to_string(),
         tools_mounted: false,
         data2_mounted: false,
         data2_mount_err: None,
@@ -2484,6 +2918,10 @@ fn parse_args() -> AgentArgs {
             }
             "--block-name2" if i + 1 < args.len() => {
                 out.block_name2 = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--fs-type" if i + 1 < args.len() => {
+                out.fs_type = args[i + 1].clone();
                 i += 2;
             }
             "--tools-mounted" => {
@@ -2566,6 +3004,7 @@ fn run_agent() -> i32 {
     let data_dir = cfg.data;
     let block_name = cfg.block_name;
     let block_name2 = cfg.block_name2;
+    let fs_type = cfg.fs_type;
     let tools_mounted = cfg.tools_mounted;
     let mut data2_mounted = cfg.data2_mounted;
     let data2_mount_err = cfg.data2_mount_err;
@@ -2591,16 +3030,18 @@ fn run_agent() -> i32 {
     };
     let ctl_write = Arc::new(Mutex::new(ctl_write_file));
 
-    let (mut remounted_ro, mut ext4_errors_count) = if mount_ok {
-        read_ext4_health(&data_dir, &block_name)
+    let mut fs_health = if mount_ok {
+        read_fs_health(&data_dir, &block_name, &fs_type)
     } else {
-        (false, 0)
+        FsHealthInfo {
+            fs_type: fs_type.clone(),
+            ..Default::default()
+        }
     };
     if data2_mounted {
         if let Some(b2) = block_name2.as_deref() {
-            let (ro2, err2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-            remounted_ro |= ro2;
-            ext4_errors_count = ext4_errors_count.saturating_add(err2);
+            let h2 = read_fs_health(Path::new("/mnt/data2"), b2, &fs_type);
+            sum_fs_health(&mut fs_health, &h2);
         }
     }
     let data2_write_cache = block_name2.as_deref().map(read_write_cache);
@@ -2612,8 +3053,7 @@ fn run_agent() -> i32 {
             write_cache: read_write_cache(&block_name),
             mount_ok,
             mount_err,
-            remounted_ro,
-            ext4_errors_count,
+            fs_health,
             tools_mounted,
             data2_mounted,
             data2_mount_err: data2_mount_err.clone(),
@@ -2777,7 +3217,7 @@ fn run_agent() -> i32 {
                         error: "data filesystem is not mounted".to_string(),
                     }
                 } else {
-                    GuestResponse::KvState(handle_kv_read_all(&data_dir, &block_name))
+                    GuestResponse::KvState(handle_kv_read_all(&data_dir, &block_name, &fs_type))
                 }
             }
             GuestRequest::SqliteOpen {
@@ -2900,7 +3340,14 @@ fn run_agent() -> i32 {
                         old.close_graceful(true);
                     }
                     cleanup_enospc_filler_if_present(&data_dir);
-                    handle_sqlite_verify(&data_dir, &db, integrity_only, &block_name, child_timeout)
+                    handle_sqlite_verify(
+                        &data_dir,
+                        &db,
+                        integrity_only,
+                        &block_name,
+                        &fs_type,
+                        child_timeout,
+                    )
                 }
             }
             GuestRequest::DuckdbOpen {
@@ -3018,6 +3465,7 @@ fn run_agent() -> i32 {
                         run_checkpoint,
                         fsync_mode.as_deref(),
                         &block_name,
+                        &fs_type,
                         child_timeout,
                     )
                 }
@@ -3112,6 +3560,7 @@ fn run_agent() -> i32 {
                         &config_json,
                         &block_name,
                         block_name2.as_deref(),
+                        &fs_type,
                         data2_mounted,
                         data2_mount_err.as_deref(),
                         node_id,
@@ -3236,8 +3685,23 @@ fn run_agent() -> i32 {
                                     ),
                                 }
                             } else {
-                                let mut cmd = Command::new("/sbin/e2fsck");
-                                cmd.args(["-f", "-n", "--", &target_dev]);
+                                // Detect on-disk superblock magic (`XFSB` vs ext4) and run read-only check.
+                                let is_xfs = File::open(&target_dev)
+                                    .and_then(|mut f| {
+                                        let mut hdr = [0u8; 4];
+                                        f.read_exact(&mut hdr)?;
+                                        Ok(&hdr == b"XFSB")
+                                    })
+                                    .unwrap_or_else(|_| fs_type == "xfs");
+                                let (fsck_bin, mut cmd) = if is_xfs {
+                                    let mut c = Command::new("/sbin/xfs_repair");
+                                    c.args(["-n", &target_dev]);
+                                    ("xfs_repair", c)
+                                } else {
+                                    let mut c = Command::new("/sbin/e2fsck");
+                                    c.args(["-f", "-n", "--", &target_dev]);
+                                    ("e2fsck", c)
+                                };
                                 match run_command_with_timeout(&mut cmd, None, child_timeout) {
                                     Ok(out) => {
                                         let mut combined =
@@ -3252,17 +3716,17 @@ fn run_agent() -> i32 {
                                     Err(OneshotErr::TimedOut) => GuestResponse::Error {
                                         ok: false,
                                         error: format!(
-                                            "e2fsck timed out after {}ms",
+                                            "{fsck_bin} timed out after {}ms",
                                             child_timeout.as_millis()
                                         ),
                                     },
                                     Err(OneshotErr::Spawn(e)) => GuestResponse::Error {
                                         ok: false,
-                                        error: format!("e2fsck spawn failed: {e}"),
+                                        error: format!("{fsck_bin} spawn failed: {e}"),
                                     },
                                     Err(OneshotErr::Io(e)) => GuestResponse::Error {
                                         ok: false,
-                                        error: format!("e2fsck I/O failed: {e}"),
+                                        error: format!("{fsck_bin} I/O failed: {e}"),
                                     },
                                 }
                             }
@@ -3363,23 +3827,79 @@ fn run_agent() -> i32 {
                 }
                 GuestResponse::ServiceStopped { ok: true, stopped }
             }
-            GuestRequest::Ext4Health => {
-                let (mut ro, mut errs) = if mounted {
-                    read_ext4_health(&data_dir, &block_name)
+            GuestRequest::FsHealth => {
+                let mut health = if mounted {
+                    read_fs_health(&data_dir, &block_name, &fs_type)
                 } else {
-                    (false, 0)
+                    FsHealthInfo {
+                        fs_type: fs_type.clone(),
+                        ..Default::default()
+                    }
                 };
                 if data2_mounted {
                     if let Some(b2) = block_name2.as_deref() {
-                        let (ro2, e2) = read_ext4_health(Path::new("/mnt/data2"), b2);
-                        ro |= ro2;
-                        errs = errs.saturating_add(e2);
+                        let h2 = read_fs_health(Path::new("/mnt/data2"), b2, &fs_type);
+                        sum_fs_health(&mut health, &h2);
                     }
                 }
-                GuestResponse::Ext4HealthState {
+                GuestResponse::FsHealthState { ok: true, health }
+            }
+            GuestRequest::OpMarker { marker_id, fence } => {
+                let mut files_drained = 0usize;
+                let mut inflight_quiesced = true;
+                match fence {
+                    MarkerFence::None => {}
+                    MarkerFence::QuiesceInflight => {
+                        inflight_quiesced = quiesce_block_inflight(&block_name);
+                        if data2_mounted {
+                            if let Some(b2) = block_name2.as_deref() {
+                                inflight_quiesced &= quiesce_block_inflight(b2);
+                            }
+                        }
+                    }
+                    MarkerFence::DrainDataWriteback => {
+                        if mounted {
+                            let mut errs = Vec::new();
+                            files_drained = trigger_writeback_dir(&data_dir, &mut errs);
+                            if data2_mounted {
+                                files_drained +=
+                                    trigger_writeback_dir(Path::new("/mnt/data2"), &mut errs);
+                            }
+                        }
+                        inflight_quiesced = quiesce_block_inflight(&block_name);
+                        if data2_mounted {
+                            if let Some(b2) = block_name2.as_deref() {
+                                inflight_quiesced &= quiesce_block_inflight(b2);
+                            }
+                        }
+                    }
+                }
+                GuestResponse::OpMarkerAck {
                     ok: true,
-                    remounted_ro: ro,
-                    ext4_errors_count: errs,
+                    marker_id,
+                    files_drained,
+                    inflight_quiesced,
+                }
+            }
+            GuestRequest::FiemapScan {
+                rel_path,
+                max_files,
+                probe_unwritten_zeros,
+            } => {
+                if !mounted {
+                    GuestResponse::FiemapResult {
+                        ok: false,
+                        files: Vec::new(),
+                        truncated: false,
+                        error: Some("data filesystem is not mounted".to_string()),
+                    }
+                } else {
+                    handle_fiemap_scan(
+                        &data_dir,
+                        rel_path.as_deref(),
+                        max_files,
+                        probe_unwritten_zeros,
+                    )
                 }
             }
             GuestRequest::FillDisk { leave_bytes } => {

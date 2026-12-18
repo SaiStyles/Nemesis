@@ -2,7 +2,98 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
+
+/// Linux `FS_IOC_FIEMAP` extent flags mirrored for cross-crate host/guest forensics.
+pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
+pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0000_0800;
+pub const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+
+/// Ordering fence executed inside the guest before acknowledging an `OpMarker`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerFence {
+    /// Zero guest disk I/O; relies on prior synchronous RPC completion.
+    None,
+    /// Poll `/sys/block/<dev>/inflight` until `writes == 0` (bounded 250ms, zero disk I/O).
+    #[default]
+    QuiesceInflight,
+    /// Run `sync_file_range(WAIT_BEFORE|WRITE|WAIT_AFTER)` on `/mnt/data` (NO `fsync`/`FLUSH`) + `QuiesceInflight`.
+    DrainDataWriteback,
+}
+
+/// Filesystem-agnostic mount/error health telemetry (`ext4` and `xfs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsHealthInfo {
+    #[serde(default = "default_fs_type_str")]
+    pub fs_type: String,
+    #[serde(default)]
+    pub remounted_ro: bool,
+    #[serde(default)]
+    pub fs_shutdown: bool,
+    #[serde(default)]
+    pub fs_errors_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn default_fs_type_str() -> String {
+    "ext4".to_string()
+}
+
+impl FsHealthInfo {
+    pub fn ext4(remounted_ro: bool, errors_count: u64) -> Self {
+        Self {
+            fs_type: "ext4".to_string(),
+            remounted_ro,
+            fs_shutdown: remounted_ro,
+            fs_errors_count: errors_count,
+            detail: None,
+        }
+    }
+
+    pub fn degraded_reason(&self, allowed_baseline: u64) -> Option<String> {
+        if self.remounted_ro || self.fs_shutdown || self.fs_errors_count > allowed_baseline {
+            let mut msg = format!(
+                "{} filesystem degraded (remounted_ro={}, fs_shutdown={}, errors_count={}, baseline={})",
+                self.fs_type,
+                self.remounted_ro,
+                self.fs_shutdown,
+                self.fs_errors_count,
+                allowed_baseline
+            );
+            if let Some(d) = &self.detail {
+                if !d.is_empty() {
+                    msg.push_str(": ");
+                    msg.push_str(d);
+                }
+            }
+            Some(msg)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileExtent {
+    pub logical_offset: u64,
+    pub physical_offset: u64,
+    pub length: u64,
+    pub flags: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfs_all_zero: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileExtentMap {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub extents: Vec<FileExtent>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,10 +244,25 @@ pub enum GuestRequest {
         #[serde(default = "default_client_op_timeout_ms")]
         timeout_ms: u64,
     },
-    /// Query live ext4 health (`remounted_ro`, `ext4_errors_count`) on `/mnt/data` (and `/mnt/data2` if mounted).
-    Ext4Health,
-    /// Allocate `/mnt/data/.nemesis-enospc-filler` leaving `leave_bytes` free on ext4 to inject true Linux `-ENOSPC`
-    /// without triggering ext4 read-only remounts.
+    /// Query live filesystem health (`ext4` / `xfs`) on `/mnt/data` (and `/mnt/data2` if mounted).
+    FsHealth,
+    /// Host-driven causal operation boundary marker with bounded in-flight block quiescing.
+    OpMarker {
+        marker_id: String,
+        #[serde(default)]
+        fence: MarkerFence,
+    },
+    /// Read-only `FS_IOC_FIEMAP` scan (`fm_flags = 0`) over `/mnt/data` for extent attribution & search.
+    FiemapScan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+        #[serde(default = "default_fiemap_max_files")]
+        max_files: usize,
+        #[serde(default)]
+        probe_unwritten_zeros: bool,
+    },
+    /// Allocate `/mnt/data/.nemesis-enospc-filler` leaving `leave_bytes` free on the data filesystem
+    /// to inject true Linux `-ENOSPC` without triggering read-only remounts.
     FillDisk {
         leave_bytes: u64,
     },
@@ -185,6 +291,10 @@ fn default_upper_tmpfs_mb() -> u32 {
 
 fn default_container_ready_timeout_ms() -> u64 {
     25_000
+}
+
+fn default_fiemap_max_files() -> usize {
+    512
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,8 +339,8 @@ pub struct ReadyInfo {
     pub write_cache: String,
     pub mount_ok: bool,
     pub mount_err: Option<String>,
-    pub remounted_ro: bool,
-    pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub fs_health: FsHealthInfo,
     #[serde(default)]
     pub tools_mounted: bool,
     #[serde(default)]
@@ -261,8 +371,8 @@ pub struct KvVerifyResult {
     pub integrity_ok: bool,
     pub corrupt_files: Vec<CorruptFileEntry>,
     pub entries: BTreeMap<String, String>,
-    pub remounted_ro: bool,
-    pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub fs_health: FsHealthInfo,
     pub error: Option<String>,
 }
 
@@ -275,8 +385,8 @@ pub struct SqliteVerifyResult {
     pub integrity_ok: bool,
     pub integrity_output: String,
     pub entries: BTreeMap<String, String>,
-    pub remounted_ro: bool,
-    pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub fs_health: FsHealthInfo,
     pub error: Option<String>,
 }
 
@@ -289,8 +399,8 @@ pub struct DuckdbVerifyResult {
     pub integrity_ok: bool,
     pub integrity_output: String,
     pub entries: BTreeMap<String, String>,
-    pub remounted_ro: bool,
-    pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub fs_health: FsHealthInfo,
     pub error: Option<String>,
 }
 
@@ -299,8 +409,8 @@ pub struct PackVerifyResult {
     pub integrity_ok: bool,
     pub integrity_output: String,
     pub entries: BTreeMap<String, String>,
-    pub remounted_ro: bool,
-    pub ext4_errors_count: u64,
+    #[serde(default)]
+    pub fs_health: FsHealthInfo,
     pub error: Option<String>,
 }
 
@@ -366,10 +476,22 @@ pub enum GuestResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    Ext4HealthState {
+    FsHealthState {
         ok: bool,
-        remounted_ro: bool,
-        ext4_errors_count: u64,
+        health: FsHealthInfo,
+    },
+    OpMarkerAck {
+        ok: bool,
+        marker_id: String,
+        files_drained: usize,
+        inflight_quiesced: bool,
+    },
+    FiemapResult {
+        ok: bool,
+        files: Vec<FileExtentMap>,
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     DiskFillResult {
         ok: bool,

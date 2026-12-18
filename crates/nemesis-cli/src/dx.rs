@@ -280,6 +280,32 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         },
     });
 
+    // 3c. Rootless XFS runtime assets (base-xfs-320m.img + mkfs.xfs)
+    let xfs_files = [
+        ("guest/base-xfs-320m.img", cache_dir.join("guest/base-xfs-320m.img")),
+        ("host-tools/sbin/mkfs.xfs", cache_dir.join("host-tools/sbin/mkfs.xfs")),
+    ];
+    let mut xfs_missing = Vec::new();
+    for (label, path) in &xfs_files {
+        if !path.is_file() {
+            xfs_missing.push(*label);
+        }
+    }
+    checks.push(DoctorCheck {
+        name: "xfs-runtime".into(),
+        ok: xfs_missing.is_empty(),
+        detail: if xfs_missing.is_empty() {
+            "pinned mkfs.xfs + base-xfs-320m.img ready (--fs xfs cross-filesystem testing enabled)".into()
+        } else {
+            format!("missing: {}", xfs_missing.join(", "))
+        },
+        fix: if xfs_missing.is_empty() {
+            None
+        } else {
+            Some("Run `./scripts/build-guest.sh` or the release `install.sh` to stage pinned mkfs.xfs and 320 MiB XFS base disk".into())
+        },
+    });
+
     // 4. Temp dir writable check
     let tmp_dir = std::env::temp_dir();
     let probe = tmp_dir.join(format!("nemesis-doctor-probe-{}", std::process::id()));
@@ -1173,8 +1199,8 @@ pub fn render_http_gate_markdown(
             "seed_path": seed,
             "has_exact_disk_patch": report.has_exact_disk_patch,
             "repro_cmd": repro_cmd,
-            "verify_fix_binary_cmd": format!("nemesis replay {seed} --binary <patched-binary>"),
-            "verify_fix_image_cmd": format!("nemesis replay {seed} --image <patched-app.tar>"),
+            "verify_fix_binary_cmd": format!("nemesis verify-fix {seed} --binary <patched-binary>"),
+            "verify_fix_image_cmd": format!("nemesis verify-fix {seed} --image <patched-app.tar>"),
             "full_gate_cmd": format!("nemesis gate {} --accel auto", config_path.display()),
         });
         md.push_str("<details>\n<summary>AI Agent Repair Instructions (Claude Code / Codex / Devin)</summary>\n\n```json\n");
@@ -1187,9 +1213,9 @@ pub fn render_http_gate_markdown(
         md.push_str(&format!("   `{repro_cmd}`\n"));
         md.push_str("2. Inspect the recorded fault schedule & NBD barriers:\n");
         md.push_str(&format!("   `nemesis inspect {seed}`\n"));
-        md.push_str("3. Patch the bug, rebuild your binary or container tarball, and run a best-effort end-to-end fix check (`exit 0` = no violation on replay, `exit 2` = still buggy, `exit 3` = inconclusive; do **not** pass `--exact-disk` when verifying a write-path fix):\n");
+        md.push_str("3. Patch the bug, rebuild your binary or container tarball, and verify the fix over 100% of the anchored causal barrier window (`exit 0` = verified, `exit 2` = still buggy, `exit 3` = inconclusive, `exit 1` = harness/anti-cheat error):\n");
         md.push_str(&format!(
-            "   `nemesis replay {seed} --binary <patched-binary>` (or `--image <patched-app.tar>`)\n"
+            "   `nemesis verify-fix {seed} --binary <patched-binary>` (or `--image <patched-app.tar>`)\n"
         ));
         md.push_str(&format!(
             "4. Run the full PR gate (`nemesis gate {} --accel auto`) and push.\n",

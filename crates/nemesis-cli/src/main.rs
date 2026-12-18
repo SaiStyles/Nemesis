@@ -5,19 +5,21 @@ mod pack;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use nemesis_nbd::{
-    BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultSchedule, Tear4kPattern,
+    BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultRule, NbdFaultSchedule, Tear4kPattern,
 };
 use nemesis_oracle::{
-    cap_jobs_for_memory, check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed,
-    replay_http_service_seed, replay_http_service_seed_with_sidecars, replay_seed,
-    replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep, run_campaign,
-    run_cluster_trial, run_guided_search, run_http_service_gate, run_trial, shrink_crash,
-    write_check_md_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterFaultSchedule,
+    cap_jobs_for_memory, check_cluster_history_file, compute_file_sha256, preset_cluster_schedule,
+    replay_cluster_seed, replay_http_service_seed, replay_http_service_seed_with_sidecars,
+    replay_seed, replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep,
+    run_campaign, run_cluster_trial, run_guided_search, run_http_service_gate, run_trial,
+    shrink_crash, verify_fix_bug_seed, verify_fix_http_service_seed, write_check_md_atomic,
+    write_verdict_json_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterFaultSchedule,
     ClusterReplayMode, ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig,
     ClusterWorkloadSpec, CoverageProof, CoverageRequirements, CrashSpec, FsType,
     GuidedSearchConfig, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec, HttpServiceSeed,
-    HttpServiceSpec, NestedCrashSpec, Redactor, ReplayMode, SweepConfig, TargetSpec, TraceRecord,
-    TrialVerdict, WorkloadSpec, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
+    HttpServiceSpec, NestedCrashSpec, Redactor, ReplayMode, SearchMode, SweepConfig, TargetSpec,
+    TraceRecord, TrialVerdict, VerifyFixConfig, WorkloadSpec, MAX_VERIFY_WINDOW_BARRIERS,
+    MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +91,52 @@ impl From<Tear4kPatternArg> for Tear4kPattern {
             Tear4kPatternArg::TailOnly => Tear4kPattern::TailOnly,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FsArg {
+    Ext4,
+    Xfs,
+}
+
+impl From<FsArg> for FsType {
+    fn from(f: FsArg) -> Self {
+        match f {
+            FsArg::Ext4 => FsType::Ext4,
+            FsArg::Xfs => FsType::Xfs,
+        }
+    }
+}
+
+fn load_base_disk_for_fs(assets: &GuestAssets, fs_type: FsType) -> Result<BaseDisk> {
+    match fs_type {
+        FsType::Ext4 => BaseDisk::from_file(&assets.base_ext4),
+        FsType::Xfs => {
+            assets.validate_xfs()?;
+            BaseDisk::from_file(&assets.base_xfs)
+        }
+    }
+}
+
+fn parse_search_modes(raw: &str) -> Result<Vec<SearchMode>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match tok.to_ascii_lowercase().as_str() {
+            "all" => return Ok(SearchMode::all()),
+            "cow" => out.push(SearchMode::Cow),
+            "write-eio" | "write_eio" => out.push(SearchMode::WriteEio),
+            "flush-eio" | "flush_eio" => out.push(SearchMode::FlushEio),
+            "read-eio" | "read_eio" => out.push(SearchMode::ReadEio),
+            "enospc" => out.push(SearchMode::Enospc),
+            other => bail!(
+                "invalid --modes entry {other:?} (expected all, cow, write-eio, flush-eio, read-eio, enospc)"
+            ),
+        }
+    }
+    if out.is_empty() {
+        return Ok(SearchMode::all());
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -356,6 +404,10 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
+        /// Data filesystem mounted on `/mnt/data` (`ext4` default, or rootless `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
+
         #[arg(long)]
         freeze_before_flush: Option<u64>,
 
@@ -366,6 +418,18 @@ enum Commands {
         /// Inject a live block I/O error (`--io-error`) on 1-based NBD_CMD_FLUSH #N
         #[arg(long)]
         fail_flush_at: Option<u64>,
+
+        /// Inject a live block I/O error (`--io-error`) on 1-based NBD_CMD_READ #N (zero payload bytes on error)
+        #[arg(long)]
+        fail_read_at: Option<u64>,
+
+        /// Causal NBD fault rule JSON (repeatable, e.g. `'{"matcher":{"match":"write_shape","after_marker":"op:2","min_len":4096,"nth":1},"error":"eio","count":1,"sticky":false}'`)
+        #[arg(long = "fault-rule", value_name = "JSON")]
+        fault_rules: Vec<String>,
+
+        /// Continue issuing remaining workload ops after a live NBD EIO/ENOSPC fault (treating failed ops as ambiguous)
+        #[arg(long)]
+        continue_after_fault: bool,
 
         /// Error code for live `--fail-write-at` / `--fail-flush-at` injection
         #[arg(long, value_enum, default_value = "eio")]
@@ -483,6 +547,10 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
+        /// Data filesystem mounted on `/mnt/data` (`ext4` or `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
+
         #[arg(long)]
         stop_on_fail: bool,
 
@@ -574,6 +642,10 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
+        /// Data filesystem mounted on `/mnt/data` (`ext4` or `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
+
         #[arg(long)]
         stop_on_fail: bool,
 
@@ -634,9 +706,21 @@ enum Commands {
         #[arg(long, default_value_t = 384)]
         memory_mb: u32,
 
-        /// Maximum recovery boots evaluated by UCB1 scheduler
+        /// Maximum VM boots evaluated by multi-modal cost-aware UCB1 scheduler
         #[arg(long, default_value_t = 40)]
         budget: usize,
+
+        /// Fault modalities to enable (comma-separated: `all`, `cow`, `write-eio`, `flush-eio`, `read-eio`, `enospc`)
+        #[arg(long, default_value = "all")]
+        modes: String,
+
+        /// Maximum percentage (`0..=100`) of boot budget allocated to 2-boot live EIO/ENOSPC probes (default 45%)
+        #[arg(long, default_value_t = 45, value_parser = clap::value_parser!(u8).range(0..=100))]
+        live_budget_pct: u8,
+
+        /// Continue workload after transient live EIO/ENOSPC faults during search probes (default true)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        continue_after_fault: bool,
 
         /// Restrict torn-write arms strictly to 4 KiB-page-atomic `TornWrite4K`
         #[arg(long)]
@@ -644,6 +728,10 @@ enum Commands {
 
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
+
+        /// Data filesystem mounted on `/mnt/data` (`ext4` or `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
 
         #[arg(long)]
         stop_on_fail: bool,
@@ -693,6 +781,70 @@ enum Commands {
         /// Override a recorded sidecar EROFS or OCI image (`NAME=/path/to.erofs` or `NAME=oci:<tag>`) during `http_service_seed` replay
         #[arg(long = "sidecar", value_name = "NAME=PATH")]
         sidecars: Vec<String>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// First-class anti-cheat fix verifier over 100% of the anchored causal barrier window (`exit 0` = verified, `2` = still buggy, `3` = inconclusive, `1` = harness/anti-cheat error)
+    VerifyFix {
+        seed_file: PathBuf,
+
+        /// Candidate patched static/musl Linux binary (for HTTP binary seeds)
+        #[arg(long)]
+        binary: Option<PathBuf>,
+
+        /// Candidate patched OCI container tarball or `oci:<tag>` (for HTTP OCI seeds)
+        #[arg(long)]
+        image: Option<PathBuf>,
+
+        /// Candidate patched multi-file directory packed into `/mnt/tools/`
+        #[arg(long)]
+        pack_dir: Option<PathBuf>,
+
+        /// Candidate patched read-only ext4 `tools.img` (for `GenericPack` BugSeeds)
+        #[arg(long)]
+        tools_img: Option<PathBuf>,
+
+        /// Candidate built-in target override (e.g. verifying `kv-no-dir-fsync` bug fixed by `kv-full-fsync`)
+        #[arg(long, value_enum)]
+        target: Option<TargetArg>,
+
+        /// Path to `nemesis.toml` for canonical invariant config SHA-256 verification (`CONFIG_HASH_MISMATCH` -> exit 1)
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Runtime secret env (`KEY=VAL`): accepted ONLY for keys in `seed.needs_env` unless `--allow-env-fix` is set
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
+
+        /// Explicitly permit non-secret `--env` overrides as the fix (stamps `env_override_fix_enabled` in TrialVerdict)
+        #[arg(long)]
+        allow_env_fix: bool,
+
+        /// Override a recorded sidecar EROFS/OCI image (`NAME=PATH_OR_OCI_SPEC`)
+        #[arg(long = "sidecar", value_name = "NAME=PATH")]
+        sidecars: Vec<String>,
+
+        /// Accelerator override (`auto`, `kvm`, `tcg`, `tcg-fast`, `seed`)
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: ReplayAccelArg,
+
+        /// Parallel KVM recovery VM worker pool size
+        #[arg(long)]
+        jobs: Option<usize>,
+
+        /// Maximum causal-window barriers evaluated before refusing to subsample (`Inconclusive`, exit 3)
+        #[arg(long, default_value_t = MAX_VERIFY_WINDOW_BARRIERS)]
+        max_window_barriers: usize,
+
+        /// Unconditionally rejected on verify-fix (write-path fixes require live Boot-1 + causal window)
+        #[arg(long, alias = "exact-disks")]
+        exact_disk: bool,
+
+        /// Optional directory to save `verdict.json` and report JSON
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
 
         #[arg(long)]
         json: bool,
@@ -818,6 +970,10 @@ enum Commands {
 
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
+
+        /// Data filesystem mounted on `/mnt/data` (`ext4` or `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
 
         #[arg(long)]
         run_pack_verify: bool,
@@ -1326,6 +1482,24 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 TraceRecord::ReleaseDisk { avail_bytes, .. } => {
                     println!("  [RELDISK ] avail={avail_bytes}B");
                 }
+                TraceRecord::OpMarker {
+                    marker_id,
+                    op_index,
+                    quiesced,
+                } => {
+                    println!(
+                        "  [MARKER  ] id={marker_id} op_index={op_index:?} quiesced={quiesced}"
+                    );
+                }
+                TraceRecord::FiemapForensics {
+                    fs_type,
+                    quirk_detected,
+                    detail,
+                } => {
+                    println!(
+                        "  [FIEMAP  ] fs={fs_type:?} quirk={quirk_detected} detail={detail}"
+                    );
+                }
                 TraceRecord::NbdEvent { event } => match event.kind {
                     NbdEventKind::Write { len, fua, .. } => {
                         ops_since_flush += 1;
@@ -1356,15 +1530,27 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         bytes_since_flush = 0;
                     }
                     NbdEventKind::Read { .. } => {}
+                    NbdEventKind::OpMarker {
+                        marker_id,
+                        op_index,
+                        quiesced,
+                    } => {
+                        println!(
+                            "  [NBD MRK ] id={marker_id} op_index={op_index:?} quiesced={quiesced}"
+                        );
+                    }
                     NbdEventKind::FaultInjected {
                         cmd,
                         offset,
                         len,
                         error_code,
                         sticky,
+                        rule_index,
+                        label,
+                        marker_id,
                     } => {
                         println!(
-                            "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky}"
+                            "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky} rule={rule_index:?} label={label:?} marker={marker_id:?}"
                         );
                     }
                 },
@@ -1452,9 +1638,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             tear_prob,
             tear4k_pattern,
             accel,
+            fs,
             freeze_before_flush,
             fail_write_at,
             fail_flush_at,
+            fail_read_at,
+            fault_rules,
+            continue_after_fault,
             io_error,
             io_error_sticky,
             fill_disk_after_op,
@@ -1481,8 +1671,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if nested_crash && shrink {
                 bail!("--shrink cannot be combined with --nested-crash (use --exact-disk replay on the saved bug.seed)");
             }
-            if io_error_sticky && fail_write_at.is_none() && fail_flush_at.is_none() {
-                bail!("--io-error-sticky requires --fail-write-at and/or --fail-flush-at");
+            if io_error_sticky
+                && fail_write_at.is_none()
+                && fail_flush_at.is_none()
+                && fail_read_at.is_none()
+            {
+                bail!("--io-error-sticky requires --fail-write-at, --fail-flush-at, and/or --fail-read-at");
             }
             let effective_crash_after = crash_after.unwrap_or(ops);
             if let Some(fill_op) = fill_disk_after_op {
@@ -1509,12 +1703,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     memory_mb,
                 },
             )?;
+            let fs_type: FsType = fs.into();
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
                 assets.validate()?;
             }
-            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let base_disk = load_base_disk_for_fs(&assets, fs_type)?;
             let workload = WorkloadSpec {
                 workload_seed,
                 total_ops: ops,
@@ -1532,10 +1727,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 None
             };
-            let fault_schedule = if fail_write_at.is_some() || fail_flush_at.is_some() {
-                if fail_write_at == Some(0) || fail_flush_at == Some(0) {
-                    bail!("--fail-write-at / --fail-flush-at are 1-based and must be >= 1");
-                }
+            let mut parsed_rules: Vec<NbdFaultRule> = Vec::with_capacity(fault_rules.len());
+            for (i, raw_rule) in fault_rules.iter().enumerate() {
+                let rule: NbdFaultRule = serde_json::from_str(raw_rule).with_context(|| {
+                    format!("invalid JSON in --fault-rule #{}: {raw_rule:?}", i + 1)
+                })?;
+                parsed_rules.push(rule);
+            }
+            let fault_schedule = if fail_write_at.is_some()
+                || fail_flush_at.is_some()
+                || fail_read_at.is_some()
+                || !parsed_rules.is_empty()
+            {
                 let err_kind: NbdErrKind = io_error.into();
                 if err_kind == NbdErrKind::Enospc {
                     eprintln!(
@@ -1543,12 +1746,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                          but QEMU virtio-blk-device maps all block errors to guest -EIO (VIRTIO_BLK_S_IOERR)."
                     );
                 }
-                Some(NbdFaultSchedule {
+                let sched = NbdFaultSchedule {
                     fail_write_at,
                     fail_flush_at,
+                    fail_read_at,
                     error: err_kind,
                     sticky: io_error_sticky,
-                })
+                    rules: parsed_rules,
+                };
+                sched.validate()?;
+                Some(sched)
             } else {
                 None
             };
@@ -1556,13 +1763,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 seed,
                 policy: build_policy(policy, keep_prob, tear_prob, tear4k_pattern),
                 accel: accel.into(),
-                fs_type: FsType::Ext4,
+                fs_type,
                 freeze_before_flush,
                 fault_schedule,
                 nested_crash: nested_spec,
                 fill_disk_after_op,
                 fill_disk_leave_bytes: fill_disk_after_op.map(|_| fill_disk_leave_bytes),
                 release_disk_before_crash,
+                continue_after_fault,
             };
 
             let mut trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
@@ -1708,6 +1916,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             memory_mb,
             cow_branches,
             accel,
+            fs,
             stop_on_fail,
             no_writeback,
             out_dir,
@@ -1735,15 +1944,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     memory_mb,
                 },
             )?;
+            let fs_type: FsType = fs.into();
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
                 assets.validate()?;
             }
-            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let base_disk = load_base_disk_for_fs(&assets, fs_type)?;
             let cfg = CampaignConfig {
                 target: target_spec,
                 accel: accel.into(),
+                fs_type,
                 num_seeds: seeds,
                 base_seed,
                 ops_per_trial: ops,
@@ -1763,7 +1974,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 let (tv, _) = TrialVerdict::finalize(
                     summary.target.short_name(),
                     accel.into(),
-                    FsType::Ext4,
+                    fs_type,
                     summary.total_wall_ms,
                     Some("campaign".into()),
                     viols,
@@ -1843,6 +2054,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             torn_4k,
             jobs,
             accel,
+            fs,
             stop_on_fail,
             no_writeback,
             out_dir,
@@ -1870,12 +2082,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     memory_mb,
                 },
             )?;
+            let fs_type: FsType = fs.into();
             if target_spec.is_duckdb() {
                 assets.validate_duckdb()?;
             } else {
                 assets.validate()?;
             }
-            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let base_disk = load_base_disk_for_fs(&assets, fs_type)?;
             let workload = WorkloadSpec {
                 workload_seed,
                 total_ops: ops,
@@ -1897,6 +2110,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let cfg = SweepConfig {
                 target: target_spec,
                 accel: resolved_accel,
+                fs_type,
                 workload,
                 base_seed,
                 branches_per_barrier,
@@ -1982,8 +2196,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             pack_config,
             memory_mb,
             budget,
+            modes,
+            live_budget_pct,
+            continue_after_fault,
             torn_4k,
             accel,
+            fs,
             stop_on_fail,
             no_writeback,
             out_dir,
@@ -1992,6 +2210,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if budget == 0 {
                 bail!("--budget must be >= 1");
             }
+            let enabled_modes = parse_search_modes(&modes)?;
+            let fs_type: FsType = fs.into();
             validate_common_args(ops, None, value_bytes, None)?;
             let target_spec = build_target(
                 target,
@@ -2013,10 +2233,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 assets.validate()?;
             }
-            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let base_disk = load_base_disk_for_fs(&assets, fs_type)?;
             let cfg = GuidedSearchConfig {
                 target: target_spec,
                 accel: accel.into(),
+                fs_type,
                 workload: WorkloadSpec {
                     workload_seed,
                     total_ops: ops,
@@ -2027,6 +2248,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 base_seed,
                 budget,
                 torn_4k_only: torn_4k,
+                enabled_modes,
+                live_budget_pct,
+                continue_after_fault,
                 stop_on_first_failure: stop_on_fail,
                 output_dir: out_dir,
             };
@@ -2255,6 +2479,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
             if kind_tag.as_deref() == Some("http_service_seed") {
                 let verify_fix_mode = binary.is_some() || image.is_some();
+                if verify_fix_mode {
+                    eprintln!(
+                        "Note: `nemesis replay --binary/--image` is deprecated; use `nemesis verify-fix {} --binary/--image ...` for full anchored causal-window verification.",
+                        seed_file.display()
+                    );
+                }
                 let mut tmp_override_dir: Option<PathBuf> = None;
                 let mut service_override = if let Some(bin_path) = &binary {
                     let parsed: nemesis_oracle::HttpServiceSeed =
@@ -2541,6 +2771,429 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::VerifyFix {
+            seed_file,
+            binary,
+            image,
+            pack_dir,
+            tools_img,
+            target,
+            config,
+            env_overrides,
+            allow_env_fix,
+            sidecars,
+            accel,
+            jobs,
+            max_window_barriers,
+            exact_disk,
+            out_dir,
+            json,
+        } => {
+            // Ingest ALL `--env` values into `verify_redactor` BEFORE any validation so even early
+            // `Err` -> `check.md` paths never leak secrets!
+            let mut verify_redactor = Redactor::new();
+            let parsed_env = parse_env_overrides(&env_overrides)?;
+            if !parsed_env.is_empty() {
+                let env_map: BTreeMap<String, String> = parsed_env.iter().cloned().collect();
+                verify_redactor.ingest_kv_map(&env_map);
+            }
+
+            let fail_harness = |reason: String, redactor: &Redactor| -> Result<ExitCode> {
+                let tv = TrialVerdict::harness_error(
+                    seed_file.display().to_string(),
+                    VmAccel::Kvm,
+                    0,
+                    reason.clone(),
+                );
+                emit_check_md_if_requested(check_out.as_deref(), &tv, redactor)?;
+                if let Some(od) = &out_dir {
+                    let _ = write_verdict_json_atomic(&od.join("verdict.json"), &tv, redactor);
+                }
+                if json {
+                    print_scrubbed_json(&tv, redactor)?;
+                } else {
+                    eprintln!("Error: {}", redactor.scrub_untrusted_output(&reason));
+                }
+                Ok(ExitCode::from(1))
+            };
+
+            if exact_disk {
+                return fail_harness(
+                    "--exact-disk is forbidden on verify-fix (write-path fixes require live Boot-1 replay + anchored barrier window; use 'nemesis replay --exact-disk' only to reproduce the original bug)".to_string(),
+                    &verify_redactor,
+                );
+            }
+            if max_window_barriers == 0 {
+                return fail_harness(
+                    "--max-window-barriers must be >= 1".to_string(),
+                    &verify_redactor,
+                );
+            }
+            if jobs == Some(0) {
+                return fail_harness("--jobs must be >= 1".to_string(), &verify_redactor);
+            }
+
+            let raw_seed = match fs::read_to_string(&seed_file) {
+                Ok(r) => r,
+                Err(e) => {
+                    return fail_harness(
+                        format!("failed to read seed {}: {e}", seed_file.display()),
+                        &verify_redactor,
+                    );
+                }
+            };
+            let seed_val: serde_json::Value = match serde_json::from_str(&raw_seed) {
+                Ok(v) => v,
+                Err(e) => {
+                    return fail_harness(
+                        format!("invalid JSON in seed {}: {e}", seed_file.display()),
+                        &verify_redactor,
+                    );
+                }
+            };
+            let kind_tag = seed_val
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .map(str::to_string);
+            let seed_has_config_sha = seed_val
+                .get("config_sha256")
+                .and_then(|v| v.as_str())
+                .is_some();
+
+            // Canonical `nemesis.toml` invariant hash check (explicit `--config` OR `./nemesis.toml` when seed locked one).
+            let config_path_opt = config.or_else(|| {
+                if seed_has_config_sha && Path::new("nemesis.toml").is_file() {
+                    Some(PathBuf::from("nemesis.toml"))
+                } else {
+                    None
+                }
+            });
+            let expected_config_sha256 = if let Some(cfg_p) = &config_path_opt {
+                let raw_cfg = match fs::read_to_string(cfg_p) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return fail_harness(
+                            format!("failed reading --config {}: {e}", cfg_p.display()),
+                            &verify_redactor,
+                        );
+                    }
+                };
+                let parsed_cfg: pack::NemesisToml = match toml::from_str(&raw_cfg) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return fail_harness(
+                            format!("invalid TOML in --config {}: {e}", cfg_p.display()),
+                            &verify_redactor,
+                        );
+                    }
+                };
+                match parsed_cfg.compute_canonical_config_sha256() {
+                    Ok(sha) => Some(sha),
+                    Err(e) => {
+                        return fail_harness(format!("config hash error: {e:#}"), &verify_redactor)
+                    }
+                }
+            } else {
+                None
+            };
+
+            assets.validate()?;
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+
+            let report_res = if kind_tag.as_deref() == Some("http_service_seed") {
+                let parsed_seed: HttpServiceSeed = match serde_json::from_str(&raw_seed) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return fail_harness(
+                            format!("invalid http_service_seed: {e}"),
+                            &verify_redactor,
+                        );
+                    }
+                };
+                // Enforce `--env` lockdown strictly to `seed.needs_env` unless `--allow-env-fix` is set!
+                if !allow_env_fix {
+                    for (k, _) in &parsed_env {
+                        if !parsed_seed.needs_env.iter().any(|nk| nk == k) {
+                            return fail_harness(
+                                format!(
+                                    "illegal --env {k}=... on verify-fix: key {k:?} is not in seed.needs_env ({:?}); pass --allow-env-fix explicitly if changing env vars is the intended fix",
+                                    parsed_seed.needs_env
+                                ),
+                                &verify_redactor,
+                            );
+                        }
+                    }
+                }
+                let parsed_sidecars = match parse_sidecar_overrides(&sidecars, &cache_dir) {
+                    Ok(m) => m,
+                    Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                };
+
+                let mut tmp_override_dir: Option<PathBuf> = None;
+                let mut service_override = if let Some(bin_path) = &binary {
+                    if parsed_seed.service.erofs_img.is_some() {
+                        return fail_harness(
+                            "--binary requires a binary/pack http_service_seed (recorded seed uses OCI container erofs_img; use --image)".to_string(),
+                            &verify_redactor,
+                        );
+                    }
+                    if let Err(e) = dx::assert_binary_microvm_compatible(bin_path) {
+                        return fail_harness(format!("{e:#}"), &verify_redactor);
+                    }
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-bin")?;
+                    let tools_out = tmp_dir.join("override.tools.img");
+                    let (tp, sha, _) =
+                        pack::build_single_binary_pack(&cache_dir, bin_path, &tools_out, None)?;
+                    tmp_override_dir = Some(tmp_dir);
+                    let mut svc = parsed_seed.service.clone();
+                    svc.tools_img = tp.to_string_lossy().into_owned();
+                    svc.tools_sha256 = Some(sha);
+                    svc.program = "bin/app".to_string();
+                    Some(svc)
+                } else if let Some(pdir) = &pack_dir {
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
+                    let tools_out = tmp_dir.join("override.tools.img");
+                    let (_, sha, _) = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                    tmp_override_dir = Some(tmp_dir);
+                    let mut svc = parsed_seed.service.clone();
+                    svc.tools_img = tools_out.to_string_lossy().into_owned();
+                    svc.tools_sha256 = Some(sha);
+                    Some(svc)
+                } else if let Some(img_path) = &image {
+                    let mut svc = parsed_seed.service.clone();
+                    if svc.erofs_img.is_none() {
+                        return fail_harness(
+                            "--image requires an OCI container http_service_seed (recorded seed uses tools_img; use --binary)".to_string(),
+                            &verify_redactor,
+                        );
+                    }
+                    let img_spec = img_path.to_string_lossy();
+                    let imported = match pack::resolve_oci_spec(&cache_dir, None, &img_spec) {
+                        Ok(imp) => imp,
+                        Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                    };
+                    let mut merged_env = BTreeMap::new();
+                    for kv in &imported.meta.env {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            merged_env.insert(k.to_string(), v.to_string());
+                        }
+                    }
+                    for (k, v) in &svc.env {
+                        merged_env.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    let (program, args) = if !imported.meta.entrypoint.is_empty()
+                        || !imported.meta.cmd.is_empty()
+                    {
+                        let mut full = imported.meta.entrypoint.clone();
+                        full.extend(imported.meta.cmd.iter().cloned());
+                        (full[0].clone(), full[1..].to_vec())
+                    } else {
+                        (svc.program.clone(), svc.args.clone())
+                    };
+                    let wd_override = if imported.meta.working_dir.trim().is_empty() {
+                        Some(svc.working_dir.as_str())
+                    } else {
+                        Some(imported.meta.working_dir.as_str())
+                    };
+                    let user_override = if imported.meta.user.trim().is_empty() {
+                        Some(svc.user.as_str())
+                    } else {
+                        Some(imported.meta.user.as_str())
+                    };
+                    let merged = pack::merge_oci_container_config(
+                        &imported,
+                        Some(&program),
+                        &args,
+                        &merged_env,
+                        wd_override,
+                        user_override,
+                        &svc.data_mounts,
+                    )?;
+                    svc.erofs_img = Some(merged.erofs_img);
+                    svc.erofs_sha256 = Some(merged.erofs_sha256);
+                    svc.program = merged.program;
+                    svc.args = merged.args;
+                    svc.env = merged.env;
+                    svc.working_dir = merged.working_dir;
+                    svc.user = merged.user;
+                    svc.data_mounts = merged.data_mounts;
+                    Some(svc)
+                } else if !parsed_env.is_empty() {
+                    Some(parsed_seed.service.clone())
+                } else {
+                    None
+                };
+
+                if !parsed_env.is_empty() {
+                    if let Some(svc) = service_override.as_mut() {
+                        for (k, v) in &parsed_env {
+                            svc.env.insert(k.clone(), v.clone());
+                            for sc in &mut svc.sidecars {
+                                if sc.env.get(k).is_some_and(|old| old == "<REDACTED>") {
+                                    sc.env.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(svc) = service_override.as_ref() {
+                    let svc_r = build_http_service_redactor(svc);
+                    let _ = svc_r;
+                    verify_redactor.ingest_kv_map(&svc.env);
+                    verify_redactor.ingest_kv_map(&svc.headers);
+                    verify_redactor.ingest_args(&svc.args);
+                }
+
+                let vcfg = VerifyFixConfig {
+                    accel_override: accel.to_override_for_http(),
+                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    max_window_barriers,
+                    expected_config_sha256,
+                    target_override: None,
+                    allow_env_fix,
+                    out_dir: out_dir.clone(),
+                };
+                let res = verify_fix_http_service_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    &vcfg,
+                    service_override,
+                    parsed_sidecars,
+                )
+                .await;
+                if let Some(d) = tmp_override_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                res
+            } else if kind_tag.as_deref() == Some("cluster_seed") {
+                return fail_harness(
+                    "verify-fix for cluster_seed is not yet supported; use `nemesis replay` for cluster seeds".to_string(),
+                    &verify_redactor,
+                );
+            } else {
+                // BugSeed (KV, SQLite, DuckDB, GenericPack)
+                let parsed_seed: BugSeed = match serde_json::from_str(&raw_seed) {
+                    Ok(s) => s,
+                    Err(e) => return fail_harness(format!("invalid bug.seed: {e}"), &verify_redactor),
+                };
+                let mut tmp_pack_dir: Option<PathBuf> = None;
+                let target_override = if let Some(t_arg) = target {
+                    Some(build_target(
+                        t_arg,
+                        4,
+                        0,
+                        parsed_seed.target.has_bootstrap_durable(),
+                        false,
+                        false,
+                        PackArgs {
+                            tools_img: tools_img.clone(),
+                            name: "override".into(),
+                            adapter: "bin/nemesis-adapter".into(),
+                            config_json: String::new(),
+                            memory_mb: 384,
+                        },
+                    )?)
+                } else if let Some(t_img) = &tools_img {
+                    let mut t = parsed_seed.target.clone();
+                    if let TargetSpec::GenericPack {
+                        ref mut tools_img,
+                        ref mut tools_sha256,
+                        ..
+                    } = t
+                    {
+                        *tools_img = t_img.display().to_string();
+                        *tools_sha256 = Some(compute_file_sha256(t_img)?);
+                    }
+                    Some(t)
+                } else if let Some(pdir) = &pack_dir {
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
+                    let tools_out = tmp_dir.join("override.tools.img");
+                    let (_, sha, _) = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                    tmp_pack_dir = Some(tmp_dir);
+                    let mut t = parsed_seed.target.clone();
+                    if let TargetSpec::GenericPack {
+                        ref mut tools_img,
+                        ref mut tools_sha256,
+                        ..
+                    } = t
+                    {
+                        *tools_img = tools_out.display().to_string();
+                        *tools_sha256 = Some(sha);
+                    }
+                    Some(t)
+                } else {
+                    None
+                };
+
+                let vcfg = VerifyFixConfig {
+                    accel_override: accel.to_override(),
+                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    max_window_barriers,
+                    expected_config_sha256,
+                    target_override,
+                    allow_env_fix,
+                    out_dir: out_dir.clone(),
+                };
+                let res = verify_fix_bug_seed(&assets, &base_disk, &seed_file, &vcfg).await;
+                if let Some(d) = tmp_pack_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                res
+            };
+
+            let report = match report_res {
+                Ok(r) => r,
+                Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+            };
+
+            emit_check_md_if_requested(
+                check_out.as_deref(),
+                &report.trial_verdict,
+                &verify_redactor,
+            )?;
+            if let Some(od) = &out_dir {
+                fs::create_dir_all(od)?;
+                let _ = write_verdict_json_atomic(
+                    &od.join("verdict.json"),
+                    &report.trial_verdict,
+                    &verify_redactor,
+                );
+            }
+            if json {
+                print_scrubbed_json(&report, &verify_redactor)?;
+            } else {
+                let tag = match report.trial_verdict.status {
+                    nemesis_oracle::VerdictStatus::Pass => "FIX VERIFIED",
+                    nemesis_oracle::VerdictStatus::Fail => "STILL BUGGY",
+                    nemesis_oracle::VerdictStatus::Inconclusive => "INCONCLUSIVE",
+                    nemesis_oracle::VerdictStatus::HarnessError => "HARNESS ERROR",
+                };
+                println!(
+                    "[{tag}] kind={} window={}/{} wall={}ms artifact_changed={:?}",
+                    report.seed_kind,
+                    report.anchored_window_evaluated,
+                    report.anchored_window_captured,
+                    report.wall_ms,
+                    report.artifact_changed
+                );
+                if let Some(reason) = &report.trial_verdict.inconclusive_reason {
+                    println!(
+                        "  REASON: {}",
+                        verify_redactor.scrub_untrusted_output(reason)
+                    );
+                }
+                for v in &report.violations {
+                    println!(
+                        "  VIOLATION [{:?}]: {}",
+                        v.kind,
+                        verify_redactor.scrub_untrusted_output(&v.message)
+                    );
+                }
+            }
+            Ok(ExitCode::from(report.trial_verdict.exit_code))
+        }
+
         Commands::Inspect { seed_file, trace } => {
             inspect_seed(&seed_file, trace.as_deref())?;
             Ok(ExitCode::SUCCESS)
@@ -2631,6 +3284,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .with_context(|| format!("failed reading {}", config_file.display()))?;
             let cfg_toml: pack::NemesisToml = toml::from_str(&raw)
                 .with_context(|| format!("invalid TOML in {}", config_file.display()))?;
+            let canonical_config_sha256 = cfg_toml.compute_canonical_config_sha256()?;
             let cfg_dir = config_file
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -2889,8 +3543,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 let _ = is_container_service;
                 let svc_redactor = build_http_service_redactor(&service_spec);
 
-                // Auto-select 256 MiB ext4 base disk when a DB sidecar (e.g. Postgres 18) is configured.
-                let svc_base_disk = if needs_large_disk {
+                let svc_fs = svc_toml.fs;
+                // Select matching base disk: XFS 320 MiB if `fs = "xfs"`, else 256 MiB ext4 for DB sidecars or 32 MiB ext4.
+                let svc_base_disk = if svc_fs == FsType::Xfs {
+                    Arc::new(load_base_disk_for_fs(&assets, FsType::Xfs)?)
+                } else if needs_large_disk {
                     let p256 = assets.base_ext4_256m().ok_or_else(|| {
                         anyhow::anyhow!(
                             "database sidecar requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
@@ -3010,7 +3667,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     faults: cfg_toml.faults,
                     sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
                     accel: gate_accel,
+                    fs_type: svc_fs,
                     jobs: safe_jobs,
+                    config_sha256: Some(canonical_config_sha256),
                     out_dir: Some(work_out),
                 };
 
@@ -3204,11 +3863,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             // 4. Auto-size sweep vs smoke trial based on KVM vs TCG runner capability
+            let target_fs = target_toml.fs;
+            let pack_base_disk = if target_fs == FsType::Xfs {
+                load_base_disk_for_fs(&assets, FsType::Xfs)?
+            } else {
+                base_disk
+            };
             if resolved_accel == VmAccel::Kvm {
                 let resolved_jobs = jobs.unwrap_or_else(default_parallel_jobs);
                 let sweep_cfg = SweepConfig {
                     target: target_spec,
                     accel: VmAccel::Kvm,
+                    fs_type: target_fs,
                     workload: WorkloadSpec {
                         workload_seed: cfg_toml.workload.workload_seed,
                         total_ops: cfg_toml.workload.ops,
@@ -3227,7 +3893,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     stop_on_first_failure: true,
                     output_dir: Some(work_out.clone()),
                 };
-                let (summary, fail_opt) = run_barrier_sweep(&assets, &base_disk, sweep_cfg).await?;
+                let (summary, fail_opt) =
+                    run_barrier_sweep(&assets, &pack_base_disk, sweep_cfg).await?;
                 if let Some(tv) = summary.trial_verdict.as_ref() {
                     emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
                 }
@@ -3314,15 +3981,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     seed: cfg_toml.sweep.base_seed,
                     policy: CrashPolicy::DropAllUnflushed,
                     accel: resolved_accel,
-                    fs_type: FsType::Ext4,
+                    fs_type: target_fs,
                     freeze_before_flush: None,
                     fault_schedule: None,
                     nested_crash: None,
                     fill_disk_after_op: None,
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
+                    continue_after_fault: false,
                 };
-                let trial = run_trial(&assets, &base_disk, target_spec, wl, crash).await?;
+                let trial = run_trial(&assets, &pack_base_disk, target_spec, wl, crash).await?;
                 if let Some(tv) = trial.report.trial_verdict.as_ref() {
                     emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
                 }
@@ -3415,6 +4083,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             schedule_file,
             seed,
             accel,
+            fs,
             run_pack_verify,
             out_dir,
             json,
@@ -3431,8 +4100,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 write_pct.saturating_add(cas_pct) <= 100,
                 "--write-pct ({write_pct}) + --cas-pct ({cas_pct}) cannot exceed 100"
             );
+            let fs_type: FsType = fs.into();
             assets.validate()?;
-            let base_disk = Arc::new(BaseDisk::from_file(&assets.base_ext4)?);
+            let base_disk = Arc::new(load_base_disk_for_fs(&assets, fs_type)?);
             let fault_schedule = if let Some(sf) = schedule_file {
                 let raw = fs::read_to_string(&sf)?;
                 serde_json::from_str::<ClusterFaultSchedule>(&raw)?
@@ -3467,6 +4137,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 },
                 fault_schedule,
                 accel: VmAccel::from(accel),
+                fs_type,
                 out_dir,
             };
             let report = run_cluster_trial(&assets, &base_disk, &cfg).await?;

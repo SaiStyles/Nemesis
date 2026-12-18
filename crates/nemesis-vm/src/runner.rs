@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
-    ContainerSpec, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
-    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    ContainerSpec, DuckdbVerifyResult, FileExtentMap, FsHealthInfo, GuestRequest, GuestResponse,
+    KvSyncMode, KvVerifyResult, MarkerFence, PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse,
+    SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -96,6 +97,7 @@ pub struct GuestAssets {
     pub kernel: PathBuf,
     pub initramfs: PathBuf,
     pub base_ext4: PathBuf,
+    pub base_xfs: PathBuf,
     pub tools_duckdb: PathBuf,
 }
 
@@ -106,8 +108,20 @@ impl GuestAssets {
             kernel: guest.join("vmlinuz-virt"),
             initramfs: guest.join("initramfs.cpio"),
             base_ext4: guest.join("base-ext4-32m.img"),
+            base_xfs: guest.join("base-xfs-320m.img"),
             tools_duckdb: guest.join("tools-duckdb.img"),
         }
+    }
+
+    pub fn validate_xfs(&self) -> Result<()> {
+        self.validate()?;
+        if !self.base_xfs.is_file() {
+            bail!(
+                "missing XFS base disk at {} — run `./scripts/build-guest.sh` first",
+                self.base_xfs.display()
+            );
+        }
+        Ok(())
     }
 
     /// Locate the deterministic 256 MiB ext4 base disk (used for Postgres / heavy DB sidecar pods).
@@ -172,6 +186,8 @@ pub struct VmConfig {
     pub console_log: PathBuf,
     pub stderr_log: PathBuf,
     pub accel: VmAccel,
+    /// Data disk filesystem type mounted by guest `/init` (`"ext4"` or `"xfs"`).
+    pub fs_type: String,
     pub memory_mb: u32,
     /// Optional read-only ext4 tools disk attached with `serial=nemesis-tools` -> `/mnt/tools`.
     pub tools_disk: Option<PathBuf>,
@@ -206,6 +222,7 @@ impl VmConfig {
             console_log: work_dir.join("console.log"),
             stderr_log: work_dir.join("qemu.stderr.log"),
             accel,
+            fs_type: "ext4".to_string(),
             memory_mb: 256,
             tools_disk: None,
             container_disks: Vec::new(),
@@ -494,6 +511,9 @@ impl RunningVm {
         }
         if let Some(net) = &cfg.net {
             append_cmdline.push_str(&format!(" nemesis.node_id={}", net.node_id));
+        }
+        if cfg.fs_type == "xfs" {
+            append_cmdline.push_str(" nemesis.fs=xfs");
         }
 
         // Enforce a 192 MiB floor so Linux 7.x `do_populate_rootfs` never OOMs unpacking our
@@ -785,12 +805,16 @@ impl RunningVm {
             }
         }
 
-        if cfg.require_mount_ok && (!ready.mount_ok || ready.remounted_ro) {
+        if cfg.require_mount_ok
+            && (!ready.mount_ok || ready.fs_health.remounted_ro || ready.fs_health.fs_shutdown)
+        {
             kill_and_reap(&mut child).await;
             bail!(
-                "guest failed clean rw mount of /dev/vda: mount_ok={} remounted_ro={} err={:?}",
+                "guest failed clean rw mount of /dev/vda ({}): mount_ok={} remounted_ro={} shutdown={} err={:?}",
+                ready.fs_health.fs_type,
                 ready.mount_ok,
-                ready.remounted_ro,
+                ready.fs_health.remounted_ro,
+                ready.fs_health.fs_shutdown,
                 ready.mount_err
             );
         }
@@ -1310,16 +1334,62 @@ impl RunningVm {
         }
     }
 
-    pub async fn ext4_health(&mut self) -> Result<(bool, u64)> {
-        let resp = self.call(GuestRequest::Ext4Health).await?;
+    pub async fn fs_health(&mut self) -> Result<FsHealthInfo> {
+        let resp = self.call(GuestRequest::FsHealth).await?;
         match resp {
-            GuestResponse::Ext4HealthState {
+            GuestResponse::FsHealthState { ok: true, health } => Ok(health),
+            GuestResponse::Error { error, .. } => bail!("fs_health failed: {error}"),
+            other => bail!("unexpected fs_health response: {other:?}"),
+        }
+    }
+
+    pub async fn op_marker(&mut self, marker_id: &str, fence: MarkerFence) -> Result<(usize, bool)> {
+        let resp = self
+            .call(GuestRequest::OpMarker {
+                marker_id: marker_id.to_string(),
+                fence,
+            })
+            .await?;
+        match resp {
+            GuestResponse::OpMarkerAck {
                 ok: true,
-                remounted_ro,
-                ext4_errors_count,
-            } => Ok((remounted_ro, ext4_errors_count)),
-            GuestResponse::Error { error, .. } => bail!("ext4_health failed: {error}"),
-            other => bail!("unexpected ext4_health response: {other:?}"),
+                files_drained,
+                inflight_quiesced,
+                ..
+            } => Ok((files_drained, inflight_quiesced)),
+            GuestResponse::Error { error, .. } => bail!("op_marker({marker_id}) failed: {error}"),
+            other => bail!("unexpected op_marker response: {other:?}"),
+        }
+    }
+
+    pub async fn fiemap_scan(
+        &mut self,
+        rel_path: Option<&str>,
+        max_files: usize,
+        probe_unwritten_zeros: bool,
+    ) -> Result<(Vec<FileExtentMap>, bool)> {
+        let resp = self
+            .call(GuestRequest::FiemapScan {
+                rel_path: rel_path.map(str::to_string),
+                max_files,
+                probe_unwritten_zeros,
+            })
+            .await?;
+        match resp {
+            GuestResponse::FiemapResult {
+                ok: true,
+                files,
+                truncated,
+                ..
+            } => Ok((files, truncated)),
+            GuestResponse::FiemapResult {
+                ok: false, error, ..
+            } => bail!(
+                "fiemap_scan failed: {}",
+                error.unwrap_or_else(|| "unknown error".to_string())
+            ),
+            GuestResponse::Error { error, .. } => bail!("fiemap_scan failed: {error}"),
+            other => bail!("unexpected fiemap_scan response: {other:?}"),
         }
     }
 
@@ -1666,6 +1736,39 @@ impl MultiplexedVm {
             Err(_) => Err(RpcCallError::TimedOut(anyhow::anyhow!(
                 "multiplexed RPC id={req_id} timed out after {call_timeout:?}"
             ))),
+        }
+    }
+
+    pub async fn fs_health(&self) -> Result<FsHealthInfo> {
+        let resp = self
+            .call(GuestRequest::FsHealth, Duration::from_secs(10))
+            .await?;
+        match resp {
+            GuestResponse::FsHealthState { ok: true, health } => Ok(health),
+            GuestResponse::Error { error, .. } => bail!("fs_health failed: {error}"),
+            other => bail!("unexpected fs_health response: {other:?}"),
+        }
+    }
+
+    pub async fn op_marker(&self, marker_id: &str, fence: MarkerFence) -> Result<(usize, bool)> {
+        let resp = self
+            .call(
+                GuestRequest::OpMarker {
+                    marker_id: marker_id.to_string(),
+                    fence,
+                },
+                Duration::from_secs(10),
+            )
+            .await?;
+        match resp {
+            GuestResponse::OpMarkerAck {
+                ok: true,
+                files_drained,
+                inflight_quiesced,
+                ..
+            } => Ok((files_drained, inflight_quiesced)),
+            GuestResponse::Error { error, .. } => bail!("op_marker({marker_id}) failed: {error}"),
+            other => bail!("unexpected op_marker response: {other:?}"),
         }
     }
 

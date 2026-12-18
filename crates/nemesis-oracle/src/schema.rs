@@ -20,10 +20,31 @@ impl FsType {
     pub fn is_default(&self) -> bool {
         matches!(self, FsType::Ext4)
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FsType::Ext4 => "ext4",
+            FsType::Xfs => "xfs",
+        }
+    }
 }
 
-/// Optional semantic barrier anchor (v2 extension slot, populated in Wave 2) replacing
-/// brittle absolute `flush_epoch_after` matching on verify-fix replays.
+/// Parsed causal workload coordinate from `BarrierAnchor::op_marker_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CausalTarget {
+    Init,
+    Op(u64),
+    AfterOp(u64),
+    Tx(usize),
+    AfterTx(usize),
+    Wh(usize),
+    AfterWh(usize),
+    PostWorkload,
+    Other(String),
+}
+
+/// Optional semantic barrier anchor (v2) replacing brittle absolute `flush_epoch_after`
+/// matching on verify-fix replays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BarrierAnchor {
@@ -33,6 +54,53 @@ pub struct BarrierAnchor {
     pub barrier_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent_hash: Option<String>,
+}
+
+impl BarrierAnchor {
+    pub fn parse_causal_target(&self) -> Option<CausalTarget> {
+        let id = self.op_marker_id.as_deref()?;
+        Some(parse_op_marker_id(id))
+    }
+}
+
+pub fn parse_op_marker_id(id: &str) -> CausalTarget {
+    if id == "init" || id == "seed" {
+        return CausalTarget::Init;
+    }
+    if id == "post_workload" || id == "post_workload_cut" {
+        return CausalTarget::PostWorkload;
+    }
+    if let Some(rest) = id.strip_prefix("op:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<u64>() {
+            return CausalTarget::Op(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("after_op:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<u64>() {
+            return CausalTarget::AfterOp(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("tx:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::Tx(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("after_tx:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::AfterTx(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("wh:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::Wh(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("after_wh:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::AfterWh(n);
+        }
+    }
+    CausalTarget::Other(id.to_string())
 }
 
 /// Content-addressed artifact pointer (`RC-A`).
@@ -303,6 +371,10 @@ pub struct CrashSpec {
     /// Data filesystem type (v2 extension slot; defaults to `ext4` for v1 seeds).
     #[serde(default, skip_serializing_if = "FsType::is_default")]
     pub fs_type: FsType,
+    /// When true, continue issuing remaining workload ops after a live NBD EIO/ENOSPC fault
+    /// (treating the failed op as ambiguous instead of aborting the trial immediately).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continue_after_fault: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +435,12 @@ pub struct BugSeed {
     /// Compact preview of non-KeepAll crash decisions (omitted when CrashPolicy::ExplicitMask already carries them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlighted_decisions: Vec<CrashDecision>,
+    /// Canonical SHA-256 of the invariant `nemesis.toml` config fields (anti-cheat lock for `verify-fix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
+    /// Self-integrity SHA-256 over the seed's invariant workload/crash/oracle parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_sha256: Option<String>,
 }
 
 impl WorkloadSpec {
@@ -389,12 +467,7 @@ impl CrashSpec {
             bail!("crash.freeze_before_flush is 1-based and cannot be 0");
         }
         if let Some(fs) = &self.fault_schedule {
-            if fs.fail_write_at == Some(0) || fs.fail_flush_at == Some(0) {
-                bail!("crash.fault_schedule fail_write_at/fail_flush_at are 1-based and cannot be 0");
-            }
-            if fs.fail_write_at.is_none() && fs.fail_flush_at.is_none() {
-                bail!("crash.fault_schedule must set fail_write_at and/or fail_flush_at");
-            }
+            fs.validate()?;
         }
         if let Some(nc) = &self.nested_crash {
             ensure!(
@@ -437,7 +510,52 @@ impl BugSeed {
         self.target.validate()?;
         self.workload.validate()?;
         self.crash.validate(&self.workload)?;
+        if let Some(expected) = &self.workload_sha256 {
+            let actual = self.compute_workload_sha256()?;
+            ensure!(
+                actual == *expected,
+                "WORKLOAD_HASH_MISMATCH: bug.seed invariant workload/crash parameters were modified (expected {expected}, got {actual})"
+            );
+        }
         Ok(())
+    }
+
+    /// Deterministic SHA-256 over invariant workload, crash, target semantics (excluding mutable
+    /// `tools_img`/`tools_sha256` artifact pointers), and failure signature.
+    pub fn compute_workload_sha256(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let target_invariant = match &self.target {
+            TargetSpec::GenericPack {
+                name,
+                adapter,
+                config_json,
+                mix_deletes,
+                memory_mb,
+                ..
+            } => serde_json::json!({
+                "kind": "generic_pack",
+                "name": name,
+                "adapter": adapter,
+                "config_json": config_json,
+                "mix_deletes": mix_deletes,
+                "memory_mb": memory_mb,
+            }),
+            other => serde_json::to_value(other)?,
+        };
+        let payload = serde_json::json!({
+            "target": target_invariant,
+            "workload": &self.workload,
+            "crash": &self.crash,
+            "expected_failure": &self.expected_failure,
+        });
+        let bytes = serde_json::to_vec(&payload)?;
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
     }
 }
 
@@ -540,6 +658,16 @@ pub enum TraceRecord {
     ReleaseDisk {
         avail_bytes: u64,
         nbd_trace_seq: u64,
+    },
+    OpMarker {
+        marker_id: String,
+        op_index: Option<u64>,
+        quiesced: bool,
+    },
+    FiemapForensics {
+        fs_type: FsType,
+        quirk_detected: bool,
+        detail: String,
     },
     NbdEvent {
         event: NbdTraceEvent,
