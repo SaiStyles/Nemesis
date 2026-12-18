@@ -22,9 +22,10 @@ pub use engine::{
     ReplayResult, SweepConfig, TrialArtifacts,
 };
 pub use http_gate::{
-    cap_jobs_for_memory, replay_http_service_seed, run_http_service_gate, HttpEndpointsSpec,
-    HttpFailureSignature, HttpFaultsSpec, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec,
-    HttpReplayResult, HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
+    cap_jobs_for_memory, redact_json_string_secrets, replay_http_service_seed,
+    run_http_service_gate, HttpEndpointsSpec, HttpFailureSignature, HttpFaultsSpec, HttpGateConfig,
+    HttpGateReport, HttpLedgerWorkloadSpec, HttpReplayResult, HttpServiceSeed, HttpServiceSpec,
+    HttpSidecarSpec,
 };
 pub use ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerOracleVerdict, LedgerSpec, TransferAttempt,

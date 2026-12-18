@@ -231,6 +231,13 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    pub fn volatile_bytes_evicted(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().store.volatile_bytes_evicted())
+            .unwrap_or(0)
+    }
+
     /// Enable or disable pre-flush barrier recording on the live `BlockStore`
     /// (deferred until after DB `initdb`/migrations/seeding to keep barriers lean and avoid OOM).
     pub fn set_barrier_recording(&self, enabled: bool) {

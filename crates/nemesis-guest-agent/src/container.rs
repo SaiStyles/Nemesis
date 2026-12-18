@@ -1272,7 +1272,9 @@ fn install_mini_init_signals() {
 /// cannot `mknod /dev/vda`, load kernel modules, mount host filesystems, or trace guest-agent,
 /// while preserving `CAP_CHOWN`/`CAP_DAC_OVERRIDE`/`CAP_FOWNER`/`CAP_SETUID`/`CAP_SETGID`/`CAP_NET_BIND_SERVICE`
 /// needed by official entrypoints like `postgres:18-alpine` (`su-exec postgres`).
-fn harden_container_capabilities() {
+/// Fails closed if bounding-set drop (other than benign `EINVAL` past `CAP_LAST_CAP`),
+/// `capget`/`capset`, or `PR_SET_NO_NEW_PRIVS` returns an error (`B-3`).
+fn harden_container_capabilities() -> Result<(), String> {
     #[repr(C)]
     struct CapUserHeader {
         version: u32,
@@ -1301,11 +1303,18 @@ fn harden_container_capabilities() {
         | (1 << 29);
 
     unsafe {
-        // Drop every capability outside KEEP_LOW from the bounding set first (caps 0..=40).
-        for cap in 0u32..=40 {
+        // Drop every capability outside KEEP_LOW from the bounding set first (caps 0..=63).
+        for cap in 0u32..=63 {
             let keep = cap < 32 && ((KEEP_LOW & (1u32 << cap)) != 0);
             if !keep {
-                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+                let rc = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    // `EINVAL` means `cap > CAP_LAST_CAP` on this kernel (benign); fail closed on all else.
+                    if err.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(format!("prctl(PR_CAPBSET_DROP, {cap}) failed: {err}"));
+                    }
+                }
             }
         }
         let hdr = CapUserHeader {
@@ -1314,8 +1323,8 @@ fn harden_container_capabilities() {
         };
         let mut data = [
             CapUserData {
-                effective: KEEP_LOW,
-                permitted: KEEP_LOW,
+                effective: 0,
+                permitted: 0,
                 inheritable: 0,
             },
             CapUserData {
@@ -1324,9 +1333,26 @@ fn harden_container_capabilities() {
                 inheritable: 0,
             },
         ];
-        let _ = libc::syscall(libc::SYS_capset, &hdr as *const CapUserHeader, data.as_mut_ptr());
-        let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if libc::syscall(libc::SYS_capget, &hdr as *const CapUserHeader, data.as_mut_ptr()) != 0 {
+            return Err(format!("capget failed: {}", io::Error::last_os_error()));
+        }
+        data[0].effective &= KEEP_LOW;
+        data[0].permitted &= KEEP_LOW;
+        data[0].inheritable = 0;
+        data[1].effective = 0;
+        data[1].permitted = 0;
+        data[1].inheritable = 0;
+        if libc::syscall(libc::SYS_capset, &hdr as *const CapUserHeader, data.as_mut_ptr()) != 0 {
+            return Err(format!("capset failed: {}", io::Error::last_os_error()));
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(format!(
+                "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
     }
+    Ok(())
 }
 
 fn drop_privs_and_exec(
@@ -1348,7 +1374,7 @@ fn drop_privs_and_exec(
             );
             return 126;
         }
-        if uid != 0 || gid != 0 {
+        if uid != 0 || gid != 0 || !supp_gids.is_empty() {
             let gids: Vec<libc::gid_t> = if supp_gids.is_empty() {
                 vec![gid as libc::gid_t]
             } else {
@@ -1366,24 +1392,41 @@ fn drop_privs_and_exec(
                 );
                 return 126;
             }
+        }
+        if uid != 0 {
             if libc::setuid(uid as libc::uid_t) != 0 {
                 let _ = io::stderr().write_all(
                     format!("setuid({uid}) failed: {}\n", io::Error::last_os_error()).as_bytes(),
                 );
                 return 126;
             }
-            // Linux `commit_creds()` clears `pdeath_signal` on UID change (`K-3`): re-arm immediately!
-            if rearm_pdeathsig_cross_pidns {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                if libc::getppid() != 0 {
-                    return 137;
-                }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                let _ = io::stderr().write_all(
+                    format!(
+                        "prctl(PR_SET_NO_NEW_PRIVS) failed: {}\n",
+                        io::Error::last_os_error()
+                    )
+                    .as_bytes(),
+                );
+                return 126;
             }
-            let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         } else {
-            // Root-UID container: drop dangerous kernel capabilities (CAP_SYS_ADMIN, CAP_MKNOD, etc.)
-            // and set NO_NEW_PRIVS while keeping CAP_CHOWN/SETUID/SETGID for entrypoints like Postgres.
-            harden_container_capabilities();
+            // Root-UID container (including `0:<non-zero-gid>`!): drop dangerous kernel capabilities
+            // (CAP_SYS_ADMIN, CAP_MKNOD, etc.) and set NO_NEW_PRIVS while keeping CAP_CHOWN/SETUID/SETGID
+            // for entrypoints like Postgres. Fail closed on any capability hardening error (`B-3`).
+            if let Err(e) = harden_container_capabilities() {
+                let _ = io::stderr().write_all(
+                    format!("harden_container_capabilities failed: {e}\n").as_bytes(),
+                );
+                return 126;
+            }
+        }
+        // Linux `commit_creds()` clears `pdeath_signal` on setuid/setgid/capset (`K-3`): re-arm immediately!
+        if rearm_pdeathsig_cross_pidns {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() != 0 {
+                return 137;
+            }
         }
         // Clean environment: NEVER inherit Alpine guest PATH / LD_LIBRARY_PATH!
         libc::clearenv();

@@ -295,6 +295,10 @@ pub struct HttpFailureSignature {
     pub phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_barrier_flush: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failing_policy_torn_4k: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failing_policy_keep_all: bool,
     pub digest_sha256: String,
 }
 
@@ -836,7 +840,7 @@ fn redact_uri_userinfo(val: &str) -> String {
             let userinfo = &authority[..at_pos];
             if let Some(colon_pos) = userinfo.find(':') {
                 let pass = &userinfo[colon_pos + 1..];
-                if !is_safe_dev_fixture_value(pass) {
+                if !pass.contains("{{") && !is_safe_dev_fixture_value(pass) {
                     out.push_str(&val[cursor..after_scheme + colon_pos + 1]);
                     out.push_str("<REDACTED>");
                     cursor = after_scheme + at_pos;
@@ -1123,29 +1127,24 @@ fn redact_query_string_secrets(path_or_url: &str) -> String {
 }
 
 fn redact_raw_text_secrets(raw: &str) -> String {
-    // Fallback scrubber for non-JSON payloads: redact tokens starting with known secret prefixes
-    // or embedded URI userinfo while preserving `{{...}}` template placeholders.
-    let mut out = String::with_capacity(raw.len());
+    // First scrub full-string patterns that span whitespace (`Bearer <tok>`, `Basic <tok>`,
+    // embedded URI userinfo, and libpq/query `password=...`) while preserving `{{...}}`.
+    let pre = redact_uri_userinfo(raw);
+    // Then scan individual tokens for standalone secret prefixes (`sk_live_`, `ghp_`, `AKIA`, etc.).
+    let mut out = String::with_capacity(pre.len());
     let mut token = String::new();
     let flush_token = |tok: &mut String, dst: &mut String| {
         if tok.is_empty() {
             return;
         }
-        if tok.contains("{{") {
-            dst.push_str(&redact_uri_userinfo(tok));
+        if !tok.contains("{{") && looks_like_secret_value(tok) {
+            dst.push_str("<REDACTED>");
         } else {
-            let uri = redact_uri_userinfo(tok);
-            if uri != *tok {
-                dst.push_str(&uri);
-            } else if looks_like_secret_value(tok) {
-                dst.push_str("<REDACTED>");
-            } else {
-                dst.push_str(tok);
-            }
+            dst.push_str(tok);
         }
         tok.clear();
     };
-    for ch in raw.chars() {
+    for ch in pre.chars() {
         if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '&') {
             flush_token(&mut token, &mut out);
             out.push(ch);
@@ -1569,6 +1568,14 @@ fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>>
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default)]
+struct HttpReplayTarget {
+    barrier_flush: Option<u64>,
+    expect_barrier_phase: bool,
+    require_torn_4k: bool,
+    require_keep_all: bool,
+}
+
 /// Execute the full Zero-Adapter HTTP Service Merge Gate (supports both Payment Ledger
 /// `[workload.http]` and unified Idempotent Webhook/CRUD `[workload.webhook]`, on static/musl
 /// binaries OR rootless OCI container pods!).
@@ -1577,26 +1584,17 @@ pub async fn run_http_service_gate(
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
 ) -> Result<HttpGateReport> {
-    run_http_service_gate_inner(assets, base_disk, cfg, None, false).await
+    run_http_service_gate_inner(assets, base_disk, cfg, None).await
 }
 
 async fn run_http_service_gate_inner(
     assets: &GuestAssets,
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
-    replay_target_barrier: Option<u64>,
-    replay_require_torn_4k: bool,
+    replay_target: Option<&HttpReplayTarget>,
 ) -> Result<HttpGateReport> {
     if let Some(wh) = &cfg.webhook {
-        return run_webhook_http_gate(
-            assets,
-            base_disk,
-            cfg,
-            wh,
-            replay_target_barrier,
-            replay_require_torn_4k,
-        )
-        .await;
+        return run_webhook_http_gate(assets, base_disk, cfg, wh, replay_target).await;
     }
     assets.validate()?;
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
@@ -2074,6 +2072,8 @@ async fn run_http_service_gate_inner(
             live_violations,
             "live_network",
             None,
+            false,
+            false,
             None,
             None,
             &attempts,
@@ -2100,6 +2100,12 @@ async fn run_http_service_gate_inner(
             inconclusive_reason = Some(format!(
                 "NBD dropped {} pre-flush barriers (exceeded cap) — refusing incomplete PASS",
                 srv_store.barriers_dropped()
+            ));
+        } else if srv_store.volatile_bytes_evicted() > 0 {
+            live_budget_exceeded = true;
+            inconclusive_reason = Some(format!(
+                "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+                srv_store.volatile_bytes_evicted()
             ));
         }
         return Ok(HttpGateReport {
@@ -2149,6 +2155,8 @@ async fn run_http_service_gate_inner(
     struct CrashCandidate {
         label: String,
         flush_num: u64,
+        is_torn_4k: bool,
+        is_keep_all: bool,
         snapshot: DurableSnapshot,
         attempts_at_cut: Vec<TransferAttempt>,
         do_post_crash_retry: bool,
@@ -2169,12 +2177,14 @@ async fn run_http_service_gate_inner(
         12usize
     };
     let mut selected_indices = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
-    // Replay fidelity (`RC-1 / O-2`): always include the recorded failing barrier index even under TCG!
-    if let Some(target_f) = replay_target_barrier {
+    // Replay fidelity (`RC-1 / B-2`): always include the recorded failing barrier index even under TCG!
+    let mut replay_target_found = false;
+    if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
         if let Some(pos) = post_seed_barriers
             .iter()
             .position(|b| b.flush_epoch_after == target_f)
         {
+            replay_target_found = true;
             if !selected_indices.contains(&pos) {
                 selected_indices.push(pos);
                 selected_indices.sort_unstable();
@@ -2182,7 +2192,9 @@ async fn run_http_service_gate_inner(
         }
     }
 
-    for (b_order, &b_idx) in selected_indices.iter().enumerate() {
+    let mut applied_torn_4k = false;
+    let mut applied_keep_all = false;
+    for &b_idx in &selected_indices {
         let bar = post_seed_barriers[b_idx];
         let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
         // Map barrier flush_epoch back to attempts already completed vs in-flight at that exact flush!
@@ -2203,26 +2215,36 @@ async fn run_http_service_gate_inner(
             }
         }
 
-        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() && !replay_require_torn_4k {
-            vec![CrashPolicy::DropAllUnflushed]
-        } else {
-            let mut ps = vec![CrashPolicy::DropAllUnflushed];
-            if (cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k) || replay_require_torn_4k
-            {
-                ps.push(CrashPolicy::TornWrite4K {
-                    keep_prob_pct: 60,
-                    tear_prob_pct: 70,
-                    pattern: Tear4kPattern::Random,
-                });
-            }
-            if !cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 3 {
-                ps.push(CrashPolicy::KeepAllUnflushed);
-            }
-            ps
-        };
+        let require_torn = replay_target.is_some_and(|rt| rt.require_torn_4k);
+        let require_keep_all = replay_target
+            .is_some_and(|rt| rt.require_keep_all || cfg.faults.branches_per_barrier >= 3);
+        let mut policies = vec![CrashPolicy::DropAllUnflushed];
+        if (!cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k)
+            || require_torn
+        {
+            policies.push(CrashPolicy::TornWrite4K {
+                keep_prob_pct: 60,
+                tear_prob_pct: 70,
+                pattern: Tear4kPattern::Random,
+            });
+        }
+        if (!cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 3) || require_keep_all {
+            policies.push(CrashPolicy::KeepAllUnflushed);
+        }
 
         for (p_idx, policy) in policies.iter().enumerate() {
-            let seed = cfg.faults.base_seed ^ ((b_order as u64) << 16) ^ (p_idx as u64);
+            let is_torn_4k = matches!(policy, CrashPolicy::TornWrite4K { .. });
+            let is_keep_all = matches!(policy, CrashPolicy::KeepAllUnflushed);
+            applied_torn_4k |= is_torn_4k;
+            applied_keep_all |= is_keep_all;
+            let policy_tag: u64 = match policy {
+                CrashPolicy::DropAllUnflushed => 0,
+                CrashPolicy::TornWrite4K { .. } => 1,
+                CrashPolicy::KeepAllUnflushed => 2,
+                _ => p_idx as u64,
+            };
+            // Key tear RNG on `bar.flush_epoch_after` + policy tag so KVM vs TCG sampling produces identical cuts (`B-2`).
+            let seed = cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag;
             let outcome = apply_crash(
                 &bar.durable_before_flush,
                 &bar.volatile_before_flush,
@@ -2235,6 +2257,8 @@ async fn run_http_service_gate_inner(
                 candidates.push(CrashCandidate {
                     label: format!("barrier_flush_{}", bar.flush_epoch_after),
                     flush_num: bar.flush_epoch_after,
+                    is_torn_4k,
+                    is_keep_all,
                     snapshot: outcome.snapshot,
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
@@ -2254,6 +2278,8 @@ async fn run_http_service_gate_inner(
     candidates.push(CrashCandidate {
         label: "post_workload_cut".to_string(),
         flush_num: srv_store.metrics().flushes + 1,
+        is_torn_4k: false,
+        is_keep_all: false,
         snapshot: final_outcome.snapshot,
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: cfg.faults.network_chaos,
@@ -2381,6 +2407,8 @@ async fn run_http_service_gate_inner(
             viols,
             &cand.label,
             Some(cand.flush_num),
+            cand.is_torn_4k,
+            cand.is_keep_all,
             patch,
             retry_key,
             &cand.attempts_at_cut,
@@ -2401,7 +2429,44 @@ async fn run_http_service_gate_inner(
             "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
             srv_store.barriers_dropped()
         ));
-    } else if any_budget_exceeded {
+    } else if srv_store.volatile_bytes_evicted() > 0 {
+        any_budget_exceeded = true;
+        inconclusive_reason = Some(format!(
+            "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+            srv_store.volatile_bytes_evicted()
+        ));
+    } else if let Some(rt) = replay_target {
+        if rt.expect_barrier_phase && post_seed_barriers.is_empty() {
+            any_budget_exceeded = true;
+            inconclusive_reason = Some(
+                "replay captured 0 post-seed NBD flush barriers — cannot verify barrier_flush_* fix"
+                    .to_string(),
+            );
+        } else if let Some(target_f) = rt
+            .barrier_flush
+            .filter(|_| !replay_target_found && selected_indices.len() < post_seed_barriers.len())
+        {
+            any_budget_exceeded = true;
+            inconclusive_reason = Some(format!(
+                "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
+                selected_indices.len(),
+                post_seed_barriers.len()
+            ));
+        } else if rt.require_torn_4k && !applied_torn_4k {
+            any_budget_exceeded = true;
+            inconclusive_reason = Some(
+                "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
+                    .to_string(),
+            );
+        } else if rt.require_keep_all && !applied_keep_all {
+            any_budget_exceeded = true;
+            inconclusive_reason = Some(
+                "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
+                    .to_string(),
+            );
+        }
+    }
+    if inconclusive_reason.is_none() && any_budget_exceeded {
         inconclusive_reason = Some("ledger oracle subset-sum budget exceeded".to_string());
     }
 
@@ -2678,6 +2743,8 @@ fn finalize_http_failure(
     violations: Vec<Violation>,
     phase: &str,
     failing_barrier_flush: Option<u64>,
+    failing_policy_torn_4k: bool,
+    failing_policy_keep_all: bool,
     cow_patch: Option<CowDiskPatch>,
     post_crash_replay_key: Option<String>,
     cut_attempts: &[TransferAttempt],
@@ -2700,6 +2767,8 @@ fn finalize_http_failure(
         violation_kinds: kinds.clone(),
         phase: phase.to_string(),
         failing_barrier_flush,
+        failing_policy_torn_4k,
+        failing_policy_keep_all,
         digest_sha256: compute_http_digest(&kinds, phase, first_msg),
     };
 
@@ -2967,8 +3036,18 @@ pub async fn replay_http_service_seed(
     }
 
     let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
-    let target_barrier = seed.expected_failure.failing_barrier_flush;
-    let require_torn_4k = seed.expected_failure.phase.contains("torn");
+    let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
+    let replay_target = HttpReplayTarget {
+        barrier_flush: if expect_barrier_phase {
+            seed.expected_failure.failing_barrier_flush
+        } else {
+            None
+        },
+        expect_barrier_phase,
+        require_torn_4k: seed.expected_failure.failing_policy_torn_4k
+            || seed.expected_failure.phase.contains("torn"),
+        require_keep_all: seed.expected_failure.failing_policy_keep_all,
+    };
     let cfg = HttpGateConfig {
         service,
         workload: seed.workload,
@@ -2983,8 +3062,7 @@ pub async fn replay_http_service_seed(
         assets,
         &effective_base_disk,
         &cfg,
-        target_barrier,
-        require_torn_4k,
+        Some(&replay_target),
     )
     .await?;
     let actual_kinds = report
@@ -3168,8 +3246,7 @@ async fn run_webhook_http_gate(
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
     wh: &HttpWebhookWorkloadSpec,
-    replay_target_barrier: Option<u64>,
-    replay_require_torn_4k: bool,
+    replay_target: Option<&HttpReplayTarget>,
 ) -> Result<HttpGateReport> {
     assets.validate()?;
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
@@ -3594,6 +3671,8 @@ async fn run_webhook_http_gate(
             live_violations,
             "live_network",
             None,
+            false,
+            false,
             None,
             None,
             &[],
@@ -3620,6 +3699,12 @@ async fn run_webhook_http_gate(
             inconclusive_reason = Some(format!(
                 "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
                 srv_store.barriers_dropped()
+            ));
+        } else if srv_store.volatile_bytes_evicted() > 0 {
+            live_inconclusive = true;
+            inconclusive_reason = Some(format!(
+                "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+                srv_store.volatile_bytes_evicted()
             ));
         }
         return Ok(HttpGateReport {
@@ -3668,6 +3753,8 @@ async fn run_webhook_http_gate(
     struct WebhookCrashCandidate {
         label: String,
         flush_num: u64,
+        is_torn_4k: bool,
+        is_keep_all: bool,
         snapshot: DurableSnapshot,
         attempts_at_cut: Vec<WebhookAttempt>,
         do_post_crash_retry: bool,
@@ -3684,11 +3771,13 @@ async fn run_webhook_http_gate(
 
     let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
     let mut selected_indices = select_evenly_spaced(post_init_barriers.len(), max_barriers);
-    if let Some(target_f) = replay_target_barrier {
+    let mut replay_target_found = false;
+    if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
         if let Some(pos) = post_init_barriers
             .iter()
             .position(|b| b.flush_epoch_after == target_f)
         {
+            replay_target_found = true;
             if !selected_indices.contains(&pos) {
                 selected_indices.push(pos);
                 selected_indices.sort_unstable();
@@ -3696,7 +3785,9 @@ async fn run_webhook_http_gate(
         }
     }
 
-    for (b_order, &b_idx) in selected_indices.iter().enumerate() {
+    let mut applied_torn_4k = false;
+    let mut applied_keep_all = false;
+    for &b_idx in &selected_indices {
         let bar = post_init_barriers[b_idx];
         let flush_before_bar = bar.flush_epoch_after.saturating_sub(1);
         let mut cut_attempts = Vec::new();
@@ -3714,23 +3805,35 @@ async fn run_webhook_http_gate(
             }
         }
 
-        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() && !replay_require_torn_4k {
-            vec![CrashPolicy::DropAllUnflushed]
-        } else {
-            let mut ps = vec![CrashPolicy::DropAllUnflushed];
-            if (cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k) || replay_require_torn_4k
-            {
-                ps.push(CrashPolicy::TornWrite4K {
-                    keep_prob_pct: 60,
-                    tear_prob_pct: 70,
-                    pattern: Tear4kPattern::Random,
-                });
-            }
-            ps
-        };
+        let require_torn = replay_target.is_some_and(|rt| rt.require_torn_4k);
+        let require_keep_all = replay_target
+            .is_some_and(|rt| rt.require_keep_all || cfg.faults.branches_per_barrier >= 3);
+        let mut policies = vec![CrashPolicy::DropAllUnflushed];
+        if (!cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k)
+            || require_torn
+        {
+            policies.push(CrashPolicy::TornWrite4K {
+                keep_prob_pct: 60,
+                tear_prob_pct: 70,
+                pattern: Tear4kPattern::Random,
+            });
+        }
+        if (!cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 3) || require_keep_all {
+            policies.push(CrashPolicy::KeepAllUnflushed);
+        }
 
         for (p_idx, policy) in policies.iter().enumerate() {
-            let seed = cfg.faults.base_seed ^ ((b_order as u64) << 16) ^ (p_idx as u64);
+            let is_torn_4k = matches!(policy, CrashPolicy::TornWrite4K { .. });
+            let is_keep_all = matches!(policy, CrashPolicy::KeepAllUnflushed);
+            applied_torn_4k |= is_torn_4k;
+            applied_keep_all |= is_keep_all;
+            let policy_tag: u64 = match policy {
+                CrashPolicy::DropAllUnflushed => 0,
+                CrashPolicy::TornWrite4K { .. } => 1,
+                CrashPolicy::KeepAllUnflushed => 2,
+                _ => p_idx as u64,
+            };
+            let seed = cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag;
             let outcome = apply_crash(
                 &bar.durable_before_flush,
                 &bar.volatile_before_flush,
@@ -3743,6 +3846,8 @@ async fn run_webhook_http_gate(
                 candidates.push(WebhookCrashCandidate {
                     label: format!("barrier_flush_{}", bar.flush_epoch_after),
                     flush_num: bar.flush_epoch_after,
+                    is_torn_4k,
+                    is_keep_all,
                     snapshot: outcome.snapshot,
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
@@ -3760,6 +3865,8 @@ async fn run_webhook_http_gate(
     candidates.push(WebhookCrashCandidate {
         label: "post_workload_cut".to_string(),
         flush_num: srv_store.metrics().flushes + 1,
+        is_torn_4k: false,
+        is_keep_all: false,
         snapshot: final_outcome.snapshot,
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: can_test_idempotency,
@@ -3873,6 +3980,8 @@ async fn run_webhook_http_gate(
             viols,
             &cand.label,
             Some(cand.flush_num),
+            cand.is_torn_4k,
+            cand.is_keep_all,
             patch,
             retry_key,
             &[],
@@ -3893,7 +4002,44 @@ async fn run_webhook_http_gate(
             "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
             srv_store.barriers_dropped()
         ));
-    } else if any_inconc {
+    } else if srv_store.volatile_bytes_evicted() > 0 {
+        any_inconc = true;
+        inconclusive_reason = Some(format!(
+            "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+            srv_store.volatile_bytes_evicted()
+        ));
+    } else if let Some(rt) = replay_target {
+        if rt.expect_barrier_phase && post_init_barriers.is_empty() {
+            any_inconc = true;
+            inconclusive_reason = Some(
+                "replay captured 0 post-init NBD flush barriers — cannot verify barrier_flush_* fix"
+                    .to_string(),
+            );
+        } else if let Some(target_f) = rt
+            .barrier_flush
+            .filter(|_| !replay_target_found && selected_indices.len() < post_init_barriers.len())
+        {
+            any_inconc = true;
+            inconclusive_reason = Some(format!(
+                "replay did not observe recorded barrier flush #{target_f} and subsampled {}/{} barriers — cannot verify fix without full barrier coverage",
+                selected_indices.len(),
+                post_init_barriers.len()
+            ));
+        } else if rt.require_torn_4k && !applied_torn_4k {
+            any_inconc = true;
+            inconclusive_reason = Some(
+                "replay did not evaluate required TornWrite4K policy — refusing vacuous PASS"
+                    .to_string(),
+            );
+        } else if rt.require_keep_all && !applied_keep_all {
+            any_inconc = true;
+            inconclusive_reason = Some(
+                "replay did not evaluate required KeepAllUnflushed policy — refusing vacuous PASS"
+                    .to_string(),
+            );
+        }
+    }
+    if inconclusive_reason.is_none() && any_inconc {
         inconclusive_reason = Some("webhook list endpoint pagination truncated".to_string());
     }
 
@@ -4306,5 +4452,28 @@ mod tests {
             translate_sqlite_path_for_guest("/mnt/data/events.db", &svc),
             "vol-app-data/events.db"
         );
+    }
+
+    #[test]
+    fn http_failure_signature_persists_torn_4k_and_keep_all_with_backcompat() {
+        let legacy_json = r#"{"violation_kinds":["lost_acknowledged_write"],"phase":"barrier_flush_7","failing_barrier_flush":7,"digest_sha256":"abc"}"#;
+        let legacy: HttpFailureSignature = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.failing_policy_torn_4k);
+        assert!(!legacy.failing_policy_keep_all);
+
+        let torn = HttpFailureSignature {
+            violation_kinds: vec![ViolationKind::IntegrityCorruption],
+            phase: "barrier_flush_11".into(),
+            failing_barrier_flush: Some(11),
+            failing_policy_torn_4k: true,
+            failing_policy_keep_all: false,
+            digest_sha256: "def".into(),
+        };
+        let encoded = serde_json::to_string(&torn).unwrap();
+        assert!(encoded.contains("\"failing_policy_torn_4k\":true"));
+        assert!(!encoded.contains("failing_policy_keep_all"));
+        let decoded: HttpFailureSignature = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.failing_policy_torn_4k);
+        assert!(!decoded.failing_policy_keep_all);
     }
 }

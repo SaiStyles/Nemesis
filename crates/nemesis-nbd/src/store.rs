@@ -571,6 +571,10 @@ impl BlockStore {
         self.metrics.barriers_dropped
     }
 
+    pub fn volatile_bytes_evicted(&self) -> u64 {
+        self.metrics.volatile_bytes_evicted
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.durable.base().size_bytes()
     }

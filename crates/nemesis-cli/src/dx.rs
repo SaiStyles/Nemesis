@@ -997,7 +997,8 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
     if !report.violations.is_empty() {
         md.push_str("### Invariant Violations Caught\n\n");
         for v in &report.violations {
-            md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, v.message));
+            let safe_msg = nemesis_oracle::redact_json_string_secrets(&v.message);
+            md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, safe_msg));
         }
         md.push('\n');
     }
@@ -1100,7 +1101,8 @@ pub fn render_pack_gate_markdown(
     if !violations.is_empty() {
         md.push_str("### Invariant Violations Caught\n\n");
         for v in violations {
-            md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, v.message));
+            let safe_msg = nemesis_oracle::redact_json_string_secrets(&v.message);
+            md.push_str(&format!("- **`{:?}`**: {}\n", v.kind, safe_msg));
         }
         md.push('\n');
     }
@@ -1111,4 +1113,46 @@ pub fn render_pack_gate_markdown(
         md.push_str("```\n");
     }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nemesis_oracle::{Violation, ViolationKind};
+
+    #[test]
+    fn markdown_reports_scrub_secrets_from_violation_messages() {
+        let viols = vec![Violation {
+            kind: ViolationKind::RecoveryHealthViolation,
+            message: "HTTP 500: failed with Bearer tok_live_987654 and postgres://admin:TopSecret99@db:5432/app and sk_live_abc123".into(),
+        }];
+        let report = HttpGateReport {
+            passed: false,
+            budget_exceeded: false,
+            inconclusive_reason: None,
+            service_name: "demo".into(),
+            accel: nemesis_vm::VmAccel::Kvm,
+            live_transfers_attempted: 1,
+            live_transfers_committed: 1,
+            crash_states_evaluated: 1,
+            crash_states_failed: 1,
+            barriers_captured: 1,
+            wall_ms: 100,
+            violations: viols.clone(),
+            failure_signature: None,
+            saved_seed: None,
+            has_exact_disk_patch: false,
+        };
+        let http_md = render_http_gate_markdown(&report, Path::new("nemesis.toml"));
+        assert!(!http_md.contains("tok_live_987654"));
+        assert!(!http_md.contains("TopSecret99"));
+        assert!(!http_md.contains("sk_live_abc123"));
+        assert!(http_md.contains("<REDACTED>"));
+
+        let pack_md = render_pack_gate_markdown("demo", false, "kvm", 0, 1, 100, &viols, None);
+        assert!(!pack_md.contains("tok_live_987654"));
+        assert!(!pack_md.contains("TopSecret99"));
+        assert!(!pack_md.contains("sk_live_abc123"));
+        assert!(pack_md.contains("<REDACTED>"));
+    }
 }

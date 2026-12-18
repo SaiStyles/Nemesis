@@ -26,29 +26,16 @@ Sharing empirical results from testing PR #12816 directly (built from head commi
 ### 1. Confirmed Fix: PR #12816 Fixes Single-Attempt Explicit `TRUNCATE` Checkpoints (`[reproduced]`)
 - With `wal_autocheckpoint=0`, `journal_mode=WAL`, `synchronous=FULL`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), and no retry (`retry_checkpoint_on_err=false`), sweeping single-shot block `EIO` across writes `10..=45` produces **`0/36` corruptions** on `5cc25a381907` (and `4/4` rows pass in the zero-`EIO` control). Moving `restart_log_after_checkpoint` into `CheckpointPhase::RestartLog` after `SyncDbFile` prevents single-shot WAL loss cleanly, so keeping #12816 open and merging it is definitely worthwhile.
 
-### 2. Follow-Up Bug Verified Live on `5cc25a381907` Even With Default `data_sync_retry=off` (`[reproduced]`)
-`core/database.rs:3092` defaults `data_sync_retry` to `false` (`OFF`), and `pager.rs:4925` / `connection.rs:2165` panic on `fsync` errors to prevent Linux `fsyncgate`. However, **`CheckpointPhase::SyncDbFile` (`core/storage/pager.rs:5482-5511`) does not check `data_sync_retry`**, which still allows Linux `fsyncgate` corruption on `5cc25a381907` in **two** live-reproduced scenarios:
+### 2. Separate Follow-Up Observations (`[code-reading]` only)
+While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed two code-level gaps worth tracking separately from #12816:
+1. **`AutoCheckpoint` swallows `SyncDbFile` errors:** `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) logs and discards checkpoint errors (`tracing::debug!("auto-checkpoint failed: {err}")` at `:3593-3597`), returning `Ok` from `COMMIT` even if `CheckpointPhase::SyncDbFile` failed with `EIO`.
+2. **Checkpoint sync sites do not check `PRAGMA data_sync_retry = OFF`:** `core/database.rs:3092` defaults `data_sync_retry` to `false` (`OFF`), and `pager.rs:4925` / `connection.rs:2165` panic on `fsync` errors to guard against Linux `fsyncgate`. However, four checkpoint/WAL sync completions do not enforce `data_sync_retry=off`:
+   - `core/storage/pager.rs:5482-5511` (`CheckpointPhase::SyncDbFile`)
+   - `core/storage/wal.rs:5140-5144` (`CheckpointState::SyncWal`)
+   - `core/storage/wal.rs:5444-5455` (post-`file.truncate(0)` WAL sync inside `truncate_log`)
+   - `core/mvcc/database/checkpoint.rs:3394-3431` (`CheckpointState::SyncDbFile` in MVCC checkpoint)
 
-#### A. Zero-retry corruption via `AutoCheckpoint` -> next normal `TRUNCATE` checkpoint (`[reproduced]`, no app retry!)
-- **Config:** `journal_mode=WAL`, `synchronous=FULL`, `wal_autocheckpoint=4`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), `retry_checkpoint_on_err=false`, default `data_sync_retry=off`, 4 × `4096 B` rows.
-- **What happens (1-shot `EIO` at NBD write `#17`, `0` dropped/torn sectors):**
-  1. `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) triggers a `Passive` checkpoint whose `CheckpointPhase::SyncDbFile` (`pager.rs:5482`) hits `EIO`. Linux ext4 marks dirty pages 2–4 clean in page cache while leaving their disk extents zeroed, and advances the per-fd `errseq_t` cursor.
-  2. Because `SyncDbFile` does not enforce `data_sync_retry=off`, it returns `Err(EIO)` — and **`AutoCheckpoint` (`pager.rs:3593-3597`) silently swallows it** (`tracing::debug!("auto-checkpoint failed: {err}")`) so the `COMMIT` returns `Ok`.
-  3. The very next normal `PRAGMA wal_checkpoint(TRUNCATE)` (no error retry by the caller) calls `fsync(turso.db)`, gets `0` (clean) from Linux, executes PR #12816's `RestartLog` + `TruncateWalFile`, and truncates `turso.db-wal` to `0 B`.
-  4. **Fresh-VM reboot forensics (`debugfs`):** `turso.db` = `28,672 B` (7 pages), `turso.db-wal` = `0 B`, pages `2, 3, 4` have **`0/4096` non-zero bytes**. Reopening fails with `Corrupt database: Invalid page type: 0` (`0/4` rows recovered). Reproduces deterministically in `829 ms` live / `415 ms` `--exact-disk`.
-
-#### B. Explicit checkpoint retry produces BOTH full corruption AND silent value corruption passing `PRAGMA integrity_check` (`[reproduced]`)
-- **Config:** `wal_autocheckpoint=0`, `checkpoint_every=2` (`PRAGMA wal_checkpoint(TRUNCATE)`), `retry_checkpoint_on_err=true`, default `data_sync_retry=off`, 4 × `4096 B` rows.
-  - **1-shot `EIO` at write `#21` (`836 ms` live / `418 ms` `--exact-disk`):** `turso.db-wal` truncated to `0 B`; pages `2, 3, 4, 5` of `turso.db` are `0/4096` non-zero -> `Corrupt database: Invalid page type: 0` (`0/4` rows).
-  - **1-shot `EIO` at write `#37` (`850 ms` live / `419 ms` `--exact-disk`):** `turso.db-wal` truncated to `0 B`; leaf B-tree page 2 is intact, while overflow pages `6` and `7` are **`0/4096` non-zero**. **`PRAGMA integrity_check` returns `ok` with zero errors**, yet `SELECT` silently returns corrupted/NUL-filled payloads for `k0003` and `k0004` (`2/4` rows silently corrupted).
-
-### 3. Sync Sites Still Bypassing `data_sync_retry=off` on `5cc25a381907`
-1. `core/storage/pager.rs:5482-5511` (`CheckpointPhase::SyncDbFile`) — **`[reproduced]` above** (also swallowed by `AutoCheckpoint` at `pager.rs:3593-3597`)
-2. `core/storage/wal.rs:5140-5144` (`CheckpointState::SyncWal`) — `[code-reading]`
-3. `core/storage/wal.rs:5444-5455` (post-`file.truncate(0)` WAL sync inside `truncate_log`) — `[code-reading]`
-4. `core/mvcc/database/checkpoint.rs:3394-3431` (`CheckpointState::SyncDbFile` in MVCC checkpoint) — `[code-reading]`
-
-Enforcing `data_sync_retry=off` inside checkpoint `fsync` completions (matching `pager.rs:4925` / `connection.rs:2165`) would close both the zero-retry `AutoCheckpoint` bypass and the silent overflow-page corruption on retry. Happy to share the `<2 KB` reproducer seeds if helpful!
+*(Note: during retry testing on Linux `7.3.9-0-virt` ext4 we also observed a separate kernel-level behavior where ext4 left unwritten extents flagged `Uninit` even after Turso rewrote and flushed the correct physical block bytes — so we are not attributing that retry test failure to Turso.)*
 ```
 
 ---
@@ -72,9 +59,9 @@ thread::spawn(move || {
 ```
 *(By contrast, synchronous `Segment::flush()` at lines `421-448` already updates `self.flush_offset = end` only after `view.flush()?` succeeds.)*
 
-If a transient block `EIO` causes `view.flush()` to fail on an early page (e.g., Page 0 of `open-1`), Linux marks the page-cache folio clean while leaving the underlying allocated disk bytes `[250..4095]` stale/zeroed (`0` record-length header at byte 250 on disk). On subsequent client retries and new upserts (`?wait=true`), Qdrant appends records after `flush_offset`, calls `view.restrict` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping Page 0), and returns **HTTP `200 OK`** for all subsequent points.
+If a transient block `EIO` causes `view.flush()` to fail on an early page (e.g., Page 0 of `open-1`), Linux marks the page-cache folio clean while leaving the underlying allocated disk bytes `[248..4095]` stale/zeroed (`0` record-length header at byte 248 on disk). On subsequent client retries and new upserts (`?wait=true`), Qdrant appends records after `flush_offset`, calls `view.restrict` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping Page 0), and returns **HTTP `200 OK`** for all subsequent points.
 
-If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte 250 of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
+If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte 248 of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
 
 ### Environment & Reproduction (`[reproduced]` on Official `qdrant-v1.20.4-x86_64-unknown-linux-musl`)
 - **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
@@ -106,15 +93,15 @@ If the machine then reboots (or Page 0 is evicted from the page cache) before ba
   *(High `indexing_threshold_kb` / `flush_interval_sec` keeps writes in the WAL rather than an already-flushed segment; `payload_index: true`, `?wait=true` upserts with `32 KiB` payloads.)*
 - **Fault sequence:** Single 1-shot `EIO` on Page 0 writeback of `open-1` during upsert #1 (`k0001`, which returned an error), followed by a harness-driven client retry of `k0001` after `50 ms` (`retry_on_err: true`) and upserts `k0002..k0004` (all returning HTTP `200 OK`), then VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors) and fresh-VM reboot.
 - **Forensics (`debugfs` on `open-1`):**
-  - Bytes `[250..4095]` of Page 0 are all `0x00` (`len == 0` at record header offset 250).
+  - Last non-zero byte of Page 0 is at offset `247`; bytes `[248..4095]` of Page 0 are all `0x00` (`len == 0` at record header offset `248`).
   - Points `k0001..k0004` sit intact on disk at offsets `33249`, `66177`, `99105`, `132033`.
   - On fresh-VM reboot, Qdrant logs no WAL corruption warning and returns **`0/4` points**.
-- **Control check (same `config.yaml` & `32 KiB` payloads, zero `EIO`, `DropAllUnflushed` power-cut):** `4/4` points recovered (note: the bug seed used `KeepAllUnflushed`, whereas the zero-EIO control used `DropAllUnflushed`).
+- **Control check (1:1 matched `config.yaml`, `32 KiB` payloads, `KeepAllUnflushed`, zero `EIO`):** `4/4` points recovered (`flushes=160, volatile=14, 0 dropped/torn, 1,405 ms`).
 - **Replay note:** Because Qdrant spawns background collection/WAL threads, live NBD write-count replay can vary by ±1–2 blocks across runs; `--exact-disk` deterministically replays recovery from the recorded `.cow.json` crashed ext4 image in `685 ms` (`qdrant-1.20.4-wal-flush-offset-eio.seed`, `1,912 B`).
 
 ### Suggested Fix (Sketch)
-1. Do not advance `self.flush_offset` before `view.flush()` succeeds: either return `(end, Result<()>)` from the `JoinHandle` and advance `flush_offset` on `Ok(())` when joined, or store `flush_offset` in an `Arc<AtomicUsize>` updated inside the spawned thread only after `view.flush()` returns `Ok(())`.
-2. Because Linux leaves the folio marked clean in page cache while disk bytes remain stale/zeroed after a failed `msync()` writeback, treat a WAL `view.flush()` error as fatal for the active segment (poisoning/re-syncing rather than continuing to append past a zeroed page).
+1. **Treat a WAL `view.flush()` error as fatal for the active segment (primary fix):** Because Linux marks a page-cache folio clean after a failed `msync()` writeback while disk bytes remain stale/zeroed, simply re-calling `msync()` on the same range later is a no-op and cannot repair the zeroed page on disk. A failed WAL flush must poison/fail the active WAL segment (or re-dirty / rotate to a new segment after flushing in-memory state) rather than continuing to append and acknowledge HTTP `200 OK` writes past a zeroed page.
+2. **Do not advance `self.flush_offset` before `view.flush()` succeeds:** Return `(end, Result<()>)` from the `JoinHandle` (or update an `Arc<AtomicUsize>` inside the spawned thread only after `view.flush()` returns `Ok(())`) so `self.flush_offset` never claims unflushed bytes were synced.
 ```
 
 ---
@@ -140,7 +127,7 @@ w.closed = true
 return nil
 ```
 
-Both `tsdb/wlog/checkpoint.go:514-516` (`wlog.Checkpoint`) and `tsdb/agent/checkpoint.go:141-143` rely on `if err := cp.Close(); err != nil` to guard checkpoint promotion. In production, `DB.compactHead` -> `Head.Truncate` -> `Head.truncateWAL` (`tsdb/head.go:1858-1865`) preserves active series definitions and post-`mint` samples solely via `wlog.Checkpoint` before truncating old WAL segments. Because `cp.Close()` always returns `nil` even when `w.fsync(w.segment)` fails with `EIO`:
+Both `tsdb/wlog/checkpoint.go:514-516` (`wlog.Checkpoint`) and `tsdb/agent/checkpoint.go:141-143` rely on `if err := cp.Close(); err != nil` to guard checkpoint promotion. In production, `DB.Compact` (`tsdb/db.go:1586-1590`, calling `compactHead` -> `Head.truncateMemory` at `tsdb/db.go:1793, 1812` and deferring `db.head.truncateWAL` at `tsdb/db.go:1587`, as well as `Head.Truncate` -> `Head.truncateWAL` at `tsdb/head.go:1858-1865`) preserves active series definitions and post-`mint` samples solely via `wlog.Checkpoint` before truncating old WAL segments. Because `cp.Close()` always returns `nil` even when `w.fsync(w.segment)` fails with `EIO`:
 1. On Linux ext4, the failed writeback leaves the checkpoint segment's allocated blocks zeroed/stale on disk while the page-cache folios are marked clean.
 2. `wlog.Checkpoint()` promotes `checkpoint.XXXXXXXX.tmp` to `checkpoint.XXXXXXXX`.
 3. `Head.truncateWAL()` (`tsdb/head.go:1865`) immediately calls `h.wal.Truncate(last + 1)`, permanently deleting the original healthy WAL segments `00000000..last`.
@@ -148,7 +135,7 @@ Both `tsdb/wlog/checkpoint.go:514-516` (`wlog.Checkpoint`) and `tsdb/agent/check
 
 ### Environment & Empirical Reproduction (`[reproduced]` on `github.com/prometheus/prometheus v0.317.0`)
 - **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
-- **Workload:** Using the official `tsdb` module (`WALSegmentSize: 32768`, `40 KiB` label values creating WAL segments `00000000..00000011`), appended 5 series (`k0001..k0005` with sample timestamps `seq * 1000`), invoked `db.Head().Truncate(100)` (the `wlog.Checkpoint` + `h.wal.Truncate` path executed by `compactHead`), and called `db.Close()`.
+- **Workload:** Using the official `tsdb` module (`WALSegmentSize: 32768`, `40 KiB` label values creating WAL segments `00000000..00000011`), appended 5 series (`k0001..k0005` with sample timestamps `seq * 1000`), invoked `db.Head().Truncate(100)` (which calls `Head.truncateWAL` -> `wlog.Checkpoint` + `h.wal.Truncate`, the same WAL-checkpoint path invoked via `DB.Compact`'s deferred `db.head.truncateWAL`), and called `db.Close()`.
 - **Fault:** Single 1-shot block `EIO` (`fail_write_at: 16`) during `wlog.Checkpoint()`'s `fsync` of `checkpoint.00000006/00000000`, followed by VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors) and fresh-VM reboot.
 - Both `db.Head().Truncate(100)` and `db.Close()` returned `nil`.
 - **Disk forensics (`debugfs`):**
@@ -323,3 +310,65 @@ if rn := st.raft.Load(); rn != nil {
 
 ### `quickwit-oss/tantivy#3276`
 > Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.
+
+---
+
+## 7. AI/Workflow Infra Disclosures — `inngest/inngest` (`v1.57.0`, commit `812aa64d1`)
+
+All findings below were verified against the official `inngest_1.57.0_linux_amd64.tar.gz` release binary (`v1.57.0`, commit `812aa64d1`) running `inngest start --no-ui --sqlite-dir /mnt/data/inngest --event-key test --signing-key <hex>` inside our rootless QEMU/NBD ext4 guest, and cross-checked against upstream `main`.
+
+### 7a. Follow-Up Comment on Open Issue `inngest/inngest#5335`
+
+**Target:** `https://github.com/inngest/inngest/issues/5335`
+
+```markdown
+Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`) under clean `SIGTERM` graceful shutdown (no crashes, no disk faults, `KeepAllUnflushed` retaining 100% of completed writes):
+
+### Root Cause (`[reproduced]` + source verified)
+1. **HTTP `200 OK` is returned before SQLite/DB persistence:** `/e/:eventKey` acknowledges `HTTP 200 OK` as soon as the event is published to the in-memory `mempubsub` broker, before the async subscriber executes `InsertEvent()`.
+2. **Shutdown cancels in-flight handlers and does not drain `mempubsub`:** In `pkg/pubsub/broker.go:151-192` (`broker.Subscribe`):
+   - Each received message spawns a goroutine (`wg.Add(1)` at `:151`) and passes the **same parent `ctx`** into `run(ctx, *m)` at `:169`.
+   - When `SIGTERM` cancels `ctx`, in-flight `InsertEvent(ctx, ...)` calls are immediately cancelled, queued `mempubsub` messages are never drained, and `Subscribe` returns `nil` at `:188` without even calling `wg.Wait()` (note the comment at `:147` says `"Break out of the loop and wait for all existing functions to complete."`).
+   - *(Secondary observation, `[reproduced]` under `-ENOSPC` / `[code-reading]` at `pkg/pubsub/broker.go:169-179`: when `run(ctx, *m)` returns an error — e.g. SQLite `ENOSPC` / DB failure — the error is never logged, only silently NACKed in memory, and lost on shutdown.)*
+
+### Reproduction (`[reproduced]` on Official `inngest v1.57.0`)
+- **Command:** `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir /mnt/data/inngest --event-key test --signing-key <64-hex>`
+- **Bug run (`wait_persisted_ms: 0`):** Send 5 events (`POST /e/test` -> all `5/5` return `HTTP 200 OK` with valid event IDs; also reproduced with `10/10` events), immediately send clean `SIGTERM` (process exits `0`), reboot into a fresh VM, query `GET /v1/events`: **`0/5` (`0/10`) acknowledged events exist** (`main.db` `events` table has `0` rows).
+- **Settled control run (identical binary/flags, waiting for `GET /v1/events` persistence before `SIGTERM`):** **`5/5` events recovered cleanly** (0 false positives).
+
+### Suggested Fix (Sketch)
+1. Pass a bounded shutdown-drain context (detached from the incoming-receive cancellation `ctx`, e.g. `context.WithoutCancel(ctx)` with a graceful shutdown timeout) to `run(...)` in `pkg/pubsub/broker.go:169`, drain buffered `mempubsub` items before stopping, and call `wg.Wait()` before returning from `Subscribe`.
+2. Log `err` when `run(...)` fails in `pkg/pubsub/broker.go:169-179` so `-ENOSPC` / DB write failures are observable.
+3. For strong durability on `/e/:eventKey`, persist events synchronously before returning `HTTP 200 OK` (or expose a synchronous-ingest option).
+```
+
+### 7b. New Issue — `inngest/inngest` (`v1.57.0` / `main`)
+
+**Title:** `Self-hosted 'inngest start' never runs advertised in-memory Redis snapshot backups (singleNodeServiceOpts is always nil since PR #2612), permanently losing step.sleep runs and breaking idempotency on clean SIGTERM`
+
+```markdown
+### Summary
+`inngest start --help` explicitly documents self-contained in-memory Redis durability via periodic snapshot backups:
+
+```text
+--redis-uri string  Redis server URI for external queue and run state. Defaults to self-contained, in-memory Redis server with periodic snapshot backups.
+```
+
+However, **`singleNodeServiceOpts` (`pkg/devserver/service.go:129`) is never assigned anywhere in the codebase** (regressed in PR `#2612` / `v1.9.0`, verified still `nil` on both `v1.57.0` commit `812aa64d1` and `main`). As a result:
+- `HasRedisSnapshotsEnabled()` (`pkg/devserver/service.go:267-269`) unconditionally returns `false`.
+- Neither periodic snapshots (`service.go:279-285`) nor shutdown snapshots in `Stop()` (`service.go:257-262`) ever run.
+- Every clean `SIGTERM` restart of a default self-hosted `inngest start` instance wipes all in-memory `miniredis` state (scheduled `step.sleep` queue entries, in-flight run state, and idempotency keys).
+
+Additionally, even if `singleNodeServiceOpts` is re-wired (`[code-reading]`):
+- `inMemoryRedisClients()` (`pkg/devserver/redis.go:87-120`) creates **separate** `miniredis` servers for `sharded`, `unsharded`, `connect`, and `realtime`.
+- `devserver.redisClient` is wired solely to `p.Clients.unsharded` (`pkg/devserver/service.go:85`), so `exportRedisSnapshot()` (`pkg/devserver/service.go:472-520`) only snapshots `unsharded` and would miss `p.Clients.sharded` (`FunctionRunStateClient`, which stores memoized step results and run state).
+
+### Live Reproduction (`[reproduced]` on Official `inngest v1.57.0`)
+Running `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir /mnt/data/inngest --event-key test --signing-key <64-hex>` with a registered SDK function (`idempotency: "event.data.idem_key"`) executing `step.run("side-effect")` + `step.sleep("wait", "4s")` + `step.run("after-sleep")`:
+1. **Orphaned durable `step.sleep` across clean `SIGTERM`:** Trigger event -> `step.run("side-effect")` completes (`count=1`) and function enters `step.sleep("4s")`. Send clean `SIGTERM` (exits `0`, `KeepAllUnflushed` retaining all disk writes), restart `inngest start` on the same `--sqlite-dir`, and wait `10s`: `step.run("after-sleep")` **never executes** (permanently orphaned, even though the event and initial run exist in SQLite).
+2. **Broken `idempotency` across clean `SIGTERM`:** Trigger event with `idem_key="k1"` -> completes (`side-effect count=1`). Send clean `SIGTERM`, restart `inngest start` on the same `--sqlite-dir`, and re-send the identical event with `idem_key="k1"`: Inngest executes the function a **second time** (`side-effect count=2`), violating the configured idempotency key.
+
+### Suggested Fix (Sketch)
+1. Either restore `SingleNodeServiceOpts` initialization (with a non-nil `PersistenceInterval` and `snapshotLock`) when `inngest start` runs without `--redis-uri` — AND extend `exportRedisSnapshot` / restore to cover **both** `p.Clients.unsharded` and `p.Clients.sharded` (or unify them onto one `miniredis` instance in single-node mode) —
+2. Or, if embedded Redis persistence is intentionally deprecated in favor of external `--redis-uri`, update `inngest start --help` and log a prominent startup warning that queue/sleep/idempotency state is ephemeral without `--redis-uri` (and remove the dead `singleNodeServiceOpts` / `exportRedisSnapshot` code).
+```
