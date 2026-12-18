@@ -324,6 +324,9 @@ pub struct HttpServiceSeed {
     pub exact_disk_attempts: Vec<TransferAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact_disk_webhook_attempts: Vec<WebhookAttempt>,
+    /// Secret env keys redacted to `<REDACTED>` when this seed was saved; pass `--env KEY=VAL` on replay if required by the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +334,8 @@ pub struct HttpGateReport {
     pub passed: bool,
     #[serde(default)]
     pub budget_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
     pub service_name: String,
     pub accel: VmAccel,
     pub live_transfers_attempted: usize,
@@ -353,6 +358,8 @@ pub struct HttpReplayResult {
     pub kinds_match: bool,
     #[serde(default)]
     pub inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
     pub wall_ms: u64,
     pub violations: Vec<Violation>,
 }
@@ -797,40 +804,127 @@ fn looks_like_secret_value(val: &str) -> bool {
     PREFIXES.iter().any(|p| v.starts_with(p))
 }
 
-/// Scrub embedded URI credentials (`scheme://user:password@host` -> `scheme://user:<REDACTED>@host`).
-fn redact_uri_userinfo(val: &str) -> String {
-    let Some(scheme_pos) = val.find("://") else {
-        return val.to_string();
-    };
-    let after_scheme = scheme_pos + 3;
-    let rest = &val[after_scheme..];
-    // Find authority terminator (`/`, `?`, `#`) so we only inspect authority userinfo.
-    let auth_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let Some(at_pos) = authority.rfind('@') else {
-        return val.to_string();
-    };
-    let userinfo = &authority[..at_pos];
-    let Some(colon_pos) = userinfo.find(':') else {
-        return val.to_string();
-    };
-    let pass = &userinfo[colon_pos + 1..];
-    if is_safe_dev_fixture_value(pass) {
-        return val.to_string();
+/// Truncate & scrub an HTTP response snippet stored in `TransferOutcome` / `WebhookOutcome`
+/// so secrets never leak and `bug.seed` stays strictly under 5 KiB (`RC-3 / O-9`).
+fn cap_outcome_reason(raw: &str) -> String {
+    let scrubbed = redact_raw_text_secrets(raw.trim());
+    const MAX_REASON_BYTES: usize = 120;
+    if scrubbed.len() <= MAX_REASON_BYTES {
+        return scrubbed;
     }
-    let mut out = String::with_capacity(val.len() + 12);
-    out.push_str(&val[..after_scheme + colon_pos + 1]);
-    out.push_str("<REDACTED>");
-    out.push_str(&rest[at_pos..]);
+    let mut end = MAX_REASON_BYTES - 3;
+    while end > 0 && !scrubbed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &scrubbed[..end])
+}
+
+/// Scrub ALL embedded URI credentials (`scheme://user:password@host`), libpq `password=...` DSNs,
+/// and inline `Bearer <tok>` / `Basic <tok>` headers inside any string (`RC-3 / O-4`).
+fn redact_uri_userinfo(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 16);
+    let mut cursor = 0usize;
+    while let Some(rel) = val[cursor..].find("://") {
+        let scheme_pos = cursor + rel;
+        let after_scheme = scheme_pos + 3;
+        let rest = &val[after_scheme..];
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                let pass = &userinfo[colon_pos + 1..];
+                if !is_safe_dev_fixture_value(pass) {
+                    out.push_str(&val[cursor..after_scheme + colon_pos + 1]);
+                    out.push_str("<REDACTED>");
+                    cursor = after_scheme + at_pos;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&val[cursor..after_scheme + auth_end]);
+        cursor = after_scheme + auth_end;
+    }
+    out.push_str(&val[cursor..]);
+    redact_inline_auth_and_libpq(&out)
+}
+
+fn redact_inline_auth_and_libpq(val: &str) -> String {
+    let mut s = val.to_string();
+    // Scrub inline `Bearer <token>` / `Basic <token>` headers (e.g. single-arg `"Authorization: Bearer xxx"`).
+    for prefix in ["Bearer ", "Basic ", "bearer ", "basic "] {
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0usize;
+        while let Some(rel) = s[pos..].find(prefix) {
+            let start = pos + rel + prefix.len();
+            let end = s[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                .map(|i| start + i)
+                .unwrap_or(s.len());
+            out.push_str(&s[pos..start]);
+            let tok = &s[start..end];
+            if tok.contains("{{") || is_safe_dev_fixture_value(tok) {
+                out.push_str(tok);
+            } else {
+                out.push_str("<REDACTED>");
+            }
+            pos = end;
+        }
+        out.push_str(&s[pos..]);
+        s = out;
+    }
+    // Scrub libpq / DSN keyword `password=secret` (whitespace-delimited or `;`-delimited key=val).
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while pos < s.len() {
+        let next_delim = s[pos..]
+            .find(|c: char| c.is_whitespace() || matches!(c, ';' | '&'))
+            .map(|i| pos + i)
+            .unwrap_or(s.len());
+        let seg = &s[pos..next_delim];
+        if let Some((k, v)) = seg.split_once('=') {
+            let clean_k = k
+                .rsplit('?')
+                .next()
+                .unwrap_or(k)
+                .trim_start_matches(['"', '\'']);
+            if !v.contains("{{")
+                && ((is_sensitive_key_name(clean_k) && !is_safe_dev_fixture_value(v))
+                    || looks_like_secret_value(v))
+            {
+                out.push_str(k);
+                out.push_str("=<REDACTED>");
+            } else {
+                out.push_str(seg);
+            }
+        } else {
+            out.push_str(seg);
+        }
+        if next_delim < s.len() {
+            let ch = s[next_delim..].chars().next().unwrap();
+            out.push(ch);
+            pos = next_delim + ch.len_utf8();
+        } else {
+            pos = s.len();
+        }
+    }
     out
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
     let ku = key.to_ascii_uppercase();
-    // Explicitly exempt known non-secret config names (e.g. `POSTGRES_HOST_AUTH_METHOD=trust`, `KEY_SPACE`)
-    if ku == "POSTGRES_HOST_AUTH_METHOD" {
+    // Explicitly exempt known non-secret config names.
+    if matches!(
+        ku.as_str(),
+        "POSTGRES_HOST_AUTH_METHOD"
+            | "IDEMPOTENCY_KEY"
+            | "KEY_SPACE"
+            | "MATCH_KEY"
+            | "PUBLIC_KEY"
+            | "PRIMARY_KEY"
+    ) {
         return false;
     }
     let tokens: Vec<&str> = ku
@@ -847,6 +941,13 @@ fn is_sensitive_key_name(key: &str) -> bool {
                 | "PASS"
                 | "PWD"
                 | "PGPASSWORD"
+                | "REQUIREPASS"
+                | "MASTERPASS"
+                | "AUTHTOKEN"
+                | "APISECRET"
+                | "ACCESSKEY"
+                | "SECRETKEY"
+                | "CONNSTR"
                 | "APIKEY"
                 | "KEY"
                 | "PRIVATE"
@@ -858,7 +959,9 @@ fn is_sensitive_key_name(key: &str) -> bool {
                 | "SIGNING"
                 | "CERT"
                 | "DSN"
-        )
+        ) || t.ends_with("PASS")
+            || t.ends_with("SECRET")
+            || t.ends_with("TOKEN")
     });
     sensitive_token
         || ku.contains("API_KEY")
@@ -876,26 +979,37 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || ku.starts_with("JWT_")
 }
 
-fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn redact_env_map_with_keys(
+    env: &BTreeMap<String, String>,
+    redacted_keys: &mut BTreeSet<String>,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in env {
-        // First scrub URI userinfo (e.g. `DATABASE_URL=postgres://admin:secret@db/prod`).
         let uri_scrubbed = redact_uri_userinfo(v);
         if uri_scrubbed != *v {
+            redacted_keys.insert(k.clone());
             out.insert(k.clone(), uri_scrubbed);
             continue;
         }
         if looks_like_secret_value(v) {
+            redacted_keys.insert(k.clone());
             out.insert(k.clone(), "<REDACTED>".to_string());
             continue;
         }
         if is_sensitive_key_name(k) && !is_safe_dev_fixture_value(v) {
+            redacted_keys.insert(k.clone());
             out.insert(k.clone(), "<REDACTED>".to_string());
             continue;
         }
         out.insert(k.clone(), v.clone());
     }
     out
+}
+
+#[cfg(test)]
+fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut keys = BTreeSet::new();
+    redact_env_map_with_keys(env, &mut keys)
 }
 
 fn redact_args_vec(args: &[String]) -> Vec<String> {
@@ -1081,6 +1195,21 @@ fn redact_json_secrets(val: &mut serde_json::Value) {
     }
 }
 
+/// Shared JSON/text secret scrubber used across HTTP seeds, Cluster seeds, and GenericPack `config_json` (`RC-3`).
+pub fn redact_json_string_secrets(raw: &str) -> String {
+    let (prepped, replacements) = replace_unquoted_json_templates(raw);
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&prepped) {
+        redact_json_secrets(&mut parsed);
+        if let Ok(mut s) = serde_json::to_string(&parsed) {
+            for (tok, orig) in replacements {
+                s = s.replace(&tok, &orig);
+            }
+            return s;
+        }
+    }
+    redact_raw_text_secrets(raw)
+}
+
 fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec) -> HttpWebhookWorkloadSpec {
     let mut copy = wh.clone();
     copy.mutate = redact_query_string_secrets(&copy.mutate);
@@ -1090,30 +1219,91 @@ fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec) -> HttpWebhookWorkloadS
     if let Some(l) = &copy.lookup {
         copy.lookup = Some(redact_query_string_secrets(l));
     }
-    let (prepped, replacements) = replace_unquoted_json_templates(&copy.body);
-    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&prepped) {
-        redact_json_secrets(&mut parsed);
-        if let Ok(mut s) = serde_json::to_string(&parsed) {
-            for (tok, orig) in replacements {
-                s = s.replace(&tok, &orig);
-            }
-            copy.body = s;
-        }
-    } else {
-        copy.body = redact_raw_text_secrets(&copy.body);
+    copy.body = redact_json_string_secrets(&copy.body);
+    copy
+}
+
+fn redact_ledger_workload_for_seed(wl: &HttpLedgerWorkloadSpec) -> HttpLedgerWorkloadSpec {
+    let mut copy = wl.clone();
+    copy.http.seed = redact_query_string_secrets(&copy.http.seed);
+    copy.http.seed_body = redact_json_string_secrets(&copy.http.seed_body);
+    copy.http.transfer = redact_query_string_secrets(&copy.http.transfer);
+    copy.http.transfer_body = redact_json_string_secrets(&copy.http.transfer_body);
+    copy.http.balances = redact_query_string_secrets(&copy.http.balances);
+    if let Some(l) = &copy.http.transfer_lookup {
+        copy.http.transfer_lookup = Some(redact_query_string_secrets(l));
     }
     copy
 }
 
-fn redact_service_for_seed(svc: &HttpServiceSpec) -> HttpServiceSpec {
+fn redact_service_for_seed(svc: &HttpServiceSpec) -> (HttpServiceSpec, Vec<String>) {
+    let mut redacted_keys = BTreeSet::new();
     let mut copy = svc.clone();
-    copy.env = redact_env_map(&copy.env);
+    copy.env = redact_env_map_with_keys(&copy.env, &mut redacted_keys);
     copy.args = redact_args_vec(&copy.args);
-    for sc in &mut copy.sidecars {
-        sc.env = redact_env_map(&sc.env);
-        sc.args = redact_args_vec(&sc.args);
+    copy.health = redact_query_string_secrets(&copy.health);
+    copy.program = redact_uri_userinfo(&copy.program);
+    if let Some(rc) = &copy.ready_cmd {
+        copy.ready_cmd = Some(redact_args_vec(rc));
     }
-    copy
+    for sc in &mut copy.sidecars {
+        sc.env = redact_env_map_with_keys(&sc.env, &mut redacted_keys);
+        sc.args = redact_args_vec(&sc.args);
+        sc.program = redact_uri_userinfo(&sc.program);
+        if let Some(rc) = &sc.ready_cmd {
+            sc.ready_cmd = Some(redact_args_vec(rc));
+        }
+    }
+    (copy, redacted_keys.into_iter().collect())
+}
+
+fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt) -> TransferAttempt {
+    let mut c = att.clone();
+    match &mut c.outcome {
+        TransferOutcome::Rejected { reason } | TransferOutcome::Indeterminate { reason } => {
+            *reason = cap_outcome_reason(reason);
+        }
+        TransferOutcome::Committed { tx_id } => {
+            if let Some(id) = tx_id {
+                *id = cap_outcome_reason(id);
+            }
+        }
+    }
+    c
+}
+
+fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt) -> WebhookAttempt {
+    let mut c = att.clone();
+    match &mut c.outcome {
+        WebhookOutcome::Rejected { reason } | WebhookOutcome::Indeterminate { reason } => {
+            *reason = cap_outcome_reason(reason);
+        }
+        WebhookOutcome::Committed => {}
+    }
+    c
+}
+
+fn has_redacted_request_fields(
+    wl: &HttpLedgerWorkloadSpec,
+    wh: Option<&HttpWebhookWorkloadSpec>,
+) -> bool {
+    if let Some(w) = wh {
+        w.mutate.contains("<REDACTED>")
+            || w.body.contains("<REDACTED>")
+            || w.list.as_deref().is_some_and(|s| s.contains("<REDACTED>"))
+            || w.lookup.as_deref().is_some_and(|s| s.contains("<REDACTED>"))
+    } else {
+        wl.http.seed.contains("<REDACTED>")
+            || wl.http.seed_body.contains("<REDACTED>")
+            || wl.http.transfer.contains("<REDACTED>")
+            || wl.http.transfer_body.contains("<REDACTED>")
+            || wl.http.balances.contains("<REDACTED>")
+            || wl
+                .http
+                .transfer_lookup
+                .as_deref()
+                .is_some_and(|s| s.contains("<REDACTED>"))
+    }
 }
 
 fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
@@ -1387,8 +1577,26 @@ pub async fn run_http_service_gate(
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
 ) -> Result<HttpGateReport> {
+    run_http_service_gate_inner(assets, base_disk, cfg, None, false).await
+}
+
+async fn run_http_service_gate_inner(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &HttpGateConfig,
+    replay_target_barrier: Option<u64>,
+    replay_require_torn_4k: bool,
+) -> Result<HttpGateReport> {
     if let Some(wh) = &cfg.webhook {
-        return run_webhook_http_gate(assets, base_disk, cfg, wh).await;
+        return run_webhook_http_gate(
+            assets,
+            base_disk,
+            cfg,
+            wh,
+            replay_target_barrier,
+            replay_require_torn_4k,
+        )
+        .await;
     }
     assets.validate()?;
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
@@ -1880,13 +2088,52 @@ pub async fn run_http_service_gate(
     }
 
     if !cfg.faults.power_cut {
+        let mut inconclusive_reason = None;
+        if live_committed == 0 {
+            live_budget_exceeded = true;
+            inconclusive_reason = Some(format!(
+                "0/{} live transfers committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
+                attempts.len()
+            ));
+        } else if srv_store.barriers_dropped() > 0 {
+            live_budget_exceeded = true;
+            inconclusive_reason = Some(format!(
+                "NBD dropped {} pre-flush barriers (exceeded cap) — refusing incomplete PASS",
+                srv_store.barriers_dropped()
+            ));
+        }
         return Ok(HttpGateReport {
             passed: !live_budget_exceeded,
             budget_exceeded: live_budget_exceeded,
+            inconclusive_reason,
             service_name: cfg.service.name.clone(),
             accel: cfg.accel,
             live_transfers_attempted: attempts.len(),
             live_transfers_committed: live_committed,
+            crash_states_evaluated: 0,
+            crash_states_failed: 0,
+            barriers_captured: srv_store.barriers().len(),
+            wall_ms: start.elapsed().as_millis() as u64,
+            violations: Vec::new(),
+            failure_signature: None,
+            saved_seed: None,
+            has_exact_disk_patch: false,
+        });
+    }
+
+    // Coverage precondition (`RC-1 / O-1`): refuse vacuous PASS when 0 transfers committed!
+    if live_committed == 0 {
+        return Ok(HttpGateReport {
+            passed: false,
+            budget_exceeded: true,
+            inconclusive_reason: Some(format!(
+                "0/{} live transfers committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
+                attempts.len()
+            )),
+            service_name: cfg.service.name.clone(),
+            accel: cfg.accel,
+            live_transfers_attempted: attempts.len(),
+            live_transfers_committed: 0,
             crash_states_evaluated: 0,
             crash_states_failed: 0,
             barriers_captured: srv_store.barriers().len(),
@@ -1921,7 +2168,19 @@ pub async fn run_http_service_gate(
     } else {
         12usize
     };
-    let selected_indices = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
+    let mut selected_indices = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
+    // Replay fidelity (`RC-1 / O-2`): always include the recorded failing barrier index even under TCG!
+    if let Some(target_f) = replay_target_barrier {
+        if let Some(pos) = post_seed_barriers
+            .iter()
+            .position(|b| b.flush_epoch_after == target_f)
+        {
+            if !selected_indices.contains(&pos) {
+                selected_indices.push(pos);
+                selected_indices.sort_unstable();
+            }
+        }
+    }
 
     for (b_order, &b_idx) in selected_indices.iter().enumerate() {
         let bar = post_seed_barriers[b_idx];
@@ -1944,18 +2203,19 @@ pub async fn run_http_service_gate(
             }
         }
 
-        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() {
+        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() && !replay_require_torn_4k {
             vec![CrashPolicy::DropAllUnflushed]
         } else {
             let mut ps = vec![CrashPolicy::DropAllUnflushed];
-            if cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k {
+            if (cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k) || replay_require_torn_4k
+            {
                 ps.push(CrashPolicy::TornWrite4K {
                     keep_prob_pct: 60,
                     tear_prob_pct: 70,
                     pattern: Tear4kPattern::Random,
                 });
             }
-            if cfg.faults.branches_per_barrier >= 3 {
+            if !cfg.accel.is_tcg() && cfg.faults.branches_per_barrier >= 3 {
                 ps.push(CrashPolicy::KeepAllUnflushed);
             }
             ps
@@ -2134,9 +2394,21 @@ pub async fn run_http_service_gate(
         );
     }
 
+    let mut inconclusive_reason = None;
+    if srv_store.barriers_dropped() > 0 {
+        any_budget_exceeded = true;
+        inconclusive_reason = Some(format!(
+            "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
+            srv_store.barriers_dropped()
+        ));
+    } else if any_budget_exceeded {
+        inconclusive_reason = Some("ledger oracle subset-sum budget exceeded".to_string());
+    }
+
     Ok(HttpGateReport {
         passed: !any_budget_exceeded,
         budget_exceeded: any_budget_exceeded,
+        inconclusive_reason,
         service_name: cfg.service.name.clone(),
         accel: cfg.accel,
         live_transfers_attempted: attempts.len(),
@@ -2204,17 +2476,12 @@ async fn evaluate_http_recovery_candidate(
     vm_cfg.container_disks = disks.container_disks.clone();
     vm_cfg.require_mount_ok = false;
 
+    // Host/QEMU boot failure is a HARNESS error (exit 1), NEVER a target app violation (exit 2) (`RC-2 / O-12`)!
     let mut vm = match RunningVm::boot(vm_cfg).await {
         Ok(v) => v,
         Err(e) => {
             let _ = nbd.shutdown().await;
-            return Ok((
-                vec![Violation {
-                    kind: ViolationKind::RecoveryHealthViolation,
-                    message: format!("recovery VM failed to boot at {phase}: {e:#}"),
-                }],
-                false,
-            ));
+            return Err(e.context(format!("recovery VM harness failed to boot at {phase}")));
         }
     };
 
@@ -2449,26 +2716,32 @@ fn finalize_http_failure(
         } else {
             None
         };
-        let mut svc_spec = redact_service_for_seed(&cfg.service);
+        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service);
         if !tools_sha256.is_empty() {
             svc_spec.tools_sha256 = Some(tools_sha256.to_string());
         }
-        let exact_disk_attempts = if patch_file.is_some() {
-            cut_attempts.to_vec()
+        let exact_disk_attempts: Vec<TransferAttempt> = if patch_file.is_some() {
+            cut_attempts
+                .iter()
+                .map(sanitize_transfer_attempt_for_seed)
+                .collect()
         } else {
             Vec::new()
         };
-        let exact_disk_webhook_attempts = if patch_file.is_some() {
-            cut_webhook_attempts.to_vec()
+        let exact_disk_webhook_attempts: Vec<WebhookAttempt> = if patch_file.is_some() {
+            cut_webhook_attempts
+                .iter()
+                .map(sanitize_webhook_attempt_for_seed)
+                .collect()
         } else {
             Vec::new()
         };
-        let seed = HttpServiceSeed {
+        let mut seed = HttpServiceSeed {
             schema_version: SCHEMA_VERSION,
             kind: "http_service_seed".to_string(),
             nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
             service: svc_spec,
-            workload: cfg.workload.clone(),
+            workload: redact_ledger_workload_for_seed(&cfg.workload),
             webhook: cfg.webhook.as_ref().map(redact_webhook_for_seed),
             faults: cfg.faults.clone(),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
@@ -2479,13 +2752,22 @@ fn finalize_http_failure(
             exact_disk_patch_file: patch_file,
             exact_disk_attempts,
             exact_disk_webhook_attempts,
+            needs_env,
         };
         let pretty = serde_json::to_string_pretty(&seed)?;
-        let encoded = if pretty.len() <= 4800 {
+        let mut encoded = if pretty.len() <= 4800 {
             pretty
         } else {
             serde_json::to_string(&seed)?
         };
+        // Enforce `<5 KB` seed contract cleanly if an oversized attempt list ever exceeded 5120 B (`RC-3 / O-9`).
+        if encoded.len() > 5120 {
+            seed.exact_disk_attempts.clear();
+            seed.exact_disk_webhook_attempts.clear();
+            seed.exact_disk_patch_file = None;
+            has_exact_disk_patch = false;
+            encoded = serde_json::to_string(&seed)?;
+        }
         std::fs::write(&seed_path, encoded)?;
         saved_seed = Some(seed_path.display().to_string());
     }
@@ -2493,6 +2775,7 @@ fn finalize_http_failure(
     Ok(HttpGateReport {
         passed: false,
         budget_exceeded: false,
+        inconclusive_reason: None,
         service_name: cfg.service.name.clone(),
         accel: cfg.accel,
         live_transfers_attempted: live_attempted,
@@ -2658,12 +2941,34 @@ pub async fn replay_http_service_seed(
             reproduced_failure: reproduced,
             kinds_match,
             inconclusive,
+            inconclusive_reason: if inconclusive {
+                Some("oracle budget or pagination truncation exceeded during exact-disk replay".to_string())
+            } else {
+                None
+            },
             wall_ms: start.elapsed().as_millis() as u64,
             violations: viols,
         });
     }
 
+    // Refuse live replay if executable request payloads/URLs still contain `<REDACTED>` placeholders (`RC-1 / O-3`).
+    if has_redacted_request_fields(&seed.workload, seed.webhook.as_ref()) {
+        return Ok(HttpReplayResult {
+            reproduced_failure: false,
+            kinds_match: false,
+            inconclusive: true,
+            inconclusive_reason: Some(
+                "seed contains <REDACTED> in executable HTTP request path/body; cannot verify live replay cleanly"
+                    .to_string(),
+            ),
+            wall_ms: start.elapsed().as_millis() as u64,
+            violations: Vec::new(),
+        });
+    }
+
     let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
+    let target_barrier = seed.expected_failure.failing_barrier_flush;
+    let require_torn_4k = seed.expected_failure.phase.contains("torn");
     let cfg = HttpGateConfig {
         service,
         workload: seed.workload,
@@ -2674,7 +2979,14 @@ pub async fn replay_http_service_seed(
         jobs: safe_jobs,
         out_dir: None,
     };
-    let report = run_http_service_gate(assets, &effective_base_disk, &cfg).await?;
+    let report = run_http_service_gate_inner(
+        assets,
+        &effective_base_disk,
+        &cfg,
+        target_barrier,
+        require_torn_4k,
+    )
+    .await?;
     let actual_kinds = report
         .failure_signature
         .as_ref()
@@ -2682,10 +2994,20 @@ pub async fn replay_http_service_seed(
         .unwrap_or_default();
     let reproduced = !report.violations.is_empty();
     let kinds_match = reproduced && actual_kinds == seed.expected_failure.violation_kinds;
+    let mut inconclusive = report.budget_exceeded;
+    let mut inconclusive_reason = report.inconclusive_reason;
+    if !reproduced && !inconclusive && report.live_transfers_committed == 0 {
+        inconclusive = true;
+        inconclusive_reason = Some(format!(
+            "0 live operations committed during replay (needs_env={:?}) — refusing vacuous FIX VERIFIED",
+            seed.needs_env
+        ));
+    }
     Ok(HttpReplayResult {
         reproduced_failure: reproduced,
         kinds_match,
-        inconclusive: report.budget_exceeded,
+        inconclusive,
+        inconclusive_reason,
         wall_ms: start.elapsed().as_millis() as u64,
         violations: report.violations,
     })
@@ -2846,6 +3168,8 @@ async fn run_webhook_http_gate(
     base_disk: &Arc<BaseDisk>,
     cfg: &HttpGateConfig,
     wh: &HttpWebhookWorkloadSpec,
+    replay_target_barrier: Option<u64>,
+    replay_require_torn_4k: bool,
 ) -> Result<HttpGateReport> {
     assets.validate()?;
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, None, true)?;
@@ -3284,13 +3608,52 @@ async fn run_webhook_http_gate(
     }
 
     if !cfg.faults.power_cut {
+        let mut inconclusive_reason = None;
+        if live_committed == 0 {
+            live_inconclusive = true;
+            inconclusive_reason = Some(format!(
+                "0/{} live webhook events committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
+                attempts.len()
+            ));
+        } else if srv_store.barriers_dropped() > 0 {
+            live_inconclusive = true;
+            inconclusive_reason = Some(format!(
+                "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
+                srv_store.barriers_dropped()
+            ));
+        }
         return Ok(HttpGateReport {
             passed: !live_inconclusive,
             budget_exceeded: live_inconclusive,
+            inconclusive_reason,
             service_name: cfg.service.name.clone(),
             accel: cfg.accel,
             live_transfers_attempted: attempts.len(),
             live_transfers_committed: live_committed,
+            crash_states_evaluated: 0,
+            crash_states_failed: 0,
+            barriers_captured: srv_store.barriers().len(),
+            wall_ms: start.elapsed().as_millis() as u64,
+            violations: Vec::new(),
+            failure_signature: None,
+            saved_seed: None,
+            has_exact_disk_patch: false,
+        });
+    }
+
+    // Coverage precondition (`RC-1 / O-1`): refuse vacuous PASS when 0 webhook events committed!
+    if live_committed == 0 {
+        return Ok(HttpGateReport {
+            passed: false,
+            budget_exceeded: true,
+            inconclusive_reason: Some(format!(
+                "0/{} live webhook events committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
+                attempts.len()
+            )),
+            service_name: cfg.service.name.clone(),
+            accel: cfg.accel,
+            live_transfers_attempted: attempts.len(),
+            live_transfers_committed: 0,
             crash_states_evaluated: 0,
             crash_states_failed: 0,
             barriers_captured: srv_store.barriers().len(),
@@ -3320,7 +3683,18 @@ async fn run_webhook_http_gate(
         .collect();
 
     let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
-    let selected_indices = select_evenly_spaced(post_init_barriers.len(), max_barriers);
+    let mut selected_indices = select_evenly_spaced(post_init_barriers.len(), max_barriers);
+    if let Some(target_f) = replay_target_barrier {
+        if let Some(pos) = post_init_barriers
+            .iter()
+            .position(|b| b.flush_epoch_after == target_f)
+        {
+            if !selected_indices.contains(&pos) {
+                selected_indices.push(pos);
+                selected_indices.sort_unstable();
+            }
+        }
+    }
 
     for (b_order, &b_idx) in selected_indices.iter().enumerate() {
         let bar = post_init_barriers[b_idx];
@@ -3340,11 +3714,12 @@ async fn run_webhook_http_gate(
             }
         }
 
-        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() {
+        let policies: Vec<CrashPolicy> = if cfg.accel.is_tcg() && !replay_require_torn_4k {
             vec![CrashPolicy::DropAllUnflushed]
         } else {
             let mut ps = vec![CrashPolicy::DropAllUnflushed];
-            if cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k {
+            if (cfg.faults.branches_per_barrier >= 2 && cfg.faults.torn_4k) || replay_require_torn_4k
+            {
                 ps.push(CrashPolicy::TornWrite4K {
                     keep_prob_pct: 60,
                     tear_prob_pct: 70,
@@ -3511,9 +3886,21 @@ async fn run_webhook_http_gate(
         );
     }
 
+    let mut inconclusive_reason = None;
+    if srv_store.barriers_dropped() > 0 {
+        any_inconc = true;
+        inconclusive_reason = Some(format!(
+            "NBD dropped {} pre-flush barriers (exceeded recording cap) — refusing incomplete PASS",
+            srv_store.barriers_dropped()
+        ));
+    } else if any_inconc {
+        inconclusive_reason = Some("webhook list endpoint pagination truncated".to_string());
+    }
+
     Ok(HttpGateReport {
         passed: !any_inconc,
         budget_exceeded: any_inconc,
+        inconclusive_reason,
         service_name: cfg.service.name.clone(),
         accel: cfg.accel,
         live_transfers_attempted: attempts.len(),
@@ -3554,17 +3941,12 @@ async fn evaluate_webhook_recovery_candidate(
     vm_cfg.container_disks = disks.container_disks.clone();
     vm_cfg.require_mount_ok = false;
 
+    // Host/QEMU boot failure is a HARNESS error (exit 1), NEVER a target app violation (exit 2) (`RC-2 / O-12`)!
     let mut vm = match RunningVm::boot(vm_cfg).await {
         Ok(v) => v,
         Err(e) => {
             let _ = nbd.shutdown().await;
-            return Ok((
-                vec![Violation {
-                    kind: ViolationKind::RecoveryHealthViolation,
-                    message: format!("recovery VM failed to boot at {phase}: {e:#}"),
-                }],
-                false,
-            ));
+            return Err(e.context(format!("recovery VM harness failed to boot at {phase}")));
         }
     };
 
@@ -3826,6 +4208,18 @@ mod tests {
             "--api-key=sk-live-999".into(),
             "--password".into(),
             "hunter2".into(),
+            "--requirepass".into(),
+            "redis_super_secret".into(),
+            "-H".into(),
+            "Authorization: Bearer tok_live_987654".into(),
+            "--dsn".into(),
+            "host=db user=app password=libpq_pw dbname=prod".into(),
+            "--conn".into(),
+            "host=db user=app password=libpq_pw dbname=prod".into(),
+            "--url".into(),
+            "postgres://app@db/?sslmode=require&password=query_pw".into(),
+            "--peers".into(),
+            "postgres://u1:pw1@h1/d1,postgres://u2:pw2@h2/d2".into(),
             "--addr".into(),
             "0.0.0.0:8080".into(),
         ]);
@@ -3835,6 +4229,18 @@ mod tests {
                 "--api-key=<REDACTED>",
                 "--password",
                 "<REDACTED>",
+                "--requirepass",
+                "<REDACTED>",
+                "-H",
+                "Authorization: Bearer <REDACTED>",
+                "--dsn",
+                "<REDACTED>",
+                "--conn",
+                "host=db user=app password=<REDACTED> dbname=prod",
+                "--url",
+                "postgres://app@db/?sslmode=require&password=<REDACTED>",
+                "--peers",
+                "postgres://u1:<REDACTED>@h1/d1,postgres://u2:<REDACTED>@h2/d2",
                 "--addr",
                 "0.0.0.0:8080"
             ]
@@ -3852,6 +4258,21 @@ mod tests {
         assert!(!wh_r.mutate.contains("sk-live-query"));
         assert!(wh_r.mutate.contains("api_key=<REDACTED>"));
         assert!(wh_r.mutate.contains("id={{event_id}}"));
+
+        // Generic JSON string redaction (used for cluster & generic packs)
+        let cfg_redacted = redact_json_string_secrets(
+            r#"{"dsn":"postgres://admin:topsecret@db/app","api_token":"tok_abc","url":"https://a:b@x,https://c:d@y"}"#,
+        );
+        assert!(!cfg_redacted.contains("topsecret"));
+        assert!(!cfg_redacted.contains("tok_abc"));
+        assert!(!cfg_redacted.contains(":b@"));
+        assert!(!cfg_redacted.contains(":d@"));
+
+        // Reason truncation caps verbose HTTP error bodies to <= 120 bytes
+        let long_reason = format!("HTTP 500: {}", "x".repeat(400));
+        let capped = cap_outcome_reason(&long_reason);
+        assert!(capped.len() <= 120);
+        assert!(capped.ends_with("..."));
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub struct NetSwitchStats {
 struct OutboundFrame {
     deliver_at: Option<Instant>,
     seq: u64,
+    src: NodeId,
     data: Vec<u8>,
 }
 
@@ -446,12 +447,16 @@ impl Drop for NetSwitchHandle {
 
 /// Bounded per-node outbound writer handling BOTH immediate frames and delayed frames
 /// via a bounded min-heap (zero per-frame `tokio::spawn` tasks!).
+/// Re-checks active link partitions on dequeue so delayed frames cannot leak across a partition!
 async fn run_node_writer(
+    dst: NodeId,
+    state: Arc<Mutex<SwitchState>>,
     mut writer: OwnedWriteHalf,
     mut rx: mpsc::Receiver<OutboundFrame>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut delayed: BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>> = BinaryHeap::new();
+    type DelayedFrame = Reverse<(Instant, u64, NodeId, Vec<u8>)>;
+    let mut delayed: BinaryHeap<DelayedFrame> = BinaryHeap::new();
     let mut rx_closed = false;
 
     loop {
@@ -460,9 +465,27 @@ async fn run_node_writer(
         }
         // Flush any delayed frames whose delivery deadline has already elapsed.
         let now = Instant::now();
-        while let Some(Reverse((due, _, _))) = delayed.peek() {
+        while let Some(Reverse((due, _, _, _))) = delayed.peek() {
             if *due <= now {
-                let Reverse((_, _, data)) = delayed.pop().unwrap();
+                let Reverse((_, _, src, data)) = delayed.pop().unwrap();
+                let blocked = {
+                    let mut st = state.lock().unwrap();
+                    if st.faults.blocked_links.contains(&(src, dst)) {
+                        st.stats.frames_dropped_partition += 1;
+                        let ethertype = if data.len() >= 14 {
+                            u16::from_be_bytes([data[12], data[13]])
+                        } else {
+                            0
+                        };
+                        st.record(src, Some(dst), ethertype, data.len(), NetAction::DropPartition);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if blocked {
+                    continue;
+                }
                 if write_qemu_frame(&mut writer, &data).await.is_err() {
                     return;
                 }
@@ -477,7 +500,7 @@ async fn run_node_writer(
 
         // Only accept new messages from `rx` when delayed buffer stays strictly bounded.
         let can_recv = !rx_closed && delayed.len() < OUTBOUND_QUEUE_CAP;
-        let next_due = delayed.peek().map(|Reverse((due, _, _))| *due);
+        let next_due = delayed.peek().map(|Reverse((due, _, _, _))| *due);
 
         enum WriterEvent {
             Shutdown,
@@ -533,7 +556,7 @@ async fn run_node_writer(
                             return;
                         }
                     } else {
-                        delayed.push(Reverse((at, frame.seq, frame.data)));
+                        delayed.push(Reverse((at, frame.seq, frame.src, frame.data)));
                     }
                 } else if write_qemu_frame(&mut writer, &frame.data).await.is_err() {
                     return;
@@ -602,8 +625,9 @@ async fn run_node_listener(
         }
 
         let writer_shutdown = shutdown.clone();
+        let writer_state = Arc::clone(&state);
         let mut writer_guard = AbortOnDrop(tokio::spawn(async move {
-            run_node_writer(writer, rx, writer_shutdown).await;
+            run_node_writer(node_id, writer_state, writer, rx, writer_shutdown).await;
         }));
 
         let mut frame_reader = QemuFrameReader::new();
@@ -898,6 +922,7 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
         match sender.try_send(OutboundFrame {
             deliver_at,
             seq: out_seq,
+            src,
             data: frame.clone(),
         }) {
             Ok(()) => {
@@ -932,6 +957,7 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
             match sender.try_send(OutboundFrame {
                 deliver_at: dup_at,
                 seq: dup_seq,
+                src,
                 data: frame.clone(),
             }) {
                 Ok(()) => {

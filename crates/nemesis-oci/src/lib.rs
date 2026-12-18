@@ -16,11 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const OCI_EPOCH: u64 = 1_765_929_600;
 pub const OCI_EROFS_UUID: &str = "55555555-6666-4777-8888-999999999999";
+/// Bump whenever OCI whiteout/usrmerge/EROFS conversion semantics change so stale cached `.erofs`
+/// files are automatically rebuilt instead of masking fixes.
+pub const OCI_CONVERTER_VERSION: u32 = 2;
 
 const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cumulative across all layers
 const MAX_SINGLE_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_INODES: usize = 250_000;
 const MAX_TOTAL_TAR_ENTRIES: usize = 1_000_000;
+const MAX_PATH_COMPONENTS: usize = 256;
+const MAX_STAGED_PATH_BYTES: usize = 64 * 1024 * 1024; // 64 MiB Phase-1 staging memory cap
 const MAX_SYMLINK_DEPTH: usize = 16;
 const MAX_SYMLINK_HOPS: usize = 32;
 const MAX_PATH_LEN: usize = 4096;
@@ -99,6 +104,8 @@ impl<R: Read> Read for BudgetReader<R> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OciImageMeta {
     pub digest: String,
+    #[serde(default)]
+    pub converter_version: u32,
     pub os: String,
     pub architecture: String,
     #[serde(default)]
@@ -401,6 +408,7 @@ impl VfsMerger {
         let mut opaque_dirs: Vec<Vec<String>> = Vec::new();
         let mut whiteouts: Vec<(Vec<String>, String)> = Vec::new();
         let mut staged_ops: Vec<StagedOp> = Vec::new();
+        let mut staged_path_bytes = 0usize;
 
         // Phase 1: Stream this layer's tar entries once, separating whiteouts from additions
         // (payloads go directly into `self.backing` without buffering files in RAM).
@@ -428,6 +436,13 @@ impl VfsMerger {
                 .context("invalid path in OCI layer tar")?
                 .to_string_lossy()
                 .into_owned();
+            staged_path_bytes = staged_path_bytes.saturating_add(raw_path.len() + 128);
+            if staged_path_bytes > MAX_STAGED_PATH_BYTES || staged_ops.len() > MAX_INODES * 2 {
+                bail!(
+                    "container layer exceeded Phase-1 staging memory/entry cap (bytes={staged_path_bytes}, ops={})",
+                    staged_ops.len()
+                );
+            }
             let clean_comps = sanitize_tar_components(&raw_path)?;
             if clean_comps.is_empty() {
                 // Root `.` entry — we emit canonical `.` (0:0 0o755) unconditionally.
@@ -933,6 +948,9 @@ fn sanitize_tar_components(raw: &str) -> Result<Vec<String>> {
             bail!("path traversal '..' rejected in tar entry {raw:?}");
         }
         comps.push(seg.to_string());
+        if comps.len() > MAX_PATH_COMPONENTS {
+            bail!("tar path exceeds max depth ({MAX_PATH_COMPONENTS} components): {raw:?}");
+        }
     }
     Ok(comps)
 }
@@ -972,17 +990,33 @@ fn validate_archive_member_path(p: &str) -> Result<String> {
     Ok(comps.join("/"))
 }
 
+fn sha256_open_file(file: &mut File) -> Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(hex_encode(&hasher.finalize()))
+}
+
 /// Auto-detect and import a `docker-archive` or `oci-archive` tarball into `.nemesis-cache/oci/`.
+/// Opens the tarball ONCE and hashes & parses that same file handle (zero TOCTOU race).
 pub fn import_oci_tar_file(cache_dir: &Path, tar_path: &Path) -> Result<ImportedOciImage> {
     if !tar_path.is_file() {
         bail!("OCI/Docker tarball not found: {}", tar_path.display());
     }
-    let input_sha = sha256_file(tar_path)?;
+    let mut f = File::open(tar_path)
+        .with_context(|| format!("failed opening tarball {}", tar_path.display()))?;
+    let input_sha = sha256_open_file(&mut f)?;
     if let Some(cached) = try_load_cached(cache_dir, &input_sha)? {
         return Ok(cached);
     }
-    let f = File::open(tar_path)
-        .with_context(|| format!("failed opening tarball {}", tar_path.display()))?;
     import_from_staged_tar(cache_dir, tar_path, f, &input_sha)
 }
 
@@ -1105,6 +1139,9 @@ fn try_load_cached(cache_dir: &Path, digest: &str) -> Result<Option<ImportedOciI
         let raw = fs::read_to_string(&meta_path)?;
         let meta: OciImageMeta = serde_json::from_str(&raw)
             .with_context(|| format!("corrupt OCI meta cache {}", meta_path.display()))?;
+        if meta.converter_version != OCI_CONVERTER_VERSION {
+            return Ok(None);
+        }
         let erofs_sha256 = sha256_file(&erofs_path)?;
         return Ok(Some(ImportedOciImage {
             digest: digest.to_string(),
@@ -1163,9 +1200,9 @@ fn import_from_staged_tar(
     input_sha: &str,
 ) -> Result<ImportedOciImage> {
     // Pass 1: Index all members (including docker-archive hardlink/symlink layer deduplication!)
-    // without extracting any file to the host filesystem.
+    // without extracting any file to the host filesystem. Use BTreeMap for deterministic alias order.
     let mut members: HashMap<String, OuterMemberRange> = HashMap::new();
-    let mut outer_links: HashMap<String, String> = HashMap::new();
+    let mut outer_links: BTreeMap<String, String> = BTreeMap::new();
     {
         let mut archive = tar::Archive::new(&mut file);
         for entry_res in archive
@@ -1213,17 +1250,20 @@ fn import_from_staged_tar(
         }
     }
 
-    // Auto-detect `oci-archive` vs `docker-archive`.
-    let (config_bytes, layer_paths) = if members.contains_key("oci-layout") && members.contains_key("index.json") {
-        parse_oci_archive_plan(&mut file, &members)?
-    } else if members.contains_key("manifest.json") {
-        parse_docker_archive_plan(&mut file, &members)?
-    } else {
-        bail!(
-            "unrecognized container archive {}: expected either `oci-layout` + `index.json` (oci-archive) or `manifest.json` (docker-archive)",
-            tar_path.display()
-        );
-    };
+    // Auto-detect `oci-archive` vs `docker-archive`. Each layer entry carries an optional
+    // expected compressed SHA-256 hex digest (populated for `oci-archive` descriptors).
+    let (config_bytes, layer_specs): (Vec<u8>, Vec<(String, Option<String>)>) =
+        if members.contains_key("oci-layout") && members.contains_key("index.json") {
+            parse_oci_archive_plan(&mut file, &members)?
+        } else if members.contains_key("manifest.json") {
+            let (cfg, paths) = parse_docker_archive_plan(&mut file, &members)?;
+            (cfg, paths.into_iter().map(|p| (p, None)).collect())
+        } else {
+            bail!(
+                "unrecognized container archive {}: expected either `oci-layout` + `index.json` (oci-archive) or `manifest.json` (docker-archive)",
+                tar_path.display()
+            );
+        };
 
     let mut meta = parse_image_config_json(&config_bytes, input_sha)?;
     if !meta.os.is_empty() && meta.os != "linux" {
@@ -1239,6 +1279,7 @@ fn import_from_staged_tar(
         );
     }
     meta.digest = input_sha.to_string();
+    meta.converter_version = OCI_CONVERTER_VERSION;
 
     let oci_dir = cache_dir.join("oci");
     fs::create_dir_all(&oci_dir)?;
@@ -1247,10 +1288,27 @@ fn import_from_staged_tar(
     let backing = BackingStore::new(&backing_path)?;
     let mut merger = VfsMerger::new(backing);
 
-    for lp in &layer_paths {
+    for (lp, expected_hex) in &layer_specs {
         let range = members.get(lp).copied().ok_or_else(|| {
             anyhow!("container archive missing referenced layer {lp:?}")
         })?;
+        if let Some(exp_hex) = expected_hex {
+            file.seek(SeekFrom::Start(range.offset))?;
+            let mut hasher = Sha256::new();
+            let mut lr = (&mut file).take(range.size);
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = lr.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual = hex_encode(&hasher.finalize());
+            if &actual != exp_hex {
+                bail!("OCI layer blob SHA-256 mismatch for {lp:?}: expected {exp_hex}, got {actual}");
+            }
+        }
         file.seek(SeekFrom::Start(range.offset))?;
         let limited = (&mut file).take(range.size);
         merger
@@ -1360,20 +1418,38 @@ struct OciManifest {
     layers: Vec<OciDescriptor>,
 }
 
-fn oci_blob_path(digest: &str) -> Result<String> {
+fn oci_blob_path_and_hex(digest: &str) -> Result<(String, String)> {
     let hex = digest
         .strip_prefix("sha256:")
         .ok_or_else(|| anyhow!("unsupported OCI digest format {digest:?} (expected sha256:<hex>)"))?;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid sha256 OCI digest {digest:?}");
     }
-    Ok(format!("blobs/sha256/{}", hex.to_ascii_lowercase()))
+    let lower = hex.to_ascii_lowercase();
+    Ok((format!("blobs/sha256/{lower}"), lower))
 }
+
+fn read_verified_oci_blob(
+    file: &mut File,
+    members: &HashMap<String, OuterMemberRange>,
+    digest: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let (blob_path, expected_hex) = oci_blob_path_and_hex(digest)?;
+    let bytes = read_member_bytes(file, members, &blob_path, max_bytes)?;
+    let actual_hex = hex_encode(&Sha256::digest(&bytes));
+    if actual_hex != expected_hex {
+        bail!("OCI blob SHA-256 mismatch for {blob_path:?}: expected {expected_hex}, got {actual_hex}");
+    }
+    Ok(bytes)
+}
+
+type OciArchivePlan = (Vec<u8>, Vec<(String, Option<String>)>);
 
 fn parse_oci_archive_plan(
     file: &mut File,
     members: &HashMap<String, OuterMemberRange>,
-) -> Result<(Vec<u8>, Vec<String>)> {
+) -> Result<OciArchivePlan> {
     let idx_raw = read_member_bytes(file, members, "index.json", 16 * 1024 * 1024)?;
     let idx: OciIndex = serde_json::from_slice(&idx_raw).context("failed parsing oci-archive index.json")?;
     if idx.manifests.is_empty() {
@@ -1391,8 +1467,7 @@ fn parse_oci_archive_plan(
         })
         .unwrap_or(&idx.manifests[0]);
 
-    let mut blob_path = oci_blob_path(&chosen.digest)?;
-    let mut blob_bytes = read_member_bytes(file, members, &blob_path, 16 * 1024 * 1024)?;
+    let mut blob_bytes = read_verified_oci_blob(file, members, &chosen.digest, 16 * 1024 * 1024)?;
 
     // Support nested OCI Image Index / Docker Manifest List (max 1 indirection).
     if chosen.media_type.contains("index") || chosen.media_type.contains("manifest.list") {
@@ -1416,17 +1491,16 @@ fn parse_oci_archive_plan(
             .ok_or_else(|| {
                 anyhow!("OCI image index has no linux/amd64 manifest; rebuild with `--platform linux/amd64`")
             })?;
-        blob_path = oci_blob_path(&plat.digest)?;
-        blob_bytes = read_member_bytes(file, members, &blob_path, 16 * 1024 * 1024)?;
+        blob_bytes = read_verified_oci_blob(file, members, &plat.digest, 16 * 1024 * 1024)?;
     }
 
     let manifest: OciManifest =
         serde_json::from_slice(&blob_bytes).context("failed parsing OCI image manifest")?;
-    let cfg_path = oci_blob_path(&manifest.config.digest)?;
-    let cfg_bytes = read_member_bytes(file, members, &cfg_path, 16 * 1024 * 1024)?;
+    let cfg_bytes = read_verified_oci_blob(file, members, &manifest.config.digest, 16 * 1024 * 1024)?;
     let mut layers = Vec::with_capacity(manifest.layers.len());
     for l in &manifest.layers {
-        layers.push(oci_blob_path(&l.digest)?);
+        let (path, hex) = oci_blob_path_and_hex(&l.digest)?;
+        layers.push((path, Some(hex)));
     }
     Ok((cfg_bytes, layers))
 }
@@ -1481,6 +1555,7 @@ fn parse_image_config_json(bytes: &[u8], digest: &str) -> Result<OciImageMeta> {
     exposed_ports.dedup();
     Ok(OciImageMeta {
         digest: digest.to_string(),
+        converter_version: OCI_CONVERTER_VERSION,
         os: doc.os,
         architecture: doc.architecture,
         entrypoint: cfg.entrypoint.unwrap_or_default(),

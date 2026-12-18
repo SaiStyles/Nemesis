@@ -130,6 +130,7 @@ fn run_command_with_timeout(
     let mut err_buf = Vec::new();
     let mut out_eof = false;
     let mut err_eof = false;
+    let mut out_truncated = false;
     let out_fd = stdout.as_raw_fd();
     let err_fd = stderr.as_raw_fd();
     let deadline = Instant::now() + timeout;
@@ -198,7 +199,12 @@ fn run_command_with_timeout(
             }
         }
         if fds[0].revents != 0 {
-            match read_nonblocking_capped(&mut stdout, &mut out_buf, MAX_ONESHOT_OUTPUT_BYTES) {
+            match read_nonblocking_capped(
+                &mut stdout,
+                &mut out_buf,
+                MAX_ONESHOT_OUTPUT_BYTES,
+                Some(&mut out_truncated),
+            ) {
                 Ok(true) => {}
                 Ok(false) => out_eof = true,
                 Err(e) => {
@@ -209,7 +215,7 @@ fn run_command_with_timeout(
             }
         }
         if fds[1].revents != 0 {
-            match read_nonblocking_capped(&mut stderr, &mut err_buf, MAX_STDERR_BYTES) {
+            match read_nonblocking_capped(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, None) {
                 Ok(true) => {}
                 Ok(false) => err_eof = true,
                 Err(_) => err_eof = true,
@@ -220,6 +226,11 @@ fn run_command_with_timeout(
     drop(stdin);
     let status = reap_with_deadline(&mut child, Duration::from_millis(500))
         .ok_or_else(|| OneshotErr::Io("failed to reap child exit status".to_string()))?;
+    if out_truncated {
+        return Err(OneshotErr::Io(format!(
+            "child stdout exceeded {MAX_ONESHOT_OUTPUT_BYTES} byte cap (truncated)"
+        )));
+    }
     Ok(OneshotOutput {
         status,
         stdout: out_buf,
@@ -349,7 +360,7 @@ impl PersistentSqlCli {
             // Break whenever no active pipe remains (never call unbounded blocking child.wait()!)
             if (stdout_eof || stdout_done) && (stderr_eof || stderr_done) {
                 let _ = self.stdin.take();
-                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES);
+                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES, None);
                 let status = reap_with_deadline(&mut self.child, Duration::from_millis(500));
                 self.exited = true;
                 let leftover_err = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
@@ -721,9 +732,11 @@ fn read_nonblocking_capped(
     src: &mut impl Read,
     dst: &mut Vec<u8>,
     cap: usize,
+    truncated_out: Option<&mut bool>,
 ) -> io::Result<bool> {
     let mut tmp = [0u8; 4096];
     let mut got_eof = false;
+    let mut trunc = truncated_out;
     loop {
         match src.read(&mut tmp) {
             Ok(0) => {
@@ -731,10 +744,18 @@ fn read_nonblocking_capped(
                 break;
             }
             Ok(n) => {
-                // Always drain pipe to prevent child SIGPIPE/blocking, but cap RAM stored in `dst`.
+                // Always drain pipe to prevent child SIGPIPE/blocking, cap RAM stored in `dst`,
+                // and flag truncation explicitly when requested (`K-5`).
                 if dst.len() < cap {
                     let take = (cap - dst.len()).min(n);
                     dst.extend_from_slice(&tmp[..take]);
+                    if take < n {
+                        if let Some(t) = trunc.as_deref_mut() {
+                            *t = true;
+                        }
+                    }
+                } else if let Some(t) = trunc.as_deref_mut() {
+                    *t = true;
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -1682,7 +1703,7 @@ fn trigger_writeback_dir(dir: &Path, errors: &mut Vec<String>) -> usize {
     count
 }
 
-fn query_fs_space(fd: libc::c_int) -> Result<(u64, u64), String> {
+fn query_fs_space(fd: libc::c_int, use_bavail: bool) -> Result<(u64, u64), String> {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatvfs(fd, &mut st) };
     if rc != 0 {
@@ -1695,8 +1716,13 @@ fn query_fs_space(fd: libc::c_int) -> Result<(u64, u64), String> {
     } else {
         4096
     };
-    let bfree_bytes = (st.f_bfree as u64).saturating_mul(frsize);
-    Ok((frsize, bfree_bytes))
+    let blocks = if use_bavail {
+        st.f_bavail as u64
+    } else {
+        st.f_bfree as u64
+    };
+    let avail_bytes = blocks.saturating_mul(frsize);
+    Ok((frsize, avail_bytes))
 }
 
 fn query_file_allocated_bytes(fd: libc::c_int) -> u64 {
@@ -1718,7 +1744,7 @@ fn cleanup_enospc_filler_if_present(data_dir: &Path) {
     let _ = fs::remove_file(&filler_path);
 }
 
-fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
+fn handle_fill_disk(data_dir: &Path, leave_bytes: u64, use_bavail: bool) -> GuestResponse {
     let filler_path = data_dir.join(".nemesis-enospc-filler");
     let _ = fs::remove_file(&filler_path);
 
@@ -1739,7 +1765,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
         }
     };
     let fd = file.as_raw_fd();
-    let (block_sz, mut avail) = match query_fs_space(fd) {
+    let (block_sz, mut avail) = match query_fs_space(fd, use_bavail) {
         Ok(v) => v,
         Err(e) => {
             drop(file);
@@ -1761,7 +1787,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
         let rc = unsafe { libc::fallocate(fd, 0, allocated as libc::off_t, step as libc::off_t) };
         if rc == 0 {
             allocated = allocated.saturating_add(step);
-            avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+            avail = query_fs_space(fd, use_bavail).map(|(_, b)| b).unwrap_or(0);
             let want = align_down(avail.saturating_sub(leave_bytes), block_sz);
             step = step.min(want);
         } else {
@@ -1772,7 +1798,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
                 // Reconcile actual allocated bytes via fstat; if ext4 overshot below `leave_bytes`,
                 // truncate back to restore `leave_bytes` before retrying with a smaller step.
                 let actual = query_file_allocated_bytes(fd);
-                let now_avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+                let now_avail = query_fs_space(fd, use_bavail).map(|(_, b)| b).unwrap_or(0);
                 if actual > allocated {
                     allocated = actual;
                 }
@@ -1782,7 +1808,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
                     let new_len = allocated.saturating_sub(shrink);
                     let _ = unsafe { libc::ftruncate(fd, new_len as libc::off_t) };
                     allocated = query_file_allocated_bytes(fd);
-                    avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(now_avail);
+                    avail = query_fs_space(fd, use_bavail).map(|(_, b)| b).unwrap_or(now_avail);
                 } else {
                     avail = now_avail;
                 }
@@ -1794,7 +1820,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
                         break;
                     }
                     allocated = allocated.saturating_add(zeros.len() as u64);
-                    avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(0);
+                    avail = query_fs_space(fd, use_bavail).map(|(_, b)| b).unwrap_or(0);
                 }
                 break;
             } else {
@@ -1811,7 +1837,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
     }
 
     let final_allocated = query_file_allocated_bytes(fd).max(allocated);
-    let final_avail = query_fs_space(fd).map(|(_, b)| b).unwrap_or(avail);
+    let final_avail = query_fs_space(fd, use_bavail).map(|(_, b)| b).unwrap_or(avail);
     GuestResponse::DiskFillResult {
         ok: true,
         allocated_bytes: final_allocated,
@@ -1820,7 +1846,7 @@ fn handle_fill_disk(data_dir: &Path, leave_bytes: u64) -> GuestResponse {
     }
 }
 
-fn handle_release_disk(data_dir: &Path) -> GuestResponse {
+fn handle_release_disk(data_dir: &Path, use_bavail: bool) -> GuestResponse {
     let filler_path = data_dir.join(".nemesis-enospc-filler");
     if let Err(e) = fs::remove_file(&filler_path) {
         if e.kind() != ErrorKind::NotFound {
@@ -1835,7 +1861,7 @@ fn handle_release_disk(data_dir: &Path) -> GuestResponse {
     // Intentionally do NOT call d.sync_all() here: fsync(/mnt/data) emits a device-wide
     // NBD_CMD_FLUSH that would silently commit unrelated target volatile_ops before a power cut.
     let avail = match File::open(data_dir) {
-        Ok(d) => query_fs_space(d.as_raw_fd()).map(|(_, b)| b).unwrap_or(0),
+        Ok(d) => query_fs_space(d.as_raw_fd(), use_bavail).map(|(_, b)| b).unwrap_or(0),
         Err(_) => 0,
     };
     GuestResponse::DiskFillResult {
@@ -2066,7 +2092,7 @@ impl PersistentPackAdapter {
             }
             if stdout_eof {
                 let _ = self.stdin.take();
-                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES);
+                let _ = read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES, None);
                 let status = reap_with_deadline(&mut self.child, Duration::from_millis(500));
                 self.exited = true;
                 let err_txt = String::from_utf8_lossy(&self.stderr_buf).trim().to_string();
@@ -2133,9 +2159,30 @@ impl PersistentPackAdapter {
                 }
             }
             if fds[0].revents != 0 {
-                match read_nonblocking_capped(&mut self.stdout, &mut self.stdout_buf, MAX_ONESHOT_OUTPUT_BYTES) {
-                    Ok(true) => {}
-                    Ok(false) => stdout_eof = true,
+                let mut trunc = false;
+                match read_nonblocking_capped(
+                    &mut self.stdout,
+                    &mut self.stdout_buf,
+                    MAX_ONESHOT_OUTPUT_BYTES,
+                    Some(&mut trunc),
+                ) {
+                    Ok(true) => {
+                        if trunc {
+                            self.close_graceful(false);
+                            return Err(format!(
+                                "adapter stdout exceeded {MAX_ONESHOT_OUTPUT_BYTES} byte cap (truncated)"
+                            ));
+                        }
+                    }
+                    Ok(false) => {
+                        if trunc {
+                            self.close_graceful(false);
+                            return Err(format!(
+                                "adapter stdout exceeded {MAX_ONESHOT_OUTPUT_BYTES} byte cap (truncated)"
+                            ));
+                        }
+                        stdout_eof = true;
+                    }
                     Err(e) => {
                         self.close_graceful(false);
                         return Err(format!("adapter stdout read failed: {e}"));
@@ -2143,7 +2190,7 @@ impl PersistentPackAdapter {
                 }
             }
             if fds[1].revents != 0 {
-                match read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES) {
+                match read_nonblocking_capped(&mut self.stderr, &mut self.stderr_buf, MAX_STDERR_BYTES, None) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,
                     Err(_) => stderr_eof = true,
@@ -3125,34 +3172,60 @@ fn run_agent() -> i32 {
                     match umount_res {
                         Err(error) => GuestResponse::Error { ok: false, error },
                         Ok(()) => {
-                            let mut cmd = Command::new("/sbin/e2fsck");
-                            cmd.args(["-f", "-n", "--", &target_dev]);
-                            match run_command_with_timeout(&mut cmd, None, child_timeout) {
-                                Ok(out) => {
-                                    let mut combined =
-                                        String::from_utf8_lossy(&out.stdout).to_string();
-                                    combined.push_str(&String::from_utf8_lossy(&out.stderr));
-                                    GuestResponse::FsckResult {
-                                        ok: out.status.success(),
-                                        exit_code: out.status.code().unwrap_or(-1),
-                                        output: combined,
+                            // Verify exclusive ownership via `O_EXCL` before e2fsck so a leaked
+                            // mount namespace can never cause e2fsck on a live mounted fs (`K-2`).
+                            let excl_ok = std::ffi::CString::new(target_dev.as_bytes())
+                                .ok()
+                                .map(|c| unsafe {
+                                    let fd = libc::open(
+                                        c.as_ptr(),
+                                        libc::O_RDONLY | libc::O_EXCL | libc::O_CLOEXEC,
+                                    );
+                                    if fd >= 0 {
+                                        libc::close(fd);
+                                        true
+                                    } else {
+                                        false
                                     }
-                                }
-                                Err(OneshotErr::TimedOut) => GuestResponse::Error {
+                                })
+                                .unwrap_or(false);
+                            if !excl_ok {
+                                GuestResponse::Error {
                                     ok: false,
                                     error: format!(
-                                        "e2fsck timed out after {}ms",
-                                        child_timeout.as_millis()
+                                        "block device {target_dev:?} is still busy (O_EXCL failed); refusing to run e2fsck"
                                     ),
-                                },
-                                Err(OneshotErr::Spawn(e)) => GuestResponse::Error {
-                                    ok: false,
-                                    error: format!("e2fsck spawn failed: {e}"),
-                                },
-                                Err(OneshotErr::Io(e)) => GuestResponse::Error {
-                                    ok: false,
-                                    error: format!("e2fsck I/O failed: {e}"),
-                                },
+                                }
+                            } else {
+                                let mut cmd = Command::new("/sbin/e2fsck");
+                                cmd.args(["-f", "-n", "--", &target_dev]);
+                                match run_command_with_timeout(&mut cmd, None, child_timeout) {
+                                    Ok(out) => {
+                                        let mut combined =
+                                            String::from_utf8_lossy(&out.stdout).to_string();
+                                        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                                        GuestResponse::FsckResult {
+                                            ok: out.status.success(),
+                                            exit_code: out.status.code().unwrap_or(-1),
+                                            output: combined,
+                                        }
+                                    }
+                                    Err(OneshotErr::TimedOut) => GuestResponse::Error {
+                                        ok: false,
+                                        error: format!(
+                                            "e2fsck timed out after {}ms",
+                                            child_timeout.as_millis()
+                                        ),
+                                    },
+                                    Err(OneshotErr::Spawn(e)) => GuestResponse::Error {
+                                        ok: false,
+                                        error: format!("e2fsck spawn failed: {e}"),
+                                    },
+                                    Err(OneshotErr::Io(e)) => GuestResponse::Error {
+                                        ok: false,
+                                        error: format!("e2fsck I/O failed: {e}"),
+                                    },
+                                }
                             }
                         }
                     }
@@ -3279,7 +3352,12 @@ fn run_agent() -> i32 {
                         error: Some("data filesystem is not mounted".to_string()),
                     }
                 } else {
-                    handle_fill_disk(&data_dir, leave_bytes)
+                    // When `leave_bytes == 0`, drain `f_bfree` (including ext4's 5% root-reserved pool)
+                    // so BOTH root targets (e.g. generic_pack) and non-root pods hit true `-ENOSPC`.
+                    // When `leave_bytes > 0` with an active non-root container (e.g. Postgres uid 70/999),
+                    // target `f_bavail` so the unprivileged pod sees exact `leave_bytes` (`PP-3`).
+                    let use_bavail = leave_bytes > 0 && containers.iter().any(|c| c.is_non_root());
+                    handle_fill_disk(&data_dir, leave_bytes, use_bavail)
                 }
             }
             GuestRequest::ReleaseDisk => {
@@ -3291,7 +3369,8 @@ fn run_agent() -> i32 {
                         error: Some("data filesystem is not mounted".to_string()),
                     }
                 } else {
-                    handle_release_disk(&data_dir)
+                    let use_bavail = containers.iter().any(|c| c.is_non_root());
+                    handle_release_disk(&data_dir, use_bavail)
                 }
             }
             GuestRequest::TriggerWriteback => {

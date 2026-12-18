@@ -76,10 +76,13 @@ jobs:
           set -euo pipefail
           WORK_INIT="$(mktemp -d /tmp/ci-init-XXXXXX)"
           trap 'rm -rf "$WORK_INIT"' EXIT
-          mkdir -p "$WORK_INIT/py" "$WORK_INIT/rust"
-          touch "$WORK_INIT/py/requirements.txt" "$WORK_INIT/rust/Cargo.toml"
+          mkdir -p "$WORK_INIT/py" "$WORK_INIT/rust" "$WORK_INIT/go"
+          touch "$WORK_INIT/py/requirements.txt"
+          printf '[package]\nname = "demo-rs"\nversion = "0.1.0"\n' > "$WORK_INIT/rust/Cargo.toml"
+          printf 'module github.com/acme/demo-go\n\ngo 1.23\n' > "$WORK_INIT/go/go.mod"
           ./target/release/nemesis init --dir "$WORK_INIT/py" --name py-app >/dev/null
-          ./target/release/nemesis init --dir "$WORK_INIT/rust" --name rs-app >/dev/null
+          ./target/release/nemesis init --dir "$WORK_INIT/rust" >/dev/null
+          ./target/release/nemesis init --dir "$WORK_INIT/go" >/dev/null
           python3 - "$WORK_INIT" <<'PY'
           import sys, yaml
           work = sys.argv[1]
@@ -89,7 +92,7 @@ jobs:
               assert isinstance(doc, dict) and doc, f"invalid YAML: {path}"
           with open("nemesis-action/action.yml", "r", encoding="utf-8") as f:
               allowed_inputs = set((yaml.safe_load(f).get("inputs") or {}).keys())
-          for sub in ("py", "rust"):
+          for sub in ("py", "rust", "go"):
               wf_path = f"{work}/{sub}/.github/workflows/nemesis-gate.yml"
               with open(wf_path, "r", encoding="utf-8") as f:
                   wf = yaml.safe_load(f)
@@ -101,7 +104,16 @@ jobs:
                   assert uses.startswith("SaiStyles/Nemesis/nemesis-action@"), f"bad external uses: {uses}"
                   bad = set((s.get("with") or {}).keys()) - allowed_inputs
                   assert not bad, f"unknown action inputs in {wf_path}: {bad} (allowed={allowed_inputs})"
-          print("[OK] Action YAML and nemesis init workflow schemas verified.")
+              run_blob = "\n".join(str(s.get("run", "")) for s in steps)
+              if sub == "rust":
+                  assert "cargo build --release --target x86_64-unknown-linux-musl" in run_blob, f"missing Rust build step in {wf_path}"
+                  toml_txt = open(f"{work}/rust/nemesis.toml", encoding="utf-8").read()
+                  assert "./target/x86_64-unknown-linux-musl/release/demo-rs" in toml_txt, f"Rust binary name not inferred in {toml_txt}"
+              elif sub == "go":
+                  assert "go build -o ./demo-go ." in run_blob, f"missing Go build step in {wf_path}"
+                  toml_txt = open(f"{work}/go/nemesis.toml", encoding="utf-8").read()
+                  assert '"./demo-go"' in toml_txt, f"Go binary name not inferred in {toml_txt}"
+          print("[OK] Action YAML and nemesis init workflow/build schemas verified for Python, Rust, and Go.")
           PY
 
       - name: Validate All Committed Reproducer Seeds & Offline Linearizability Oracle

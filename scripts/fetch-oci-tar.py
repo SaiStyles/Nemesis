@@ -200,23 +200,43 @@ def cmd_pull(args):
     if args.pin_digest:
         validate_digest(args.pin_digest)
 
-    # Strict cache check verifying repo + reference + exact pinned digest (manifest OR index digest).
+    # Strict cache check verifying repo + reference + exact pinned digest AND blob SHA-256 integrity!
     if os.path.isfile(out_path) and not args.force:
         try:
             with tarfile.open(out_path, "r") as tf:
                 idx = json.loads(tf.extractfile("index.json").read().decode("utf-8"))
                 m0 = idx["manifests"][0]
-                cur_digest = m0["digest"]
+                cur_digest = validate_digest(m0["digest"])
                 ann = m0.get("annotations") or {}
                 idx_digest = ann.get("nemesis.index_digest")
                 cached_repo = ann.get("nemesis.repo")
                 cached_ref = ann.get("nemesis.reference")
+                matched = False
                 if args.pin_digest:
                     if cur_digest == args.pin_digest or idx_digest == args.pin_digest:
-                        print(f"[CACHE HIT] {out_path} ({args.pin_digest})")
-                        return
+                        matched = True
                 elif cached_repo == f"{args.registry}/{args.repo}" and cached_ref == args.reference:
-                    print(f"[CACHE HIT] {out_path} ({cur_digest})")
+                    matched = True
+                if matched:
+                    # Verify manifest blob + config blob + every layer blob SHA-256 on cache hit!
+                    m_bytes = tf.extractfile(f"blobs/sha256/{digest_hex(cur_digest)}").read()
+                    if "sha256:" + hashlib.sha256(m_bytes).hexdigest() != cur_digest:
+                        raise RuntimeError("cached manifest digest mismatch")
+                    m_doc = json.loads(m_bytes.decode("utf-8"))
+                    blob_digests = [validate_digest(m_doc["config"]["digest"])] + [
+                        validate_digest(l["digest"]) for l in m_doc["layers"]
+                    ]
+                    for bd in blob_digests:
+                        ef = tf.extractfile(f"blobs/sha256/{digest_hex(bd)}")
+                        h = hashlib.sha256()
+                        while True:
+                            chunk = ef.read(256 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                        if "sha256:" + h.hexdigest() != bd:
+                            raise RuntimeError(f"cached blob digest mismatch: {bd}")
+                    print(f"[CACHE HIT] {out_path} ({args.pin_digest or cur_digest})")
                     return
         except Exception:
             pass
@@ -392,6 +412,25 @@ def build_app_layer_tar(src_dir: str, dest_dir: str, extra_files: list):
                 )
                 if container_dir:
                     ensure_dir(tf, container_dir)
+                # Handle symlinks to directories (os.walk puts them in `dirs`, NOT `files`!).
+                real_dirs = []
+                for dn in dirs:
+                    host_d = os.path.join(root, dn)
+                    if os.path.islink(host_d):
+                        arc = f"{container_dir}/{dn}" if container_dir else dn
+                        ti = tarfile.TarInfo(name=arc)
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = os.readlink(host_d)
+                        ti.mode = 0o777
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.mtime = OCI_EPOCH
+                        tf.addfile(ti)
+                    else:
+                        real_dirs.append(dn)
+                dirs[:] = real_dirs
                 for fn in files:
                     host_f = os.path.join(root, fn)
                     arc = f"{container_dir}/{fn}" if container_dir else fn

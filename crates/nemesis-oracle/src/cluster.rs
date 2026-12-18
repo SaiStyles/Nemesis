@@ -1529,12 +1529,17 @@ pub async fn run_cluster_trial(
             } else {
                 None
             };
+            let mut sanitized_target = cfg.target.clone();
+            if !sanitized_target.server_config_json.trim().is_empty() {
+                sanitized_target.server_config_json =
+                    crate::http_gate::redact_json_string_secrets(&sanitized_target.server_config_json);
+            }
             let seed = ClusterSeed {
                 schema_version: SCHEMA_VERSION,
                 kind: "cluster_seed".to_string(),
                 nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
                 topology: cfg.topology.clone(),
-                target: cfg.target.clone(),
+                target: sanitized_target,
                 workload: cfg.workload.clone(),
                 fault_schedule: cfg.fault_schedule.clone(),
                 accel: cfg.accel,

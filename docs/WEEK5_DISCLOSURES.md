@@ -1,33 +1,46 @@
-# Ready-to-Post Upstream Disclosure Drafts (Week 5)
+# Upstream Disclosure Drafts (Week 5)
 
-All drafts below have been diff-verified against exact upstream tags, raw source line numbers, compiled/checked suggested patches, `0-FP` 1:1 negative controls, byte-level `debugfs` dumps, and `<2.1 KB` 1-command Nemesis reproducers.
+All drafts below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Every claim is explicitly separated into **`[reproduced]`** (observed live in QEMU/NBD) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
+
+## Shared Test Environment, Fault Model & Reproducibility
+
+Include this context in each upstream report (or link back to it):
+- **Guest kernel & OS:** Alpine `linux-virt 7.3.9-r0` (`7.3.9-0-virt`) with Alpine `3.25.1` musl rootfs (except Meilisearch, which runs the official glibc binary with transplanted Debian 13 `glibc` inside the same guest).
+- **Data filesystem:** `32 MiB` ext4 (`mke2fs 1.47.4 -b 4096 -J size=4`), mounted `barrier=1,data=ordered,errors=remount-ro` at `/mnt/data`.
+- **Storage bus & fault injection:** QEMU `microvm` `virtio-blk` backed by userspace NBD (`no-flush:false`). Faults are either a single transient 1-shot `EIO` on a target `NBD_CMD_WRITE` or true guest-side ext4 `-ENOSPC` (`fallocate` fill file).
+- **Crash & recovery model:** Every trial ends with a VM hard-stop (`SIGKILL`) applying the stated disk policy (`KeepAllUnflushed` retains all completed NBD writes with `0` dropped/torn sectors; `DropAllUnflushed` drops volatile writes after the last `NBD_CMD_FLUSH`), followed by recovery in a **fresh VM boot** (simulating machine reboot / full page-cache eviction — not an in-place process restart on a warm host page cache).
+- **Linux failed-writeback semantics:** After a failed writeback `EIO`, Linux marks the page-cache folio clean while leaving the underlying allocated disk extent stale or zeroed (`unwritten` / unpersisted), and advances the per-fd `errseq_t` cursor on the next `fsync()`. Because the folio remains clean in cache until eviction or machine reboot, the stale/zeroed disk contents become visible upon reboot or page-cache eviction.
+- **Replaying seeds locally:** Replaying any committed `.seed` requires first building the guest image (`./scripts/build-guest.sh`) and target pack (`./scripts/build-packs.sh <target>`). Note that pinned Alpine/Debian package mirror URLs can rotate over time. Live replay for async/multi-threaded targets (`Qdrant`, `Prometheus`, `Valkey`) can shift by ±1–2 blocks across runs; `--exact-disk` replays recovery deterministically against the committed `.cow.json` crashed ext4 image.
 
 ---
 
-## 0. URGENT (Before `2026-12-23` Stale Auto-Close) — Comment on `tursodatabase/turso#12816`
+## 0. Draft (Verify Against PR `#12816` Branch Before Posting) — Comment on `tursodatabase/turso#12816`
+
+> **Pre-post gate:** Verified live on stock `turso_core = "=0.8.4"` **without** PR `#12816` applied. Before posting on `#12816`, either rebuild `targets/turso-adapter` with `#12816` applied and re-run, or post strictly with the explicit `[reproduced on stock v0.8.4]` / `[code-reading, untested with #12816 applied]` qualifiers below.
 
 **Target:** `https://github.com/tursodatabase/turso/pull/12816`
 
 ```markdown
-Sharing an empirical finding from testing `v0.8.4` (`turso_core`) under live block `EIO` fault injection so this PR does not auto-close stale — plus a distinct follow-up Linux `fsyncgate` issue on checkpoint retry that remains even with this PR's fix.
+Sharing an empirical finding from testing stock `v0.8.4` (`turso_core`) under live block `EIO` fault injection (without PR #12816 applied), plus a code-reading follow-up note on Linux `fsyncgate` behavior during checkpoint retry.
 
-### 1. Why PR #12816 Should Stay Open
-Fixing `wal.checkpoint` so `restart_log` cannot run before `SyncDbFile` prevents single-shot WAL loss when `SyncDbFile` fails with `EIO`.
+### 1. Environment & Fault Model
+- Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`).
+- Stock `turso_core v0.8.4` (`turso.db` / `turso.db-wal`, `journal_mode=WAL, synchronous=FULL`, `checkpoint_every=2` issuing `PRAGMA wal_checkpoint(TRUNCATE)`, with default `wal_autocheckpoint` and harness-driven retry `retry_checkpoint_on_err=true` on checkpoint error).
+- Single 1-shot block `EIO` (`fail_write_at: 21`), followed by `DropAllUnflushed` VM hard-stop and fresh-VM recovery.
 
-### 2. Distinct Follow-Up Bug Verified on `v0.8.4` (Retry-After-`EIO` / Linux `fsyncgate`)
-Using a rootless QEMU + userspace NBD fault injector (`Nemesis`), injecting a single 1-shot `EIO` during `PRAGMA wal_checkpoint(TRUNCATE)` (`journal_mode=WAL, synchronous=FULL`) also reproduces classic Linux `fsyncgate` on retry even when `restart_log` is ordered after `SyncDbFile`:
-1. The first checkpoint returns `EIO`; Linux ext4 discards dirty pages 2–5 of `db.sqlite` (leaving them all zeros on disk) and clears the kernel page-cache error bit (`AS_EIO` / `errseq_t`).
-2. Retrying `PRAGMA wal_checkpoint(TRUNCATE)` on the same open fd sees `fsync()` return `0` (clean), advances `nbackfills`, and truncates `db.sqlite-wal` to `0` bytes.
-3. Reopening `db.sqlite` fails with `Corrupt database: Invalid page type: 0` (`4/4` acknowledged rows permanently lost; `debugfs` confirms `db.sqlite-wal` = `0 B` and pages 2–5 of `db.sqlite` contain `0/4096` non-zero bytes).
+### 2. Empirical Finding on Stock `v0.8.4` (`[reproduced]`)
+1. The first `PRAGMA wal_checkpoint(TRUNCATE)` fails with `EIO`; on Linux ext4, the failed writeback leaves pages 2–5 of `turso.db` zeroed on disk while marking the page-cache folios clean and advancing the per-fd `errseq_t` cursor.
+2. When the harness immediately retries `PRAGMA wal_checkpoint(TRUNCATE)` (`retry_checkpoint_on_err=true`) on the same open fd, `fsync()` returns `0` (clean), `nbackfills` advances, and `turso.db-wal` is truncated to `0` bytes.
+3. Reopening `turso.db` in a fresh VM (after page-cache eviction / reboot) fails with `Corrupt database: Invalid page type: 0` (`4/4` acknowledged rows lost; `debugfs` confirms `turso.db-wal` = `0 B` and pages 2–5 of `turso.db` contain `0/4096` non-zero bytes).
 
-### Sites Still Lacking `data_sync_retry=off` Enforcement on `main`
-For follow-up hardening (or a companion PR), these 4 sync sites still do not abort/poison the database on `fsync` `EIO` before advancing/truncating the WAL:
+### 3. Follow-Up Code Reading (Fail-Stop on `fsync` `EIO`, by Analogy to PostgreSQL `data_sync_retry=off`) `[code-reading, untested with #12816 applied]`
+Ordering `restart_log` after `SyncDbFile` (as in PR #12816) prevents single-shot WAL truncation on the first `EIO`, which is why keeping #12816 open matters. By code reading on `main` (not yet executed against the #12816 branch), these 4 sync sites still do not poison/abort the database handle after an `fsync` `EIO` (the PostgreSQL `data_sync_retry=off` pattern), so a retry on the same fd could still observe `fsync() == 0` and truncate the WAL:
 1. `core/storage/pager.rs:5395-5424` (`SyncDbFile` during checkpoint)
 2. `core/storage/wal.rs:5673` (`SyncWal`)
 3. `core/storage/wal.rs:5995-6005` (post-`file.truncate(0)` WAL sync inside `truncate_log`)
 4. `core/mvcc/database/checkpoint.rs:3448-3480` (`CheckpointState::SyncDbFile` in MVCC checkpoint)
 
-Happy to share the 1.9 KB 1-command reproducer seed (`turso-0.8.4-checkpoint-fsyncgate-eio.seed`) or verify an updated branch directly.
+Happy to share the 1.9 KB reproducer seed (`turso-0.8.4-checkpoint-fsyncgate-eio.seed`) or re-run directly against the #12816 branch.
 ```
 
 ---
@@ -51,22 +64,49 @@ thread::spawn(move || {
 ```
 *(By contrast, synchronous `Segment::flush()` at lines `421-448` already updates `self.flush_offset = end` only after `view.flush()?` succeeds.)*
 
-If a transient block `EIO` causes `view.flush()` to fail on an early page (e.g., Page 0 of `open-1`), Linux discards the dirty page (zeroing bytes `[250..4095]` on disk, leaving a `0` record-length header at byte 250). On subsequent client retries and new upserts (`?wait=true`), Qdrant appends records after `flush_offset`, calls `view.restrict` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping zeroed Page 0), and returns **HTTP `200 OK`** for all subsequent points.
+If a transient block `EIO` causes `view.flush()` to fail on an early page (e.g., Page 0 of `open-1`), Linux marks the page-cache folio clean while leaving the underlying allocated disk bytes `[250..4095]` stale/zeroed (`0` record-length header at byte 250 on disk). On subsequent client retries and new upserts (`?wait=true`), Qdrant appends records after `flush_offset`, calls `view.restrict` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping Page 0), and returns **HTTP `200 OK`** for all subsequent points.
 
-If the Qdrant process then crashes or reboots before background segment flushing persists those points (`SIGKILL` / power loss, even with `0` dropped or torn sectors), `Wal::open()` encounters `len == 0` at byte 250 of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
+If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte 250 of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
 
-### Reproduction (Verified on Official `qdrant-v1.20.4-x86_64-unknown-linux-musl`)
-- **Config:** `wal_capacity_mb: 1`, `indexing_threshold_kb: 100000`, `flush_interval_sec: 5`, `on_disk_payload: true`, `payload_index: true`, `?wait=true` upserts (`32 KiB` payloads; high `indexing_threshold_kb` / `flush_interval_sec` keeps writes in the WAL rather than an already-flushed segment).
-- **Fault:** Single 1-shot `EIO` on Page 0 writeback of `open-1` during upsert #1 (`k0001`), followed by client retry of `k0001` and upserts `k0002..k0004` (all returning HTTP `200 OK`), then abrupt crash (`SIGKILL`) & reboot with `KeepAllUnflushed` (`0` dropped sectors, `0` torn sectors).
+### Environment & Reproduction (`[reproduced]` on Official `qdrant-v1.20.4-x86_64-unknown-linux-musl`)
+- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
+- **Generated `config.yaml`:**
+  ```yaml
+  log_level: WARN
+  storage:
+    storage_path: /mnt/data/qdrant_storage
+    snapshots_path: /mnt/data/qdrant_snapshots
+    on_disk_payload: true
+    wal:
+      wal_capacity_mb: 1
+      wal_segments_ahead: 0
+    performance:
+      max_search_threads: 1
+      max_optimization_threads: 1
+      async_scorer: false
+    optimizers:
+      default_segment_number: 2
+      indexing_threshold_kb: 100000
+      flush_interval_sec: 5
+  service:
+    host: 127.0.0.1
+    http_port: 6333
+    grpc_port: null
+    enable_tls: false
+  telemetry_disabled: true
+  ```
+  *(High `indexing_threshold_kb` / `flush_interval_sec` keeps writes in the WAL rather than an already-flushed segment; `payload_index: true`, `?wait=true` upserts with `32 KiB` payloads.)*
+- **Fault sequence:** Single 1-shot `EIO` on Page 0 writeback of `open-1` during upsert #1 (`k0001`, which returned an error), followed by a harness-driven client retry of `k0001` after `50 ms` (`retry_on_err: true`) and upserts `k0002..k0004` (all returning HTTP `200 OK`), then VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors) and fresh-VM reboot.
 - **Forensics (`debugfs` on `open-1`):**
   - Bytes `[250..4095]` of Page 0 are all `0x00` (`len == 0` at record header offset 250).
   - Points `k0001..k0004` sit intact on disk at offsets `33249`, `66177`, `99105`, `132033`.
-  - On reboot, Qdrant logs no WAL corruption warning and returns **`0/4` points**.
-- **Negative control (exact same config & `32 KiB` payloads, zero `EIO`, `DropAllUnflushed`):** `4/4` points recovered (0 false positives).
+  - On fresh-VM reboot, Qdrant logs no WAL corruption warning and returns **`0/4` points**.
+- **Control check (same `config.yaml` & `32 KiB` payloads, zero `EIO`, `DropAllUnflushed` power-cut):** `4/4` points recovered (note: the bug seed used `KeepAllUnflushed`, whereas the zero-EIO control used `DropAllUnflushed`).
+- **Replay note:** Because Qdrant spawns background collection/WAL threads, live NBD write-count replay can vary by ±1–2 blocks across runs; `--exact-disk` deterministically replays recovery from the recorded `.cow.json` crashed ext4 image in `685 ms` (`qdrant-1.20.4-wal-flush-offset-eio.seed`, `1,912 B`).
 
-### Suggested Fix
+### Suggested Fix (Sketch)
 1. Do not advance `self.flush_offset` before `view.flush()` succeeds: either return `(end, Result<()>)` from the `JoinHandle` and advance `flush_offset` on `Ok(())` when joined, or store `flush_offset` in an `Arc<AtomicUsize>` updated inside the spawned thread only after `view.flush()` returns `Ok(())`.
-2. Because Linux clears dirty page state (`AS_EIO`) after a failed `msync()` writeback, treat a WAL `view.flush()` error as fatal for the active segment (poisoning/re-syncing rather than continuing to append past a zeroed page).
+2. Because Linux leaves the folio marked clean in page cache while disk bytes remain stale/zeroed after a failed `msync()` writeback, treat a WAL `view.flush()` error as fatal for the active segment (poisoning/re-syncing rather than continuing to append past a zeroed page).
 ```
 
 ---
@@ -93,21 +133,24 @@ return nil
 ```
 
 Both `tsdb/wlog/checkpoint.go:514-516` (`wlog.Checkpoint`) and `tsdb/agent/checkpoint.go:141-143` rely on `if err := cp.Close(); err != nil` to guard checkpoint promotion. In production, `DB.compactHead` -> `Head.Truncate` -> `Head.truncateWAL` (`tsdb/head.go:1858-1865`) preserves active series definitions and post-`mint` samples solely via `wlog.Checkpoint` before truncating old WAL segments. Because `cp.Close()` always returns `nil` even when `w.fsync(w.segment)` fails with `EIO`:
-1. `wlog.Checkpoint()` promotes the zeroed `checkpoint.XXXXXXXX.tmp` directory to `checkpoint.XXXXXXXX`.
-2. `Head.truncateWAL()` (`tsdb/head.go:1865`) immediately calls `h.wal.Truncate(last + 1)`, permanently deleting the original healthy WAL segments `00000000..last`.
-3. On clean restart (`tsdb.Open`), Prometheus raises **no error and no corruption warning**, silently losing every active series and sample that lived in the deleted WAL segments.
+1. On Linux ext4, the failed writeback leaves the checkpoint segment's allocated blocks zeroed/stale on disk while the page-cache folios are marked clean.
+2. `wlog.Checkpoint()` promotes `checkpoint.XXXXXXXX.tmp` to `checkpoint.XXXXXXXX`.
+3. `Head.truncateWAL()` (`tsdb/head.go:1865`) immediately calls `h.wal.Truncate(last + 1)`, permanently deleting the original healthy WAL segments `00000000..last`.
+4. After page-cache eviction or machine reboot, `tsdb.Open` raises **no error and no corruption warning**, silently losing every active series and sample that lived in the deleted WAL segments.
 
-### Empirical Reproduction (`github.com/prometheus/prometheus v0.317.0`)
-- Using the official `tsdb` module (`WALSegmentSize: 32768`, `40 KiB` label values creating WAL segments `00000000..00000011`), appended 5 series (`k0001..k0005`), invoked `db.Head().Truncate(100)` (the exact `wlog.Checkpoint` + `h.wal.Truncate` path executed by `compactHead`), and called `db.Close()`.
-- Injected a single 1-shot block `EIO` during `wlog.Checkpoint()`'s `fsync` of `checkpoint.00000006/00000000`, with zero power-cut (`KeepAllUnflushed`, `0` dropped/torn sectors).
+### Environment & Empirical Reproduction (`[reproduced]` on `github.com/prometheus/prometheus v0.317.0`)
+- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
+- **Workload:** Using the official `tsdb` module (`WALSegmentSize: 32768`, `40 KiB` label values creating WAL segments `00000000..00000011`), appended 5 series (`k0001..k0005` with sample timestamps `seq * 1000`), invoked `db.Head().Truncate(100)` (the `wlog.Checkpoint` + `h.wal.Truncate` path executed by `compactHead`), and called `db.Close()`.
+- **Fault:** Single 1-shot block `EIO` (`fail_write_at: 16`) during `wlog.Checkpoint()`'s `fsync` of `checkpoint.00000006/00000000`, followed by VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors) and fresh-VM reboot.
 - Both `db.Head().Truncate(100)` and `db.Close()` returned `nil`.
 - **Disk forensics (`debugfs`):**
   - `prom_tsdb/wal/` contains only `checkpoint.00000006` and `00000007..00000011` (`00000000..00000006` deleted).
   - `prom_tsdb/wal/checkpoint.00000006/00000000` (`131,072` bytes = 32 × 4 KiB pages) has **`0 / 4096` non-zero bytes on every page `0..31`**.
-- **Restart result:** `tsdb.Open` succeeds with zero warnings and recovers only `k0004..k0005` (**3/5 committed series silently lost**).
-- **Negative control (zero `EIO`):** `5/5` series recovered cleanly.
+- **Fresh-VM restart result:** `tsdb.Open` succeeds with zero warnings and recovers only `k0004..k0005` (**3/5 committed series silently lost**).
+- **Control check (zero `EIO`):** `5/5` series recovered cleanly.
+- **Replay note:** Because `wlog.WL` uses an async flush goroutine, live write-count replay can vary slightly across runs; `--exact-disk` deterministically replays recovery from the recorded `.cow.json` crashed ext4 image in `446 ms` (`prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed`, `1,896 B`).
 
-### Suggested Fix
+### Suggested Fix (Sketch)
 Propagate both `w.fsync(w.segment)` and `w.segment.Close()` errors from `WL.Close()` (e.g., via `errors.Join(syncErr, closeErr)` after unregistering metrics and marking `w.closed = true`) so `wlog.Checkpoint()` aborts and removes `cpdirtmp` without truncating source WAL segments.
 ```
 
@@ -125,30 +168,31 @@ Combined with:
 1. `src/rpc/layout/manager.rs:233-238` (`LayoutManager::save_cluster_layout`, introduced in `#1158` fixing `#1150`), which logs and discards the write error (so `garage layout assign` and `garage layout apply` both exit `0`!), and
 2. `src/rpc/layout/manager.rs:57-61` (`LayoutManager::new`), which treats a decode error on `cluster_layout` as `INFO: No valid previous cluster layout stored (...), starting fresh.` and resets the layout to version `0`,
 
-a temporary `-ENOSPC` during any routine layout update permanently destroys `cluster_layout` — **even if disk space is freed before a clean graceful shutdown (`SIGTERM`), with no power-cut at all**.
+a temporary `-ENOSPC` during a layout update that grows past an allocated block permanently destroys `cluster_layout` even under a graceful `SIGTERM` shutdown with **no lost or torn sectors** (`KeepAllUnflushed`), once the node is restarted after freeing disk space.
 
-### Reproduction (Verified on Official `garage v2.6.0` Static Musl Binary)
-1. Configure `metadata_fsync = true`, `data_fsync = true`, `db_engine = "lmdb"`, `replication_factor = 1`.
-2. Apply layout v1 (`cluster_layout` = `797 B`), create bucket `nemesis`, and PUT 4 objects (`k0001..k0004`, HTTP `200 OK`).
-3. Fill `/mnt/data` to `0` free bytes (`fallocate`, true Linux `-ENOSPC`).
-4. Run a routine layout v2 update (`garage layout assign` + `garage layout apply --version 2`) whose encoded `LayoutHistory` exceeds 1 ext4 4 KiB block (`>4096 B` — modeled via node tags in a 1-node test; multi-node production clusters cross `4 KiB` naturally as `LayoutHistory` grows across nodes/versions, and even `<4 KiB` layouts are wiped to `0 B` on any crash between `O_TRUNC` and `write_all` or if a concurrent writer claims the freed block).
-   - `File::create` (`O_TRUNC`) truncates the healthy `797 B` `cluster_layout`.
-   - `write_all` writes 4096 B and fails with `ENOSPC` allocating block #2.
-   - `save_cluster_layout` swallows the error; both CLI commands exit `0`.
-5. PUT a 5th small object (`k0005`, `256 B`), which succeeds HTTP `200 OK` inside pre-allocated LMDB space (`5/5` acknowledged).
-6. Free disk space (`unlink`) and gracefully stop Garage (`SIGTERM`).
-7. Restart Garage cleanly:
-   - `debugfs` confirms `/garage_meta/cluster_layout` is truncated at exactly `4096 B` (1 extent).
-   - Garage logs:
-     - `ERROR garage_util::persister: Unable to decode persisted data file /mnt/data/garage_meta/cluster_layout`
-     - `INFO garage_rpc::layout::manager: No valid previous cluster layout stored (...), starting fresh.`
-   - `garage layout show` reports `No nodes currently have a role in the cluster.`
-   - While underlying `garage_data` blobs remain on disk, every S3 request returns **HTTP 500 `Internal error: Layout not ready`**, rendering all `5/5` acknowledged S3 objects inaccessible (and losing `LayoutHistory` on multi-node clusters).
-- **Negative control (identical layout v2 tags, zero `-ENOSPC`):** `5/5` S3 objects recovered cleanly.
+### Environment & Reproduction (`[reproduced]` on Official `garage v2.6.0` Static Musl Binary)
+- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
+- **Exact sequence (`garage-2.6.0-persister-otrunc-enospc.seed`, `1,951 B`, reproduces in `3.04 s` live / `1.49 s` `--exact-disk`):**
+  1. Configure `metadata_fsync = true`, `data_fsync = true`, `db_engine = "lmdb"`, `replication_factor = 1`.
+  2. Apply layout v1 (`cluster_layout` = `797 B`), create bucket `nemesis`, and PUT 4 objects (`k0001..k0004`, HTTP `200 OK`).
+  3. Fill `/mnt/data` to `0` free bytes (`fallocate`, true Linux `-ENOSPC`, `fill_disk_after_op: 4`).
+  4. Run a layout v2 update (`garage layout assign` + `garage layout apply --version 2`) whose encoded `LayoutHistory` exceeds 1 ext4 4 KiB block (`>4096 B`), constructed in this 1-node test using synthetic node tags (`layout_v2_tag_bytes: 5000`). *(`[analysis]` Multi-node production clusters cross `4 KiB` naturally as `LayoutHistory` grows across nodes/versions, and `<4 KiB` layouts are also exposed to truncation if a crash occurs between `O_TRUNC` and `write_all` or if another writer claims the freed block.)*
+     - `File::create` (`O_TRUNC`) truncates the healthy `797 B` `cluster_layout`.
+     - `write_all` writes `4096 B` and fails with `ENOSPC` allocating block #2.
+     - `save_cluster_layout` swallows the error; both CLI commands exit `0`.
+  5. PUT a 5th small object (`k0005`, `256 B`), which succeeds HTTP `200 OK` inside pre-allocated LMDB space (`5/5` acknowledged), then gracefully stop Garage (`SIGTERM`) **while `/mnt/data` is still full**.
+  6. Free the fill file (`release_disk_before_crash: true`), perform VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors), and restart Garage in a fresh VM:
+     - `debugfs` confirms `/garage_meta/cluster_layout` is truncated at exactly `4096 B` (1 extent).
+     - Garage logs:
+       - `ERROR garage_util::persister: Unable to decode persisted data file /mnt/data/garage_meta/cluster_layout`
+       - `INFO garage_rpc::layout::manager: No valid previous cluster layout stored (...), starting fresh.`
+     - `garage layout show` reports `No nodes currently have a role in the cluster.`
+     - While underlying `garage_data` blobs remain on disk, every S3 request returns **HTTP 500 `Internal error: Layout not ready`**, rendering all `5/5` acknowledged S3 objects inaccessible.
+- **Control check (identical `layout_v2_tag_bytes: 5000`, zero `-ENOSPC`):** `5/5` S3 objects recovered cleanly.
 
-*(Related observation while testing `metadata_fsync = true, data_fsync = true` under sudden power-cut on a freshly initialized node: `node_key` (`src/rpc/system.rs:235-247`, caller `:263`) and `garage-marker` are also written without `fsync`, causing permanent boot failure with `Corrupt node_key file` / `Mismatched content for marker file 'garage-marker' in data dir`.)*
+*(Related `[reproduced]` observation under sudden power-cut `DropAllUnflushed` on a freshly initialized node with `metadata_fsync = true, data_fsync = true`: `node_key` (`src/rpc/system.rs:235-247`, caller `:263`) and `garage-marker` are also written without `fsync`, causing boot failure with `Corrupt node_key file` / `Mismatched content for marker file 'garage-marker' in data dir`.)*
 
-### Suggested Fix
+### Suggested Fix (Sketch)
 1. In `Persister::save` and `Persister::save_async`, write to a sibling temporary file (`<file>.tmp`), call `file.sync_all()` when `metadata_fsync` is enabled, atomically `rename()` over `self.path`, and `sync_all()` the parent directory.
 2. Propagate `save_cluster_layout()` errors instead of silently returning success on layout mutations, and refuse to silently reset to an empty version-0 layout when a non-empty `cluster_layout` file exists on disk but fails decoding.
 ```
@@ -157,45 +201,38 @@ a temporary `-ENOSPC` during any routine layout update permanently destroys `clu
 
 ## 4. New Issue — `meilisearch/meilisearch` (`v1.60.2`)
 
-**Title:** `Index & task compaction calls file.persist(src_path) before file.sync_all(), permanently corrupting data.mdb to all-zeros on transient EIO`
+**Title:** `Index compaction (POST /indexes/:uid/compact) calls file.persist(src_path) before file.sync_all(), leaving data.mdb all-zeros on transient EIO`
 
 ```markdown
 ### Summary
-Both compaction paths in Meilisearch `v1.60.2` atomically replace the live LMDB `data.mdb` **before** calling `file.sync_all()` on the compacted temporary copy:
+In Meilisearch `v1.60.2`, index compaction (`POST /indexes/:uid/compact`, `crates/index-scheduler/src/scheduler/process_batch.rs:746-751`) atomically replaces the live LMDB `data.mdb` **before** calling `file.sync_all()` on the compacted temporary copy:
 
-1. **Stable GA endpoint (`POST /indexes/:uid/compact`) — `crates/index-scheduler/src/scheduler/process_batch.rs:746-751`:**
-   ```rust
-   match file.persist(src_path) {
-       Ok(file) => file.sync_all()?,
-       Err(PersistError { error, file: _ }) => return Err(Error::IoError(error)),
-   };
-   ```
-2. **Task queue compaction (`POST /tasks/compact`, PR `#6193`, requires experimental feature `taskQueueCompactionRoute` at `routes/tasks/compact.rs:60`) — `crates/meilisearch/src/routes/tasks/compact.rs:174-180`:**
-   ```rust
-   let file = dest_file.persist(&src_path)?;
+```rust
+match file.persist(src_path) {
+    Ok(file) => file.sync_all()?,
+    Err(PersistError { error, file: _ }) => return Err(Error::IoError(error)),
+};
+```
 
-   // If `persist` succeeds, the compaction is considered successful. Any fallible calls that follow are not critical.
-   // If one fails, the server will need to be restarted anyway. Conversely, we do not force a server restart
-   // if compaction itself failed.
-   _ = file.sync_all();
-   ```
-   *(which additionally ignores any `sync_all()` error and returns HTTP `200 OK`.)*
+*(By `[code-reading]` only — not executed live in the reproducer below (`compact_tasks_after_op: 0`) — the experimental task-queue compaction route `POST /tasks/compact` (`crates/meilisearch/src/routes/tasks/compact.rs:174-180`, behind `taskQueueCompactionRoute` at `:60`) follows the same `persist`-before-`sync_all` ordering and additionally discards `sync_all()` errors with `_ = file.sync_all();`. Note that the comment there assumes "If one fails, the server will need to be restarted anyway" — however, because `persist()` has already unlinked the healthy prior `data.mdb` inode, restarting the server after a failed `sync_all()` does not recover; it boots onto the zeroed replacement file.)*
 
-### Exact Failure Sequence (`v1.60.2`, Verified Live)
-1. Index documents `k0001..k0003` (`movies` index, durably flushed).
-2. Invoke `POST /indexes/movies/compact`.
-3. `file.persist(src_path)` renames `data.mdb.cpy -> data.mdb` (unlinking the healthy old `data.mdb` inode).
-4. A single 1-shot `EIO` strikes `file.sync_all()?` (`49,152 B` write). Linux ext4 discards the dirty pages of the renamed `data.mdb`, leaving it all-zeros on an unwritten extent. The compaction task reports `status: "failed"` (`IoError`), **but the healthy old `data.mdb` is already unlinked**, so `k0001..k0003` are already lost on restart even if the operator stops Meilisearch immediately.
-5. Moreover, because `process_batch.rs:747` returns early before `close_index` / reopen (lines `759-765`), if the server keeps running it continues accepting subsequent writes (`k0004` returns `status: "succeeded"`) into the **unlinked** old inode.
-6. After clean graceful shutdown (`SIGTERM`, zero power-cut, `0` dropped/torn sectors), the unlinked old inode is freed by the kernel.
-7. **Disk forensics (`debugfs`):** `/meili_data/indexes/<uuid>/data.mdb` (`49,152 B`, 12 pages) sits on unwritten extent `(0-11[u]):1621-1632` with **`0` non-zero bytes**.
-8. On restart, querying `movies` permanently fails with HTTP `500` `invalid_store_file` (`The database file is in an invalid state.`), losing **`4/4` acknowledged documents**.
-- **Negative control (identical compaction + `k0004` + clean reboot, zero `EIO`):** `4/4` docs recovered cleanly.
+### Environment & Exact Failure Sequence (`[reproduced]` on Official `meilisearch v1.60.2`)
+- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), running the official glibc `meilisearch v1.60.2` binary with transplanted Debian 13 `glibc` inside the Alpine musl microVM guest. Reproducer seed: `meilisearch-1.60.2-compact-persist-before-fsync-eio.seed` (`1,976 B`, reproduces in `1.34 s` live / `490 ms` `--exact-disk`).
+- **Sequence:**
+  1. Index documents `k0001..k0003` (`movies` index, durably flushed).
+  2. Invoke `POST /indexes/movies/compact`.
+  3. `file.persist(src_path)` renames `data.mdb.cpy -> data.mdb` (unlinking the healthy old `data.mdb` inode).
+  4. A single 1-shot `EIO` (`fail_write_at: 126`) strikes `file.sync_all()?` (`49,152 B` write). On Linux ext4, the failed writeback leaves the allocated extent of the renamed `data.mdb` unwritten/all-zeros on disk while the page-cache folios are marked clean. The compaction task reports `status: "failed"` (`IoError`), **but the healthy old `data.mdb` directory entry is already replaced**.
+  5. Because `process_batch.rs:747` returns early before `close_index` / reopen (lines `759-765`), if the server keeps running it continues accepting subsequent writes (`k0004` returns `status: "succeeded"`) into the **unlinked** old inode.
+  6. After clean graceful shutdown (`SIGTERM`), VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors), and fresh-VM reboot (simulating machine reboot / page-cache eviction), the unlinked old inode is freed.
+  7. **Disk forensics (`debugfs`):** `/meili_data/indexes/<uuid>/data.mdb` (`49,152 B`, 12 pages) sits on unwritten extent `(0-11[u]):1621-1632` with **`0` non-zero bytes**.
+  8. On restart, querying `movies` permanently fails with HTTP `500` `invalid_store_file` (`The database file is in an invalid state.`), losing **`4/4` acknowledged documents**.
+- **Control check (identical compaction + `k0004` + clean reboot, zero `EIO`):** `4/4` docs recovered cleanly.
 
-*(Bonus note regarding closed issue `#4584` "Sometimes VERSION files can be created empty": `crates/meilisearch-types/src/versioning.rs:24-30` calls `file.flush()?` — which is a no-op on `std::fs::File` — rather than `file.as_file().sync_all()?` + parent directory `fsync()`. Under an abrupt power-cut (`DropAllUnflushed`, zero `EIO`), fresh Meilisearch `v1.60.2` still permanently fails to start with `Meilisearch (v1.60.2) failed to infer the version of the database.`.)*
+*(Bonus `[reproduced]` observation regarding closed issue `#4584` "Sometimes VERSION files can be created empty": `crates/meilisearch-types/src/versioning.rs:24-30` calls `file.flush()?` — a no-op on `std::fs::File` — rather than `file.as_file().sync_all()?` + parent directory `fsync()`. Under sudden power-cut `DropAllUnflushed` with zero `EIO`, fresh Meilisearch `v1.60.2` still fails to start with `Meilisearch (v1.60.2) failed to infer the version of the database.`.)*
 
-### Suggested Fix
-1. Call `file.as_file().sync_all()?` **before** `file.persist(src_path)?` in both `process_batch.rs:746` and `routes/tasks/compact.rs:174`, followed by `File::open(parent_dir)?.sync_all()?`.
+### Suggested Fix (Sketch)
+1. Call `file.as_file().sync_all()?` **before** `file.persist(src_path)?` in `process_batch.rs:746` (and likewise in `routes/tasks/compact.rs:174`), followed by `File::open(parent_dir)?.sync_all()?`.
 2. In `routes/tasks/compact.rs`, propagate `sync_all()` errors before `persist()` instead of discarding them with `_ = file.sync_all();`.
 3. In `crates/meilisearch-types/src/versioning.rs:28`, replace `file.flush()?` with `file.as_file().sync_all()?` before `file.persist(version_path)?`, plus parent directory `sync_all()`.
 ```
@@ -223,13 +260,16 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 ```
 
 In `hashicorp/raft`, `FileSnapshotSink.Close()` is what flushes buffered bytes, calls `fsync(state.bin)`, writes `meta.json`, and atomically renames `snapshots/<id>.tmp -> snapshots/<id>`.
-1. **Unchecked `sink.Close()` error:** When `Encode()` succeeds into page cache and `sink.Close()` fails with `EIO` (or `ENOSPC`), `FileSnapshotSink.Close()` aborts without committing a snapshot — but `defer sink.Close()` discards the error and `Persist()` returns `nil`. `hashicorp/raft` then immediately calls `compactLogs()`, permanently deleting Raft logs from `raft.db` with **zero snapshot on disk**.
-2. **Missing `sink.Cancel()` on `Encode` error:** If `Encode()` fails midway, `defer sink.Close()` still executes instead of `sink.Cancel()`, which can compute a valid CRC64 over truncated JSON, promote the corrupt snapshot, and reap the previous healthy snapshot.
+1. **Unchecked `sink.Close()` error (`[reproduced]`):** When `Encode()` succeeds into page cache and `sink.Close()` fails with `EIO` (or `ENOSPC`), `FileSnapshotSink.Close()` sets `f.closed = true` and returns the error without promoting a snapshot — but `defer sink.Close()` discards that error and `Persist()` returns `nil`. Although `hashicorp/raft`'s `takeSnapshot` calls `sink.Close()` a second time and checks its return value, `FileSnapshotSink.Close()` is idempotent (`if f.closed { return nil }`), so the second `Close()` silently returns `nil`! `hashicorp/raft` then calls `compactLogs()`, permanently deleting Raft logs from `raft.db` with **zero snapshot on disk**.
+2. **Missing `sink.Cancel()` on `Encode` error (`[code-reading]`):** If `Encode()` fails midway, `defer sink.Close()` still executes instead of `sink.Cancel()`, which can compute a valid CRC64 over truncated JSON, promote the corrupt snapshot, and reap the previous healthy snapshot.
 
-### Reproduction (Verified Live on Official `weaviate-v1.41.3-linux-amd64` Static Binary)
-- Started single-node Raft with fast snapshot settings (`RAFT_BOOTSTRAP_EXPECT=1`, `RAFT_SNAPSHOT_INTERVAL=2`, `RAFT_SNAPSHOT_THRESHOLD=4`, `RAFT_TRAILING_LOGS=1`). *(With upstream defaults `RAFT_TRAILING_LOGS=10240`, `RAFT_SNAPSHOT_THRESHOLD=8192`, `RAFT_SNAPSHOT_INTERVAL=30s`, the same unrecoverable log-gap panic triggers on a single `EIO` whenever >10,240 Raft entries commit before the first snapshot tick—e.g. bulk tenant/collection creation—or on 2 consecutive failed snapshots after a prior snapshot, or whenever operators lower `RAFT_TRAILING_LOGS < RAFT_SNAPSHOT_THRESHOLD`.)*
-- Created 4 schema collections (`POST /v1/schema` -> `200 OK`), triggering `fsmSnapshot.Persist(sink)`.
-- Injected a single 1-shot `EIO` on `state.bin.Sync()` (`110,592 B`) inside `defer sink.Close()`, created a 5th collection (`200 OK`), and performed a **clean graceful shutdown (`SIGTERM`, zero power-cut, `0` dropped/torn sectors)**.
+### Environment & Reproduction (`[reproduced]` on Official `weaviate-v1.41.3-linux-amd64` Static Binary)
+- **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery. Reproducer seed: `weaviate-1.41.3-raft-snapshot-defer-close-eio.seed` (`2,023 B`, reproduces in `5.74 s` live / `712 ms` `--exact-disk`).
+- **Config:** Single-node Raft with fast snapshot settings (`RAFT_BOOTSTRAP_EXPECT=1`, `RAFT_SNAPSHOT_INTERVAL=2`, `RAFT_SNAPSHOT_THRESHOLD=4`, `RAFT_TRAILING_LOGS=1`). *(`[analysis]` Under production defaults, the same unrecoverable log-gap panic can occur whenever more than `RAFT_TRAILING_LOGS` entries commit before the first successful snapshot, across consecutive failed snapshots once old logs age past `RAFT_TRAILING_LOGS`, or whenever operators configure `RAFT_TRAILING_LOGS < RAFT_SNAPSHOT_THRESHOLD`.)*
+- **Sequence:**
+  1. Created 4 schema collections (`POST /v1/schema` -> `200 OK`), triggering `fsmSnapshot.Persist(sink)`.
+  2. Injected a single 1-shot `EIO` (`fail_write_at: 125`) on `state.bin.Sync()` (`110,592 B`) inside `defer sink.Close()`.
+  3. Created a 5th collection (`200 OK`), performed a clean graceful shutdown (`SIGTERM`), VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped/torn sectors), and fresh-VM reboot.
 - **Disk forensics (`debugfs`):**
   - `/weaviate_data/raft/snapshots/` is **completely empty** (only `.` and `..`).
   - `/weaviate_data/raft/raft.db` had logs `1..6` compacted away.
@@ -240,9 +280,9 @@ In `hashicorp/raft`, `FileSnapshotSink.Close()` is what flushes buffered bytes, 
   {"level":"error","msg":"Recovered from panic: log not found"}
   ```
   (`github.com/hashicorp/raft.NewRaft` panics at `cluster/store.go:586`; `/v1/.well-known/ready` never becomes ready, and `5/5` acknowledged collections are permanently inaccessible. Furthermore, sending `SIGTERM` to this broken process triggers a secondary `SIGSEGV` nil-pointer dereference in `(*Store).Close` at `cluster/store.go:772` on `st.raft.Load().Shutdown().Error()` because `st.raft.Load()` is `nil`.)
-- **Negative control (identical Raft snapshot + 5 collections + clean reboot, zero `EIO`):** `5/5` collections recovered cleanly.
+- **Control check (identical Raft snapshot + 5 collections + clean reboot, zero `EIO`):** `5/5` collections recovered cleanly.
 
-### Suggested Fix
+### Suggested Fix (Sketch)
 ```go
 func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
 	s.snap.SnapshotID = sink.ID()
@@ -271,7 +311,7 @@ if rn := st.raft.Load(); rn != nil {
 ## 6. Follow-Up Reproducer Comments on Existing Open Issues
 
 ### `valkey-io/valkey#1148`
-> Confirmed still reproducible on unmodified `valkey-server 9.2.2` with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `<2 KB` 1-command rootless reproducer (`valkey-9.2.2-aof-zero-pad-1148.seed`) that reproduces deterministically in `411 ms`.
+> Confirmed still reproducible on Alpine `valkey-9.2.2-r0.apk` (`valkey-server 9.2.2`, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`) with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `1.8 KB` (`1,805 B`) rootless reproducer (`valkey-9.2.2-aof-zero-pad-1148.seed`) whose `--exact-disk` recovery replay reproduces deterministically in `411 ms` (live replay is timing-sensitive due to `BGREWRITEAOF` fork scheduling).
 
 ### `quickwit-oss/tantivy#3276`
-> Confirmed still reproducible on `tantivy v0.27.0`: `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` (0-FP negative control passes when parent dir is synced). Committed a `<2 KB` 1-command rootless reproducer (`tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` exact-disk.
+> Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.

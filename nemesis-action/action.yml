@@ -57,6 +57,10 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+          echo "::error::Nemesis requires a Linux x86_64 runner (detected $(uname -s)/$(uname -m)); use runs-on: ubuntu-latest."
+          exit 1
+        fi
         # Note: apt-get/udev is only for host QEMU + runner /dev/kvm group permission on GitHub-hosted runners;
         # Nemesis itself executes 100% rootlessly (zero sudo, zero Docker daemon, zero /dev/nbd0).
         NEED_PKGS=()
@@ -120,7 +124,8 @@ runs:
           elif [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             RESOLVED_VERSION="$ACTION_REF"
           else
-            RESOLVED_VERSION="latest"
+            echo "::error::External action ref '$ACTION_REF' is not a pinned release tag (vX.Y.Z). Pin @vX.Y.Z, set version: \"vX.Y.Z\", set version: \"source\", or explicitly opt into version: \"latest\"."
+            exit 1
           fi
         fi
 

@@ -492,7 +492,15 @@ pub struct StoreMetrics {
     pub durable_dirty_sectors: usize,
     #[serde(default)]
     pub faults_injected: u64,
+    #[serde(default)]
+    pub barriers_dropped: u64,
+    #[serde(default)]
+    pub volatile_bytes_evicted: u64,
 }
+
+const MAX_VOLATILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RECORDED_BARRIERS: usize = 512;
+const MAX_BARRIER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Faithful Linux/NVMe virtual block store with strict 512B sector boundary enforcement,
 /// volatile write-back cache, CoW durable layer, and optional pre-flush barrier recording.
@@ -501,6 +509,7 @@ pub struct BlockStore {
     durable: DurableSnapshot,
     live: HashMap<u64, [u8; SECTOR_SIZE]>,
     volatile: Vec<VolatileOp>,
+    volatile_bytes: usize,
     op_seq: u64,
     flush_epoch: u64,
     trace_seq: u64,
@@ -508,6 +517,7 @@ pub struct BlockStore {
     record_reads_in_trace: bool,
     record_barriers: bool,
     barriers: Vec<PreFlushBarrier>,
+    barrier_bytes: usize,
     metrics: StoreMetrics,
 }
 
@@ -527,6 +537,7 @@ impl BlockStore {
             durable,
             live,
             volatile: Vec::new(),
+            volatile_bytes: 0,
             op_seq: max_seq,
             flush_epoch: 0,
             trace_seq: 0,
@@ -534,6 +545,7 @@ impl BlockStore {
             record_reads_in_trace: false,
             record_barriers: false,
             barriers: Vec::new(),
+            barrier_bytes: 0,
             metrics: StoreMetrics {
                 durable_dirty_sectors: durable_dirty,
                 ..Default::default()
@@ -551,7 +563,12 @@ impl BlockStore {
     }
 
     pub fn take_barriers(&mut self) -> Vec<PreFlushBarrier> {
+        self.barrier_bytes = 0;
         std::mem::take(&mut self.barriers)
+    }
+
+    pub fn barriers_dropped(&self) -> u64 {
+        self.metrics.barriers_dropped
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -711,8 +728,10 @@ impl BlockStore {
             // Prune any older volatile entries shadowed by this FUA write so no zombie ops remain.
             let end_sec = start_sec + count;
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
+            self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
         } else {
+            let op_mem = (count as usize).saturating_mul(SECTOR_SIZE);
             self.volatile.push(VolatileOp {
                 op_seq: seq,
                 flush_epoch: self.flush_epoch,
@@ -721,6 +740,8 @@ impl BlockStore {
                 len,
                 payload: VolatilePayload::SectorData(sector_writes),
             });
+            self.volatile_bytes = self.volatile_bytes.saturating_add(op_mem);
+            self.evict_volatile_if_over_cap();
         }
 
         self.metrics.writes += 1;
@@ -776,6 +797,7 @@ impl BlockStore {
         if fua {
             let end_sec = start_sec + count;
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
+            self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
         } else {
             self.volatile.push(VolatileOp {
@@ -816,25 +838,74 @@ impl BlockStore {
         Ok(())
     }
 
+    fn volatile_op_mem_bytes(op: &VolatileOp) -> usize {
+        match &op.payload {
+            VolatilePayload::SectorData(v) => v.len().saturating_mul(SECTOR_SIZE),
+            VolatilePayload::ZeroRanges(r) => r.len().saturating_mul(16),
+        }
+    }
+
+    fn recompute_volatile_bytes(&mut self) {
+        self.volatile_bytes = self.volatile.iter().map(Self::volatile_op_mem_bytes).sum();
+    }
+
+    /// Finite NVMe DRAM write-back cache eviction: if an un-flushed workload (e.g. `fsync=off`)
+    /// exceeds `MAX_VOLATILE_BYTES`, destage the oldest volatile ops into `durable` respecting `op_seq`
+    /// so host RAM stays strictly bounded without ever dropping newer writes.
+    fn evict_volatile_if_over_cap(&mut self) {
+        if self.volatile_bytes <= MAX_VOLATILE_BYTES {
+            return;
+        }
+        let base = self.durable.base().clone();
+        let base_bytes = base.as_bytes();
+        let mut evicted_count = 0usize;
+        for op in &self.volatile {
+            if self.volatile_bytes <= MAX_VOLATILE_BYTES {
+                break;
+            }
+            let op_mem = Self::volatile_op_mem_bytes(op);
+            let seq = op.op_seq;
+            let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
+            op.for_each_sector(|sec, buf| {
+                if is_zero_op && self.durable.get_sector(sec).is_none() {
+                    let off = (sec as usize) * SECTOR_SIZE;
+                    if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
+                        return;
+                    }
+                }
+                self.durable.apply_sector_if_newer(sec, buf, seq);
+            });
+            self.volatile_bytes = self.volatile_bytes.saturating_sub(op_mem);
+            self.metrics.volatile_bytes_evicted =
+                self.metrics.volatile_bytes_evicted.saturating_add(op_mem as u64);
+            evicted_count += 1;
+        }
+        if evicted_count > 0 {
+            self.volatile.drain(..evicted_count);
+        }
+    }
+
     /// NBD_CMD_FLUSH: commit ALL prior completed volatile operations into durable media.
     /// Respects monotonic `op_seq` so an earlier non-FUA write can never overwrite a newer FUA write.
     pub fn flush(&mut self) {
-        const MAX_RECORDED_BARRIERS: usize = 512;
         self.flush_epoch += 1;
-        if self.record_barriers
-            && !self.volatile.is_empty()
-            && self.barriers.len() < MAX_RECORDED_BARRIERS
-        {
-            let mut m = self.metrics.clone();
-            m.pending_volatile_ops = self.volatile.len();
-            m.durable_dirty_sectors = self.durable.dirty_sector_count();
-            self.barriers.push(PreFlushBarrier {
-                flush_epoch_after: self.flush_epoch,
-                durable_before_flush: self.durable.clone(),
-                volatile_before_flush: self.volatile.clone(),
-                metrics_before_flush: m,
-                trace_seq_before_flush: self.trace_seq,
-            });
+        if self.record_barriers && !self.volatile.is_empty() {
+            let next_bytes = self.barrier_bytes.saturating_add(self.volatile_bytes);
+            if self.barriers.len() < MAX_RECORDED_BARRIERS && next_bytes <= MAX_BARRIER_BYTES {
+                let mut m = self.metrics.clone();
+                m.pending_volatile_ops = self.volatile.len();
+                m.durable_dirty_sectors = self.durable.dirty_sector_count();
+                self.barriers.push(PreFlushBarrier {
+                    flush_epoch_after: self.flush_epoch,
+                    durable_before_flush: self.durable.clone(),
+                    volatile_before_flush: self.volatile.clone(),
+                    metrics_before_flush: m,
+                    trace_seq_before_flush: self.trace_seq,
+                });
+                self.barrier_bytes = next_bytes;
+            } else {
+                self.metrics.barriers_dropped += 1;
+            }
         }
 
         let committed_ops = self.volatile.len();
@@ -857,6 +928,7 @@ impl BlockStore {
                 }
             });
         }
+        self.volatile_bytes = 0;
 
         self.metrics.flushes += 1;
         self.push_trace(NbdEventKind::Flush {
@@ -873,6 +945,8 @@ impl BlockStore {
             self.live.insert(sec, dur.data);
         }
         self.volatile.clear();
+        self.volatile_bytes = 0;
+        self.barrier_bytes = 0;
         self.op_seq = crashed.max_seq();
         self.flush_epoch = 0;
         self.metrics.durable_dirty_sectors = crashed.dirty_sector_count();

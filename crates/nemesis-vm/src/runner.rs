@@ -436,8 +436,10 @@ impl RunningVm {
             }
             VmAccel::TcgIcount => {
                 cmd.arg("-accel").arg("tcg,thread=single");
-                // sleep=on preserves deterministic instruction counting WITHOUT warping
-                // QEMU_CLOCK_VIRTUAL forward across HLT while guest poll(2) waits on host I/O!
+                // Fixed instruction rate (`shift=2`) with `sleep=on` so guest `HLT` waits on host
+                // virtio-serial RPCs do not warp QEMU_CLOCK_VIRTUAL past RPC timeouts (`sleep=off`
+                // breaks interactive guest RPC waits). Note: `sleep=on` means idle time tracks host
+                // wall clock; use `--exact-disk` for 100% bit-deterministic recovery replay.
                 cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
                 cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
                 cmd.arg("-cpu").arg("max,rdrand=off");

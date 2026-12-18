@@ -881,6 +881,7 @@ impl ClientAdapterProc {
                     &mut self.stderr,
                     &mut self.stderr_buf,
                     MAX_STDERR_BYTES,
+                    None,
                 );
                 let st = reap_with_deadline(&mut self.child, Duration::from_millis(300));
                 self.exited = true;
@@ -955,13 +956,32 @@ impl ClientAdapterProc {
                 }
             }
             if fds[0].revents != 0 {
+                let mut trunc = false;
                 match read_nonblocking_capped(
                     &mut self.stdout,
                     &mut self.stdout_buf,
                     MAX_ONESHOT_OUTPUT_BYTES,
+                    Some(&mut trunc),
                 ) {
-                    Ok(true) => {}
-                    Ok(false) => stdout_eof = true,
+                    Ok(true) => {
+                        if trunc {
+                            self.kill_hard();
+                            return Err((
+                                false,
+                                format!("client adapter stdout exceeded {MAX_ONESHOT_OUTPUT_BYTES} byte cap"),
+                            ));
+                        }
+                    }
+                    Ok(false) => {
+                        if trunc {
+                            self.kill_hard();
+                            return Err((
+                                false,
+                                format!("client adapter stdout exceeded {MAX_ONESHOT_OUTPUT_BYTES} byte cap"),
+                            ));
+                        }
+                        stdout_eof = true;
+                    }
                     Err(e) => {
                         self.kill_hard();
                         return Err((false, format!("client adapter stdout read failed: {e}")));
@@ -973,6 +993,7 @@ impl ClientAdapterProc {
                     &mut self.stderr,
                     &mut self.stderr_buf,
                     MAX_STDERR_BYTES,
+                    None,
                 ) {
                     Ok(true) => {}
                     Ok(false) => stderr_eof = true,

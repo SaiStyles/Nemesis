@@ -12,4 +12,6 @@ examples/**/target
 /tmp
 /NEMESIS_BLUEPRINT.md
 **/*.rs.bk
+**/__pycache__/
+*.pyc
 .DS_Store

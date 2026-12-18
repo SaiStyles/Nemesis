@@ -1046,6 +1046,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             );
             println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
             println!("Base Disk SHA:    {}", seed.base_disk_sha256);
+            if !seed.needs_env.is_empty() {
+                println!(
+                    "Needs Env:        {:?} (supply via `--env KEY=VAL` on live replay)",
+                    seed.needs_env
+                );
+            }
             if let Some(rk) = &seed.post_crash_replay_key {
                 println!("Post-Crash Retry: {rk}");
             }
@@ -2160,6 +2166,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         "[{tag}] kind=http_service_seed verify_fix=true wall={}ms kinds_match={} inconclusive={}",
                         res.wall_ms, res.kinds_match, res.inconclusive
                     );
+                    if let Some(reason) = &res.inconclusive_reason {
+                        println!("  INCONCLUSIVE REASON: {reason}");
+                    }
                     for v in &res.violations {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }
@@ -2175,6 +2184,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         "[{tag}] kind=http_service_seed exact_disk={} wall={}ms kinds_match={} inconclusive={}",
                         exact_disk, res.wall_ms, res.kinds_match, res.inconclusive
                     );
+                    if let Some(reason) = &res.inconclusive_reason {
+                        println!("  INCONCLUSIVE REASON: {reason}");
+                    }
                     for v in &res.violations {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }
@@ -2189,7 +2201,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     });
                 }
                 if res.inconclusive {
-                    bail!("HTTP service replay was inconclusive (oracle budget/truncation exceeded)");
+                    let detail = res
+                        .inconclusive_reason
+                        .as_deref()
+                        .unwrap_or("oracle budget/coverage precondition unmet");
+                    bail!("HTTP service replay was inconclusive: {detail}");
                 }
                 if !res.reproduced_failure || !res.kinds_match {
                     bail!("HTTP service replay did not reproduce recorded failure kinds");
@@ -2610,8 +2626,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         if json {
                             println!("{}", serde_json::to_string_pretty(&res)?);
                         } else {
+                            let detail = res
+                                .inconclusive_reason
+                                .as_deref()
+                                .unwrap_or("oracle budget/coverage precondition unmet");
                             println!(
-                                "[GATE HTTP REGRESSION INCONCLUSIVE] regression seed {} hit oracle budget/truncation",
+                                "[GATE HTTP REGRESSION INCONCLUSIVE] regression seed {} was inconclusive: {detail}",
                                 reg_path.display()
                             );
                         }
@@ -2697,6 +2717,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         report.barriers_captured,
                         (report.wall_ms as f64) / 1000.0
                     );
+                    if let Some(reason) = &report.inconclusive_reason {
+                        println!("  INCONCLUSIVE REASON: {reason}");
+                    }
                     for v in &report.violations {
                         println!("  VIOLATION [{:?}]: {}", v.kind, v.message);
                     }

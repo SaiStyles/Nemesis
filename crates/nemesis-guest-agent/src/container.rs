@@ -62,6 +62,7 @@ struct ExecLaunchPayload {
     supp_gids: Vec<u32>,
     env: BTreeMap<String, String>,
     argv: Vec<String>,
+    status_file: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +89,10 @@ pub struct ManagedContainer {
 }
 
 impl ManagedContainer {
+    pub fn is_non_root(&self) -> bool {
+        self.uid != 0
+    }
+
     pub fn start(
         spec: &ContainerSpec,
         container_disks: &BTreeMap<String, String>,
@@ -388,6 +393,9 @@ impl ManagedContainer {
 
         let exe = std::env::current_exe()
             .map_err(|e| format!("failed resolving guest-agent current_exe: {e}"))?;
+        let exec_seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let status_file = format!("/tmp/nemesis-exec-st-{exec_seq}.txt");
+        let _ = fs::remove_file(&status_file);
         let payload = ExecLaunchPayload {
             init_pid: self.init_pid,
             working_dir: self.working_dir.clone(),
@@ -396,6 +404,7 @@ impl ManagedContainer {
             supp_gids: self.supp_gids.clone(),
             env: self.env.clone(),
             argv: argv.to_vec(),
+            status_file: status_file.clone(),
         };
         let payload_json =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
@@ -434,6 +443,7 @@ impl ManagedContainer {
         if timed_out {
             let _ = helper.kill();
             let _ = helper.wait();
+            let _ = fs::remove_file(&status_file);
             return Err(format!(
                 "ContainerExec {:?} in {:?} timed out after {}ms",
                 argv,
@@ -450,7 +460,11 @@ impl ManagedContainer {
                     if Instant::now() >= wait_deadline {
                         let _ = helper.kill();
                         let _ = helper.wait();
-                        break 137;
+                        let _ = fs::remove_file(&status_file);
+                        return Err(format!(
+                            "ContainerExec {:?} in {:?} failed to exit within 2s after closing stdio",
+                            argv, self.name
+                        ));
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -458,12 +472,11 @@ impl ManagedContainer {
             }
         };
 
-        // Distinguish dead PID namespace ENOMEM exit sentinel (124) explicitly.
-        if code == 124 {
-            return Err(format!(
-                "container {:?} PID namespace exited during ContainerExec",
-                self.name
-            ));
+        // Read out-of-band status file (never collides with user exit codes like `timeout`'s 124!).
+        let helper_err = fs::read_to_string(&status_file).ok();
+        let _ = fs::remove_file(&status_file);
+        if let Some(msg) = helper_err.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return Err(format!("ContainerExec harness error in {:?}: {msg}", self.name));
         }
 
         Ok((
@@ -558,18 +571,32 @@ pub fn run_exec_cli() -> i32 {
         Ok(p) => p,
         Err(_) => return 125,
     };
+    let report_err = |msg: &str| {
+        if !payload.status_file.is_empty() {
+            let _ = fs::write(&payload.status_file, msg);
+        }
+    };
 
     let mnt_ns = match File::open(format!("/proc/{}/ns/mnt", payload.init_pid)) {
         Ok(f) => f,
-        Err(_) => return 124,
+        Err(e) => {
+            report_err(&format!("container PID namespace exited (open ns/mnt: {e})"));
+            return 1;
+        }
     };
     let pid_ns = match File::open(format!("/proc/{}/ns/pid", payload.init_pid)) {
         Ok(f) => f,
-        Err(_) => return 124,
+        Err(e) => {
+            report_err(&format!("container PID namespace exited (open ns/pid: {e})"));
+            return 1;
+        }
     };
     let root_path = match CString::new(format!("/proc/{}/root", payload.init_pid)) {
         Ok(s) => s,
-        Err(_) => return 125,
+        Err(_) => {
+            report_err("invalid init_pid root path");
+            return 1;
+        }
     };
     let root_fd = unsafe {
         libc::open(
@@ -578,17 +605,49 @@ pub fn run_exec_cli() -> i32 {
         )
     };
     if root_fd < 0 {
-        return 124;
+        report_err(&format!("container root unavailable: {}", io::Error::last_os_error()));
+        return 1;
     }
+
+    // Open status_file FD BEFORE entering container mount namespace so post-setns fork errors can still report!
+    let status_fd = if !payload.status_file.is_empty() {
+        CString::new(payload.status_file.as_bytes())
+            .ok()
+            .map(|c| unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                    0o600,
+                )
+            })
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+    let report_fd_err = |msg: &str| {
+        if status_fd >= 0 {
+            write_all_fd(status_fd, msg.as_bytes());
+        }
+    };
 
     unsafe {
         if libc::setns(mnt_ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
+            let msg = format!("setns(CLONE_NEWNS) failed: {}", io::Error::last_os_error());
+            report_fd_err(&msg);
+            if status_fd >= 0 {
+                libc::close(status_fd);
+            }
             libc::close(root_fd);
-            return 124;
+            return 1;
         }
         if libc::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID) != 0 {
+            let msg = format!("setns(CLONE_NEWPID) failed: {}", io::Error::last_os_error());
+            report_fd_err(&msg);
+            if status_fd >= 0 {
+                libc::close(status_fd);
+            }
             libc::close(root_fd);
-            return 124;
+            return 1;
         }
     }
     drop(mnt_ns);
@@ -599,17 +658,24 @@ pub fn run_exec_cli() -> i32 {
     if inner < 0 {
         let err = io::Error::last_os_error();
         unsafe { libc::close(root_fd) };
-        // Linux returns ENOMEM when forking into a dead PID namespace.
         if err.raw_os_error() == Some(libc::ENOMEM) {
-            return 124;
+            report_fd_err("container PID namespace exited (fork ENOMEM)");
+        } else {
+            report_fd_err(&format!("fork into container PID NS failed: {err}"));
         }
-        return 125;
+        if status_fd >= 0 {
+            unsafe { libc::close(status_fd) };
+        }
+        return 1;
     }
     if inner == 0 {
         unsafe {
+            if status_fd >= 0 {
+                libc::close(status_fd);
+            }
             // Atomic parent-death kill so timing out the exec helper NEVER orphans `inner`!
-            // Inside the child PID namespace, a live parent in an ancestor PID namespace reports
-            // `getppid() == 0`; if the parent died before `prctl`, Linux reparents `inner` to PID 1.
+            // Re-applied AFTER `setuid()` inside `drop_privs_and_exec` because Linux `commit_creds`
+            // clears `pdeath_signal` on UID changes.
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             if libc::getppid() != 0 {
                 libc::_exit(137);
@@ -639,11 +705,15 @@ pub fn run_exec_cli() -> i32 {
             &payload.supp_gids,
             &payload.env,
             &payload.argv,
+            true,
         );
         unsafe { libc::_exit(rc) };
     }
 
     unsafe {
+        if status_fd >= 0 {
+            libc::close(status_fd);
+        }
         libc::close(root_fd);
         let mut st: libc::c_int = 0;
         while libc::waitpid(inner, &mut st, 0) < 0 {
@@ -684,7 +754,7 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         .open(&stderr_log)
         .ok();
 
-    let setup = (|| -> Result<SupervisorHandshakeOk, String> {
+    let setup = (|| -> Result<(SupervisorHandshakeOk, PathBuf), String> {
         unsafe {
             libc::setsid();
             if libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) != 0 {
@@ -717,7 +787,13 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
 
         let upper_mb = spec.upper_tmpfs_mb.clamp(16, 512);
         let tmpfs_opts = format!("mode=0755,size={upper_mb}m");
-        mount_sys("tmpfs", &upper_tmp, Some("tmpfs"), 0, Some(&tmpfs_opts))?;
+        mount_sys(
+            "tmpfs",
+            &upper_tmp,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(&tmpfs_opts),
+        )?;
         let upper_dir = upper_tmp.join("upper");
         let work_dir = upper_tmp.join("work");
         fs::create_dir_all(&upper_dir).map_err(|e| format!("mkdir upper: {e}"))?;
@@ -729,12 +805,24 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             upper_dir.display(),
             work_dir.display()
         );
-        mount_sys("overlay", &merged_dir, Some("overlay"), 0, Some(&ovl_opts))?;
+        mount_sys(
+            "overlay",
+            &merged_dir,
+            Some("overlay"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(&ovl_opts),
+        )?;
 
         // Mount isolated minimal `/dev`, `/dev/shm`, `/dev/pts`, and read-only `/sys`.
         // Resolve every mountpoint strictly inside `merged_dir` (never follow symlinks into host `/`).
         let dev_dir = ensure_confined_dir(&merged_dir, "dev")?;
-        mount_sys("tmpfs", &dev_dir, Some("tmpfs"), 0, Some("mode=0755,size=1m"))?;
+        mount_sys(
+            "tmpfs",
+            &dev_dir,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            Some("mode=0755,size=1m"),
+        )?;
         for node in ["null", "zero", "full", "random", "urandom", "tty"] {
             let src = format!("/dev/{node}");
             let dst = dev_dir.join(node);
@@ -750,7 +838,13 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
 
         let shm_dir = dev_dir.join("shm");
         fs::create_dir_all(&shm_dir).map_err(|e| format!("mkdir dev/shm: {e}"))?;
-        mount_sys("tmpfs", &shm_dir, Some("tmpfs"), 0, Some("mode=1777,size=64m"))?;
+        mount_sys(
+            "tmpfs",
+            &shm_dir,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            Some("mode=1777,size=64m"),
+        )?;
 
         let pts_dir = dev_dir.join("pts");
         fs::create_dir_all(&pts_dir).map_err(|e| format!("mkdir dev/pts: {e}"))?;
@@ -758,7 +852,7 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             "devpts",
             &pts_dir,
             Some("devpts"),
-            0,
+            libc::MS_NOSUID | libc::MS_NOEXEC,
             Some("newinstance,ptmxmode=0666"),
         );
         let _ = std::os::unix::fs::symlink("pts/ptmx", dev_dir.join("ptmx"));
@@ -773,7 +867,7 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         );
 
         // Ensure `/proc` mountpoint exists confined inside `merged_dir` before PID-1 mounts procfs.
-        let _ = ensure_confined_dir(&merged_dir, "proc")?;
+        let confined_proc_dir = ensure_confined_dir(&merged_dir, "proc")?;
 
         // Resolve container UID/GID/supp_gids/HOME strictly inside `merged_dir`.
         let (uid, gid, supp_gids, home_dir) = resolve_container_user(&merged_dir, &spec.user)?;
@@ -836,22 +930,28 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             b"nameserver 127.0.0.1\noptions timeout:1 attempts:1\n",
         )?;
 
-        Ok(SupervisorHandshakeOk {
-            init_pid: 0,
+        Ok((
+            SupervisorHandshakeOk {
+                init_pid: 0,
+                uid,
+                gid,
+                supp_gids,
+                env: clean_env,
+            },
+            confined_proc_dir,
+        ))
+    })();
+
+    let (
+        SupervisorHandshakeOk {
             uid,
             gid,
             supp_gids,
             env: clean_env,
-        })
-    })();
-
-    let SupervisorHandshakeOk {
-        uid,
-        gid,
-        supp_gids,
-        env: clean_env,
-        ..
-    } = match setup {
+            ..
+        },
+        confined_proc_dir,
+    ) = match setup {
         Ok(v) => v,
         Err(msg) => {
             write_stdout_err(&msg);
@@ -899,6 +999,12 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         // Inside Container PID-1 Mini-Init!
         drop(log_file);
         unsafe {
+            // Tie container PID-1 lifetime to supervisor so supervisor kill/timeout ALWAYS kills
+            // the container PID namespace & releases `/mnt/data` mounts immediately (`K-2`).
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() != 0 {
+                libc::_exit(137);
+            }
             libc::close(ready_rd);
             libc::close(log_rd);
             // Close stdout & stderr so guest-agent handshake pipes are held ONLY by supervisor.
@@ -906,8 +1012,13 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             libc::close(2);
         }
 
-        let proc_dir = merged_dir.join("proc");
-        if let Err(e) = mount_sys("proc", &proc_dir, Some("proc"), 0, None) {
+        if let Err(e) = mount_sys(
+            "proc",
+            &confined_proc_dir,
+            Some("proc"),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            None,
+        ) {
             write_all_fd(ready_wr, format!("E:mount /proc failed: {e}\n").as_bytes());
             unsafe { libc::close(ready_wr) };
             return 1;
@@ -919,6 +1030,23 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             write_all_fd(ready_wr, format!("E:{e}\n").as_bytes());
             unsafe { libc::close(ready_wr) };
             return 1;
+        }
+
+        // Remount `/proc/sys` read-only and mask `/proc/sysrq-trigger` so a root container can
+        // never rewrite `/proc/sys/kernel/core_pattern` or trigger guest kernel panic (`K-1`).
+        let proc_sys = Path::new("/proc/sys");
+        if proc_sys.is_dir() && mount_sys("/proc/sys", proc_sys, None, libc::MS_BIND, None).is_ok() {
+            let _ = mount_sys(
+                "/proc/sys",
+                proc_sys,
+                None,
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                None,
+            );
+        }
+        let sysrq = Path::new("/proc/sysrq-trigger");
+        if sysrq.exists() {
+            let _ = mount_sys("/dev/null", sysrq, None, libc::MS_BIND, None);
         }
 
         // Install SIGTERM/SIGINT forwarders BEFORE signaling readiness or forking app!
@@ -946,7 +1074,7 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
                     libc::close(log_wr);
                 }
             }
-            return drop_privs_and_exec(&workdir, uid, gid, &supp_gids, &clean_env, &spec.argv);
+            return drop_privs_and_exec(&workdir, uid, gid, &supp_gids, &clean_env, &spec.argv, false);
         }
 
         MINI_INIT_APP_PID.store(app_pid, Ordering::Relaxed);
@@ -1140,6 +1268,67 @@ fn install_mini_init_signals() {
     }
 }
 
+/// Drop dangerous Linux capabilities (Docker-like safe default mask) so a root-UID container
+/// cannot `mknod /dev/vda`, load kernel modules, mount host filesystems, or trace guest-agent,
+/// while preserving `CAP_CHOWN`/`CAP_DAC_OVERRIDE`/`CAP_FOWNER`/`CAP_SETUID`/`CAP_SETGID`/`CAP_NET_BIND_SERVICE`
+/// needed by official entrypoints like `postgres:18-alpine` (`su-exec postgres`).
+fn harden_container_capabilities() {
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    // Allowed Docker-default subset (caps 0..=31):
+    // 0:CHOWN, 1:DAC_OVERRIDE, 3:FOWNER, 4:FSETID, 5:KILL, 6:SETGID, 7:SETUID,
+    // 8:SETPCAP, 10:NET_BIND_SERVICE, 18:SYS_CHROOT, 29:AUDIT_WRITE
+    const KEEP_LOW: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 10)
+        | (1 << 18)
+        | (1 << 29);
+
+    unsafe {
+        // Drop every capability outside KEEP_LOW from the bounding set first (caps 0..=40).
+        for cap in 0u32..=40 {
+            let keep = cap < 32 && ((KEEP_LOW & (1u32 << cap)) != 0);
+            if !keep {
+                let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+            }
+        }
+        let hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [
+            CapUserData {
+                effective: KEEP_LOW,
+                permitted: KEEP_LOW,
+                inheritable: 0,
+            },
+            CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        let _ = libc::syscall(libc::SYS_capset, &hdr as *const CapUserHeader, data.as_mut_ptr());
+        let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    }
+}
+
 fn drop_privs_and_exec(
     workdir: &str,
     uid: u32,
@@ -1147,6 +1336,7 @@ fn drop_privs_and_exec(
     supp_gids: &[u32],
     clean_env: &BTreeMap<String, String>,
     argv: &[String],
+    rearm_pdeathsig_cross_pidns: bool,
 ) -> i32 {
     let Ok(c_wd) = CString::new(workdir.as_bytes()) else {
         return 126;
@@ -1182,6 +1372,18 @@ fn drop_privs_and_exec(
                 );
                 return 126;
             }
+            // Linux `commit_creds()` clears `pdeath_signal` on UID change (`K-3`): re-arm immediately!
+            if rearm_pdeathsig_cross_pidns {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != 0 {
+                    return 137;
+                }
+            }
+            let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        } else {
+            // Root-UID container: drop dangerous kernel capabilities (CAP_SYS_ADMIN, CAP_MKNOD, etc.)
+            // and set NO_NEW_PRIVS while keeping CAP_CHOWN/SETUID/SETGID for entrypoints like Postgres.
+            harden_container_capabilities();
         }
         // Clean environment: NEVER inherit Alpine guest PATH / LD_LIBRARY_PATH!
         libc::clearenv();
@@ -1337,8 +1539,11 @@ fn init_host_volume_atomic(
 }
 
 fn copy_dir_seed_contents(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
-    if depth > 16 {
-        return Ok(());
+    if depth > 64 {
+        return Err(format!(
+            "container volume seed copy exceeded max nesting depth (64) at {}",
+            src.display()
+        ));
     }
     let rd = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
     for entry_res in rd {

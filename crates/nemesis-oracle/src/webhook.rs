@@ -24,7 +24,7 @@ fn default_match_field() -> String {
 }
 
 fn default_duplicate_statuses() -> Vec<u16> {
-    vec![200, 201, 202, 204, 409]
+    vec![200, 201, 202, 204, 208, 409]
 }
 
 fn default_true() -> bool {
@@ -129,6 +129,14 @@ pub fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> b
             }
             false
         }
+        (serde_json::Value::Number(n), serde_json::Value::String(s))
+        | (serde_json::Value::String(s), serde_json::Value::Number(n)) => {
+            if let (Some(fn_), Ok(fs)) = (n.as_f64(), s.trim().parse::<f64>()) {
+                fn_.is_finite() && fs.is_finite() && fn_ == fs
+            } else {
+                false
+            }
+        }
         (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
             aa.len() == ab.len()
                 && aa
@@ -153,7 +161,16 @@ fn object_indicates_truncation(obj: &serde_json::Map<String, serde_json::Value>)
     {
         return true;
     }
-    for cursor_key in ["next_cursor", "nextCursor", "next_page_token", "nextPageToken", "next"] {
+    for cursor_key in [
+        "next_cursor",
+        "nextCursor",
+        "next_page_token",
+        "nextPageToken",
+        "next",
+        "next_url",
+        "nextUrl",
+        "@odata.nextLink",
+    ] {
         if let Some(v) = obj.get(cursor_key) {
             let active = match v {
                 serde_json::Value::Null => false,
@@ -168,7 +185,7 @@ fn object_indicates_truncation(obj: &serde_json::Map<String, serde_json::Value>)
             }
         }
     }
-    for wrapper in ["meta", "pagination", "page_info", "pageInfo"] {
+    for wrapper in ["meta", "pagination", "page_info", "pageInfo", "links", "_links"] {
         if let Some(sub) = obj.get(wrapper).and_then(|v| v.as_object()) {
             if object_indicates_truncation(sub) {
                 return true;
@@ -223,6 +240,27 @@ pub fn parse_webhook_list_json(
     } else {
         anyhow::bail!("unexpected webhook list JSON type: {body:?}");
     };
+
+    if let Some(obj) = root.as_object() {
+        for total_key in ["total", "total_count", "totalCount"] {
+            if let Some(tot) = obj.get(total_key).and_then(|v| v.as_u64()) {
+                if (tot as usize) > arr.len() {
+                    truncated = true;
+                }
+            }
+        }
+        for wrapper in ["meta", "pagination", "page_info", "pageInfo"] {
+            if let Some(sub) = obj.get(wrapper).and_then(|v| v.as_object()) {
+                for total_key in ["total", "total_count", "totalCount"] {
+                    if let Some(tot) = sub.get(total_key).and_then(|v| v.as_u64()) {
+                        if (tot as usize) > arr.len() {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut items_by_key: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for item in arr {
@@ -466,5 +504,41 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.kind == ViolationKind::IdempotencyViolation));
+
+        // Decimal-aware Number <-> String comparison (`100` vs `"100.00"`), `208` duplicate status,
+        // `links.next` wrapper, and `total > arr.len()` truncation detection (`RC-10`).
+        assert!(default_duplicate_statuses().contains(&208));
+        let dec_str = parse_webhook_list_json(
+            r#"{"events":[{"event_id":"evt-0001","tokens":"100.00"}]}"#,
+            "events",
+            "event_id",
+        )
+        .unwrap();
+        let v_dec = evaluate_webhook_oracle(&attempts, &dec_str, &["tokens".into()], true, "test");
+        assert!(!v_dec.inconclusive && v_dec.violations.is_empty());
+
+        let links_trunc = parse_webhook_list_json(
+            r#"{"events":[{"event_id":"evt-0001","tokens":100}],"links":{"next":"/events?page=2"}}"#,
+            "events",
+            "event_id",
+        )
+        .unwrap();
+        assert!(links_trunc.truncated);
+
+        let total_trunc = parse_webhook_list_json(
+            r#"{"events":[{"event_id":"evt-0001","tokens":100}],"total":50}"#,
+            "events",
+            "event_id",
+        )
+        .unwrap();
+        assert!(total_trunc.truncated);
+
+        let total_exact = parse_webhook_list_json(
+            r#"{"events":[{"event_id":"evt-0001","tokens":100}],"total":1}"#,
+            "events",
+            "event_id",
+        )
+        .unwrap();
+        assert!(!total_exact.truncated);
     }
 }

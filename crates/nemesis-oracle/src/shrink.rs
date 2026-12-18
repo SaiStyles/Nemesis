@@ -92,6 +92,8 @@ pub async fn shrink_crash(
 
     let expected_db_exists = trial.bootstrap_completed || trial.acked_op_count > 0;
     let allow_preexisting_ext4_errors = trial.report.nbd_summary.faults_injected > 0;
+    let orig_missing_keys: std::collections::BTreeSet<String> =
+        trial.report.verdict.missing_keys.iter().cloned().collect();
     let mut candidate_boots = 0usize;
     type ShrinkMemoEntry = Option<(OracleVerdict, BTreeMap<String, String>)>;
     let mut memo: HashMap<String, ShrinkMemoEntry> = HashMap::new();
@@ -125,7 +127,7 @@ pub async fn shrink_crash(
             allow_preexisting_ext4_errors,
         )
         .await?;
-        let ok = preserves_violation_kinds(&verdict, &required_kinds);
+        let ok = preserves_failure_instance(&verdict, &required_kinds, &orig_missing_keys);
         memo.insert(
             out.post_crash_disk_sha256.clone(),
             if ok {
@@ -171,6 +173,7 @@ pub async fn shrink_crash(
                     trial,
                     &candidate,
                     &required_kinds,
+                    &orig_missing_keys,
                     expected_db_exists,
                     allow_preexisting_ext4_errors,
                     &mut memo,
@@ -207,6 +210,7 @@ pub async fn shrink_crash(
                         trial,
                         &complement,
                         &required_kinds,
+                        &orig_missing_keys,
                         expected_db_exists,
                         allow_preexisting_ext4_errors,
                         &mut memo,
@@ -263,11 +267,24 @@ pub async fn shrink_crash(
     })
 }
 
-fn preserves_violation_kinds(verdict: &OracleVerdict, required: &[ViolationKind]) -> bool {
+fn preserves_failure_instance(
+    verdict: &OracleVerdict,
+    required: &[ViolationKind],
+    orig_missing: &std::collections::BTreeSet<String>,
+) -> bool {
     let Some(sig) = &verdict.failure_signature else {
         return false;
     };
-    sig.violation_kinds == required
+    if sig.violation_kinds != required {
+        return false;
+    }
+    if !orig_missing.is_empty()
+        && (verdict.missing_keys.is_empty()
+            || !verdict.missing_keys.iter().all(|k| orig_missing.contains(k)))
+    {
+        return false;
+    }
+    true
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -276,6 +293,7 @@ async fn try_candidate(
     trial: &TrialArtifacts,
     actions: &[ExplicitOpAction],
     required_kinds: &[ViolationKind],
+    orig_missing: &std::collections::BTreeSet<String>,
     expected_db_exists: bool,
     allow_preexisting_ext4_errors: bool,
     memo: &mut HashMap<String, Option<(OracleVerdict, BTreeMap<String, String>)>>,
@@ -308,7 +326,7 @@ async fn try_candidate(
         allow_preexisting_ext4_errors,
     )
     .await?;
-    let ok = preserves_violation_kinds(&verdict, required_kinds);
+    let ok = preserves_failure_instance(&verdict, required_kinds, orig_missing);
     memo.insert(
         outcome.post_crash_disk_sha256.clone(),
         if ok {

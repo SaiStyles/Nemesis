@@ -460,6 +460,93 @@ fn ensure_dockerignore_entries(out_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+const NEMESIS_ACTION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+fn is_safe_bin_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn detect_rust_binary_name(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    if let Some(bins) = doc.get("bin").and_then(|v| v.as_array()) {
+        for b in bins {
+            if let Some(n) = b.get("name").and_then(|v| v.as_str()) {
+                if is_safe_bin_name(n) {
+                    return Some(n.to_string());
+                }
+            }
+        }
+    }
+    if let Some(n) = doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+    {
+        if is_safe_bin_name(n) {
+            return Some(n.to_string());
+        }
+    }
+    None
+}
+
+fn detect_go_binary_name(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("go.mod")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module ") {
+            let mod_path = rest.split_whitespace().next()?.trim_matches('"');
+            let mut segs = mod_path.split('/').filter(|s| !s.is_empty()).rev();
+            let last = segs.next()?;
+            // Skip semantic major-version suffix like `/v2`, `/v3` to get the real binary name.
+            let candidate = if last.starts_with('v')
+                && last.len() >= 2
+                && last[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                segs.next().unwrap_or(last)
+            } else {
+                last
+            };
+            if is_safe_bin_name(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_init_binary_path(bin: &Path, out_dir: &Path) -> Result<String> {
+    if !bin.is_absolute() {
+        // Reject parent traversal (`..`) that `nemesis gate`'s confined resolver will refuse.
+        if bin
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "--binary {} escapes project directory via `..` (nemesis gate requires a repo-relative path inside {})",
+                bin.display(),
+                out_dir.display()
+            );
+        }
+        return Ok(bin.display().to_string());
+    }
+    let out_canon = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let bin_canon = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    if let Ok(rel) = bin_canon.strip_prefix(&out_canon) {
+        return Ok(format!("./{}", rel.display()));
+    }
+    bail!(
+        "--binary {} is an absolute path outside project directory {}; pass a relative path inside {} so nemesis.toml passes `nemesis gate` path confinement",
+        bin.display(),
+        out_dir.display(),
+        out_dir.display()
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_init(
     http: bool,
@@ -486,14 +573,15 @@ pub fn run_init(
         );
     }
 
-    if let Some(bin) = binary {
+    let normalized_binary = if let Some(bin) = binary {
         if bin.is_file() {
             assert_binary_microvm_compatible(bin)?;
         }
-    }
+        Some(normalize_init_binary_path(bin, out_dir)?)
+    } else {
+        None
+    };
 
-    let name_lit = serde_json::to_string(name)?;
-    let docker_tag = sanitize_docker_tag(name);
     let detected = if container {
         if out_dir.join("Dockerfile").is_file() {
             DetectedStack::ExistingDockerfile
@@ -507,6 +595,20 @@ pub fn run_init(
     } else {
         DetectedStack::GenericPack
     };
+
+    let inferred_bin_name = match detected {
+        DetectedStack::Rust => detect_rust_binary_name(out_dir),
+        DetectedStack::Go => detect_go_binary_name(out_dir),
+        _ => None,
+    };
+    let effective_name = if name == "my-backend" {
+        inferred_bin_name.as_deref().unwrap_or(name)
+    } else {
+        name
+    };
+    crate::pack::validate_target_name(effective_name)?;
+    let name_lit = serde_json::to_string(effective_name)?;
+    let docker_tag = sanitize_docker_tag(effective_name);
 
     let use_container = container
         || (!http
@@ -603,8 +705,8 @@ branches_per_barrier = 2
 "#
         )
     } else if http {
-        let bin_str = binary
-            .map(|p| p.display().to_string())
+        let bin_str = normalized_binary
+            .clone()
             .unwrap_or_else(|| "./target/x86_64-unknown-linux-musl/release/app".to_string());
         let bin_lit = serde_json::to_string(&bin_str)?;
         format!(
@@ -642,10 +744,11 @@ branches_per_barrier = 2
 "#
         )
     } else if matches!(detected, DetectedStack::Rust | DetectedStack::Go) {
+        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
         let default_bin = if detected == DetectedStack::Go {
-            format!("./{name}")
+            format!("./{bin_name}")
         } else {
-            format!("./target/x86_64-unknown-linux-musl/release/{name}")
+            format!("./target/x86_64-unknown-linux-musl/release/{bin_name}")
         };
         let bin_lit = serde_json::to_string(&default_bin)?;
         format!(
@@ -725,16 +828,17 @@ jobs:
           docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
           docker save {docker_tag}:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Deterministic Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.1.0"
+          version: "{NEMESIS_ACTION_TAG}"
           comment: "true"
 "#
         )
-    } else {
-        r#"name: Nemesis Crash-Consistency Gate
+    } else if detected == DetectedStack::Rust {
+        format!(
+            r#"name: Nemesis Crash-Consistency Gate
 on:
   pull_request:
   workflow_dispatch:
@@ -748,15 +852,73 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build static musl binary (x86_64-unknown-linux-musl)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
       - name: Run Nemesis Deterministic Merge Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.1.0"
+          version: "{NEMESIS_ACTION_TAG}"
           comment: "true"
 "#
-        .to_string()
+        )
+    } else if detected == DetectedStack::Go {
+        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
+        format!(
+            r#"name: Nemesis Crash-Consistency Gate
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  nemesis-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static Go binary (linux/amd64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./{bin_name} .
+      - name: Run Nemesis Deterministic Merge Gate
+        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
+        with:
+          config: nemesis.toml
+          accel: auto
+          version: "{NEMESIS_ACTION_TAG}"
+          comment: "true"
+"#
+        )
+    } else {
+        format!(
+            r#"name: Nemesis Crash-Consistency Gate
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  nemesis-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Add your project's Linux x86_64 static/musl build step here before running Nemesis.
+      - name: Run Nemesis Deterministic Merge Gate
+        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
+        with:
+          config: nemesis.toml
+          accel: auto
+          version: "{NEMESIS_ACTION_TAG}"
+          comment: "true"
+"#
+        )
     };
     if !wf_path.exists() || force {
         fs::create_dir_all(&wf_dir)?;
@@ -804,9 +966,12 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
         ));
     } else if report.budget_exceeded && report.violations.is_empty() {
         md.push_str(&format!(
-            "## Nemesis Gate: INCONCLUSIVE — Oracle Budget Exceeded (`{}`)\n\n",
+            "## Nemesis Gate: INCONCLUSIVE — Coverage/Budget Precondition Unmet (`{}`)\n\n",
             report.service_name
         ));
+        if let Some(reason) = &report.inconclusive_reason {
+            md.push_str(&format!("> **Reason:** {reason}\n\n"));
+        }
     } else {
         md.push_str(&format!(
             "## Nemesis Gate: FAILED — Merge Blocked (`{}`)\n\n",

@@ -224,6 +224,13 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    pub fn barriers_dropped(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().store.barriers_dropped())
+            .unwrap_or(0)
+    }
+
     /// Enable or disable pre-flush barrier recording on the live `BlockStore`
     /// (deferred until after DB `initdb`/migrations/seeding to keep barriers lean and avoid OOM).
     pub fn set_barrier_recording(&self, enabled: bool) {
@@ -495,27 +502,42 @@ fn export_name_matches(requested: &str, configured: &str) -> bool {
 }
 
 /// Unified post-validation fault gate shared by WRITE, WRITE_ZEROES, TRIM, and FLUSH.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaultCmdClass {
+    DataWrite,
+    ZeroOrTrim,
+    Flush,
+}
+
 fn maybe_inject_fault(
     guard: &mut NbdSharedState,
-    is_flush: bool,
+    cmd_class: FaultCmdClass,
     cmd_name: &str,
     offset: u64,
     length: u32,
 ) -> Option<u32> {
     let fs = guard.fault_schedule.as_ref()?.clone();
     let triggered = guard.sticky_fault_active
-        || if is_flush {
-            !guard.one_shot_flush_fired && fs.fail_flush_at.is_some_and(|at| guard.flushes_seen >= at)
-        } else {
-            !guard.one_shot_write_fired && fs.fail_write_at.is_some_and(|at| guard.writes_seen >= at)
+        || match cmd_class {
+            FaultCmdClass::Flush => {
+                !guard.one_shot_flush_fired
+                    && fs.fail_flush_at.is_some_and(|at| guard.flushes_seen >= at)
+            }
+            FaultCmdClass::DataWrite => {
+                !guard.one_shot_write_fired
+                    && fs.fail_write_at.is_some_and(|at| guard.writes_seen >= at)
+            }
+            // Never spend a one-shot `fail_write_at` on a TRIM/WRITE_ZEROES discard that ext4
+            // ignores; sticky faults still block them cleanly once active.
+            FaultCmdClass::ZeroOrTrim => false,
         };
     if triggered {
         guard.faults_injected += 1;
         if fs.sticky {
             guard.sticky_fault_active = true;
-        } else if is_flush {
+        } else if cmd_class == FaultCmdClass::Flush {
             guard.one_shot_flush_fired = true;
-        } else {
+        } else if cmd_class == FaultCmdClass::DataWrite {
             guard.one_shot_write_fired = true;
         }
         let code = fs.error.wire_code();
@@ -982,7 +1004,7 @@ async fn handle_connection_inner(
                         guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            false,
+                            FaultCmdClass::DataWrite,
                             "write",
                             offset,
                             len_u32,
@@ -1040,7 +1062,7 @@ async fn handle_connection_inner(
                         (Err(()), None)
                     } else if let Some(err_code) = maybe_inject_fault(
                         &mut guard,
-                        true,
+                        FaultCmdClass::Flush,
                         "flush",
                         0,
                         0,
@@ -1085,10 +1107,9 @@ async fn handle_connection_inner(
                     if guard.store.validate_zero_range(offset, length).is_err() {
                         NBD_EINVAL
                     } else {
-                        guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            false,
+                            FaultCmdClass::ZeroOrTrim,
                             "write_zeroes",
                             offset,
                             length,
@@ -1124,10 +1145,9 @@ async fn handle_connection_inner(
                     if guard.store.validate_zero_range(offset, length).is_err() {
                         NBD_EINVAL
                     } else {
-                        guard.writes_seen += 1;
                         if let Some(err_code) = maybe_inject_fault(
                             &mut guard,
-                            false,
+                            FaultCmdClass::ZeroOrTrim,
                             "trim",
                             offset,
                             length,

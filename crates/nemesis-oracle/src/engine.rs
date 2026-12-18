@@ -441,6 +441,15 @@ pub fn write_bug_seed_with_patch(
         fs::create_dir_all(parent)?;
     }
     let mut to_write = seed.clone();
+    if let TargetSpec::GenericPack {
+        ref mut config_json,
+        ..
+    } = to_write.target
+    {
+        if !config_json.trim().is_empty() {
+            *config_json = crate::http_gate::redact_json_string_secrets(config_json);
+        }
+    }
     let mut patch_path_out = None;
     if let Some(p) = patch {
         let cow_name = format!(
@@ -3687,7 +3696,7 @@ pub async fn run_guided_search(
         let expected_db_exists = cut.bootstrap_completed || cut.acked_op_count > 0;
 
         let v_start = Instant::now();
-        let (verdict, recovered, boot2_ms, _rec_b, rec_metrics) = verify_snapshot_recovery_inner(
+        let (verdict, recovered, boot2_ms, _rec_b, _rec_metrics) = verify_snapshot_recovery_inner(
             assets,
             &cfg.target,
             cfg.accel,
@@ -3704,11 +3713,14 @@ pub async fn run_guided_search(
         .await?;
 
         evaluated += 1;
+        // Use purely deterministic crash-outcome structural features (never jbd2-timer-dependent
+        // recovery flush counts!) so UCB1 exploration rewards stay deterministic across runs.
+        let faulted_ops = (outcome.volatile_ops_dropped + outcome.volatile_ops_torn) as u64;
         let novelty_hash = feat.extent_hash
             ^ ((arm.fault_family as u64).wrapping_mul(0x517cc1b727220a95))
-            ^ (rec_metrics.flushes.wrapping_mul(0x9e3779b97f4a7c15));
+            ^ (faulted_ops.wrapping_mul(0x9e3779b97f4a7c15));
         let bug = !verdict.passed;
-        sched.observe(&arm, novelty_hash, rec_metrics.flushes, bug);
+        sched.observe(&arm, novelty_hash, faulted_ops, bug);
 
         if bug {
             failed_states += 1;

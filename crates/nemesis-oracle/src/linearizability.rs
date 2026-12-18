@@ -16,13 +16,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum operations supported in a single inseparable concurrency component.
 pub const MAX_COMPONENT_OPS: usize = 512;
 /// Default visited-state cap per key component before returning `BudgetExceeded`.
+/// Verdicts terminate strictly on this deterministic state cap (never host wall-clock time).
 pub const DEFAULT_MAX_VISITED_STATES: usize = 250_000;
-/// Default wall-clock budget per key component before returning `BudgetExceeded`.
+/// Retained for config compatibility; ignored in solver DFS so verdicts are 100% load-independent.
 pub const DEFAULT_WALL_BUDGET_MS: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -789,7 +790,6 @@ struct ComponentSolver<'a> {
     head: Option<usize>,
     visited: HashSet<(BitSet512, u32)>,
     cfg: LinearizabilityConfig,
-    deadline: Instant,
     budget_hit: Option<String>,
     states_explored: usize,
     best_depth: usize,
@@ -878,7 +878,6 @@ impl<'a> ComponentSolver<'a> {
             head,
             visited: HashSet::new(),
             cfg,
-            deadline: Instant::now() + cfg.wall_budget,
             budget_hit: None,
             states_explored: 0,
             best_depth: 0,
@@ -1057,13 +1056,6 @@ impl<'a> ComponentSolver<'a> {
             ));
             return false;
         }
-        if (self.states_explored & 1023) == 0 && Instant::now() >= self.deadline {
-            self.budget_hit = Some(format!(
-                "linearizability search exceeded wall budget ({}ms)",
-                self.cfg.wall_budget.as_millis()
-            ));
-            return false;
-        }
 
         // Eager Matching-Read / Failed-CAS Reduction (sound & complete; must undo on backtrack!).
         let mut eager_ops: Vec<usize> = Vec::new();
@@ -1190,6 +1182,7 @@ impl<'a> ComponentSolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn mk_op(
         id: u64,
