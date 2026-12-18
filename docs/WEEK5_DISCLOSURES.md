@@ -1,6 +1,6 @@
 # Upstream Disclosure Drafts (Week 5)
 
-Sections 0–6 below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Section 7 documents live-reproduced findings on the official `inngest v1.57.0` release binary cross-checked against upstream `main`. Every claim is explicitly separated into **`[reproduced]`** (observed live in QEMU/NBD) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
+Sections 0–6 below have been diff-verified against exact upstream tags, raw source line numbers, byte-level `debugfs` dumps, and committed `<=2.2 KB` Nemesis reproducer seeds (`1,805 B`–`2,115 B`). Section 7 documents live-reproduced findings on the official `inngest v1.57.0` release binary (QEMU/NBD `5/5` event loss for §7a and host-side A/B reproduction for §7b), cross-checked against upstream `main`. Every claim is explicitly separated into **`[reproduced]`** (observed live) vs **`[code-reading]`** / **`[analysis]`** (not executed directly). Suggested patches are uncompiled conceptual sketches for upstream review.
 
 ## Shared Test Environment, Fault Model & Reproducibility
 
@@ -29,7 +29,7 @@ Sharing empirical results from testing PR #12816 directly (built from head commi
 ### 2. Separate Follow-Up Observations (`[code-reading]` only)
 While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed two code-level gaps worth tracking separately from #12816:
 1. **`AutoCheckpoint` swallows `SyncDbFile` errors:** `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) logs and discards checkpoint errors (`tracing::debug!("auto-checkpoint failed: {err}")` at `:3593-3597`), returning `Ok` from `COMMIT` even if `CheckpointPhase::SyncDbFile` failed with `EIO`.
-2. **Checkpoint sync sites do not check `PRAGMA data_sync_retry = OFF`:** `core/database.rs:3092` defaults `data_sync_retry` to `false` (`OFF`), and `pager.rs:4925` / `connection.rs:2165` panic on `fsync` errors to guard against Linux `fsyncgate`. However, four checkpoint/WAL sync completions do not enforce `data_sync_retry=off`:
+2. **Checkpoint sync sites do not check `PRAGMA data_sync_retry = OFF`:** `core/database.rs:3092` defaults `data_sync_retry` to `false` (`OFF`), and async WAL sync completion checks it at `core/storage/pager.rs:4925` / `connection.rs:2165` (note: synchronous `UnixIO` may return `Err` earlier at `pager.rs:4908`). However, four checkpoint/WAL sync completions do not check `data_sync_retry=off`:
    - `core/storage/pager.rs:5482-5511` (`CheckpointPhase::SyncDbFile`)
    - `core/storage/wal.rs:5140-5144` (`CheckpointState::SyncWal`)
    - `core/storage/wal.rs:5444-5455` (post-`file.truncate(0)` WAL sync inside `truncate_log`)
@@ -42,11 +42,11 @@ While auditing checkpoint `fsync` error handling on `5cc25a381907`, we noticed t
 
 ## 1. New Issue — `qdrant/qdrant` (`v1.20.4`)
 
-**Title:** `WAL Segment::flush_async advances flush_offset before view.flush(), causing silent data loss after transient EIO`
+**Title:** `WAL view.flush() EIO is not treated as fatal (and flush_offset advances early), causing silent data loss on subsequent writes`
 
 ````markdown
 ### Summary
-In `lib/wal/src/segment.rs:451-489` (`Segment::flush_async`, `v1.20.4`), `self.flush_offset = end` is updated at lines `461` and `478` **before** spawning the flush thread that executes `view.restrict(start, end - start).and_then(|_| view.flush())` (`msync(MS_SYNC)`):
+In `lib/wal/src/segment.rs:451-489` (`Segment::flush_async`, `v1.20.4`), Qdrant spawns a flush thread executing `view.restrict(start, end - start).and_then(|_| view.flush())` (`msync(MS_SYNC)`) and advances `self.flush_offset = end` at lines `461` and `478` **before** `view.flush()` succeeds:
 
 ```rust
 let mut view = unsafe { self.mmap.clone() };
@@ -57,11 +57,13 @@ thread::spawn(move || {
     view.restrict(start, end - start).and_then(|_| view.flush())
 })
 ```
-*(By contrast, synchronous `Segment::flush()` at lines `421-448` already updates `self.flush_offset = end` only after `view.flush()?` succeeds.)*
+*(By contrast, synchronous `Segment::flush()` at lines `421-448` updates `self.flush_offset = end` only after `view.flush()?` succeeds — though neither path poisons the active WAL segment after a failed writeback.)*
 
-If a transient block `EIO` causes `view.flush()` to fail on an early page (e.g., Page 0 of `open-1`), Linux marks the page-cache folio clean while leaving the underlying allocated disk bytes `[248..4095]` stale/zeroed (`0` record-length header at byte 248 on disk). On subsequent client retries and new upserts (`?wait=true`), Qdrant appends records after `flush_offset`, calls `view.restrict` / `view.flush()` **only** on `[self.flush_offset, new_end)` (permanently skipping Page 0), and returns **HTTP `200 OK`** for all subsequent points.
+When a transient block `EIO` causes `view.flush()` to fail on an early page (Page 0 of `open-1`), **two things happen**:
+1. Linux marks the failed page-cache folio clean while leaving the underlying allocated disk bytes `[248..4095]` stale/zeroed (`0` record-length header at byte `248` on disk), so even a later `msync()` over the same page cannot repair the zeroed disk bytes.
+2. Qdrant does not poison/fail the active WAL segment (and `self.flush_offset` has already moved past Page 0), so subsequent client retries and new upserts (`?wait=true`) keep appending past `flush_offset`, call `view.flush()` only on `[self.flush_offset, new_end)`, and return **HTTP `200 OK`** for all subsequent points.
 
-If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte 248 of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
+If the machine then reboots (or Page 0 is evicted from the page cache) before background segment flushing persists those points — even with a VM hard-stop retaining all completed writes (`KeepAllUnflushed`, `0` dropped or torn sectors) — `Wal::open()` reads `len == 0` at byte `248` of `open-1`, treats it as normal end-of-WAL with **zero warnings or errors**, and silently loses every point written after the failed flush.
 
 ### Environment & Reproduction (`[reproduced]` on Official `qdrant-v1.20.4-x86_64-unknown-linux-musl`)
 - **Environment:** Guest kernel Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 (`-b 4096 -J size=4`, `barrier=1,data=ordered,errors=remount-ro`), QEMU `virtio-blk` over NBD (`no-flush:false`), VM hard-stop + fresh-VM recovery.
@@ -306,35 +308,42 @@ if rn := st.raft.Load(); rn != nil {
 ## 6. Follow-Up Reproducer Comments on Existing Open Issues
 
 ### `valkey-io/valkey#1148`
-> Confirmed still reproducible on Alpine `valkey-9.2.2-r0.apk` (`valkey-server 9.2.2`, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`) with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `1.8 KB` (`1,805 B`) rootless reproducer (`valkey-9.2.2-aof-zero-pad-1148.seed`) whose `--exact-disk` recovery replay reproduces deterministically in `411 ms` (live replay is timing-sensitive due to `BGREWRITEAOF` fork scheduling).
+
+````markdown
+Confirmed still reproducible on Alpine `valkey-9.2.2-r0.apk` (`valkey-server 9.2.2`, Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`) with `--appendonly yes --appendfsync always --aof-load-truncated yes --aof-use-rdb-preamble no`: `ext4` `dioread_nolock` unwritten extent `(0[u])` NUL-pads `incr.aof` after concurrent `BGREWRITEAOF` + abrupt power-cut (`0` torn sectors) -> `Bad file format reading the append only file`. Committed a `1.8 KB` (`1,805 B`) rootless reproducer (`docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed`) whose `--exact-disk` recovery replay reproduces deterministically in `411 ms` (live replay is timing-sensitive due to `BGREWRITEAOF` fork scheduling).
+````
 
 ### `quickwit-oss/tantivy#3276`
-> Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.
+
+````markdown
+Confirmed still reproducible on `tantivy v0.27.0` (Alpine `linux-virt 7.3.9-r0`, 32 MiB ext4 `-b 4096 -J size=4`, `barrier=1,data=ordered`): `save_metas()` omits a trailing `sync_directory()`, silently losing acknowledged `IndexWriter::commit()` documents under `DropAllUnflushed` power-cut. Committed a `~2.1 KB` (`2,115 B`) rootless reproducer (`docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed`) reproducing in `801 ms` live / `404 ms` `--exact-disk`.
+````
 
 ---
 
 ## 7. AI/Workflow Infra Disclosures — `inngest/inngest` (`v1.57.0`, commit `812aa64d1`)
 
-All findings below were verified against the official `inngest_1.57.0_linux_amd64.tar.gz` release binary (`v1.57.0`, commit `812aa64d1`) running `inngest start --no-ui --sqlite-dir /mnt/data/inngest --event-key test --signing-key <hex>` inside our rootless QEMU/NBD ext4 guest, and cross-checked against upstream `main`.
+All findings below were verified against the official `inngest_1.57.0_linux_amd64.tar.gz` release binary (`v1.57.0`, commit `812aa64d1`) and cross-checked against upstream `main`. Section 7a was reproduced both inside our rootless QEMU/NBD ext4 guest (`5/5` lost + `5/5` settled control) and directly on the Linux host (`10/10` lost); Section 7b was reproduced via direct host-side A/B runs against the official `v1.57.0` binary.
 
 ### 7a. Follow-Up Comment on Open Issue `inngest/inngest#5335`
 
 **Target:** `https://github.com/inngest/inngest/issues/5335`
 
 ````markdown
-Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`) under clean `SIGTERM` graceful shutdown (no crashes, no disk faults, `KeepAllUnflushed` retaining 100% of completed writes):
+Confirmed on `inngest v1.57.0` (`812aa64d1`, source verified identical on `main`) under clean `SIGTERM` graceful shutdown (no crashes, no disk faults):
 
 ### Root Cause (`[reproduced]` + source verified)
 1. **HTTP `200 OK` is returned before SQLite/DB persistence:** `/e/:eventKey` acknowledges `HTTP 200 OK` as soon as the event is published to the in-memory `mempubsub` broker, before the async subscriber executes `InsertEvent()`.
 2. **Shutdown cancels in-flight handlers and does not drain `mempubsub`:** In `pkg/pubsub/broker.go:151-192` (`broker.Subscribe`):
    - Each received message spawns a goroutine (`wg.Add(1)` at `:151`) and passes the **same parent `ctx`** into `run(ctx, *m)` at `:169`.
-   - When `SIGTERM` cancels `ctx`, in-flight `InsertEvent(ctx, ...)` calls are immediately cancelled, queued `mempubsub` messages are never drained, and `Subscribe` returns `nil` at `:188` without even calling `wg.Wait()` (note the comment at `:147` says `"Break out of the loop and wait for all existing functions to complete."`).
+   - When `SIGTERM` cancels `ctx`, in-flight `InsertEvent(ctx, ...)` calls are immediately cancelled, queued `mempubsub` messages are never drained, and `Subscribe` returns `nil` at `:188` without calling `wg.Wait()` (note the comment at `:147` says `"Break out of the loop and wait for all existing functions to complete."`).
    - *(Secondary observation, `[reproduced]` under `-ENOSPC` / `[code-reading]` at `pkg/pubsub/broker.go:169-179`: when `run(ctx, *m)` returns an error — e.g. SQLite `ENOSPC` / DB failure — the error is never logged, only silently NACKed in memory, and lost on shutdown.)*
 
 ### Reproduction (`[reproduced]` on Official `inngest v1.57.0`)
-- **Command:** `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir /mnt/data/inngest --event-key test --signing-key <64-hex>`
-- **Bug run (`wait_persisted_ms: 0`):** Send 5 events (`POST /e/test` -> all `5/5` return `HTTP 200 OK` with valid event IDs; also reproduced with `10/10` events), immediately send clean `SIGTERM` (process exits `0`), reboot into a fresh VM, query `GET /v1/events`: **`0/5` (`0/10`) acknowledged events exist** (`main.db` `events` table has `0` rows).
-- **Settled control run (identical binary/flags, waiting for `GET /v1/events` persistence before `SIGTERM`):** **`5/5` events recovered cleanly** (0 false positives).
+- **Command:** `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir <dir> --event-key <key> --signing-key <key>`
+- **QEMU/NBD guest run (`wait_persisted_ms: 0`, `KeepAllUnflushed`):** Send 5 events (`POST /e/<key>` -> all `5/5` return `HTTP 200 OK`), immediately send clean `SIGTERM` (exits `0`), reboot into a fresh VM, query `GET /v1/events`: **`0/5` acknowledged events exist** (`main.db` `events` table has `0` rows).
+- **Standalone Linux host check:** Same binary/flags on local `/tmp` SQLite dir sending 10 events -> immediate `SIGTERM` -> restart -> **`0/10` events recovered**.
+- **Settled control (QEMU/NBD guest, waiting for `GET /v1/events` persistence before `SIGTERM`):** **`5/5` events recovered cleanly** (0 false positives).
 
 ### Suggested Fix (Sketch)
 1. Pass a bounded shutdown-drain context (detached from the incoming-receive cancellation `ctx`, e.g. `context.WithoutCancel(ctx)` with a graceful shutdown timeout) to `run(...)` in `pkg/pubsub/broker.go:169`, drain buffered `mempubsub` items before stopping, and call `wg.Wait()` before returning from `Subscribe`.
@@ -363,10 +372,18 @@ Additionally, even if `singleNodeServiceOpts` is re-wired (`[code-reading]`):
 - `inMemoryRedisClients()` (`pkg/devserver/redis.go:87-120`) creates **separate** `miniredis` servers for `sharded`, `unsharded`, `connect`, and `realtime`.
 - `devserver.redisClient` is wired solely to `p.Clients.unsharded` (`pkg/devserver/service.go:85`), so `exportRedisSnapshot()` (`pkg/devserver/service.go:472-520`) only snapshots `unsharded` and would miss `p.Clients.sharded` (`FunctionRunStateClient`, which stores memoized step results and run state).
 
-### Live Reproduction (`[reproduced]` on Official `inngest v1.57.0`)
-Running `inngest start --no-ui --host 127.0.0.1 --port 8288 --sqlite-dir /mnt/data/inngest --event-key test --signing-key <64-hex>` with a registered SDK function (`idempotency: "event.data.idem_key"`) executing `step.run("side-effect")` + `step.sleep("wait", "4s")` + `step.run("after-sleep")`:
-1. **Orphaned durable `step.sleep` across clean `SIGTERM`:** Trigger event -> `step.run("side-effect")` completes (`count=1`) and function enters `step.sleep("4s")`. Send clean `SIGTERM` (exits `0`, `KeepAllUnflushed` retaining all disk writes), restart `inngest start` on the same `--sqlite-dir`, and wait `10s`: `step.run("after-sleep")` **never executes** (permanently orphaned, even though the event and initial run exist in SQLite).
-2. **Broken `idempotency` across clean `SIGTERM`:** Trigger event with `idem_key="k1"` -> completes (`side-effect count=1`). Send clean `SIGTERM`, restart `inngest start` on the same `--sqlite-dir`, and re-send the identical event with `idem_key="k1"`: Inngest executes the function a **second time** (`side-effect count=2`), violating the configured idempotency key.
+### Live Reproduction (`[reproduced]` via Host-Side A/B on Official `inngest v1.57.0`)
+Running `inngest start --no-ui --host 127.0.0.1 --port 18293 --sqlite-dir <dir> --event-key <32-hex> --signing-key <32-hex>` on Linux with a minimal local HTTP SDK callback registered via `POST /fn/register` defining two functions:
+- `idemp-charge`: `idempotency: "event.data.order_id"` on `billing/charge`
+- `sleep-wf`: on `agent/run`, returns HTTP `206` `[{"id":"wait-step","op":"Sleep","name":"2s","opts":{"duration":"2s"}}]` on first call and records completion when invoked with `wait-step` in `steps`
+
+Sequence:
+1. Send `billing/charge` twice with `order_id="ORD-999"` before restart -> pre-restart deduplication works (`idemp-charge` executes **1** time).
+2. Send `agent/run` (`WF-1`) -> first step executes and schedules the `2s` sleep (`sleep(0.8s)`).
+3. Send clean `SIGTERM` to `inngest start`, wait for exit, and restart `inngest start` pointing to the same `--sqlite-dir`.
+4. Send `billing/charge` again with the **same** `order_id="ORD-999"` and wait `3s`:
+   - **Broken `idempotency`:** `idemp-charge` executes a **second time** for `ORD-999`.
+   - **Orphaned `Sleep`:** `sleep-wf` never resumes after the `2s` sleep (`completed_sleep_wf` never fires).
 
 ### Suggested Fix (Sketch)
 1. Either restore `SingleNodeServiceOpts` initialization (with a non-nil `PersistenceInterval` and `snapshotLock`) when `inngest start` runs without `--redis-uri` — AND extend `exportRedisSnapshot` / restore to cover **both** `p.Clients.unsharded` and `p.Clients.sharded` (or unify them onto one `miniredis` instance in single-node mode) —

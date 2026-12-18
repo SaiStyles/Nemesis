@@ -1046,7 +1046,7 @@ pub fn render_http_gate_markdown(report: &HttpGateReport, config_path: &Path) ->
         md.push_str(&format!("   `{repro_cmd}`\n"));
         md.push_str("2. Inspect the recorded fault schedule & NBD barriers:\n");
         md.push_str(&format!("   `nemesis inspect {seed}`\n"));
-        md.push_str("3. Patch the bug, rebuild your binary or container tarball, and verify the fix end-to-end (`exit 0` = fixed, `exit 2` = still buggy; do **not** pass `--exact-disk` when verifying a write-path fix):\n");
+        md.push_str("3. Patch the bug, rebuild your binary or container tarball, and run a best-effort end-to-end fix check (`exit 0` = no violation on replay, `exit 2` = still buggy, `exit 3` = inconclusive; do **not** pass `--exact-disk` when verifying a write-path fix):\n");
         md.push_str(&format!(
             "   `nemesis replay {seed} --binary <patched-binary>` (or `--image <patched-app.tar>`)\n"
         ));

@@ -1,0 +1,44 @@
+Third-Party Software Notices for Nemesis Release Assets
+=======================================================
+
+Nemesis itself is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The prebuilt `nemesis-guest-core-*.tar.zst` archive redistributes unmodified
+upstream binaries extracted from pinned Alpine Linux v3.25.1 x86_64 packages
+(exact SHA-256 checksums and build steps are recorded in `scripts/build-guest.sh`):
+
+1. Linux kernel (`linux-virt 7.3.9-r0`, `vmlinuz-virt` and `.ko` modules)
+   - License: GPL-2.0-only
+   - Source: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+   - Alpine packaging: https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.25-stable/main/linux-virt
+
+2. Alpine minirootfs (`alpine-minirootfs-3.25.1-x86_64`, including BusyBox and musl)
+   - BusyBox: GPL-2.0-only (https://busybox.net/downloads/)
+   - musl libc: MIT (https://musl.libc.org/)
+   - Alpine packaging: https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.25-stable
+
+3. e2fsprogs (`e2fsprogs`, `e2fsprogs-extra`, `e2fsprogs-libs`, `libcom_err` `1.47.4-r0`)
+   - License: GPL-2.0-or-later / LGPL-2.0-or-later / MIT
+   - Source: https://git.kernel.org/pub/scm/fs/ext2/e2fsprogs.git
+
+4. erofs-utils (`erofs-utils 1.9.4-r1`, `mkfs.erofs`)
+   - License: GPL-2.0-or-later OR Apache-2.0
+   - Source: https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git
+
+5. SQLite (`sqlite 3.54.1-r1`)
+   - License: Public Domain (blessing)
+   - Source: https://www.sqlite.org/download.html
+
+6. Supporting runtime libraries (Alpine v3.25.1 x86_64):
+   - `readline 8.3.3-r1`: GPL-3.0-or-later (https://ftp.gnu.org/gnu/readline/)
+   - `libncursesw` / `ncurses-terminfo-base 6.6_p20261114-r0`: MIT (https://invisible-island.net/ncurses/)
+   - `libblkid` / `libuuid 2.42.4-r3` (`util-linux`): LGPL-2.1-or-later / BSD-3-Clause (https://github.com/util-linux/util-linux)
+   - `libeconf 0.8.8-r0`: MIT (https://github.com/openSUSE/libeconf)
+   - `libgcc` / `libstdc++ 15.2.0-r9`: GPL-3.0-or-later WITH GCC-exception-3.1 (https://gcc.gnu.org/)
+   - `lz4-libs 1.10.0-r1`: BSD-2-Clause (https://github.com/lz4/lz4)
+   - `zlib 1.4-r0`: Zlib (https://github.com/madler/zlib)
+
+Complete corresponding source code for all Alpine Linux v3.25.1 packages is
+available via Alpine Linux mirrors and `aports` (`3.25-stable`):
+https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.25-stable
+https://dl-cdn.alpinelinux.org/alpine/v3.25/

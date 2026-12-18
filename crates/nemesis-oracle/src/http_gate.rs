@@ -2104,7 +2104,7 @@ async fn run_http_service_gate_inner(
         } else if srv_store.volatile_bytes_evicted() > 0 {
             live_budget_exceeded = true;
             inconclusive_reason = Some(format!(
-                "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+                "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
                 srv_store.volatile_bytes_evicted()
             ));
         }
@@ -2432,7 +2432,7 @@ async fn run_http_service_gate_inner(
     } else if srv_store.volatile_bytes_evicted() > 0 {
         any_budget_exceeded = true;
         inconclusive_reason = Some(format!(
-            "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+            "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
             srv_store.volatile_bytes_evicted()
         ));
     } else if let Some(rt) = replay_target {
@@ -3037,6 +3037,21 @@ pub async fn replay_http_service_seed(
 
     let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
+    // Refuse cross-accelerator verify-fix on `barrier_flush_*` seeds (KVM samples up to 12 barriers
+    // while TCG samples 2, so timing/sampling drift can hide an unfixed bug -> `P1-1`).
+    if expect_barrier_phase && seed.accel.is_tcg() != accel.is_tcg() {
+        return Ok(HttpReplayResult {
+            reproduced_failure: false,
+            kinds_match: false,
+            inconclusive: true,
+            inconclusive_reason: Some(format!(
+                "seed failed at {} under {:?} but replay is running under {:?} (KVM vs TCG barrier sampling mismatch); re-run on matching accelerator or use --exact-disk",
+                seed.expected_failure.phase, seed.accel, accel
+            )),
+            wall_ms: start.elapsed().as_millis() as u64,
+            violations: Vec::new(),
+        });
+    }
     let replay_target = HttpReplayTarget {
         barrier_flush: if expect_barrier_phase {
             seed.expected_failure.failing_barrier_flush
@@ -3703,7 +3718,7 @@ async fn run_webhook_http_gate(
         } else if srv_store.volatile_bytes_evicted() > 0 {
             live_inconclusive = true;
             inconclusive_reason = Some(format!(
-                "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+                "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
                 srv_store.volatile_bytes_evicted()
             ));
         }
@@ -4005,7 +4020,7 @@ async fn run_webhook_http_gate(
     } else if srv_store.volatile_bytes_evicted() > 0 {
         any_inconc = true;
         inconclusive_reason = Some(format!(
-            "NBD evicted {} volatile write bytes (exceeded 64 MiB volatile cap) — refusing incomplete PASS",
+            "NBD evicted {} volatile write bytes (exceeded 128 MiB volatile cap) — refusing incomplete PASS",
             srv_store.volatile_bytes_evicted()
         ));
     } else if let Some(rt) = replay_target {

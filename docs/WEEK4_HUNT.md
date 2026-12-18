@@ -4,19 +4,16 @@ All experiments below were executed **100% rootless** on this host (`Linux x86_6
 
 ---
 
-## 1. Turso `v0.8.4` (`turso_core`) Checkpoint `EIO` Corruption — Independently Confirming `#12816` & `#11877`
+## 1. Turso `v0.8.4` (`turso_core`) Checkpoint `EIO` Testing & PR `#12816` Verification (With Linux `7.3.9` ext4 `Uninit` Caveat)
 
-- **Target:** `turso_core 0.8.4` (official crates.io release; also tested directly against open PR `#12816` head commit `5cc25a381907` / `turso_core 0.9.0-pre.7`).
-- **Upstream Tracking & Live Verification on PR `#12816` (`5cc25a381907`):**
-  - Open unmerged PRs **`tursodatabase/turso#12816`** (moving `restart_log_after_checkpoint` into `CheckpointPhase::RestartLog` after `SyncDbFile`), **`#11877`** (`PRAGMA wal_checkpoint` converting `EIO` into a SQL `busy=1` row at `vdbe/execute.rs:679-686`), and **`#12821`** already track checkpoint `fsync` error handling upstream.
-  - **PR `#12816` confirmed fixed for single-attempt explicit `TRUNCATE`:** Sweeping 1-shot block `EIO` across writes `10..=45` on `5cc25a381907` (`retry_checkpoint_on_err=false`) produced **`0/36` corruptions** (see [WEEK5_DISCLOSURES.md](WEEK5_DISCLOSURES.md)).
-  - **Separate `[code-reading]` observations on `5cc25a381907`:** `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) logs and discards `SyncDbFile` errors, and four checkpoint/WAL sync completions (`pager.rs:5482-5511`, `wal.rs:5140-5144`, `wal.rs:5444-5455`, `mvcc/database/checkpoint.rs:3394-3431`) do not check `PRAGMA data_sync_retry = OFF` (`core/database.rs:3092`). *(Note: during retry testing on Linux `7.3.9-0-virt` ext4 we also observed a separate kernel-level behavior where ext4 left unwritten extents flagged `Uninit` after a prior writeback `EIO` even when rewritten and flushed; see [WEEK5_DISCLOSURES.md](WEEK5_DISCLOSURES.md).)*
-- **Configuration (`v0.8.4` seed):** 100% durable defaults — `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);` (with `retry_checkpoint_on_err=true`).
-- **Failure Sequence on `v0.8.4`:**
-  1. Nemesis injects a **single 1-shot NBD `EIO`** on write `#21` (`offset 6529024, len 16384` = pages 2–5 of `turso.db`) during `PRAGMA wal_checkpoint(TRUNCATE)`.
-  2. Linux ext4 records the writeback error in `errseq_t`, marks the failed page-cache folios clean while leaving the underlying disk extents unwritten/zeroed, and returns `EIO` from `fsync(turso.db)`.
-  3. On `v0.8.4`, `wal.checkpoint` restarts the log before `SyncDbFile` succeeds and leaves the connection alive. When the caller retries `PRAGMA wal_checkpoint(TRUNCATE)`, `fsync(turso.db)` returns `0`, `turso.db-wal` is truncated to `0` bytes, and all `4/4` writes were acknowledged.
-  4. Rebooting into a fresh VM yields **`Corrupt database: Invalid page type: 0`** and **`4/4` acknowledged writes permanently lost** — with **`volatile_ops_total = 0`**.
+- **Target:** `turso_core 0.8.4` (official crates.io release) and open PR `#12816` head commit `5cc25a381907` (`turso_core 0.9.0-pre.7`).
+- **PR `#12816` Verification (`retry_checkpoint_on_err=false`):**
+  - Open unmerged PRs **`tursodatabase/turso#12816`** (moving `restart_log_after_checkpoint` into `CheckpointPhase::RestartLog` after `SyncDbFile`), **`#11877`**, and **`#12821`** track checkpoint `fsync` error handling upstream.
+  - Sweeping single-shot block `EIO` across writes `10..=45` on PR `#12816` (`5cc25a381907`) with `retry_checkpoint_on_err=false` produced **`0/36` corruptions** (see [WEEK5_DISCLOSURES.md](WEEK5_DISCLOSURES.md)).
+  - Separate `[code-reading]` observations on `5cc25a381907`: `CommitState::AutoCheckpoint` (`core/storage/pager.rs:3578-3597`) logs and discards `SyncDbFile` errors, and four checkpoint/WAL sync completions (`pager.rs:5482-5511`, `wal.rs:5140-5144`, `wal.rs:5444-5455`, `mvcc/database/checkpoint.rs:3394-3431`) do not check `PRAGMA data_sync_retry = OFF` (`core/database.rs:3092`).
+- **Important Forensics Caveat on `turso-0.8.4-checkpoint-fsyncgate-eio.seed` (`retry_checkpoint_on_err=true`):**
+  - The committed `v0.8.4` seed runs with `retry_checkpoint_on_err=true` and `fail_write_at=21`, producing `Corrupt database: Invalid page type: 0` (`digest_sha256 = 4d495c8c54ef7506`, pages 2–5 reading zero after fresh-VM reboot).
+  - Subsequent physical-block SHA-256 forensics on PR `#12816` head (`5cc25a381907`) showed the exact same failure digest (`4d495c8c54ef7506`) even after Turso rewrote and flushed the correct page bytes — because Linux `7.3.9-0-virt` `ext4` left rewritten extents flagged `Uninit` following an earlier writeback `EIO`. Consequently, this `retry=true` seed is confounded by that Linux `ext4` unwritten-extent behavior and is **not** attributed to Turso as an unfixed `fsyncgate` bug (kept in `docs/reproducers/` strictly as a regression fixture for `verify-week4.sh` and kernel-fault forensics).
 - **Byte-Level `debugfs` Verification:** `turso.db` = `28,672 B` (7 × 4 KiB pages): Page 1 has valid SQLite header magic `0x53`; **Pages 2, 3, 4, 5 are `0/4096` non-zero bytes (100% zeroed)**; Pages 6–7 contain data; `turso.db-wal` = `0 B`.
 - **Head-to-Head Control (`PostgreSQL 18.7`, `data_sync_retry=off`):** Under the exact same 1-shot NBD `EIO` during `CHECKPOINT` (`write #100`), PostgreSQL 18.7 immediately **PANICs** (`WARNING: terminating connection because of crash of another server process`), refusing to let a retry truncate WAL — textbook `fsyncgate` defense vs Turso's silent corruption.
 - **Reproducer (`1,931 B`):** [turso-0.8.4-checkpoint-fsyncgate-eio.seed](reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed)
@@ -50,7 +47,7 @@ Unmodified static musl Rust + `redb 5.0.1` HTTP/1.1 Payment Ledger API (`ledger-
 
 | Target (Pinned Version) | Modes / Faults Tested | States / Probes | Result | Notes |
 | :--- | :--- | ---: | :--- | :--- |
-| **Turso (`turso_core 0.8.4`)** | WAL `FULL` + 1-shot `EIO` (`write #21`) + retry | Live + Exact KVM/TCG | **BUG in `v0.8.4` (confirms open PR `#12816`, verified `0/36` on `5cc25a38`)** | Silent page 2–5 zeroing + WAL truncation (`Invalid page type: 0`); 0-FP control PASS |
+| **Turso (`turso_core 0.8.4` / PR `#12816`)** | WAL `FULL` + 1-shot `EIO` (`retry=false` sweep on `5cc25a38`; `retry=true` seed) | `0/36` (`retry=false`); seed confounded by Linux `7.3.9` ext4 `Uninit` | **PR `#12816` verified (`0/36` on `retry=false`); `retry=true` seed confounded by ext4** | See caveat in §1 above & [WEEK5_DISCLOSURES.md](WEEK5_DISCLOSURES.md) |
 | **PostgreSQL `18.7-r1`** (`--data-checksums`) | `io_method=io_uring` barrier sweep + `--mix-deletes` + live `EIO` (`w#40..160`) + SeqScan/IndexScan cross-check | 33 barrier states + 5 EIO | **PASS (`0` FP)** | `33/33` `io_uring` crash states clean (`27.7s`); PANICs cleanly on `EIO w#100` (`data_sync_retry=off`) |
 | **Qdrant `v1.20.4`** (static musl) | `on_disk_payload` + `on_disk_vectors` + `io_uring` + live vector search + paginated scroll + `torn-4k` + `--nested-crash` + live `EIO` | 37 states + 8 EIO | **PASS (`0` FP)** | Sweep A `13/13` (`5.4s`), Sweep B `24/24` (`11.1s`, 12 nested recovery crashes), 8/8 EIO clean |
 | **Fjall `3.1.13`** | KV-separation barrier sweep | 151 states | **PASS (`0` FP)** | Zero corruption or lost writes |

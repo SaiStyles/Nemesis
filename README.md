@@ -6,7 +6,7 @@
 
 An open-source, rootless crash-consistency and chaos testing engine for unmodified Linux binaries, databases, and OCI containers.
 
-Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file that replays the exact failure in under two seconds on any Linux laptop or in GitHub Actions.
+Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file (plus an optional `.cow.json` crashed-disk sidecar) that replays the failure deterministically in seconds on any Linux laptop or in GitHub Actions.
 
 ## How it works
 
@@ -44,25 +44,37 @@ nemesis doctor
 nemesis init
 ```
 
-You can also drop the GitHub Action straight into `.github/workflows/nemesis-gate.yml`:
+Here is the container PR gate workflow that `nemesis init` generates in `.github/workflows/nemesis-gate.yml`:
 
 ```yaml
-name: Nemesis Crash Gate
-on: [pull_request]
+name: Nemesis Crash-Consistency Gate
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
-  crash-gate:
+  nemesis-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+      - name: Build container image (linux/amd64)
+        run: |
+          docker build --platform linux/amd64 -t my-app:nemesis .
+          docker save my-app:nemesis -o .nemesis-app.tar
+      - name: Run Nemesis Crash-Consistency Gate
+        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
         with:
           config: nemesis.toml
           accel: auto
-          version: v0.1.0
+          version: "v0.1.0"
+          comment: "true"
 ```
 
-When a PR fails, Nemesis posts a sticky PR comment with the violation, attaches the `<5 KB` `bug.seed` (with secrets scrubbed), and lets you or a coding agent verify the fix in one command:
+When a PR fails, Nemesis posts a sticky PR comment with the violation, attaches the `<5 KB` `bug.seed` (with secrets scrubbed), and lets you or a coding agent run a best-effort fix check locally in one command (for full coverage, run `nemesis gate` before merging):
 
 ```bash
 docker save my-app:fixed | nemesis oci-import --name my-app-fixed
@@ -109,23 +121,22 @@ cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-l
 
 # Offline linearizability history check and seed inspection
 ./target/release/nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed
-./target/release/nemesis inspect docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed
+./target/release/nemesis inspect docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed
 ```
 
 </details>
 
 ## Real bugs found
 
-Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 10 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 restart durability bugs in Inngest `v1.57.0`.
+Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 9 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 clean-restart durability bugs in Inngest `v1.57.0`.
 
 | Target | What breaks | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
-| **Qdrant `v1.20.4`** | New finding: `Segment::flush_async` advances `flush_offset` before `view.flush()`, silently losing 4/4 acknowledged points after a 1-shot `EIO` | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
+| **Qdrant `v1.20.4`** | New finding: WAL `view.flush()` `EIO` is not treated as fatal (and `flush_offset` advances early), silently losing 4/4 acknowledged points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
 | **Prometheus TSDB `v3.17.0`** | New finding: `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
 | **Garage `v2.6.0`** | New finding: `Persister::save_async` uses `O_TRUNC` without temp/rename/`fsync`, wiping `cluster_layout` to v0 on `-ENOSPC` (HTTP 500 outage) | `1.49 s` / `3.04 s` | [seed](docs/reproducers/garage-2.6.0-persister-otrunc-enospc.seed) |
 | **Meilisearch `v1.60.2`** | New finding: index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
 | **Weaviate `v1.41.3`** | New finding: `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
-| **Turso `v0.8.4`** | Confirms open PR [`#12816`](https://github.com/tursodatabase/turso/pull/12816) (verified `0/36` single-attempt `TRUNCATE` failures on `5cc25a38`) and notes `data_sync_retry=off` / `AutoCheckpoint` gaps by code reading | `402 ms` / `819 ms` | [seed](docs/reproducers/turso-0.8.4-checkpoint-fsyncgate-eio.seed) |
 | **DuckDB `v2.0.1`** | Broken in `v2.0.1` ([`#27837`](https://github.com/duckdb/duckdb/issues/27837), fixed on `main`): in-place Block-0 overwrite corruption under 4 KiB torn writes | `494 ms` / `1.07 s` | [seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
 | **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
 | **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |

@@ -115,15 +115,18 @@ jobs:
           mkdir -p "$DIST" "$STAGE/bin" "$STAGE/guest-core/guest" "$STAGE/guest-core/host-tools"
 
           cp target/x86_64-unknown-linux-musl/release/nemesis "$STAGE/bin/nemesis"
+          cp LICENSE "$STAGE/bin/LICENSE"
           chmod 0755 "$STAGE/bin/nemesis"
           tar --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
-            -C "$STAGE/bin" -cf - nemesis | zstd -19 -T0 -o "$DIST/nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
+            -C "$STAGE/bin" -cf - nemesis LICENSE | zstd -19 -T0 -o "$DIST/nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
 
           cp .nemesis-cache/guest/vmlinuz-virt "$STAGE/guest-core/guest/"
           cp .nemesis-cache/guest/initramfs.cpio "$STAGE/guest-core/guest/"
           cp .nemesis-cache/guest/base-ext4-32m.img "$STAGE/guest-core/guest/"
           cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
           cp -a .nemesis-cache/host-tools/. "$STAGE/guest-core/host-tools/"
+          cp LICENSE "$STAGE/guest-core/LICENSE"
+          cp THIRD_PARTY_NOTICES.txt "$STAGE/guest-core/THIRD_PARTY_NOTICES.txt"
           tar --sparse --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
             -C "$STAGE/guest-core" -cf - . | zstd -19 -T0 -o "$DIST/nemesis-guest-core-${TAG}.tar.zst"
 
@@ -164,7 +167,7 @@ jobs:
             fi
             printf '%s\n' "$MATCHED" | sha256sum -c -
           )
-          tar --zstd -xf "$TMP/${CLI_TAR}" -C "$BIN_DIR"
+          tar --zstd -xf "$TMP/${CLI_TAR}" -C "$BIN_DIR" nemesis
           chmod 0755 "$BIN_DIR/nemesis"
           tar --zstd -xf "$TMP/${GUEST_TAR}" -C "$CACHE_DIR"
           printf '%s\n' "$TAG" > "$CACHE_DIR/.nemesis-release-version"
