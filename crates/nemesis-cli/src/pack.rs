@@ -4,6 +4,7 @@ use nemesis_oracle::{
     compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, FsType, HttpEndpointsSpec,
     HttpFaultsSpec, HttpSidecarSpec, HttpWebhookWorkloadSpec,
 };
+use nemesis_vm::{MockCallMatcher, MockFaultSpec, MockRuleSpec, MockServerSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,9 +122,361 @@ pub struct TomlService {
     pub size_mb: Option<u64>,
     #[serde(default)]
     pub sidecars: Vec<HttpSidecarSpec>,
+    /// Declarative guest loopback HTTP/1.1 + SSE chaos mock servers (`[[service.mocks]]`).
+    #[serde(default)]
+    pub mocks: Vec<TomlMockServer>,
     /// Data filesystem type (`ext4` default, or `xfs`).
     #[serde(default)]
     pub fs: FsType,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TomlMockServer {
+    pub name: String,
+    /// Optional pure-data preset (`"stripe"`, `"openai-sse"`, `"anthropic-sse"`) expanding into
+    /// generic [`MockRuleSpec`] entries (custom `rules` run first and can inject faults/overrides).
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub side_effect: Option<bool>,
+    #[serde(default)]
+    pub dedup_by_effect_id: Option<bool>,
+    #[serde(default)]
+    pub effect_id_header: Option<String>,
+    #[serde(default)]
+    pub effect_id_json: Option<String>,
+    #[serde(default = "default_mock_status_404")]
+    pub default_status: u16,
+    #[serde(default)]
+    pub rules: Vec<TomlMockRule>,
+}
+
+fn default_mock_status_404() -> u16 {
+    404
+}
+
+fn default_mock_star() -> String {
+    "*".to_string()
+}
+
+fn default_mock_200() -> u16 {
+    200
+}
+
+fn default_mock_on_call() -> String {
+    "all".to_string()
+}
+
+fn default_mock_fault() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TomlMockRule {
+    pub id: String,
+    #[serde(default = "default_mock_star")]
+    pub method: String,
+    #[serde(default = "default_mock_star")]
+    pub path: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json_match: BTreeMap<String, String>,
+    /// `"all" | "first" | "nth:N" | "every:N" | "range:A..=B"`
+    #[serde(default = "default_mock_on_call")]
+    pub on_call: String,
+    #[serde(default = "default_mock_200")]
+    pub status: u16,
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub sse_chunks: Vec<String>,
+    #[serde(default)]
+    pub commit_before_fault: bool,
+    /// `"none" | "status:C" | "delay_ms:M" | "timeout_hang" | "reset_before_headers" | "drop_after_bytes:N" | "sse_drop_after_chunk:N"`
+    #[serde(default = "default_mock_fault")]
+    pub fault: String,
+}
+
+pub fn parse_mock_call_matcher(raw: &str) -> Result<MockCallMatcher> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "all" {
+        return Ok(MockCallMatcher::All);
+    }
+    if s == "first" {
+        return Ok(MockCallMatcher::First);
+    }
+    if let Some(rest) = s.strip_prefix("nth:") {
+        let n: u64 = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid on_call {raw:?}"))?;
+        if n == 0 {
+            bail!("on_call {raw:?} must be >= 1");
+        }
+        return Ok(MockCallMatcher::Nth { n });
+    }
+    if let Some(rest) = s.strip_prefix("every:") {
+        let n: u64 = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid on_call {raw:?}"))?;
+        if n == 0 {
+            bail!("on_call {raw:?} must be >= 1");
+        }
+        return Ok(MockCallMatcher::Every { n });
+    }
+    if let Some(rest) = s.strip_prefix("range:") {
+        let (a_s, b_s) = rest
+            .split_once("..=")
+            .ok_or_else(|| anyhow::anyhow!("invalid range syntax in on_call {raw:?} (expected range:A..=B)"))?;
+        let start: u64 = a_s.trim().parse().with_context(|| format!("invalid range start in {raw:?}"))?;
+        let end: u64 = b_s.trim().parse().with_context(|| format!("invalid range end in {raw:?}"))?;
+        if start == 0 || end < start {
+            bail!("invalid range bounds in on_call {raw:?} (must satisfy 1 <= A <= B)");
+        }
+        return Ok(MockCallMatcher::Range { start, end });
+    }
+    bail!("unsupported mock rule on_call {raw:?} (expected all|first|nth:N|every:N|range:A..=B)")
+}
+
+pub fn parse_mock_fault_spec(raw: &str) -> Result<MockFaultSpec> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" {
+        return Ok(MockFaultSpec::None);
+    }
+    if s == "timeout_hang" {
+        return Ok(MockFaultSpec::TimeoutHang);
+    }
+    if s == "reset_before_headers" {
+        return Ok(MockFaultSpec::ResetBeforeHeaders);
+    }
+    if let Some(rest) = s.strip_prefix("status:") {
+        let code: u16 = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid mock fault {raw:?}"))?;
+        return Ok(MockFaultSpec::Status { code });
+    }
+    if let Some(rest) = s.strip_prefix("delay_ms:") {
+        let ms: u64 = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid mock fault {raw:?}"))?;
+        return Ok(MockFaultSpec::DelayMs { ms });
+    }
+    if let Some(rest) = s.strip_prefix("drop_after_bytes:") {
+        let bytes: usize = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid mock fault {raw:?}"))?;
+        return Ok(MockFaultSpec::DropAfterBytes { bytes });
+    }
+    if let Some(rest) = s.strip_prefix("sse_drop_after_chunk:") {
+        let chunk: usize = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid mock fault {raw:?}"))?;
+        if chunk == 0 {
+            bail!("sse_drop_after_chunk must be >= 1 (got {raw:?})");
+        }
+        return Ok(MockFaultSpec::SseDropAfterChunk { chunk });
+    }
+    bail!(
+        "unsupported mock rule fault {raw:?} (expected none|status:C|delay_ms:M|timeout_hang|reset_before_headers|drop_after_bytes:N|sse_drop_after_chunk:N)"
+    )
+}
+
+/// Expand a `[[service.mocks]]` TOML entry (including optional pure-data `preset`) into a
+/// 100% generic [`MockServerSpec`]. Custom rules evaluate before preset fallback rules.
+pub fn expand_toml_mock_server(raw: &TomlMockServer) -> Result<MockServerSpec> {
+    validate_target_name(&raw.name)?;
+    let mut rules: Vec<MockRuleSpec> = Vec::with_capacity(raw.rules.len() + 4);
+    for r in &raw.rules {
+        rules.push(MockRuleSpec {
+            id: r.id.clone(),
+            method: r.method.clone(),
+            path: r.path.clone(),
+            headers: r.headers.clone(),
+            json_match: r.json_match.clone(),
+            on_call: parse_mock_call_matcher(&r.on_call)?,
+            status: r.status,
+            response_headers: r.response_headers.clone(),
+            body: r.body.clone(),
+            sse_chunks: r.sse_chunks.clone(),
+            commit_before_fault: r.commit_before_fault,
+            fault: parse_mock_fault_spec(&r.fault)?,
+        });
+    }
+
+    let mut hosts = raw.hosts.clone();
+    let mut side_effect = raw.side_effect;
+    let mut dedup_by_effect_id = raw.dedup_by_effect_id;
+    let mut effect_id_header = raw.effect_id_header.clone();
+
+    if let Some(preset_raw) = raw.preset.as_deref() {
+        match preset_raw.trim().to_ascii_lowercase().as_str() {
+            "stripe" => {
+                if hosts.is_empty() {
+                    hosts.push("api.stripe.com".to_string());
+                }
+                side_effect.get_or_insert(true);
+                dedup_by_effect_id.get_or_insert(true);
+                if effect_id_header.is_none() {
+                    effect_id_header = Some("Idempotency-Key".to_string());
+                }
+                for (id, path, prefix, obj) in [
+                    ("preset_stripe_charges", "/v1/charges*", "ch", "charge"),
+                    (
+                        "preset_stripe_payment_intents",
+                        "/v1/payment_intents*",
+                        "pi",
+                        "payment_intent",
+                    ),
+                    ("preset_stripe_refunds", "/v1/refunds*", "re", "refund"),
+                ] {
+                    rules.push(MockRuleSpec {
+                        id: id.to_string(),
+                        method: "POST".to_string(),
+                        path: path.to_string(),
+                        headers: BTreeMap::new(),
+                        json_match: BTreeMap::new(),
+                        on_call: MockCallMatcher::All,
+                        status: 200,
+                        response_headers: BTreeMap::new(),
+                        body: format!(
+                            r#"{{"id":"{prefix}_{{{{seq}}}}","object":"{obj}","status":"succeeded","idempotency_key":"{{{{effect_id}}}}"}}"#
+                        ),
+                        sse_chunks: Vec::new(),
+                        commit_before_fault: false,
+                        fault: MockFaultSpec::None,
+                    });
+                }
+            }
+            "openai-sse" => {
+                if hosts.is_empty() {
+                    hosts.push("api.openai.com".to_string());
+                }
+                side_effect.get_or_insert(true);
+                if effect_id_header.is_none() {
+                    effect_id_header = Some("X-Request-ID".to_string());
+                }
+                let mut stream_match = BTreeMap::new();
+                stream_match.insert("stream".to_string(), "true".to_string());
+                rules.push(MockRuleSpec {
+                    id: "preset_openai_chat_sse".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions*".to_string(),
+                    headers: BTreeMap::new(),
+                    json_match: stream_match,
+                    on_call: MockCallMatcher::All,
+                    status: 200,
+                    response_headers: BTreeMap::new(),
+                    body: String::new(),
+                    sse_chunks: vec![
+                        "data: {\"id\":\"chatcmpl-{{seq}}\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".to_string(),
+                        "data: [DONE]\n\n".to_string(),
+                    ],
+                    commit_before_fault: false,
+                    fault: MockFaultSpec::None,
+                });
+                rules.push(MockRuleSpec {
+                    id: "preset_openai_chat_ok".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions*".to_string(),
+                    headers: BTreeMap::new(),
+                    json_match: BTreeMap::new(),
+                    on_call: MockCallMatcher::All,
+                    status: 200,
+                    response_headers: BTreeMap::new(),
+                    body: r#"{"id":"chatcmpl-{{seq}}","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"total_tokens":16}}"#.to_string(),
+                    sse_chunks: Vec::new(),
+                    commit_before_fault: false,
+                    fault: MockFaultSpec::None,
+                });
+                rules.push(MockRuleSpec {
+                    id: "preset_openai_responses_ok".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/responses*".to_string(),
+                    headers: BTreeMap::new(),
+                    json_match: BTreeMap::new(),
+                    on_call: MockCallMatcher::All,
+                    status: 200,
+                    response_headers: BTreeMap::new(),
+                    body: r#"{"id":"resp_{{seq}}","status":"completed","output_text":"ok"}"#.to_string(),
+                    sse_chunks: Vec::new(),
+                    commit_before_fault: false,
+                    fault: MockFaultSpec::None,
+                });
+            }
+            "anthropic-sse" => {
+                if hosts.is_empty() {
+                    hosts.push("api.anthropic.com".to_string());
+                }
+                side_effect.get_or_insert(true);
+                if effect_id_header.is_none() {
+                    effect_id_header = Some("X-Request-ID".to_string());
+                }
+                let mut stream_match = BTreeMap::new();
+                stream_match.insert("stream".to_string(), "true".to_string());
+                rules.push(MockRuleSpec {
+                    id: "preset_anthropic_messages_sse".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages*".to_string(),
+                    headers: BTreeMap::new(),
+                    json_match: stream_match,
+                    on_call: MockCallMatcher::All,
+                    status: 200,
+                    response_headers: BTreeMap::new(),
+                    body: String::new(),
+                    sse_chunks: vec![
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_{{seq}}\"}}\n\n".to_string(),
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n".to_string(),
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+                    ],
+                    commit_before_fault: false,
+                    fault: MockFaultSpec::None,
+                });
+                rules.push(MockRuleSpec {
+                    id: "preset_anthropic_messages_ok".to_string(),
+                    method: "POST".to_string(),
+                    path: "/v1/messages*".to_string(),
+                    headers: BTreeMap::new(),
+                    json_match: BTreeMap::new(),
+                    on_call: MockCallMatcher::All,
+                    status: 200,
+                    response_headers: BTreeMap::new(),
+                    body: r#"{"id":"msg_{{seq}}","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}"#.to_string(),
+                    sse_chunks: Vec::new(),
+                    commit_before_fault: false,
+                    fault: MockFaultSpec::None,
+                });
+            }
+            other => {
+                bail!(
+                    "unsupported [[service.mocks]] preset {other:?} (supported: \"stripe\", \"openai-sse\", \"anthropic-sse\")"
+                );
+            }
+        }
+    }
+
+    Ok(MockServerSpec {
+        name: raw.name.clone(),
+        port: raw.port,
+        hosts,
+        side_effect: side_effect.unwrap_or(false),
+        dedup_by_effect_id: dedup_by_effect_id.unwrap_or(false),
+        effect_id_header,
+        effect_id_json: raw.effect_id_json.clone(),
+        default_status: raw.default_status,
+        rules,
+    })
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -269,28 +622,41 @@ impl NemesisToml {
     /// env/header values so `nemesis verify-fix --config` blocks reward-hacking config edits
     /// while permitting binary/image rebuilds and secret rotation.
     pub fn compute_canonical_config_sha256(&self) -> Result<String> {
-        let svc_inv = self.service.as_ref().map(|s| {
-            let mut header_keys: Vec<&str> = s.headers.keys().map(String::as_str).collect();
-            header_keys.sort_unstable();
-            let mut sidecar_names: Vec<&str> =
-                s.sidecars.iter().map(|sc| sc.name.as_str()).collect();
-            sidecar_names.sort_unstable();
-            let mut data_mounts = s.data_mounts.clone();
-            data_mounts.sort();
-            serde_json::json!({
-                "name": &s.name,
-                "port": s.port,
-                "health": &s.health,
-                "oneshot": s.oneshot,
-                "args": &s.args,
-                "data_mounts": data_mounts,
-                "setup_cmd": &s.setup_cmd,
-                "ready_cmd": &s.ready_cmd,
-                "header_keys": header_keys,
-                "sidecar_names": sidecar_names,
-                "fs": s.fs,
-            })
-        });
+        let svc_inv = match self.service.as_ref() {
+            Some(s) => {
+                let mut header_keys: Vec<&str> = s.headers.keys().map(String::as_str).collect();
+                header_keys.sort_unstable();
+                let mut sidecar_names: Vec<&str> =
+                    s.sidecars.iter().map(|sc| sc.name.as_str()).collect();
+                sidecar_names.sort_unstable();
+                let mut data_mounts = s.data_mounts.clone();
+                data_mounts.sort();
+                let mut expanded_mocks: Vec<MockServerSpec> = Vec::with_capacity(s.mocks.len());
+                for m in &s.mocks {
+                    expanded_mocks.push(expand_toml_mock_server(m)?);
+                }
+                let mut obj = serde_json::json!({
+                    "name": &s.name,
+                    "port": s.port,
+                    "health": &s.health,
+                    "oneshot": s.oneshot,
+                    "args": &s.args,
+                    "data_mounts": data_mounts,
+                    "setup_cmd": &s.setup_cmd,
+                    "ready_cmd": &s.ready_cmd,
+                    "header_keys": header_keys,
+                    "sidecar_names": sidecar_names,
+                    "fs": s.fs,
+                });
+                if !expanded_mocks.is_empty() {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("mocks".to_string(), serde_json::to_value(&expanded_mocks)?);
+                    }
+                }
+                Some(obj)
+            }
+            None => None,
+        };
         let target_inv = self.target.as_ref().map(|t| {
             serde_json::json!({
                 "name": &t.name,
@@ -1335,6 +1701,67 @@ torn_4k = true
             c1.compute_canonical_config_sha256()?,
             c3.compute_canonical_config_sha256()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mock_presets_expand_pure_data_rules_and_hash_lock_into_config_sha() -> Result<()> {
+        let toml_a = r#"
+[service]
+name = "agent-app"
+binary = "./app"
+oneshot = true
+
+[[service.mocks]]
+name = "stripe"
+preset = "stripe"
+
+[[service.mocks.rules]]
+id = "drop_first"
+method = "POST"
+path = "/v1/charges"
+on_call = "first"
+commit_before_fault = true
+fault = "drop_after_bytes:12"
+
+[[service.mocks]]
+name = "llm"
+preset = "openai-sse"
+
+[[service.mocks]]
+name = "claude"
+preset = "anthropic-sse"
+
+[workload.byo]
+workload_cmd = ["/mnt/tools/scripts/w.sh"]
+verify_cmd = ["/mnt/tools/scripts/v.sh"]
+"#;
+        let parsed: NemesisToml = toml::from_str(toml_a)?;
+        let svc = parsed.service.as_ref().unwrap();
+        assert_eq!(svc.mocks.len(), 3);
+        let stripe = expand_toml_mock_server(&svc.mocks[0])?;
+        assert!(stripe.side_effect && stripe.dedup_by_effect_id);
+        assert_eq!(stripe.hosts, vec!["api.stripe.com"]);
+        assert_eq!(stripe.rules[0].id, "drop_first");
+        assert!(matches!(
+            stripe.rules[0].fault,
+            MockFaultSpec::DropAfterBytes { bytes: 12 }
+        ));
+        assert!(stripe.rules.len() >= 4);
+
+        let openai = expand_toml_mock_server(&svc.mocks[1])?;
+        assert_eq!(openai.hosts, vec!["api.openai.com"]);
+        assert!(!openai.rules[0].sse_chunks.is_empty());
+
+        let anth = expand_toml_mock_server(&svc.mocks[2])?;
+        assert_eq!(anth.hosts, vec!["api.anthropic.com"]);
+        assert!(!anth.rules[0].sse_chunks.is_empty());
+
+        let sha_a = parsed.compute_canonical_config_sha256()?;
+        let toml_b = toml_a.replace("drop_after_bytes:12", "none");
+        let parsed_b: NemesisToml = toml::from_str(&toml_b)?;
+        let sha_b = parsed_b.compute_canonical_config_sha256()?;
+        assert_ne!(sha_a, sha_b);
         Ok(())
     }
 }

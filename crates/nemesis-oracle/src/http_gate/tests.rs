@@ -314,3 +314,218 @@ fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
     seed.byo_scripts_sha256 = Some("2".repeat(64));
     assert!(seed.validate_workload_hash().is_err());
 }
+
+#[test]
+fn mock_side_effect_oracle_catches_duplicate_orphan_phantom_and_anti_vacuity() {
+    use nemesis_protocol::{MockCallMatcher, MockFaultSpec, MockRuleSpec};
+    let spec = MockServerSpec {
+        name: "billing".into(),
+        port: 0,
+        hosts: vec!["api.stripe.com".into()],
+        side_effect: true,
+        dedup_by_effect_id: true,
+        effect_id_header: Some("Idempotency-Key".into()),
+        effect_id_json: None,
+        default_status: 404,
+        rules: vec![MockRuleSpec {
+            id: "drop1".into(),
+            method: "POST".into(),
+            path: "/v1/charges".into(),
+            headers: BTreeMap::new(),
+            json_match: BTreeMap::new(),
+            on_call: MockCallMatcher::First,
+            status: 200,
+            response_headers: BTreeMap::new(),
+            body: "{}".into(),
+            sse_chunks: vec![],
+            commit_before_fault: true,
+            fault: MockFaultSpec::DropAfterBytes { bytes: 8 },
+        }],
+    };
+    let rec = |seq: u64, eid: Option<&str>, committed: bool, dedup_hit: bool, marker: &str| {
+        MockEffectRecord {
+            seq,
+            mock: "billing".into(),
+            rule_id: "drop1".into(),
+            method: "POST".into(),
+            path: "/v1/charges".into(),
+            effect_id: eid.map(str::to_string),
+            dedup_hit,
+            committed,
+            status: 200,
+            fault_fired: seq == 1,
+            marker_id: Some(marker.into()),
+        }
+    };
+
+    // 1. Clean idempotent retry (dedup_hit=true, committed=false) + matching DB -> 0 violations
+    let ext_clean = vec![
+        rec(1, Some("k1"), true, false, "op0"),
+        rec(2, Some("k1"), false, true, "op0"),
+    ];
+    let db_clean = vec![DbCommittedEffect {
+        mock: "billing".into(),
+        effect_id: "k1".into(),
+    }];
+    assert!(evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_clean,
+        Some(&db_clean),
+        1,
+        "post_workload_cut",
+    )
+    .is_empty());
+
+    // 2. Duplicate named effect -> ExternalSideEffectDivergence
+    let ext_dup = vec![
+        rec(1, Some("k1"), true, false, "op0"),
+        rec(2, Some("k1"), true, false, "op0"),
+    ];
+    let v_dup = evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_dup,
+        Some(&db_clean),
+        2,
+        "post_workload_cut",
+    );
+    assert!(v_dup
+        .iter()
+        .any(|v| v.kind == ViolationKind::ExternalSideEffectDivergence
+            && v.message.contains("duplicate")));
+
+    // 3. Orphan (`commit_before_fault` + crash before DB commit -> missing from DB)
+    let v_orphan = evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_clean,
+        Some(&[]),
+        1,
+        "post_workload_cut",
+    );
+    assert!(v_orphan
+        .iter()
+        .any(|v| v.kind == ViolationKind::ExternalSideEffectDivergence
+            && v.message.contains("orphan")));
+
+    // 4. Phantom (recorded in DB, never committed externally)
+    let db_phantom = vec![
+        DbCommittedEffect {
+            mock: "billing".into(),
+            effect_id: "k1".into(),
+        },
+        DbCommittedEffect {
+            mock: "billing".into(),
+            effect_id: "k_ghost".into(),
+        },
+    ];
+    let v_ph = evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_clean,
+        Some(&db_phantom),
+        2,
+        "post_workload_cut",
+    );
+    assert!(v_ph
+        .iter()
+        .any(|v| v.kind == ViolationKind::ExternalSideEffectDivergence
+            && v.message.contains("phantom")));
+
+    // 5. Marker slicing keeps only effects at or before barrier marker
+    let order = vec!["op0".into(), "op1".into()];
+    let both = vec![
+        rec(1, Some("k1"), true, false, "op0"),
+        rec(2, Some("k2"), true, false, "op1"),
+    ];
+    let sliced = slice_effects_at_marker(&both, Some("op0"), &order);
+    assert_eq!(sliced.len(), 1);
+    assert_eq!(sliced[0].effect_id.as_deref(), Some("k1"));
+
+    // 6. Anti-vacuity sealed verdict blocks MOCK_UNUSED, MOCK_FAULT_NEVER_FIRED, MOCK_LOG_OVERFLOW
+    let base_cov = CoverageProof {
+        ops_attempted: 2,
+        ops_committed: 2,
+        nbd_writes_workload: 10,
+        barriers_captured: 2,
+        barriers_evaluated: 2,
+        crash_states_evaluated: 2,
+        canary_expected: true,
+        canary_passed: true,
+        receipt_read_verified: true,
+        mock_requests_total: 0,
+        mock_faults_fired: 0,
+        mock_log_dropped: 0,
+        ..Default::default()
+    };
+    let reqs = CoverageRequirements {
+        min_committed_ops: 1,
+        require_nbd_writes: true,
+        require_crash_states_evaluated: true,
+        require_mock_exercised: true,
+        require_mock_faults_fired: true,
+        ..Default::default()
+    };
+    let (v_unused, _) = TrialVerdict::finalize(
+        "m",
+        VmAccel::Kvm,
+        FsType::Ext4,
+        100,
+        None,
+        vec![],
+        None,
+        base_cov.clone(),
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    assert_eq!(v_unused.exit_code, 3);
+    assert!(v_unused
+        .inconclusive_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("MOCK_UNUSED"));
+
+    let mut no_fault = base_cov.clone();
+    no_fault.mock_requests_total = 3;
+    let (v_nf, _) = TrialVerdict::finalize(
+        "m",
+        VmAccel::Kvm,
+        FsType::Ext4,
+        100,
+        None,
+        vec![],
+        None,
+        no_fault,
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    assert_eq!(v_nf.exit_code, 3);
+    assert!(v_nf
+        .inconclusive_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("MOCK_FAULT_NEVER_FIRED"));
+
+    let mut overflow = base_cov;
+    overflow.mock_requests_total = 4096;
+    overflow.mock_faults_fired = 1;
+    overflow.mock_log_dropped = 5;
+    let (v_ov, _) = TrialVerdict::finalize(
+        "m",
+        VmAccel::Kvm,
+        FsType::Ext4,
+        100,
+        None,
+        vec![],
+        None,
+        overflow,
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    assert_eq!(v_ov.exit_code, 3);
+    assert!(v_ov
+        .inconclusive_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("MOCK_LOG_OVERFLOW"));
+}

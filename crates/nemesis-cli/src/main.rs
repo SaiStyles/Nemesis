@@ -3600,6 +3600,16 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     None
                 };
 
+                let mut resolved_mocks = Vec::with_capacity(svc_toml.mocks.len());
+                let mut seen_mock_names = std::collections::BTreeSet::new();
+                for tm in &svc_toml.mocks {
+                    let expanded = pack::expand_toml_mock_server(tm)?;
+                    if !seen_mock_names.insert(expanded.name.clone()) {
+                        bail!("duplicate [[service.mocks]] name {:?}", expanded.name);
+                    }
+                    resolved_mocks.push(expanded);
+                }
+
                 let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)
                     .with_context(|| {
                         format!(
@@ -3645,7 +3655,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
-                            mocks: Vec::new(),
+                            mocks: resolved_mocks,
                             erofs_img: None,
                             erofs_sha256: None,
                             working_dir: String::new(),
@@ -3709,7 +3719,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
-                            mocks: Vec::new(),
+                            mocks: resolved_mocks,
                             erofs_img: None,
                             erofs_sha256: None,
                             working_dir: String::new(),
@@ -3778,7 +3788,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
-                            mocks: Vec::new(),
+                            mocks: resolved_mocks,
                             erofs_img: Some(merged.erofs_img),
                             erofs_sha256: Some(merged.erofs_sha256),
                             working_dir: merged.working_dir,

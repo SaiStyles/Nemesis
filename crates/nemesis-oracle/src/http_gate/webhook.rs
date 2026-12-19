@@ -304,13 +304,14 @@ pub(super) async fn run_webhook_http_gate(
             MarkerFence::QuiesceInflight,
         )
         .await;
-        start_service_stack(
+        let _ = start_service_stack_with_mocks(
             &mut srv_vm,
             &cfg.service,
             &resolved_disks,
             cfg.accel,
             use_two_vm_net,
             true,
+            &[],
         )
         .await?;
 
@@ -1254,7 +1255,9 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
             return Ok(());
         }
 
-        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
+        if let Err(e) =
+            start_service_stack_with_mocks(&mut vm, svc, disks, accel, false, false, &[]).await
+        {
             if let Ok(fh) = vm.fs_health().await {
                 if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {

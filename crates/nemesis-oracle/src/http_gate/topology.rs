@@ -574,6 +574,21 @@ pub(super) fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
     hosts
 }
 
+pub(super) async fn start_service_stack_with_mocks(
+    vm: &mut RunningVm,
+    svc: &HttpServiceSpec,
+    disks: &ResolvedServiceDisks,
+    accel: VmAccel,
+    probe_net_ip: bool,
+    run_setup: bool,
+    seed_effects: &[MockEffectRecord],
+) -> Result<BTreeMap<String, String>> {
+    let endpoints = start_service_mocks(vm, &svc.mocks, seed_effects).await?;
+    let effective_svc = inject_mock_env_into_service(svc, &endpoints);
+    start_service_stack(vm, &effective_svc, disks, accel, probe_net_ip, run_setup).await?;
+    Ok(endpoints)
+}
+
 pub(super) async fn start_service_stack(
     vm: &mut RunningVm,
     svc: &HttpServiceSpec,

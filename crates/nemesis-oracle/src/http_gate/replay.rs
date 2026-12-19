@@ -109,6 +109,8 @@ pub async fn replay_http_service_seed_with_sidecars(
         let snap = patch.apply_to_base(effective_base_disk.as_ref().clone())?;
         let tmp = TempDirGuard::new("nemesis-http-exact")?;
         let (viols, inconclusive) = if let Some(byo) = &seed.byo {
+            let ops_att =
+                seed.exact_disk_byo_receipts.len() + seed.exact_disk_byo_ambiguous.len();
             let outcome = evaluate_byo_recovery_candidate(
                 assets,
                 &service,
@@ -123,6 +125,8 @@ pub async fn replay_http_service_seed_with_sidecars(
                 snap,
                 &seed.exact_disk_byo_receipts,
                 &seed.exact_disk_byo_ambiguous,
+                &seed.exact_disk_mock_effects,
+                ops_att,
                 &seed.expected_failure.phase,
             )
             .await?;

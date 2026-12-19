@@ -178,14 +178,15 @@ pub(super) async fn run_http_service_gate_inner(
             MarkerFence::QuiesceInflight,
         )
         .await;
-        // Start unmodified HTTP service + optional sidecars on Server VM 1.
-        start_service_stack(
+        // Start optional declarative loopback mocks + unmodified HTTP service + optional sidecars on Server VM 1.
+        let _ = start_service_stack_with_mocks(
             &mut srv_vm,
             &cfg.service,
             &resolved_disks,
             cfg.accel,
             use_two_vm_net,
             true,
+            &[],
         )
         .await?;
 
@@ -506,6 +507,18 @@ pub(super) async fn run_http_service_gate_inner(
             }
         }
 
+        if !cfg.service.mocks.is_empty() {
+            if let Ok((recs, _)) = srv_vm.mock_drain(false).await {
+                let mv = evaluate_side_effect_divergence(
+                    &cfg.service.mocks,
+                    &recs,
+                    None,
+                    attempts.len(),
+                    "live_network",
+                );
+                live_violations.extend(mv);
+            }
+        }
         if !srv_nbd.is_sticky_write_fault_active() {
             let _ = srv_vm.trigger_writeback().await;
         }
@@ -1232,7 +1245,9 @@ pub(super) async fn evaluate_http_recovery_candidate(
 
         // Restart unmodified HTTP service / container pod on crashed disk BEFORE sqlite_verify
         // so UID-0 sqlite3 never creates root:root `-shm` files before non-root containers start!
-        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
+        if let Err(e) =
+            start_service_stack_with_mocks(&mut vm, svc, disks, accel, false, false, &[]).await
+        {
             if let Ok(fh) = vm.fs_health().await {
                 if let Some(msg) = check_post_fs_health(&fh, allowed_baseline) {
                     violations.push(Violation {
