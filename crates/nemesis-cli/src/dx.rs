@@ -963,10 +963,17 @@ jobs:
         if wrote_wf { "Created" } else { "Kept existing" },
         wf_path.display()
     );
-    println!(
-        "Next: customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at skills/nemesis/SKILL.md), then run `nemesis gate {} --accel auto`",
-        toml_path.display()
-    );
+    if use_container {
+        println!(
+            "Next: (1) build & export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t {name}:nemesis . && docker save {name}:nemesis -o .nemesis-app.tar`), (2) customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at ~/.nemesis-cache/skills/nemesis/SKILL.md), then (3) run `nemesis gate {} --accel auto`",
+            toml_path.display()
+        );
+    } else {
+        println!(
+            "Next: (1) customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at ~/.nemesis-cache/skills/nemesis/SKILL.md), then (2) run `nemesis gate {} --accel auto`",
+            toml_path.display()
+        );
+    }
     Ok(())
 }
 

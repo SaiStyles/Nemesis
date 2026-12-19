@@ -58,7 +58,11 @@ nemesis scan --dir . --json
 nemesis init --container        # or: nemesis init --binary ./target/release/my-app
 ```
 
-Run the gate locally on `ext4` and `XFS`:
+Before running the gate:
+1. If using `--container`, export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t my-app:nemesis . && docker save my-app:nemesis -o .nemesis-app.tar`).
+2. Wire your real writes and assertions into `.nemesis/scripts/{workload,verify}.sh` (or point your coding agent at `~/.nemesis-cache/skills/nemesis/SKILL.md` to do it automatically).
+
+Then run the gate locally on `ext4` and `XFS`:
 
 ```bash
 nemesis gate nemesis.toml --accel auto
@@ -87,11 +91,11 @@ jobs:
           docker build --platform linux/amd64 -t my-app:nemesis .
           docker save my-app:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.4.0
+        uses: SaiStyles/Nemesis/nemesis-action@v0.4.1
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.4.0"
+          version: "v0.4.1"
           comment: "true"
 ```
 
@@ -110,7 +114,7 @@ nemesis verify-fix bug.seed \
 
 ### Use with any coding agent (`skills/nemesis/`)
 
-Nemesis ships an optional, zero-API-key **Agent Skill** in [`skills/nemesis/SKILL.md`](skills/nemesis/SKILL.md) built on Interpretable Context Methodology (ICM). Point Claude Code, Codex, Cursor, or Gemini at `skills/nemesis/SKILL.md` to onboard a repo, hunt durability bugs, and verify fixes with zero LLM code inside Rust and zero ICM clutter committed to your repo:
+Nemesis ships an optional, zero-API-key **Agent Skill** in [`skills/nemesis/SKILL.md`](skills/nemesis/SKILL.md) (automatically installed to `~/.nemesis-cache/skills/nemesis/SKILL.md` by `install.sh`) built on Interpretable Context Methodology (ICM). Point Claude Code, Codex, Cursor, or Gemini at `~/.nemesis-cache/skills/nemesis/SKILL.md` to onboard a repo, hunt durability bugs, and verify fixes with zero LLM code inside Rust and zero ICM clutter committed to your repo:
 
 - `nemesis scan --dir . --json` (`<=2 KB`) points the agent straight at storage/sync sites.
 - `--check-out check.md` (`<=6 KB`, Line-1 `pass` / `fail: ...`, Line-2 `seed_sha256: ...`) gives a clean machine-checked stop gate at every step.

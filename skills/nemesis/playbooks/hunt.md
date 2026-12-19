@@ -45,11 +45,12 @@ Whenever `nemesis gate` exits `2` and saves `$RUN_DIR/*.seed`:
    ```bash
    nemesis replay "$RUN_DIR/<seed>.seed" --exact-disk
    ```
-   Must exit `2` with the exact same violation kind.
+   Must print `[REPRODUCED]` (exit `0`) with `kinds_match=true`.
 2. **Confirm live replay (not a one-off flake):**
    ```bash
    nemesis replay "$RUN_DIR/<seed>.seed"
    ```
+   Must also print `[REPRODUCED]` (exit `0`) with `kinds_match=true`.
 3. **Check FIEMAP kernel attribution in `check.md` / `verdict.json`:**
    - If Nemesis emits an `ext4-uninit-guard` advisory (e.g., Row 1: `ext4` `FIEMAP_EXTENT_UNWRITTEN` / data-blocks-dropped on torn preallocation), re-run with `nemesis gate nemesis.toml --fs xfs` to separate an `ext4`-specific behavior from a filesystem-independent application bug.
    - Load `_shared/patterns/ext4-uninit-guard.md` whenever FIEMAP flags unwritten extents.

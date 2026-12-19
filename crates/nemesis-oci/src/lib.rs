@@ -1009,7 +1009,15 @@ fn sha256_open_file(file: &mut File) -> Result<String> {
 /// Opens the tarball ONCE and hashes & parses that same file handle (zero TOCTOU race).
 pub fn import_oci_tar_file(cache_dir: &Path, tar_path: &Path) -> Result<ImportedOciImage> {
     if !tar_path.is_file() {
-        bail!("OCI/Docker tarball not found: {}", tar_path.display());
+        let fname = tar_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(".nemesis-app.tar");
+        bail!(
+            "OCI/Docker tarball not found: {} (hint: build and export your container first via `docker build --platform linux/amd64 -t app:nemesis . && docker save app:nemesis -o {}`, or use `nemesis init --binary ./app` for static Linux binaries)",
+            tar_path.display(),
+            fname
+        );
     }
     let mut f = File::open(tar_path)
         .with_context(|| format!("failed opening tarball {}", tar_path.display()))?;

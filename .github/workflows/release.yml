@@ -130,6 +130,8 @@ jobs:
           cp --sparse=always .nemesis-cache/guest/base-ext4-256m.img "$STAGE/guest-core/guest/base-ext4-256m.img"
           cp --sparse=always .nemesis-cache/guest/base-xfs-320m.img "$STAGE/guest-core/guest/base-xfs-320m.img"
           cp -a .nemesis-cache/host-tools/. "$STAGE/guest-core/host-tools/"
+          mkdir -p "$STAGE/guest-core/skills"
+          cp -a skills/nemesis "$STAGE/guest-core/skills/nemesis"
           cp LICENSE "$STAGE/guest-core/LICENSE"
           cp THIRD_PARTY_NOTICES.txt "$STAGE/guest-core/THIRD_PARTY_NOTICES.txt"
           tar --sparse --sort=name --mtime='UTC 2025-12-17' --owner=0 --group=0 --numeric-owner \
@@ -193,7 +195,8 @@ jobs:
           zstd -dc "$TMP/${GUEST_TAR}" | tar -xf - -C "$CACHE_DIR"
           printf '%s\n' "$RESOLVED_TAG" > "$CACHE_DIR/.nemesis-release-version"
           echo "Installed nemesis (${RESOLVED_TAG}) -> $BIN_DIR/nemesis"
-          echo "Installed guest-core + LICENSE + THIRD_PARTY_NOTICES.txt -> $CACHE_DIR (auto-discovered by nemesis)"
+          echo "Installed guest-core + skills/nemesis/ + LICENSE + THIRD_PARTY_NOTICES.txt -> $CACHE_DIR (auto-discovered by nemesis)"
+          echo "Agent Skill (ICM): $CACHE_DIR/skills/nemesis/SKILL.md"
           case ":${PATH}:" in
             *":${BIN_DIR}:"*) ;;
             *) echo "Note: add $BIN_DIR to your PATH -> export PATH=\"$BIN_DIR:\$PATH\"" ;;
