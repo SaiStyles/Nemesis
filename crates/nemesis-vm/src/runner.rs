@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
-    ContainerSpec, DuckdbVerifyResult, FileExtentMap, FsHealthInfo, GuestRequest, GuestResponse,
-    KvSyncMode, KvVerifyResult, MarkerFence, PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse,
-    SqliteVerifyResult, PROTOCOL_VERSION,
+    CmdStreamEventKind, CommandExecTarget, ContainerSpec, DuckdbVerifyResult, FileExtentMap,
+    FsHealthInfo, GuestMarkerAction, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
+    MarkerFence, MockEffectRecord, MockServerSpec, PackVerifyResult, ReadyInfo, RpcRequest,
+    RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -299,6 +300,18 @@ pub struct ClientOpOutcome {
     pub timed_out: bool,
     pub result_json: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCommandOutcome {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub receipt_opened: bool,
+    pub effects_json: Option<String>,
+    pub protocol_error: Option<String>,
 }
 
 pub struct RunningVm {
@@ -1428,6 +1441,179 @@ impl RunningVm {
             }),
             GuestResponse::Error { error, .. } => bail!("client_op failed: {error}"),
             other => bail!("unexpected client_op response: {other:?}"),
+        }
+    }
+
+    /// Execute an arbitrary workload or verifier command inside the guest or a running container,
+    /// streaming `NEMESIS_MARKER` / `NEMESIS_RECEIPT` / `NEMESIS_AMBIGUOUS` events back to
+    /// `on_event` and acknowledging `NEMESIS_MARKER_SYNC` only AFTER `on_event` returns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_command_streaming<F>(
+        &mut self,
+        target: CommandExecTarget,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        receipt_content: Option<String>,
+        ambiguous_content: Option<String>,
+        watch_receipt_read: bool,
+        capture_effects_out: bool,
+        stream_markers: bool,
+        marker_fault_actions: Vec<GuestMarkerAction>,
+        timeout_ms: u64,
+        mut on_event: F,
+    ) -> Result<RunCommandOutcome>
+    where
+        F: FnMut(u64, CmdStreamEventKind),
+    {
+        if self.stream_poisoned {
+            bail!("virtio-serial control stream was poisoned by a prior cancelled/timed-out RPC");
+        }
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+
+        let envelope = RpcRequest {
+            id: req_id,
+            payload: GuestRequest::RunCommand {
+                target,
+                argv,
+                env,
+                receipt_content,
+                ambiguous_content,
+                watch_receipt_read,
+                capture_effects_out,
+                stream_markers,
+                marker_fault_actions,
+                timeout_ms,
+            },
+        };
+        let mut payload = serde_json::to_string(&envelope)?;
+        payload.push('\n');
+
+        let mut guard = StreamPoisonGuard {
+            poisoned: &mut self.stream_poisoned,
+            completed: false,
+        };
+
+        let host_timeout = self
+            .rpc_timeout
+            .max(Duration::from_millis(timeout_ms.saturating_add(10_000)));
+        let deadline = tokio::time::Instant::now() + host_timeout;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("VM control writer unavailable"))?;
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("VM control reader unavailable"))?;
+
+        let outcome = timeout_at(deadline, async {
+            writer.write_all(payload.as_bytes()).await?;
+            writer.flush().await?;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = read_line_capped(reader, &mut line, MAX_RPC_LINE_BYTES).await?;
+                if n == 0 {
+                    bail!("virtio-serial EOF while streaming RunCommand id={req_id}");
+                }
+                let rpc_resp: RpcResponse = serde_json::from_str(line.trim())
+                    .with_context(|| format!("invalid guest JSON reply during RunCommand: {line:?}"))?;
+                if rpc_resp.id != req_id {
+                    bail!(
+                        "virtio-serial RPC id mismatch during RunCommand: expected {req_id}, got {}",
+                        rpc_resp.id
+                    );
+                }
+                match rpc_resp.payload {
+                    GuestResponse::CmdStreamEvent { seq, event } => {
+                        let need_ack = matches!(&event, CmdStreamEventKind::Marker { sync: true, .. });
+                        on_event(seq, event);
+                        if need_ack {
+                            let ack = RpcRequest {
+                                id: 0,
+                                payload: GuestRequest::CmdMarkerAck { req_id, seq },
+                            };
+                            let mut ack_line = serde_json::to_string(&ack)?;
+                            ack_line.push('\n');
+                            writer.write_all(ack_line.as_bytes()).await?;
+                            writer.flush().await?;
+                        }
+                    }
+                    GuestResponse::CmdResult {
+                        ok,
+                        exit_code,
+                        stdout,
+                        stderr,
+                        timed_out,
+                        receipt_opened,
+                        effects_json,
+                        protocol_error,
+                    } => {
+                        return Ok(RunCommandOutcome {
+                            ok,
+                            exit_code,
+                            stdout,
+                            stderr,
+                            timed_out,
+                            receipt_opened,
+                            effects_json,
+                            protocol_error,
+                        });
+                    }
+                    GuestResponse::Error { error, .. } => {
+                        bail!("run_command failed: {error}");
+                    }
+                    other => {
+                        bail!("unexpected run_command response: {other:?}");
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("RunCommand id={req_id} timed out after {host_timeout:?}"))??;
+
+        guard.completed = true;
+        Ok(outcome)
+    }
+
+    pub async fn mock_start(
+        &mut self,
+        specs: Vec<MockServerSpec>,
+        seed_effects: Vec<MockEffectRecord>,
+    ) -> Result<BTreeMap<String, String>> {
+        let resp = self
+            .call(GuestRequest::MockStart {
+                specs,
+                seed_effects,
+            })
+            .await?;
+        match resp {
+            GuestResponse::MockStarted { ok: true, endpoints } => Ok(endpoints),
+            GuestResponse::Error { error, .. } => bail!("mock_start failed: {error}"),
+            other => bail!("unexpected mock_start response: {other:?}"),
+        }
+    }
+
+    pub async fn mock_drain(&mut self, reset: bool) -> Result<(Vec<MockEffectRecord>, u64)> {
+        let resp = self.call(GuestRequest::MockDrain { reset }).await?;
+        match resp {
+            GuestResponse::MockLog {
+                ok: true,
+                records,
+                dropped,
+            } => Ok((records, dropped)),
+            GuestResponse::Error { error, .. } => bail!("mock_drain failed: {error}"),
+            other => bail!("unexpected mock_drain response: {other:?}"),
+        }
+    }
+
+    pub async fn mock_stop(&mut self) -> Result<usize> {
+        let resp = self.call(GuestRequest::MockStop).await?;
+        match resp {
+            GuestResponse::MockStopped { ok: true, stopped } => Ok(stopped),
+            GuestResponse::Error { error, .. } => bail!("mock_stop failed: {error}"),
+            other => bail!("unexpected mock_stop response: {other:?}"),
         }
     }
 

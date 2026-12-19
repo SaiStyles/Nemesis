@@ -1,9 +1,12 @@
 pub mod runner;
 
 pub use nemesis_protocol::{
-    CorruptFileEntry, DuckdbVerifyResult, GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult,
-    PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
+    CmdStreamEventKind, CommandExecTarget, CorruptFileEntry, DuckdbVerifyResult, GuestMarkerAction,
+    GuestRequest, GuestResponse, KvSyncMode, KvVerifyResult, MockCallMatcher, MockEffectRecord,
+    MockFaultSpec, MockRuleSpec, MockServerSpec, PackVerifyResult, ReadyInfo, RpcRequest,
+    RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 pub use runner::{
-    ClientOpOutcome, GuestAssets, MultiplexedVm, RunningVm, VmAccel, VmConfig, VmNetConfig,
+    ClientOpOutcome, GuestAssets, MultiplexedVm, RunCommandOutcome, RunningVm, VmAccel, VmConfig,
+    VmNetConfig,
 };

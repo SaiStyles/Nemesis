@@ -63,6 +63,59 @@ struct ExecLaunchPayload {
     env: BTreeMap<String, String>,
     argv: Vec<String>,
     status_file: String,
+    #[serde(default)]
+    keep_stdin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ambiguous_content: Option<String>,
+    #[serde(default)]
+    watch_receipt_read: bool,
+    #[serde(default)]
+    capture_effects_out: bool,
+    #[serde(default)]
+    meta_file: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ExecMetaOutput {
+    #[serde(default)]
+    pub receipt_opened: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects_json: Option<String>,
+}
+
+pub struct StreamingContainerExec {
+    pub child: Child,
+    pub payload_file: PathBuf,
+    pub status_file: PathBuf,
+    pub meta_file: PathBuf,
+}
+
+impl StreamingContainerExec {
+    pub fn read_status_and_meta(&self) -> (Option<String>, ExecMetaOutput) {
+        let err = fs::read_to_string(&self.status_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let meta = fs::read_to_string(&self.meta_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ExecMetaOutput>(&s).ok())
+            .unwrap_or_default();
+        (err, meta)
+    }
+
+    pub fn cleanup_files(&self) {
+        let _ = fs::remove_file(&self.payload_file);
+        let _ = fs::remove_file(&self.status_file);
+        let _ = fs::remove_file(&self.meta_file);
+    }
+}
+
+impl Drop for StreamingContainerExec {
+    fn drop(&mut self) {
+        self.cleanup_files();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,8 +152,8 @@ impl ManagedContainer {
         data_dir: &Path,
     ) -> Result<(Self, u32, String), String> {
         validate_container_name(&spec.name)?;
-        if spec.argv.is_empty() || spec.argv[0].is_empty() {
-            return Err("ContainerSpec.argv must not be empty".to_string());
+        if !spec.idle_init && (spec.argv.is_empty() || spec.argv[0].is_empty()) {
+            return Err("ContainerSpec.argv must not be empty unless idle_init=true".to_string());
         }
         let block_dev = container_disks
             .get(&spec.disk_slot)
@@ -405,6 +458,12 @@ impl ManagedContainer {
             env: self.env.clone(),
             argv: argv.to_vec(),
             status_file: status_file.clone(),
+            keep_stdin: false,
+            receipt_content: None,
+            ambiguous_content: None,
+            watch_receipt_read: false,
+            capture_effects_out: false,
+            meta_file: String::new(),
         };
         let payload_json =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
@@ -486,6 +545,101 @@ impl ManagedContainer {
         ))
     }
 
+    /// Spawn a streaming `RunCommand` inside this container's mount & PID namespaces, passing the
+    /// launch payload via a `0o600` file so child stdin remains free for `NEMESIS_MARKER_SYNC`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_exec_streaming(
+        &mut self,
+        argv: &[String],
+        extra_env: &BTreeMap<String, String>,
+        receipt_content: Option<&str>,
+        ambiguous_content: Option<&str>,
+        watch_receipt_read: bool,
+        capture_effects_out: bool,
+        keep_stdin: bool,
+    ) -> Result<StreamingContainerExec, String> {
+        if self.try_wait_exited().is_some() {
+            return Err(format!("container {:?} is not running", self.name));
+        }
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err("RunCommand argv must not be empty".to_string());
+        }
+        if !Path::new(&format!("/proc/{}", self.init_pid)).exists() {
+            return Err(format!(
+                "container {:?} init pid {} is no longer alive",
+                self.name, self.init_pid
+            ));
+        }
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed resolving guest-agent current_exe: {e}"))?;
+        let exec_seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let payload_file = PathBuf::from(format!("/tmp/nemesis-exec-pl-{exec_seq}.json"));
+        let status_file = PathBuf::from(format!("/tmp/nemesis-exec-st-{exec_seq}.txt"));
+        let meta_file = PathBuf::from(format!("/tmp/nemesis-exec-meta-{exec_seq}.json"));
+        let _ = fs::remove_file(&payload_file);
+        let _ = fs::remove_file(&status_file);
+        let _ = fs::remove_file(&meta_file);
+
+        let mut merged_env = self.env.clone();
+        for (k, v) in extra_env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+
+        let payload = ExecLaunchPayload {
+            init_pid: self.init_pid,
+            working_dir: self.working_dir.clone(),
+            uid: self.uid,
+            gid: self.gid,
+            supp_gids: self.supp_gids.clone(),
+            env: merged_env,
+            argv: argv.to_vec(),
+            status_file: status_file.to_string_lossy().into_owned(),
+            keep_stdin,
+            receipt_content: receipt_content.map(str::to_string),
+            ambiguous_content: ambiguous_content.map(str::to_string),
+            watch_receipt_read,
+            capture_effects_out,
+            meta_file: meta_file.to_string_lossy().into_owned(),
+        };
+        let payload_json =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&payload_file)
+                .map_err(|e| format!("write exec payload file failed: {e}"))?;
+            f.write_all(&payload_json)
+                .map_err(|e| format!("write exec payload bytes failed: {e}"))?;
+        }
+
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--container-exec")
+            .arg(&payload_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if keep_stdin {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let child = cmd.spawn().map_err(|e| {
+            let _ = fs::remove_file(&payload_file);
+            format!("spawn --container-exec failed: {e}")
+        })?;
+
+        Ok(StreamingContainerExec {
+            child,
+            payload_file,
+            status_file,
+            meta_file,
+        })
+    }
+
     pub fn stop_graceful(&mut self) {
         if self.try_wait_exited().is_some() {
             let _ = fs::remove_file(&self.stderr_log);
@@ -562,11 +716,21 @@ pub fn run_supervisor_cli() -> i32 {
     run_container_supervisor_single_threaded(payload)
 }
 
-pub fn run_exec_cli() -> i32 {
-    let mut raw = Vec::new();
-    if io::stdin().read_to_end(&mut raw).is_err() {
-        return 125;
-    }
+pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
+    let raw = if let Some(p) = payload_path {
+        let data = fs::read(p);
+        let _ = fs::remove_file(p);
+        match data {
+            Ok(b) => b,
+            Err(_) => return 125,
+        }
+    } else {
+        let mut buf = Vec::new();
+        if io::stdin().read_to_end(&mut buf).is_err() {
+            return 125;
+        }
+        buf
+    };
     let payload: ExecLaunchPayload = match serde_json::from_slice(&raw) {
         Ok(p) => p,
         Err(_) => return 125,
@@ -609,9 +773,24 @@ pub fn run_exec_cli() -> i32 {
         return 1;
     }
 
-    // Open status_file FD BEFORE entering container mount namespace so post-setns fork errors can still report!
+    // Open status_file and meta_file FDs BEFORE entering container mount namespace so post-setns
+    // errors and inotify/effects metadata still write back to host guest `/tmp`!
     let status_fd = if !payload.status_file.is_empty() {
         CString::new(payload.status_file.as_bytes())
+            .ok()
+            .map(|c| unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                    0o600,
+                )
+            })
+            .unwrap_or(-1)
+    } else {
+        -1
+    };
+    let meta_fd = if !payload.meta_file.is_empty() {
+        CString::new(payload.meta_file.as_bytes())
             .ok()
             .map(|c| unsafe {
                 libc::open(
@@ -629,49 +808,171 @@ pub fn run_exec_cli() -> i32 {
             write_all_fd(status_fd, msg.as_bytes());
         }
     };
+    let close_fds = |sfd: libc::c_int, mfd: libc::c_int, rfd: libc::c_int| unsafe {
+        if sfd >= 0 {
+            libc::close(sfd);
+        }
+        if mfd >= 0 {
+            libc::close(mfd);
+        }
+        if rfd >= 0 {
+            libc::close(rfd);
+        }
+    };
 
     unsafe {
         if libc::setns(mnt_ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
             let msg = format!("setns(CLONE_NEWNS) failed: {}", io::Error::last_os_error());
             report_fd_err(&msg);
-            if status_fd >= 0 {
-                libc::close(status_fd);
-            }
-            libc::close(root_fd);
+            close_fds(status_fd, meta_fd, root_fd);
             return 1;
         }
         if libc::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID) != 0 {
             let msg = format!("setns(CLONE_NEWPID) failed: {}", io::Error::last_os_error());
             report_fd_err(&msg);
-            if status_fd >= 0 {
-                libc::close(status_fd);
-            }
-            libc::close(root_fd);
+            close_fds(status_fd, meta_fd, root_fd);
             return 1;
         }
     }
     drop(mnt_ns);
     drop(pid_ns);
 
+    // Switch root of helper into container rootfs BEFORE forking so we can materialize RAM tmpfs
+    // receipt/ambiguous/effects files under container `/dev/shm` and attach `inotify(IN_OPEN)`.
+    unsafe {
+        if libc::fchdir(root_fd) != 0
+            || libc::chroot(c".".as_ptr()) != 0
+            || libc::chdir(c"/".as_ptr()) != 0
+        {
+            let msg = format!(
+                "chroot into container rootfs failed: {}",
+                io::Error::last_os_error()
+            );
+            report_fd_err(&msg);
+            close_fds(status_fd, meta_fd, root_fd);
+            return 1;
+        }
+        libc::close(root_fd);
+    }
+
+    let mut exec_env = payload.env.clone();
+    let tag = unsafe { libc::getpid() };
+    let mut receipt_path: Option<String> = None;
+    let mut ambiguous_path: Option<String> = None;
+    let mut effects_path: Option<String> = None;
+    let mut inotify_fd: libc::c_int = -1;
+
+    if payload.receipt_content.is_some()
+        || payload.ambiguous_content.is_some()
+        || payload.capture_effects_out
+    {
+        let _ = fs::create_dir_all("/dev/shm");
+    }
+
+    if let Some(rcpt) = payload.receipt_content.as_deref() {
+        let p = format!("/dev/shm/.nemesis-receipt-{tag}");
+        if let Err(e) = fs::write(&p, rcpt.as_bytes()) {
+            report_fd_err(&format!("write container receipt file failed: {e}"));
+            close_fds(status_fd, meta_fd, -1);
+            return 1;
+        }
+        chown_chmod(Path::new(&p), 0, 0, 0o444);
+        let cnt = rcpt.lines().filter(|l| !l.trim().is_empty()).count();
+        exec_env.insert("NEMESIS_RECEIPT".to_string(), p.clone());
+        exec_env.insert("NEMESIS_RECEIPT_COUNT".to_string(), cnt.to_string());
+        if payload.watch_receipt_read {
+            let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if ifd >= 0 {
+                if let Ok(cp) = CString::new(p.as_bytes()) {
+                    let wd = unsafe { libc::inotify_add_watch(ifd, cp.as_ptr(), libc::IN_OPEN) };
+                    if wd >= 0 {
+                        inotify_fd = ifd;
+                    } else {
+                        unsafe { libc::close(ifd) };
+                    }
+                } else {
+                    unsafe { libc::close(ifd) };
+                }
+            }
+        }
+        receipt_path = Some(p);
+    }
+
+    if let Some(amb) = payload.ambiguous_content.as_deref() {
+        let p = format!("/dev/shm/.nemesis-ambiguous-{tag}");
+        if let Err(e) = fs::write(&p, amb.as_bytes()) {
+            if let Some(ref rp) = receipt_path {
+                let _ = fs::remove_file(rp);
+            }
+            if inotify_fd >= 0 {
+                unsafe { libc::close(inotify_fd) };
+            }
+            report_fd_err(&format!("write container ambiguous file failed: {e}"));
+            close_fds(status_fd, meta_fd, -1);
+            return 1;
+        }
+        chown_chmod(Path::new(&p), 0, 0, 0o444);
+        let cnt = amb.lines().filter(|l| !l.trim().is_empty()).count();
+        exec_env.insert("NEMESIS_AMBIGUOUS".to_string(), p.clone());
+        exec_env.insert("NEMESIS_AMBIGUOUS_COUNT".to_string(), cnt.to_string());
+        ambiguous_path = Some(p);
+    }
+
+    if payload.capture_effects_out {
+        let p = format!("/dev/shm/.nemesis-effects-{tag}.json");
+        if let Err(e) = fs::write(&p, b"") {
+            if let Some(ref rp) = receipt_path {
+                let _ = fs::remove_file(rp);
+            }
+            if let Some(ref ap) = ambiguous_path {
+                let _ = fs::remove_file(ap);
+            }
+            if inotify_fd >= 0 {
+                unsafe { libc::close(inotify_fd) };
+            }
+            report_fd_err(&format!("create container effects file failed: {e}"));
+            close_fds(status_fd, meta_fd, -1);
+            return 1;
+        }
+        chown_chmod(Path::new(&p), payload.uid, payload.gid, 0o666);
+        exec_env.insert("NEMESIS_EFFECTS_OUT".to_string(), p.clone());
+        effects_path = Some(p);
+    }
+
     // Fork into the target PID namespace (100% single-threaded here!).
     let inner = unsafe { libc::fork() };
     if inner < 0 {
         let err = io::Error::last_os_error();
-        unsafe { libc::close(root_fd) };
+        if let Some(ref rp) = receipt_path {
+            let _ = fs::remove_file(rp);
+        }
+        if let Some(ref ap) = ambiguous_path {
+            let _ = fs::remove_file(ap);
+        }
+        if let Some(ref ep) = effects_path {
+            let _ = fs::remove_file(ep);
+        }
+        if inotify_fd >= 0 {
+            unsafe { libc::close(inotify_fd) };
+        }
         if err.raw_os_error() == Some(libc::ENOMEM) {
             report_fd_err("container PID namespace exited (fork ENOMEM)");
         } else {
             report_fd_err(&format!("fork into container PID NS failed: {err}"));
         }
-        if status_fd >= 0 {
-            unsafe { libc::close(status_fd) };
-        }
+        close_fds(status_fd, meta_fd, -1);
         return 1;
     }
     if inner == 0 {
         unsafe {
             if status_fd >= 0 {
                 libc::close(status_fd);
+            }
+            if meta_fd >= 0 {
+                libc::close(meta_fd);
+            }
+            if inotify_fd >= 0 {
+                libc::close(inotify_fd);
             }
             // Atomic parent-death kill so timing out the exec helper NEVER orphans `inner`!
             // Re-applied AFTER `setuid()` inside `drop_privs_and_exec` because Linux `commit_creds`
@@ -680,55 +981,110 @@ pub fn run_exec_cli() -> i32 {
             if libc::getppid() != 0 {
                 libc::_exit(137);
             }
-            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-            if devnull >= 0 {
-                libc::dup2(devnull, 0);
-                if devnull > 2 {
-                    libc::close(devnull);
+            if !payload.keep_stdin {
+                let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                if devnull >= 0 {
+                    libc::dup2(devnull, 0);
+                    if devnull > 2 {
+                        libc::close(devnull);
+                    }
                 }
             }
-            if libc::fchdir(root_fd) != 0 {
-                libc::_exit(126);
-            }
-            if libc::chroot(c".".as_ptr()) != 0 {
-                libc::_exit(126);
-            }
-            if libc::chdir(c"/".as_ptr()) != 0 {
-                libc::_exit(126);
-            }
-            libc::close(root_fd);
         }
         let rc = drop_privs_and_exec(
             &payload.working_dir,
             payload.uid,
             payload.gid,
             &payload.supp_gids,
-            &payload.env,
+            &exec_env,
             &payload.argv,
             true,
         );
         unsafe { libc::_exit(rc) };
     }
 
-    unsafe {
+    let exit_code = unsafe {
         if status_fd >= 0 {
             libc::close(status_fd);
         }
-        libc::close(root_fd);
         let mut st: libc::c_int = 0;
+        let mut waited_ok = true;
         while libc::waitpid(inner, &mut st, 0) < 0 {
             if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-                return 1;
+                waited_ok = false;
+                break;
             }
         }
-        if libc::WIFEXITED(st) {
+        if !waited_ok {
+            1
+        } else if libc::WIFEXITED(st) {
             libc::WEXITSTATUS(st)
         } else if libc::WIFSIGNALED(st) {
             128 + libc::WTERMSIG(st)
         } else {
             1
         }
+    };
+
+    let receipt_opened = if inotify_fd >= 0 {
+        let opened = drain_inotify_opened(inotify_fd);
+        unsafe { libc::close(inotify_fd) };
+        opened
+    } else {
+        false
+    };
+
+    let effects_json = effects_path.as_deref().and_then(|p| {
+        let f = File::open(p).ok()?;
+        let mut buf = Vec::new();
+        f.take(512 * 1024).read_to_end(&mut buf).ok()?;
+        let s = String::from_utf8_lossy(&buf).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    });
+
+    if let Some(ref rp) = receipt_path {
+        let _ = fs::remove_file(rp);
     }
+    if let Some(ref ap) = ambiguous_path {
+        let _ = fs::remove_file(ap);
+    }
+    if let Some(ref ep) = effects_path {
+        let _ = fs::remove_file(ep);
+    }
+
+    if meta_fd >= 0 {
+        let meta = ExecMetaOutput {
+            receipt_opened,
+            effects_json,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&meta) {
+            write_all_fd(meta_fd, &bytes);
+        }
+        unsafe { libc::close(meta_fd) };
+    }
+
+    exit_code
+}
+
+pub fn drain_inotify_opened(inotify_fd: libc::c_int) -> bool {
+    let mut buf = [0u8; 4096];
+    let min_ev = std::mem::size_of::<libc::inotify_event>();
+    let mut opened = false;
+    loop {
+        let n = unsafe {
+            libc::read(
+                inotify_fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n >= min_ev as isize {
+            opened = true;
+        } else {
+            break;
+        }
+    }
+    opened
 }
 
 fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) -> i32 {
@@ -1047,6 +1403,42 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         let sysrq = Path::new("/proc/sysrq-trigger");
         if sysrq.exists() {
             let _ = mount_sys("/dev/null", sysrq, None, libc::MS_BIND, None);
+        }
+
+        if spec.idle_init {
+            // Oneshot OCI container mode (including distroless/scratch images with no `sleep`):
+            // block SIGTERM/SIGINT BEFORE signaling readiness, keep overlayfs + `/mnt/data` mounts
+            // alive for `setns` execs, and reap any orphaned descendants until shutdown.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::close(log_wr);
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+            write_all_fd(ready_wr, b"R");
+            unsafe {
+                libc::close(ready_wr);
+            }
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+            loop {
+                let sig = unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &ts) };
+                if sig == libc::SIGTERM || sig == libc::SIGINT {
+                    break;
+                }
+                loop {
+                    let mut st: libc::c_int = 0;
+                    let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                    if r <= 0 {
+                        break;
+                    }
+                }
+            }
+            return 0;
         }
 
         // Install SIGTERM/SIGINT forwarders BEFORE signaling readiness or forking app!

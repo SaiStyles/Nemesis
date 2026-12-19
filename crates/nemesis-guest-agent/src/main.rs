@@ -1,21 +1,23 @@
 mod client_ops;
 mod container;
+mod mock_server;
 
 use nemesis_protocol::{
-    CorruptFileEntry, DuckdbVerifyResult, FileExtent, FileExtentMap, FsHealthInfo, GuestRequest,
-    GuestResponse, KvSyncMode, KvVerifyResult, MarkerFence, PackVerifyResult, ReadyInfo,
-    RpcRequest, RpcResponse, SqliteVerifyResult, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_UNWRITTEN,
-    PROTOCOL_VERSION,
+    CmdStreamEventKind, CommandExecTarget, CorruptFileEntry, DuckdbVerifyResult, FileExtent,
+    FileExtentMap, FsHealthInfo, GuestMarkerAction, GuestRequest, GuestResponse, KvSyncMode,
+    KvVerifyResult, MarkerFence, PackVerifyResult, ReadyInfo, RpcRequest, RpcResponse,
+    SqliteVerifyResult, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_UNWRITTEN, PROTOCOL_VERSION,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +26,13 @@ const DUCKDB_BIN: &str = "/mnt/tools/bin/duckdb";
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_ONESHOT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CMD_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_CMD_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CMD_LINE_BYTES: usize = 16 * 1024;
+const MAX_CMD_RECEIPTS: usize = 4096;
+const MAX_CMD_EFFECTS_BYTES: usize = 512 * 1024;
+
+static RUN_CMD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn spawn_in_new_pgroup(cmd: &mut Command) -> io::Result<Child> {
     // SAFETY: setpgid(0, 0) is async-signal-safe and isolates child + any grandchild daemons
@@ -3123,7 +3132,8 @@ fn main() {
             std::process::exit(container::run_supervisor_cli());
         }
         if first == "--container-exec" {
-            std::process::exit(container::run_exec_cli());
+            let payload_path = args_iter.next();
+            std::process::exit(container::run_exec_cli(payload_path.as_deref()));
         }
     }
     let exit_code = run_agent();
@@ -3207,27 +3217,27 @@ fn run_agent() -> i32 {
         return 1;
     }
 
-    let mut reader = BufReader::new(ctl_read);
+    let mut ctl_reader = CtlLineReader::new(ctl_read);
     let mut sqlite_sess: Option<PersistentSqlCli> = None;
     let mut duckdb_sess: Option<PersistentSqlCli> = None;
     let mut pack_sess: Option<PersistentPackAdapter> = None;
     let mut services: Vec<client_ops::ManagedService> = Vec::new();
     let mut containers: Vec<container::ManagedContainer> = Vec::new();
     let client_pool = Arc::new(client_ops::ClientWorkerPool::new());
+    let current_marker: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut mock_mgr = mock_server::MockManager::new(Arc::clone(&current_marker));
     let mut mounted = mount_ok;
-    let mut line = String::new();
     let mut clean_shutdown = false;
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let line = match ctl_reader.read_line_blocking() {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
             Err(e) => {
                 eprintln!("nemesis-guest-agent: read error: {e}");
                 break;
             }
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -3252,6 +3262,10 @@ fn run_agent() -> i32 {
         };
 
         let req_id = rpc.id;
+        // Ignore any late one-way `CmdMarkerAck` delivered after `RunCommand` already terminated.
+        if matches!(rpc.payload, GuestRequest::CmdMarkerAck { .. }) {
+            continue;
+        }
         // Concurrent ClientOp runs on a bounded worker thread so overlapping HTTP/cluster
         // operations never block ctl_read or stall other workers.
         if let GuestRequest::ClientOp {
@@ -3324,7 +3338,7 @@ fn run_agent() -> i32 {
         }
 
         let payload = match rpc.payload {
-            GuestRequest::ClientOp { .. } => unreachable!(),
+            GuestRequest::ClientOp { .. } | GuestRequest::CmdMarkerAck { .. } => unreachable!(),
             GuestRequest::Ping => GuestResponse::Pong { ok: true },
             GuestRequest::KvPut { mode, key, value } => {
                 if !mounted {
@@ -3978,6 +3992,8 @@ fn run_agent() -> i32 {
                 GuestResponse::FsHealthState { ok: true, health }
             }
             GuestRequest::OpMarker { marker_id, fence } => {
+                *current_marker.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(marker_id.clone());
                 let mut files_drained = 0usize;
                 let mut inflight_quiesced = true;
                 match fence {
@@ -4087,7 +4103,63 @@ fn run_agent() -> i32 {
                     }
                 }
             }
+            GuestRequest::RunCommand {
+                target,
+                argv,
+                env,
+                receipt_content,
+                ambiguous_content,
+                watch_receipt_read,
+                capture_effects_out,
+                stream_markers,
+                marker_fault_actions,
+                timeout_ms,
+            } => handle_run_command(
+                req_id,
+                target,
+                argv,
+                env,
+                receipt_content,
+                ambiguous_content,
+                watch_receipt_read,
+                capture_effects_out,
+                stream_markers,
+                marker_fault_actions,
+                timeout_ms,
+                mounted,
+                &data_dir,
+                &block_name,
+                block_name2.as_deref(),
+                data2_mounted,
+                &mut containers,
+                &current_marker,
+                &mut ctl_reader,
+                &ctl_write,
+            ),
+            GuestRequest::MockStart {
+                specs,
+                seed_effects,
+            } => match mock_mgr.start(specs, seed_effects) {
+                Ok(endpoints) => GuestResponse::MockStarted {
+                    ok: true,
+                    endpoints,
+                },
+                Err(error) => GuestResponse::Error { ok: false, error },
+            },
+            GuestRequest::MockDrain { reset } => {
+                let (records, dropped) = mock_mgr.drain(reset);
+                GuestResponse::MockLog {
+                    ok: true,
+                    records,
+                    dropped,
+                }
+            }
+            GuestRequest::MockStop => {
+                let stopped = mock_mgr.stop();
+                GuestResponse::MockStopped { ok: true, stopped }
+            }
             GuestRequest::Shutdown => {
+                let _ = mock_mgr.stop();
                 if let Some(mut old) = sqlite_sess.take() {
                     old.close_graceful(true);
                 }
@@ -4135,7 +4207,783 @@ fn run_agent() -> i32 {
         }
     }
 
-    // Ensure all child sessions, services, and client pool workers tear down cleanly even on EOF/error.
+    // Ensure all child sessions, services, mock servers, and client pool workers tear down cleanly even on EOF/error.
+    let _ = mock_mgr.stop();
     client_pool.shutdown_all(true);
     if clean_shutdown { 0 } else { 1 }
+}
+
+struct CtlLineReader {
+    file: File,
+    buf: Vec<u8>,
+}
+
+impl CtlLineReader {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.file.as_raw_fd()
+    }
+
+    fn take_buffered_line(&mut self) -> Option<String> {
+        take_line(&mut self.buf)
+    }
+
+    /// Perform a single `read(2)` on the blocking control fd (safe after `poll(2)` reports `POLLIN`).
+    fn read_once(&mut self) -> io::Result<usize> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.file.read(&mut tmp) {
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn read_line_blocking(&mut self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(line) = self.take_buffered_line() {
+                return Ok(Some(line));
+            }
+            let n = self.read_once()?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let rem = std::mem::take(&mut self.buf);
+                return Ok(Some(String::from_utf8_lossy(&rem).into_owned()));
+            }
+        }
+    }
+}
+
+struct GuestTmpFiles {
+    receipt_path: Option<PathBuf>,
+    ambiguous_path: Option<PathBuf>,
+    effects_path: Option<PathBuf>,
+    inotify_fd: libc::c_int,
+}
+
+impl GuestTmpFiles {
+    fn collect_and_cleanup(mut self) -> (bool, Option<String>) {
+        let receipt_opened = if self.inotify_fd >= 0 {
+            let opened = container::drain_inotify_opened(self.inotify_fd);
+            unsafe { libc::close(self.inotify_fd) };
+            self.inotify_fd = -1;
+            opened
+        } else {
+            false
+        };
+        let effects_json = self.effects_path.as_deref().and_then(|p| {
+            let f = File::open(p).ok()?;
+            let mut buf = Vec::new();
+            f.take(MAX_CMD_EFFECTS_BYTES as u64).read_to_end(&mut buf).ok()?;
+            let s = String::from_utf8_lossy(&buf).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        });
+        if let Some(ref p) = self.receipt_path {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = self.ambiguous_path {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = self.effects_path {
+            let _ = fs::remove_file(p);
+        }
+        (receipt_opened, effects_json)
+    }
+}
+
+impl Drop for GuestTmpFiles {
+    fn drop(&mut self) {
+        if self.inotify_fd >= 0 {
+            unsafe { libc::close(self.inotify_fd) };
+            self.inotify_fd = -1;
+        }
+        if let Some(ref p) = self.receipt_path {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = self.ambiguous_path {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = self.effects_path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn chmod_path(path: &Path, mode: u32) {
+    if let Ok(c) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+        unsafe {
+            libc::chmod(c.as_ptr(), mode as libc::mode_t);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_run_command(
+    req_id: u64,
+    target: CommandExecTarget,
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    receipt_content: Option<String>,
+    ambiguous_content: Option<String>,
+    watch_receipt_read: bool,
+    capture_effects_out: bool,
+    stream_markers: bool,
+    marker_fault_actions: Vec<GuestMarkerAction>,
+    timeout_ms: u64,
+    mounted: bool,
+    data_dir: &Path,
+    block_name: &str,
+    block_name2: Option<&str>,
+    data2_mounted: bool,
+    containers: &mut [container::ManagedContainer],
+    current_marker: &Arc<Mutex<Option<String>>>,
+    ctl_reader: &mut CtlLineReader,
+    ctl_write: &Arc<Mutex<File>>,
+) -> GuestResponse {
+    if argv.is_empty() || argv[0].is_empty() {
+        return GuestResponse::Error {
+            ok: false,
+            error: "RunCommand argv must not be empty".to_string(),
+        };
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(200, 300_000));
+    let any_non_root_container = containers.iter().any(|c| c.is_non_root());
+
+    enum ActiveExec {
+        Guest {
+            child: Child,
+            tmp: GuestTmpFiles,
+        },
+        Container {
+            exec: container::StreamingContainerExec,
+            name: String,
+        },
+    }
+
+    let mut active = match target {
+        CommandExecTarget::Guest => {
+            let seq = RUN_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp = GuestTmpFiles {
+                receipt_path: None,
+                ambiguous_path: None,
+                effects_path: None,
+                inotify_fd: -1,
+            };
+            let _ = fs::create_dir_all("/run");
+            let mut cmd_env = env;
+            cmd_env
+                .entry("NEMESIS_TOOLS".to_string())
+                .or_insert_with(|| "/mnt/tools".to_string());
+            cmd_env
+                .entry("LD_LIBRARY_PATH".to_string())
+                .or_insert_with(|| "/mnt/tools/lib:/usr/lib:/lib".to_string());
+            if mounted {
+                cmd_env
+                    .entry("NEMESIS_DATA".to_string())
+                    .or_insert_with(|| data_dir.to_string_lossy().into_owned());
+            }
+
+            if let Some(rcpt) = receipt_content.as_deref() {
+                let p = PathBuf::from(format!("/run/nemesis-cmd-rcpt-{seq}"));
+                if let Err(e) = fs::write(&p, rcpt.as_bytes()) {
+                    return GuestResponse::Error {
+                        ok: false,
+                        error: format!("write guest receipt file failed: {e}"),
+                    };
+                }
+                chmod_path(&p, 0o444);
+                let cnt = rcpt.lines().filter(|l| !l.trim().is_empty()).count();
+                cmd_env.insert("NEMESIS_RECEIPT".to_string(), p.to_string_lossy().into_owned());
+                cmd_env.insert("NEMESIS_RECEIPT_COUNT".to_string(), cnt.to_string());
+                if watch_receipt_read {
+                    let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+                    if ifd >= 0 {
+                        if let Ok(cp) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) {
+                            let wd = unsafe { libc::inotify_add_watch(ifd, cp.as_ptr(), libc::IN_OPEN) };
+                            if wd >= 0 {
+                                tmp.inotify_fd = ifd;
+                            } else {
+                                unsafe { libc::close(ifd) };
+                            }
+                        } else {
+                            unsafe { libc::close(ifd) };
+                        }
+                    }
+                }
+                tmp.receipt_path = Some(p);
+            }
+
+            if let Some(amb) = ambiguous_content.as_deref() {
+                let p = PathBuf::from(format!("/run/nemesis-cmd-amb-{seq}"));
+                if let Err(e) = fs::write(&p, amb.as_bytes()) {
+                    return GuestResponse::Error {
+                        ok: false,
+                        error: format!("write guest ambiguous file failed: {e}"),
+                    };
+                }
+                chmod_path(&p, 0o444);
+                let cnt = amb.lines().filter(|l| !l.trim().is_empty()).count();
+                cmd_env.insert("NEMESIS_AMBIGUOUS".to_string(), p.to_string_lossy().into_owned());
+                cmd_env.insert("NEMESIS_AMBIGUOUS_COUNT".to_string(), cnt.to_string());
+                tmp.ambiguous_path = Some(p);
+            }
+
+            if capture_effects_out {
+                let p = PathBuf::from(format!("/run/nemesis-cmd-eff-{seq}.json"));
+                if let Err(e) = fs::write(&p, b"") {
+                    return GuestResponse::Error {
+                        ok: false,
+                        error: format!("create guest effects file failed: {e}"),
+                    };
+                }
+                chmod_path(&p, 0o666);
+                cmd_env.insert("NEMESIS_EFFECTS_OUT".to_string(), p.to_string_lossy().into_owned());
+                tmp.effects_path = Some(p);
+            }
+
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if stream_markers {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+            for (k, v) in &cmd_env {
+                cmd.env(k, v);
+            }
+            let child = match spawn_in_new_pgroup(&mut cmd) {
+                Ok(c) => c,
+                Err(e) => {
+                    return GuestResponse::Error {
+                        ok: false,
+                        error: format!("spawn RunCommand {:?} failed: {e}", argv[0]),
+                    };
+                }
+            };
+            ActiveExec::Guest { child, tmp }
+        }
+        CommandExecTarget::Container { name } => {
+            let Some(ctr) = containers.iter_mut().rev().find(|c| c.name == name) else {
+                return GuestResponse::Error {
+                    ok: false,
+                    error: format!("container {name:?} is not running"),
+                };
+            };
+            match ctr.spawn_exec_streaming(
+                &argv,
+                &env,
+                receipt_content.as_deref(),
+                ambiguous_content.as_deref(),
+                watch_receipt_read,
+                capture_effects_out,
+                stream_markers,
+            ) {
+                Ok(exec) => ActiveExec::Container { exec, name },
+                Err(error) => return GuestResponse::Error { ok: false, error },
+            }
+        }
+    };
+
+    let child_ref: &mut Child = match &mut active {
+        ActiveExec::Guest { child, .. } => child,
+        ActiveExec::Container { exec, .. } => &mut exec.child,
+    };
+    let mut stdin_pipe = if stream_markers {
+        child_ref.stdin.take()
+    } else {
+        None
+    };
+    let Some(mut stdout_pipe) = child_ref.stdout.take() else {
+        return GuestResponse::Error {
+            ok: false,
+            error: "RunCommand missing stdout pipe".to_string(),
+        };
+    };
+    let Some(mut stderr_pipe) = child_ref.stderr.take() else {
+        return GuestResponse::Error {
+            ok: false,
+            error: "RunCommand missing stderr pipe".to_string(),
+        };
+    };
+    if let Err(e) = set_nonblocking(stdout_pipe.as_raw_fd())
+        .and_then(|()| set_nonblocking(stderr_pipe.as_raw_fd()))
+        .and_then(|()| {
+            if let Some(ref s) = stdin_pipe {
+                set_nonblocking(s.as_raw_fd())
+            } else {
+                Ok(())
+            }
+        })
+    {
+        return GuestResponse::Error { ok: false, error: e };
+    }
+
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut err_buf: Vec<u8> = Vec::new();
+    let mut err_truncated = false;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut stdin_pending: Vec<u8> = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut timed_out = false;
+    let mut protocol_error: Option<String> = None;
+
+    let mut stream_seq: u64 = 0;
+    let mut marker_ordinal: usize = 0;
+    let mut receipt_count: usize = 0;
+    let mut waiting_ack: Option<u64> = None;
+
+    let emit_event = |seq: u64, event: CmdStreamEventKind| -> Result<(), String> {
+        let resp = RpcResponse {
+            id: req_id,
+            payload: GuestResponse::CmdStreamEvent { seq, event },
+        };
+        write_response_with_retry(
+            &mut ctl_write.lock().unwrap_or_else(|p| p.into_inner()),
+            &resp,
+            false,
+        )
+        .map_err(|e| format!("failed sending CmdStreamEvent over ctl: {e}"))
+    };
+
+    let process_protocol_line = |raw_line: &str,
+                                 stream_seq: &mut u64,
+                                 marker_ordinal: &mut usize,
+                                 receipt_count: &mut usize,
+                                 waiting_ack: &mut Option<u64>|
+     -> Result<(), String> {
+        if raw_line.len() > MAX_CMD_LINE_BYTES {
+            return Err(format!(
+                "RunCommand stdout line exceeded {MAX_CMD_LINE_BYTES}B cap ({} bytes)",
+                raw_line.len()
+            ));
+        }
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line
+            .strip_prefix("NEMESIS_MARKER_SYNC ")
+            .or_else(|| line.strip_prefix("NEMESIS_MARKER "))
+        {
+            let sync = line.starts_with("NEMESIS_MARKER_SYNC ");
+            let marker_id = rest.trim().to_string();
+            if marker_id.is_empty() {
+                return Err("empty marker_id in NEMESIS_MARKER line".to_string());
+            }
+            let _ = quiesce_block_inflight(block_name);
+            if data2_mounted {
+                if let Some(b2) = block_name2 {
+                    let _ = quiesce_block_inflight(b2);
+                }
+            }
+            *current_marker.lock().unwrap_or_else(|p| p.into_inner()) = Some(marker_id.clone());
+
+            let cur_ord = *marker_ordinal;
+            *marker_ordinal += 1;
+
+            // Execute synchronous guest-side fault actions (e.g. FillDiskAtOrdinal) with zero RTT race.
+            for act in &marker_fault_actions {
+                match *act {
+                    GuestMarkerAction::FillDiskAtOrdinal {
+                        ordinal,
+                        leave_bytes,
+                    } if ordinal == cur_ord => {
+                        let (ok, allocated_bytes, avail_bytes, error) = if !mounted {
+                            (
+                                false,
+                                0,
+                                0,
+                                Some("data filesystem is not mounted".to_string()),
+                            )
+                        } else {
+                            let use_bavail = leave_bytes > 0
+                                && (any_non_root_container || guest_has_non_root_process());
+                            match handle_fill_disk(data_dir, leave_bytes, use_bavail) {
+                                GuestResponse::DiskFillResult {
+                                    ok,
+                                    allocated_bytes,
+                                    avail_bytes,
+                                    error,
+                                } => (ok, allocated_bytes, avail_bytes, error),
+                                other => (false, 0, 0, Some(format!("unexpected fill response: {other:?}"))),
+                            }
+                        };
+                        *stream_seq += 1;
+                        emit_event(
+                            *stream_seq,
+                            CmdStreamEventKind::MarkerActionResult {
+                                ordinal: cur_ord,
+                                ok,
+                                allocated_bytes,
+                                avail_bytes,
+                                error,
+                            },
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+
+            *stream_seq += 1;
+            let seq_now = *stream_seq;
+            emit_event(seq_now, CmdStreamEventKind::Marker { marker_id, sync })?;
+            if sync {
+                *waiting_ack = Some(seq_now);
+            }
+        } else if let Some(rest) = line.strip_prefix("NEMESIS_RECEIPT ") {
+            let trimmed = rest.trim();
+            let (rid, payload) = match trimmed.split_once(char::is_whitespace) {
+                Some((id, rest_p)) => (id.trim(), rest_p.trim()),
+                None => (trimmed, ""),
+            };
+            if rid.is_empty() {
+                return Err("empty receipt_id in NEMESIS_RECEIPT line".to_string());
+            }
+            *receipt_count += 1;
+            if *receipt_count > MAX_CMD_RECEIPTS {
+                return Err(format!(
+                    "RunCommand exceeded {MAX_CMD_RECEIPTS} receipt cap"
+                ));
+            }
+            let _ = quiesce_block_inflight(block_name);
+            if data2_mounted {
+                if let Some(b2) = block_name2 {
+                    let _ = quiesce_block_inflight(b2);
+                }
+            }
+            *current_marker.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("after_{rid}"));
+            *stream_seq += 1;
+            emit_event(
+                *stream_seq,
+                CmdStreamEventKind::Receipt {
+                    receipt_id: rid.to_string(),
+                    payload: payload.to_string(),
+                },
+            )?;
+        } else if let Some(rest) = line.strip_prefix("NEMESIS_AMBIGUOUS ") {
+            let trimmed = rest.trim();
+            let (rid, payload) = match trimmed.split_once(char::is_whitespace) {
+                Some((id, rest_p)) => (id.trim(), rest_p.trim()),
+                None => (trimmed, ""),
+            };
+            if rid.is_empty() {
+                return Err("empty receipt_id in NEMESIS_AMBIGUOUS line".to_string());
+            }
+            *receipt_count += 1;
+            if *receipt_count > MAX_CMD_RECEIPTS {
+                return Err(format!(
+                    "RunCommand exceeded {MAX_CMD_RECEIPTS} receipt cap"
+                ));
+            }
+            let _ = quiesce_block_inflight(block_name);
+            *stream_seq += 1;
+            emit_event(
+                *stream_seq,
+                CmdStreamEventKind::Ambiguous {
+                    receipt_id: rid.to_string(),
+                    payload: payload.to_string(),
+                },
+            )?;
+        }
+        Ok(())
+    };
+
+    let deadline = Instant::now() + timeout;
+    let out_fd = stdout_pipe.as_raw_fd();
+    let err_fd = stderr_pipe.as_raw_fd();
+    let ctl_fd = ctl_reader.as_raw_fd();
+    let mut read_tmp = [0u8; 4096];
+
+    loop {
+        // 1. Drain any already-buffered CmdMarkerAck lines before sleeping in poll.
+        if let Some(expected_seq) = waiting_ack {
+            while let Some(ctl_line) = ctl_reader.take_buffered_line() {
+                let t = ctl_line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(RpcRequest {
+                    payload: GuestRequest::CmdMarkerAck { req_id: r, seq: s },
+                    ..
+                }) = serde_json::from_str::<RpcRequest>(t)
+                {
+                    if r == req_id && s == expected_seq {
+                        waiting_ack = None;
+                        stdin_pending.extend_from_slice(b"OK\n");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Process complete stdout protocol lines whenever not paused waiting for a sync ack.
+        if stream_markers {
+            while waiting_ack.is_none() {
+                let Some(pos) = line_buf.iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let raw: Vec<u8> = line_buf.drain(..=pos).collect();
+                let line_str = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
+                if let Err(e) = process_protocol_line(
+                    &line_str,
+                    &mut stream_seq,
+                    &mut marker_ordinal,
+                    &mut receipt_count,
+                    &mut waiting_ack,
+                ) {
+                    protocol_error = Some(e);
+                    break;
+                }
+            }
+            if protocol_error.is_some() {
+                break;
+            }
+            if line_buf.len() > MAX_CMD_LINE_BYTES {
+                protocol_error = Some(format!(
+                    "RunCommand unterminated stdout line exceeded {MAX_CMD_LINE_BYTES}B cap"
+                ));
+                break;
+            }
+        }
+
+        // 3. Exit loop once child closed both pipes and no sync ack is still pending.
+        if out_eof && err_eof && waiting_ack.is_none() {
+            if stream_markers && !line_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&line_buf).into_owned();
+                line_buf.clear();
+                if let Err(e) = process_protocol_line(
+                    &tail,
+                    &mut stream_seq,
+                    &mut marker_ordinal,
+                    &mut receipt_count,
+                    &mut waiting_ack,
+                ) {
+                    protocol_error = Some(e);
+                    break;
+                }
+                // If the trailing line itself was a NEMESIS_MARKER_SYNC, continue loop to drain ack.
+                if waiting_ack.is_some() {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, 5_000) as libc::c_int;
+
+        let in_fd = if !stdin_pending.is_empty() {
+            stdin_pipe.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1)
+        } else {
+            -1
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: if out_eof || (stream_markers && waiting_ack.is_some()) {
+                    -1
+                } else {
+                    out_fd
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if err_eof { -1 } else { err_fd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: in_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if waiting_ack.is_some() { ctl_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 4, rem_ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            protocol_error = Some(format!("RunCommand poll failed: {e}"));
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if fds[2].revents != 0 && !stdin_pending.is_empty() {
+            if let Some(s) = stdin_pipe.as_mut() {
+                match s.write(&stdin_pending) {
+                    Ok(0) => {
+                        stdin_pending.clear();
+                        stdin_pipe = None;
+                    }
+                    Ok(n) => {
+                        stdin_pending.drain(..n);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        stdin_pending.clear();
+                        stdin_pipe = None;
+                    }
+                }
+            }
+        }
+
+        if fds[3].revents != 0 && waiting_ack.is_some() {
+            match ctl_reader.read_once() {
+                Ok(0) => {
+                    protocol_error = Some("virtio-serial EOF while waiting for CmdMarkerAck".to_string());
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    protocol_error = Some(format!("ctl read failed during CmdMarkerAck: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if fds[0].revents != 0 && !out_eof {
+            loop {
+                match stdout_pipe.read(&mut read_tmp) {
+                    Ok(0) => {
+                        out_eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let slice = &read_tmp[..n];
+                        if out_buf.len().saturating_add(n) > MAX_CMD_STDOUT_BYTES {
+                            protocol_error = Some(format!(
+                                "RunCommand stdout exceeded {MAX_CMD_STDOUT_BYTES}B cap"
+                            ));
+                            break;
+                        }
+                        out_buf.extend_from_slice(slice);
+                        if stream_markers {
+                            line_buf.extend_from_slice(slice);
+                            if slice.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        protocol_error = Some(format!("RunCommand stdout read failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            if protocol_error.is_some() {
+                break;
+            }
+        }
+
+        if fds[1].revents != 0 && !err_eof {
+            match read_nonblocking_capped(
+                &mut stderr_pipe,
+                &mut err_buf,
+                MAX_CMD_STDERR_BYTES,
+                Some(&mut err_truncated),
+            ) {
+                Ok(true) => {}
+                Ok(false) => err_eof = true,
+                Err(_) => err_eof = true,
+            }
+        }
+    }
+
+    drop(stdin_pipe);
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+
+    let (exit_code, receipt_opened, effects_json, harness_err) = match active {
+        ActiveExec::Guest { mut child, tmp } => {
+            let st = if timed_out || protocol_error.is_some() {
+                kill_pgroup_and_reap(&mut child)
+            } else {
+                reap_with_deadline(&mut child, Duration::from_secs(2))
+            };
+            let code = st.and_then(|s| s.code()).unwrap_or(if timed_out { 124 } else { 1 });
+            let (opened, eff) = tmp.collect_and_cleanup();
+            (code, opened, eff, None)
+        }
+        ActiveExec::Container { mut exec, name } => {
+            let code = if timed_out || protocol_error.is_some() {
+                let _ = exec.child.kill();
+                let _ = exec.child.wait();
+                if timed_out { 124 } else { 1 }
+            } else {
+                let wait_deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match exec.child.try_wait() {
+                        Ok(Some(st)) => break st.code().unwrap_or(1),
+                        Ok(None) => {
+                            if Instant::now() >= wait_deadline {
+                                let _ = exec.child.kill();
+                                let _ = exec.child.wait();
+                                break 1;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break 1,
+                    }
+                }
+            };
+            let (st_err, meta) = exec.read_status_and_meta();
+            exec.cleanup_files();
+            let h_err = if !timed_out && protocol_error.is_none() {
+                st_err.map(|m| format!("Container RunCommand harness error in {name:?}: {m}"))
+            } else {
+                None
+            };
+            (code, meta.receipt_opened, meta.effects_json, h_err)
+        }
+    };
+
+    if let Some(error) = harness_err {
+        return GuestResponse::Error { ok: false, error };
+    }
+
+    let mut stderr_str = String::from_utf8_lossy(&err_buf).into_owned();
+    if err_truncated {
+        stderr_str.push_str("\n[stderr truncated at 64 KiB]");
+    }
+
+    GuestResponse::CmdResult {
+        ok: !timed_out && protocol_error.is_none() && exit_code == 0,
+        exit_code,
+        stdout: String::from_utf8_lossy(&out_buf).into_owned(),
+        stderr: stderr_str,
+        timed_out,
+        receipt_opened,
+        effects_json,
+        protocol_error,
+    }
 }

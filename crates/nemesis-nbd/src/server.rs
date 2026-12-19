@@ -547,6 +547,15 @@ impl NbdServerHandle {
         }
     }
 
+    /// Add an auxiliary active marker alias (e.g. `"byo_op:2"` alongside user marker `"step2"`)
+    /// so generic `[faults].disk_eio` rules match BYO markers cleanly without replacing the primary marker.
+    pub fn add_active_marker_alias(&self, alias: String) {
+        if let Some(arc) = &self.state {
+            let mut guard = arc.lock().unwrap();
+            guard.active_markers.insert(alias);
+        }
+    }
+
     pub fn barriers_dropped(&self) -> u64 {
         self.state
             .as_ref()

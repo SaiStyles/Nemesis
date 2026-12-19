@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Linux `FS_IOC_FIEMAP` extent flags mirrored for cross-crate host/guest forensics.
 pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
@@ -292,7 +292,53 @@ pub enum GuestRequest {
     ReleaseDisk,
     /// Push dirty OS page-cache file blocks to /dev/vda via sync_file_range (NO fsync/FLUSH).
     TriggerWriteback,
+    /// Execute an arbitrary workload or verifier command inside the guest or a running OCI container,
+    /// with optional streaming `NEMESIS_MARKER`/`NEMESIS_RECEIPT` protocol, synchronous `FillDisk`
+    /// marker actions, `0o444` RAM tmpfs receipt injection, and `inotify(IN_OPEN)` read verification.
+    RunCommand {
+        target: CommandExecTarget,
+        argv: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ambiguous_content: Option<String>,
+        #[serde(default)]
+        watch_receipt_read: bool,
+        #[serde(default)]
+        capture_effects_out: bool,
+        #[serde(default)]
+        stream_markers: bool,
+        #[serde(default)]
+        marker_fault_actions: Vec<GuestMarkerAction>,
+        #[serde(default = "default_run_command_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Host acknowledgement for a synchronous `NEMESIS_MARKER_SYNC` event emitted during `RunCommand`.
+    /// One-way control message (guest does not send an RPC response for this request).
+    CmdMarkerAck {
+        req_id: u64,
+        seq: u64,
+    },
+    /// Start one or more declarative loopback HTTP/1.1 + SSE chaos mock servers inside the guest.
+    MockStart {
+        specs: Vec<MockServerSpec>,
+        #[serde(default)]
+        seed_effects: Vec<MockEffectRecord>,
+    },
+    /// Drain (or snapshot) metadata-only recorded external side effects from guest mock servers.
+    MockDrain {
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Stop all running guest loopback mock servers cleanly.
+    MockStop,
     Shutdown,
+}
+
+fn default_run_command_timeout_ms() -> u64 {
+    60_000
 }
 
 fn default_wal_autocheckpoint() -> i64 {
@@ -353,6 +399,176 @@ pub struct ContainerSpec {
     pub ready_cmd: Option<Vec<String>>,
     #[serde(default = "default_container_ready_timeout_ms")]
     pub ready_timeout_ms: u64,
+    /// When true (`oneshot = true` OCI targets), PID-1 `mini_init` keeps the overlayfs + `/mnt/data`
+    /// mounts alive on signal wait without launching `argv` (supports distroless/scratch images).
+    #[serde(default)]
+    pub idle_init: bool,
+}
+
+/// Execution target for [`GuestRequest::RunCommand`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandExecTarget {
+    Guest,
+    Container { name: String },
+}
+
+/// Synchronous guest-side fault action triggered inline on a 0-based `NEMESIS_MARKER` ordinal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuestMarkerAction {
+    FillDiskAtOrdinal { ordinal: usize, leave_bytes: u64 },
+}
+
+/// Streaming protocol event emitted by [`GuestRequest::RunCommand`] over `nemesis.ctl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CmdStreamEventKind {
+    Marker {
+        marker_id: String,
+        sync: bool,
+    },
+    Receipt {
+        receipt_id: String,
+        payload: String,
+    },
+    Ambiguous {
+        receipt_id: String,
+        payload: String,
+    },
+    MarkerActionResult {
+        ordinal: usize,
+        ok: bool,
+        allocated_bytes: u64,
+        avail_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// 1-based match count predicate for declarative [`MockRuleSpec`] matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MockCallMatcher {
+    #[default]
+    All,
+    First,
+    Nth { n: u64 },
+    Every { n: u64 },
+    Range { start: u64, end: u64 },
+}
+
+impl MockCallMatcher {
+    pub fn matches(&self, count_1based: u64) -> bool {
+        match *self {
+            MockCallMatcher::All => true,
+            MockCallMatcher::First => count_1based == 1,
+            MockCallMatcher::Nth { n } => n > 0 && count_1based == n,
+            MockCallMatcher::Every { n } => n > 0 && count_1based.is_multiple_of(n),
+            MockCallMatcher::Range { start, end } => count_1based >= start && count_1based <= end,
+        }
+    }
+}
+
+/// Generic fault injection behavior for a declarative [`MockRuleSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MockFaultSpec {
+    #[default]
+    None,
+    Status { code: u16 },
+    DelayMs { ms: u64 },
+    TimeoutHang,
+    ResetBeforeHeaders,
+    DropAfterBytes { bytes: usize },
+    SseDropAfterChunk { chunk: usize },
+}
+
+fn default_mock_method() -> String {
+    "*".to_string()
+}
+
+fn default_mock_path() -> String {
+    "*".to_string()
+}
+
+fn default_mock_status() -> u16 {
+    200
+}
+
+fn default_mock_default_status() -> u16 {
+    404
+}
+
+/// Ordered declarative HTTP/1.1 + SSE rule evaluated by the guest loopback mock server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockRuleSpec {
+    pub id: String,
+    #[serde(default = "default_mock_method")]
+    pub method: String,
+    #[serde(default = "default_mock_path")]
+    pub path: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub json_match: BTreeMap<String, String>,
+    #[serde(default)]
+    pub on_call: MockCallMatcher,
+    #[serde(default = "default_mock_status")]
+    pub status: u16,
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub sse_chunks: Vec<String>,
+    #[serde(default)]
+    pub commit_before_fault: bool,
+    #[serde(default)]
+    pub fault: MockFaultSpec,
+}
+
+/// Declarative loopback mock server specification (`[[service.mocks]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockServerSpec {
+    pub name: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub side_effect: bool,
+    #[serde(default)]
+    pub dedup_by_effect_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id_json: Option<String>,
+    #[serde(default = "default_mock_default_status")]
+    pub default_status: u16,
+    #[serde(default)]
+    pub rules: Vec<MockRuleSpec>,
+}
+
+/// Metadata-only, secret-safe record of a single HTTP request observed by a guest mock server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockEffectRecord {
+    pub seq: u64,
+    pub mock: String,
+    pub rule_id: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id: Option<String>,
+    #[serde(default)]
+    pub dedup_hit: bool,
+    #[serde(default)]
+    pub committed: bool,
+    pub status: u16,
+    #[serde(default)]
+    pub fault_fired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +742,37 @@ pub enum GuestResponse {
         ok: bool,
         files_flushed: usize,
         errors: Vec<String>,
+    },
+    CmdStreamEvent {
+        seq: u64,
+        event: CmdStreamEventKind,
+    },
+    CmdResult {
+        ok: bool,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        #[serde(default)]
+        timed_out: bool,
+        #[serde(default)]
+        receipt_opened: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_error: Option<String>,
+    },
+    MockStarted {
+        ok: bool,
+        endpoints: BTreeMap<String, String>,
+    },
+    MockLog {
+        ok: bool,
+        records: Vec<MockEffectRecord>,
+        dropped: u64,
+    },
+    MockStopped {
+        ok: bool,
+        stopped: usize,
     },
     Bye {
         ok: bool,

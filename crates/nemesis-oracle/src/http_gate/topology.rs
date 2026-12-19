@@ -583,6 +583,7 @@ pub(super) async fn start_service_stack(
                 ready_http_path: None,
                 ready_cmd: sc.ready_cmd.clone(),
                 ready_timeout_ms: ready_ms,
+                idle_init: false,
             };
             vm.container_start(spec)
                 .await
@@ -626,6 +627,7 @@ pub(super) async fn start_service_stack(
             ready_http_path: Some(health_path),
             ready_cmd: svc.ready_cmd.clone(),
             ready_timeout_ms: app_ready_ms,
+            idle_init: false,
         };
         vm.container_start(spec).await
     } else {
