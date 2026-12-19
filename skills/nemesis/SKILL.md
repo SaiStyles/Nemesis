@@ -5,9 +5,9 @@ description: Deterministic rootless Linux microVM crash-consistency onboarding, 
 
 # Nemesis Skill Router (L0)
 
-Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` power-cut, 4 KiB torn writes, `EIO`, `ENOSPC`, and declarative external API/LLM SSE chaos) on any stateful repo — HTTP, gRPC, queues, multi-container OCI pods, or `oneshot = true` CLI/embedded DBs.
+Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` power-cut, 4 KiB torn writes, `EIO`, `ENOSPC`), declarative external API/LLM SSE chaos, UCB1 guided fault search (`nemesis search`), and multi-node distributed cluster linearizability (`nemesis cluster`) on any stateful repo — HTTP, gRPC, Unix-socket daemons, queues, multi-container OCI pods, or `oneshot = true` CLI/embedded DBs.
 
-## Route Selection (Load ONE Playbook)
+## Route Selection (Load ONE Playbook Per Phase — Chain Phases Freely)
 
 | User Goal | Load Playbook | Output |
 |---|---|---|
@@ -25,4 +25,4 @@ Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` powe
    - `1` = `HARNESS / ANTI-CHEAT / CLI USAGE ERROR` (bad flags/config, hash mismatch, missing tools)
 3. **Never weaken invariants to pass:** `nemesis verify-fix` hash-locks `config_sha256`, `workload_sha256`, `byo_scripts_sha256`, and `--expect-seed-sha256`. Fix the target's root cause — never edit `nemesis.toml` or `verify_cmd` during repair.
 4. **Never leak secrets:** Never read `.env` values or commit credentials in `nemesis.toml`; use `${ENV_VAR}` placeholders in `[service].env`/`headers` or pass `--env KEY=VAL` on `gate`/`verify-fix`/`replay`.
-5. **Context budget:** Load only 1 playbook plus at most 2 pattern cards from `_shared/patterns/INDEX.md` (`<6.5k tok/step` total); only after `verify-fix` exits `0`, consult `_shared/learning-loop.md`.
+5. **Context budget (keep navigation sharp, never blind):** Load 1 playbook per phase plus at most 2 pattern cards at a time from `_shared/patterns/INDEX.md` (`<6.5k tok/step` total); freely follow code imports or transition `onboard -> hunt -> repair` as evidence dictates, and consult `_shared/learning-loop.md` only after `verify-fix` exits `0`.

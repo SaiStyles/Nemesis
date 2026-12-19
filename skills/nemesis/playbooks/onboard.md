@@ -13,7 +13,7 @@ nemesis scan --dir . --json
 Read the `<2 KB` JSON manifest:
 - `containers`: existing `Dockerfile*`, `expose` ports, `volumes`, `cmd`.
 - `compose_services`: backing DBs/queues (e.g., Postgres, Redis) that belong in `[[service.sidecars]]`.
-- `entrypoints` / `migrations` / `api_files` / `storage_signals` / `sync_sites`: open ONLY these files to understand how the repo writes state and exposes health/API/CLI.
+- `entrypoints` / `migrations` / `api_files` / `storage_signals` / `sync_sites`: start with these files first; follow imports deeper into the repo whenever the `<= 2 KB` scan omits custom startup, config, or persistence modules.
 - `external_hints`: env var *names* (never values) indicating payment/LLM/webhook APIs that should be modeled with `[[service.mocks]]`.
 
 ## Step 2 — Choose Execution Topology

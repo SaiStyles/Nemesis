@@ -31,8 +31,11 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
 4. **External side-effect & stream chaos (`[[service.mocks]]`):**
    - Configure `commit_before_fault = true` with `fault = "drop_after_bytes:12"` (payments/webhooks) or `fault = "sse_drop_after_chunk:1"` (LLM streams), plus `dedup_by_effect_id = true`.
    - Catches `ExternalSideEffectDivergence`: **Orphan** (external committed, DB rolled back on crash), **Duplicate** (retry without idempotency key double-charged), **Phantom** (DB claims effect external never saw).
-5. **Multi-barrier / compaction workloads:**
-   - Ensure `workload_cmd` triggers the engine's actual flush/checkpoint/compaction/snapshot boundaries (not just tiny in-memory appends).
+5. **Adversarial, target-specific workloads (go beyond toy loops):**
+   - Once the smoke onboarding workload passes, design workloads that actually stress the repo's real state transitions: compaction/checkpoint/snapshot triggers, deletes & tombstones, schema migrations, cold bootstrap, concurrent retries, or multi-step transactions.
+6. **Guided search & multi-node distributed clusters (full engine access):**
+   - For deep fault discovery on pack/DB targets, escalate to `nemesis search` (multi-modal Cost-Aware UCB1 combining FIEMAP-guided CoW amnesia, causal live `WriteEio`/`FlushEio`/`ReadEio`, and `ENOSPC`) or `nemesis sweep` (exhaustive parallel barrier sweep).
+   - For replicated/consensus systems (Raft, gossip, leader election, distributed queues), run `nemesis cluster --nodes 3 --preset partition-and-cut|split-brain|asym-partition|power-cut-leader|fsyncgate-eio` to hunt linearizability violations via Porcupine (`nemesis replay <cluster.seed> --check-history`).
 
 ## Step 3 — Verify Reproducibility & Kernel Attribution Before Claiming a Bug
 
@@ -56,6 +59,6 @@ Whenever `nemesis gate` exits `2` and saves `$RUN_DIR/*.seed`:
    ```
    Cross-reference the failing `barrier_idx`, `op_marker`, `violation_kind`, and `sync_sites` from `nemesis scan --dir . --json`.
 
-## Step 4 — Classify via Pattern Index
+## Step 4 — Classify via Pattern Compass (or First Principles)
 
-Open `_shared/patterns/INDEX.md` and load **at most 2** matching bug-class cards to confirm the root cause before moving to `playbooks/repair.md` (or filing a minimal upstream reproducer).
+Open `_shared/patterns/INDEX.md` and load **1–2** matching bug-class cards if a known class fits. These cards are a compass, not a closed list — if evidence points to a novel bug class (consensus, lockfiles, protocol framing, concurrency), diagnose directly from `nemesis inspect`, kernel/VFS semantics, and source code before moving to `playbooks/repair.md` (or filing a minimal upstream reproducer).
