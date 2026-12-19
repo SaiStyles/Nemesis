@@ -275,6 +275,7 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     ops_attempted: usize,
     run_phantom_canary: bool,
     phase: &str,
+    active_marker: Option<&str>,
 ) -> Result<ByoRecoveryOutcome> {
     let target = resolve_byo_exec_target(&byo.exec_in, svc, disks)?;
     let pre_sb_errors = snapshot
@@ -443,10 +444,13 @@ pub(super) async fn evaluate_byo_recovery_candidate(
             } else {
                 "no output".to_string()
             };
+            let marker_suffix = active_marker
+                .map(|m| format!(" [marker={m}]"))
+                .unwrap_or_default();
             violations.push(Violation {
                 kind: ViolationKind::VerifyCmdFailed,
                 message: format!(
-                    "BYO verify_cmd exited {} at {phase} (expected {} receipts): {detail}",
+                    "BYO verify_cmd exited {} at {phase}{marker_suffix} (expected {} receipts): {detail}",
                     out.exit_code,
                     receipts.len()
                 ),
@@ -1151,6 +1155,7 @@ pub(super) async fn run_byo_gate(
             0,
             false,
             "blank_disk_canary",
+            None,
         )
         .await?;
 
@@ -1672,6 +1677,10 @@ pub(super) async fn run_byo_gate(
         let cdir = work_root.join(format!("rec_{idx}"));
         let ops_att = cand.receipts_at_cut.len() + cand.ambiguous_at_cut.len();
         let run_ph = need_recovery_phantom && !cand.receipts_at_cut.is_empty();
+        let cand_marker = cand
+            .barrier_anchor
+            .as_ref()
+            .and_then(|a| a.op_marker_id.clone());
         std::fs::create_dir_all(&cdir)?;
         join_set.spawn(async move {
             let _permit = permit;
@@ -1693,6 +1702,7 @@ pub(super) async fn run_byo_gate(
                 ops_att,
                 run_ph,
                 &cand.label,
+                cand_marker.as_deref(),
             )
             .await?;
             Ok((idx, res))
@@ -2117,85 +2127,92 @@ fn finalize_byo_failure(
     let mut trace_jsonl_path_str = None;
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
-        let seed_path = out_dir.join("bug.seed");
-        let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
-        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
-        if !tools_sha256.is_empty() {
-            svc_spec.tools_sha256 = Some(tools_sha256.to_string());
-        }
-        let redacted_byo = redact_byo_for_seed(byo, &redactor);
-        let sanitize_rcpt = |r: &ByoReceipt| ByoReceipt {
-            id: redactor.scrub_text(&r.id),
-            payload: redactor.scrub_text(&r.payload),
-            trace_before: r.trace_before,
-            trace_seq: r.trace_seq,
-            op_ordinal: r.op_ordinal,
-        };
-        let exact_disk_byo_receipts: Vec<ByoReceipt> = if patch_name.is_some() {
-            cut_receipts.iter().map(sanitize_rcpt).collect()
-        } else {
-            Vec::new()
-        };
-        let exact_disk_byo_ambiguous: Vec<ByoReceipt> = if patch_name.is_some() {
-            cut_ambiguous.iter().map(sanitize_rcpt).collect()
-        } else {
-            Vec::new()
-        };
-        let mut seed = HttpServiceSeed {
-            schema_version: SCHEMA_VERSION,
-            kind: "http_service_seed".to_string(),
-            nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
-            service: svc_spec,
-            workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
-            webhook: None,
-            byo: Some(redacted_byo),
-            byo_scripts_sha256: cfg.byo_scripts_sha256.clone(),
-            faults: cfg.faults.clone(),
-            sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
-            accel: cfg.accel,
-            base_disk_sha256: base_disk.sha256().to_string(),
-            expected_failure: sig.clone(),
-            post_crash_replay_key: None,
-            exact_disk_patch_file: patch_name.clone(),
-            exact_disk_attempts: Vec::new(),
-            exact_disk_webhook_attempts: Vec::new(),
-            exact_disk_byo_receipts,
-            exact_disk_byo_ambiguous,
-            exact_disk_mock_effects: if patch_name.is_some() {
-                cut_effects.to_vec()
+        let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+        if !is_verify_fix {
+            let seed_path = out_dir.join("bug.seed");
+            let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
+            let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
+            if !tools_sha256.is_empty() {
+                svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+            }
+            let redacted_byo = redact_byo_for_seed(byo, &redactor);
+            let sanitize_rcpt = |r: &ByoReceipt| ByoReceipt {
+                id: redactor.scrub_text(&r.id),
+                payload: redactor.scrub_text(&r.payload),
+                trace_before: r.trace_before,
+                trace_seq: r.trace_seq,
+                op_ordinal: r.op_ordinal,
+            };
+            let exact_disk_byo_receipts: Vec<ByoReceipt> = if patch_name.is_some() {
+                cut_receipts.iter().map(sanitize_rcpt).collect()
             } else {
                 Vec::new()
-            },
-            needs_env,
-            fs_type: cfg.fs_type,
-            config_sha256: cfg.config_sha256.clone(),
-            workload_sha256: None,
-            live_committed_count: Some(live_committed as u64),
-        };
-        seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
-        let pretty = serde_json::to_string_pretty(&seed)?;
-        let mut encoded = if pretty.len() <= 4800 {
-            pretty
-        } else {
-            serde_json::to_string(&seed)?
-        };
-        if encoded.len() > 5120 {
-            seed.exact_disk_byo_receipts.clear();
-            seed.exact_disk_byo_ambiguous.clear();
-            seed.exact_disk_mock_effects.clear();
-            seed.exact_disk_patch_file = None;
-            encoded = serde_json::to_string(&seed)?;
+            };
+            let exact_disk_byo_ambiguous: Vec<ByoReceipt> = if patch_name.is_some() {
+                cut_ambiguous.iter().map(sanitize_rcpt).collect()
+            } else {
+                Vec::new()
+            };
+            let mut seed = HttpServiceSeed {
+                schema_version: SCHEMA_VERSION,
+                kind: "http_service_seed".to_string(),
+                nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
+                service: svc_spec,
+                workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
+                webhook: None,
+                byo: Some(redacted_byo),
+                byo_scripts_sha256: cfg.byo_scripts_sha256.clone(),
+                faults: cfg.faults.clone(),
+                sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
+                accel: cfg.accel,
+                base_disk_sha256: base_disk.sha256().to_string(),
+                expected_failure: sig.clone(),
+                post_crash_replay_key: None,
+                exact_disk_patch_file: patch_name.clone(),
+                exact_disk_attempts: Vec::new(),
+                exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_byo_receipts,
+                exact_disk_byo_ambiguous,
+                exact_disk_mock_effects: if patch_name.is_some() {
+                    cut_effects.to_vec()
+                } else {
+                    Vec::new()
+                },
+                needs_env,
+                fs_type: cfg.fs_type,
+                config_sha256: cfg.config_sha256.clone(),
+                workload_sha256: None,
+                live_committed_count: Some(live_committed as u64),
+            };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
+            let pretty = serde_json::to_string_pretty(&seed)?;
+            let mut encoded = if pretty.len() <= 4800 {
+                pretty
+            } else {
+                serde_json::to_string(&seed)?
+            };
+            if encoded.len() > 5120 {
+                seed.exact_disk_byo_receipts.clear();
+                seed.exact_disk_byo_ambiguous.clear();
+                seed.exact_disk_mock_effects.clear();
+                seed.exact_disk_patch_file = None;
+                encoded = serde_json::to_string(&seed)?;
+            }
+            if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
+                let p_path = out_dir.join(name);
+                std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
+                has_exact_disk_patch = true;
+                exact_patch_path_str = Some(p_path.display().to_string());
+            }
+            std::fs::write(&seed_path, encoded)?;
+            saved_seed = Some(seed_path.display().to_string());
         }
-        if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
-            let p_path = out_dir.join(name);
-            std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
-            has_exact_disk_patch = true;
-            exact_patch_path_str = Some(p_path.display().to_string());
-        }
-        std::fs::write(&seed_path, encoded)?;
-        saved_seed = Some(seed_path.display().to_string());
 
-        let trace_path = out_dir.join("trace.jsonl");
+        let trace_path = out_dir.join(if is_verify_fix {
+            "verify-fix.trace.jsonl"
+        } else {
+            "trace.jsonl"
+        });
         let mut trace_lines = String::new();
         // Emit chronological NBD write/flush/FUA/marker timeline (matching `nemesis inspect --trace`).
         let mut emitted_nbd = 0usize;

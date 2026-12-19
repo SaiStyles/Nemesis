@@ -62,4 +62,5 @@ nemesis verify-fix "$SEED_PATH" \
    - If `exit 3`: fix coverage/canary regression (never ignore `Inconclusive`).
    - If `exit 1`: fix hash/config/artifact mismatch without bypassing locks.
 2. Stage your fixed build back into the path configured in `nemesis.toml` (e.g., overwrite the binary/pack_dir/image), then run a full fresh `nemesis gate nemesis.toml --accel auto --check-out "$RUN_DIR/gate-check.md"` — and `nemesis gate nemesis.toml --fs xfs --accel auto --check-out "$RUN_DIR/gate-xfs-check.md"` — to confirm zero regressions on fresh `ext4` and `xfs` barriers.
-3. Only after `verify-fix` exits `0`, consult `_shared/learning-loop.md` to decide whether a generalizable pattern lesson belongs in `_shared/patterns/`.
+3. If you caught the bug during `onboard` and haven't tested error-path durability yet, loop back to `playbooks/hunt.md` Step 2 to test `--disk-eio` and `--enospc` (verifying temp-file cleanup and abort-before-rename on failed writes/syncs).
+4. Only after `verify-fix` exits `0`, consult `_shared/learning-loop.md` to decide whether a generalizable pattern lesson belongs in `_shared/patterns/`.

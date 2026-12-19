@@ -800,7 +800,7 @@ pub fn run_init(
              # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
              for i in 1 2 3; do\n\
                echo \"NEMESIS_MARKER op_${{i}}\"\n\
-               # Example: curl -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
+               # Example: nemesis-http -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
                echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
              done\n"
         )

@@ -27,7 +27,7 @@ Read the `<2 KB` JSON manifest:
 | Non-HTTP CLI, embedded DB, queue worker, batch job | Add `oneshot = true`, omit `port` and `health` | For OCI containers, Nemesis runs PID-1 `idle_init` so `workload_cmd` / `verify_cmd` exec into the live container namespace with `$NEMESIS_DATA=/mnt/data`. |
 | App needs Postgres/Redis/etc. | Add `[[service.sidecars]]` + `setup_cmd` (migrations) | Sidecars share localhost inside the microVM pod; `setup_cmd` runs once before the post-setup snapshot. |
 
-> **Guest Environment & Config Rule:** Always use **`[service]` + `[workload.byo]`** for any app, daemon, container, or CLI (`[target]` is only for legacy built-in KV packs). Inside the guest microVM, `HOME=/` (set `HOME=/tmp` or an explicit data-dir env var if your app ignores `/`), `/tmp` is writable RAM tmpfs, `/mnt/data` is the crash-tested `ext4`/`XFS` disk, and `/mnt/tools` is read-only packed binaries/scripts.
+> **Guest Environment & Toolset:** Always use **`[service]` + `[workload.byo]`** for any app, daemon, container, or CLI (`[target]` is only for legacy built-in KV packs). Inside the default guest VM (`exec_in = "guest"`), `HOME=/` (set `HOME=/tmp` or an explicit data-dir env var if your app ignores `/`), `/tmp` is writable RAM tmpfs, `/mnt/data` is the crash-tested `ext4`/`XFS` disk, and `/mnt/tools` is read-only packed binaries/scripts. Built-in guest utilities: **`nemesis-http`** (curl-compatible HTTP/1.1 client supporting `-X`, `-H`, `-d`, `--data-binary @file`, `-T`, `-o`, `-f`, `-sS`, `-w '%{http_code}'`), POSIX `/bin/sh`, BusyBox (`wget`, `nc`, `awk`, `grep`, `sed`, `cmp`, `sha256sum`, `dd`), and `sqlite3` (note: `curl` is NOT installed in the minimal guest — use `nemesis-http`!).
 
 ## Step 3 — Scaffold & Write `[workload.byo]` Scripts
 
@@ -47,7 +47,8 @@ for i in 1 2 3 4; do
   read -r _ack  # host writes "OK\n" to stdin once NBD barrier marker is armed
 
   # Perform one durable write / mutation that MUST survive a sudden power cut:
-  # ... e.g. curl -fsS -X POST ... OR /mnt/tools/bin/app put "$NEMESIS_DATA/db" "k$i" "v$i" ...
+  # ... e.g. nemesis-http -fsS -X PUT "http://${NEMESIS_TARGET_HOST}:${NEMESIS_TARGET_PORT}/k$i" -d "v$i"
+  #     OR /mnt/tools/bin/app put "$NEMESIS_DATA/db" "k$i" "v$i" ...
 
   # Emit receipt ONLY AFTER the target acknowledges the write as committed:
   printf 'NEMESIS_RECEIPT k%s v%s\n' "$i" "$i"
@@ -61,6 +62,9 @@ done
 ### Verifier Contract (`verify_cmd`)
 
 `verify_cmd` runs inside a **fresh recovery VM** after crash (and during anti-tautology canaries) with `$NEMESIS_RECEIPT` (`0o444` RAM tmpfs file) containing every `id payload` committed before the crash cut:
+
+- **0-receipt early barriers:** Nemesis also cuts at barriers *before* op #1's receipt is emitted (`$NEMESIS_RECEIPT` is empty, `0` lines). Still open/read `$NEMESIS_RECEIPT` and exit `0` if the service/DB boots cleanly without corruption — never hard-fail on an empty receipt list!
+- **In-flight overwrites (`k1: v1 -> v2`):** If your workload overwrites an existing key, a crash between durable `rename` and emitting the `v2` receipt leaves valid complete `v2` on disk while `$NEMESIS_RECEIPT` still holds `v1` (and `$NEMESIS_AMBIGUOUS` holds in-flight ops). For overwrite keys, accept either the committed value or the complete in-flight target value (never partial/corrupted bytes).
 
 ```sh
 #!/bin/sh

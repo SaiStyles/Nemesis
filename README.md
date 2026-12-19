@@ -91,11 +91,11 @@ jobs:
           docker build --platform linux/amd64 -t my-app:nemesis .
           docker save my-app:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.4.2
+        uses: SaiStyles/Nemesis/nemesis-action@v0.4.3
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.4.2"
+          version: "v0.4.3"
           comment: "true"
 ```
 

@@ -1,5 +1,6 @@
 mod client_ops;
 mod container;
+mod http_client;
 mod mock_server;
 
 use nemesis_protocol::{
@@ -3123,17 +3124,28 @@ fn umount_with_timeout(target: &Path) -> bool {
 }
 
 fn main() {
-    // Single-threaded self-re-exec subcommands for rootless OCI container runtime:
+    // Multicall / single-threaded self-re-exec subcommands:
     // MUST execute BEFORE spawning any worker threads or opening `/dev/vport*`!
-    let mut args_iter = std::env::args();
-    let _ = args_iter.next();
-    if let Some(first) = args_iter.next() {
+    let all_args: Vec<String> = std::env::args().collect();
+    if let Some(arg0) = all_args.first() {
+        let base = Path::new(arg0)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if base == "nemesis-http" {
+            std::process::exit(http_client::run_http_cli(&all_args[1..]));
+        }
+    }
+    if let Some(first) = all_args.get(1).map(String::as_str) {
+        if first == "--http-client" {
+            std::process::exit(http_client::run_http_cli(&all_args[2..]));
+        }
         if first == "--container-supervisor" {
             std::process::exit(container::run_supervisor_cli());
         }
         if first == "--container-exec" {
-            let payload_path = args_iter.next();
-            std::process::exit(container::run_exec_cli(payload_path.as_deref()));
+            let payload_path = all_args.get(2).map(String::as_str);
+            std::process::exit(container::run_exec_cli(payload_path));
         }
     }
     let exit_code = run_agent();

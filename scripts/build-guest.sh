@@ -181,9 +181,10 @@ for mod in "${MODULES[@]}"; do
   chmod 0644 "$MOD_DST/$base"
 done
 
-mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/mnt/data2" "$WORK_DIR/mnt/tools" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
+mkdir -p "$WORK_DIR/usr/local/bin" "$WORK_DIR/usr/bin" "$WORK_DIR/mnt/data" "$WORK_DIR/mnt/data2" "$WORK_DIR/mnt/tools" "$WORK_DIR/proc" "$WORK_DIR/sys" "$WORK_DIR/dev" "$WORK_DIR/tmp"
 cp "$AGENT_BIN" "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
 chmod 0755 "$WORK_DIR/usr/local/bin/nemesis-guest-agent"
+ln -sf /usr/local/bin/nemesis-guest-agent "$WORK_DIR/usr/bin/nemesis-http"
 
 # Hardened minimal PID-1 /init:
 # - Fails loudly on insmod error

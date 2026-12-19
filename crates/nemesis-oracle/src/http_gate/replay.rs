@@ -132,6 +132,10 @@ pub async fn replay_http_service_seed_with_sidecars(
                 ops_att,
                 false,
                 &seed.expected_failure.phase,
+                seed.expected_failure
+                    .barrier_anchor
+                    .as_ref()
+                    .and_then(|a| a.op_marker_id.as_deref()),
             )
             .await?;
             let inc = outcome.inconclusive_reason.is_some()
@@ -697,7 +701,7 @@ pub async fn verify_fix_http_service_seed(
         fs_type: seed.fs_type,
         jobs: safe_jobs,
         config_sha256: effective_cfg_sha.clone(),
-        out_dir: None,
+        out_dir: cfg.out_dir.clone(),
     };
 
     let report = run_http_service_gate_inner(
