@@ -931,6 +931,61 @@ fn sum_fs_health(dst: &mut FsHealthInfo, other: &FsHealthInfo) {
     }
 }
 
+fn strip_printk_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('<') {
+        if let Some(idx) = rest.find('>') {
+            s = rest[idx + 1..].trim_start();
+        }
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(idx) = rest.find(']') {
+            let inside = rest[..idx].trim();
+            if !inside.is_empty()
+                && inside
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b' ')
+            {
+                s = rest[idx + 1..].trim_start();
+            }
+        }
+    }
+    s
+}
+
+/// Pure, case-insensitive XFS klog classifier with deterministic printk timestamp stripping.
+fn classify_xfs_klog(text: &str, block_name: &str) -> (bool, u64, Option<String>) {
+    let prefix_l = format!("xfs ({})", block_name.to_ascii_lowercase());
+    let mut shutdown = false;
+    let mut count = 0u64;
+    let mut last_line: Option<String> = None;
+    for raw_line in text.lines() {
+        let stripped = strip_printk_prefix(raw_line);
+        let lower = stripped.to_ascii_lowercase();
+        if !lower.contains(&prefix_l) {
+            continue;
+        }
+        let is_shutdown = lower.contains("shutting down filesystem")
+            || lower.contains("xfs_do_force_shutdown")
+            || lower.contains("filesystem shutdown");
+        let is_err = is_shutdown
+            || lower.contains("corruption")
+            || lower.contains("metadata crc error")
+            || lower.contains("log i/o error")
+            || lower.contains("i/o error")
+            || lower.contains("efscorrupted")
+            || lower.contains("internal error");
+        if is_shutdown {
+            shutdown = true;
+        }
+        if is_err {
+            count = count.saturating_add(1);
+            last_line = Some(stripped.to_string());
+        }
+    }
+    (shutdown, count, last_line)
+}
+
 fn read_xfs_klog_errors(block_name: &str) -> (bool, u64, Option<String>) {
     let mut buf = vec![0u8; 64 * 1024];
     // SYSLOG_ACTION_READ_ALL (3): non-destructive read of kernel ring buffer.
@@ -946,30 +1001,24 @@ fn read_xfs_klog_errors(block_name: &str) -> (bool, u64, Option<String>) {
         return (false, 0, None);
     }
     let text = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]);
-    let prefix = format!("XFS ({block_name})");
-    let mut shutdown = false;
-    let mut count = 0u64;
-    let mut last_line: Option<String> = None;
-    for line in text.lines() {
-        if !line.contains(&prefix) {
-            continue;
-        }
-        let is_shutdown =
-            line.contains("Shutting down filesystem") || line.contains("xfs_do_force_shutdown");
-        let is_err = is_shutdown
-            || line.contains("Corruption")
-            || line.contains("Metadata CRC error")
-            || line.contains("Log I/O Error")
-            || line.contains("I/O error");
-        if is_shutdown {
-            shutdown = true;
-        }
-        if is_err {
-            count = count.saturating_add(1);
-            last_line = Some(line.trim().to_string());
-        }
+    classify_xfs_klog(&text, block_name)
+}
+
+#[cfg(test)]
+mod xfs_klog_tests {
+    use super::*;
+
+    #[test]
+    fn xfs_klog_catches_lowercase_metadata_corruption_and_strips_printk_timestamps() {
+        let log = "<3>[   1.234567] XFS (vda): Metadata corruption detected at xfs_dir3_block_read_verify+0x12/0x40\n";
+        let (shut, cnt, detail) = classify_xfs_klog(log, "vda");
+        assert!(!shut);
+        assert_eq!(cnt, 1);
+        assert_eq!(
+            detail.as_deref(),
+            Some("XFS (vda): Metadata corruption detected at xfs_dir3_block_read_verify+0x12/0x40")
+        );
     }
-    (shutdown, count, last_line)
 }
 
 fn probe_xfs_shutdown_ioctl(mount_point: &Path) -> Option<String> {
@@ -1074,14 +1123,12 @@ fn quiesce_block_inflight(block_name: &str) -> bool {
     let deadline = Instant::now() + Duration::from_millis(250);
     loop {
         let Ok(raw) = fs::read_to_string(&path) else {
-            return true;
+            return false;
         };
-        let writes = raw
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if writes == 0 {
+        let mut cols = raw.split_whitespace();
+        let reads = cols.next().and_then(|s| s.parse::<u64>().ok());
+        let writes = cols.next().and_then(|s| s.parse::<u64>().ok());
+        if matches!((reads, writes), (Some(0), Some(0))) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1121,35 +1168,21 @@ fn check_fd_range_all_zero(fd: libc::c_int, start: u64, end: u64) -> Option<bool
     Some(true)
 }
 
-fn scan_file_fiemap(
-    path: &Path,
+fn open_noatime_readonly(dir_fd: libc::c_int, name: &std::ffi::CStr, extra_flags: libc::c_int) -> libc::c_int {
+    let base = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | extra_flags;
+    let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), base | libc::O_NOATIME) };
+    if fd >= 0 {
+        return fd;
+    }
+    unsafe { libc::openat(dir_fd, name.as_ptr(), base) }
+}
+
+fn scan_fd_fiemap(
+    fd: libc::c_int,
+    size_bytes: u64,
     rel_path: String,
     probe_unwritten_zeros: bool,
-) -> Option<FileExtentMap> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let size_bytes = meta.len();
-    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    let mut fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOATIME,
-        )
-    };
-    if fd < 0 {
-        fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-    }
-    if fd < 0 {
-        return None;
-    }
-
+) -> FileExtentMap {
     let mut extents = Vec::new();
     let mut next_start: u64 = 0;
     const MAX_EXTENTS_PER_FILE: usize = 256;
@@ -1211,19 +1244,41 @@ fn scan_file_fiemap(
         next_start = advanced_end;
     }
 
-    unsafe {
-        libc::close(fd);
-    }
-    Some(FileExtentMap {
+    FileExtentMap {
         rel_path,
         size_bytes,
         extents,
-    })
+    }
 }
 
-fn collect_fiemap_dir(
-    root: &Path,
-    dir: &Path,
+fn scan_file_fiemap(
+    path: &Path,
+    rel_path: String,
+    probe_unwritten_zeros: bool,
+) -> Option<FileExtentMap> {
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let fd = open_noatime_readonly(libc::AT_FDCWD, &c_path, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    let map = scan_fd_fiemap(fd, st.st_size.max(0) as u64, rel_path, probe_unwritten_zeros);
+    unsafe {
+        libc::close(fd);
+    }
+    Some(map)
+}
+
+fn collect_fiemap_dir_fd(
+    dir_fd: libc::c_int,
+    rel_prefix: &str,
     max_files: usize,
     probe_unwritten_zeros: bool,
     out: &mut Vec<FileExtentMap>,
@@ -1236,47 +1291,125 @@ fn collect_fiemap_dir(
         }
         return;
     }
-    let Ok(rd) = fs::read_dir(dir) else {
+    // `fdopendir` takes ownership of `dup_fd`, so duplicate `dir_fd` first.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
         return;
-    };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    entries.sort();
-    for p in entries {
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return;
+    }
+    let mut names: Vec<std::ffi::CString> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let b = cname.to_bytes();
+        if b == b"." || b == b".." || b == b"lost+found" || b == b".nemesis-enospc-filler" {
+            continue;
+        }
+        names.push(cname.to_owned());
+    }
+    unsafe {
+        libc::closedir(dirp);
+    }
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+    for cname in names {
         if out.len() >= max_files {
             *truncated = true;
             return;
         }
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name == "lost+found" || name == ".nemesis-enospc-filler" {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
             continue;
         }
-        if meta.file_type().is_dir() {
-            collect_fiemap_dir(
-                root,
-                &p,
-                max_files,
-                probe_unwritten_zeros,
-                out,
-                truncated,
-                depth + 1,
-            );
-        } else if meta.file_type().is_file() {
-            let rel = p
-                .strip_prefix(root)
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| name.to_string());
-            if let Some(map) = scan_file_fiemap(&p, rel, probe_unwritten_zeros) {
-                out.push(map);
+        let mode = st.st_mode & libc::S_IFMT;
+        if mode == libc::S_IFLNK {
+            continue;
+        }
+        let name_str = cname.to_string_lossy();
+        let rel = if rel_prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if mode == libc::S_IFDIR {
+            let child_fd = open_noatime_readonly(dir_fd, &cname, libc::O_DIRECTORY);
+            if child_fd >= 0 {
+                collect_fiemap_dir_fd(
+                    child_fd,
+                    &rel,
+                    max_files,
+                    probe_unwritten_zeros,
+                    out,
+                    truncated,
+                    depth + 1,
+                );
+                unsafe {
+                    libc::close(child_fd);
+                }
+            }
+        } else if mode == libc::S_IFREG {
+            let file_fd = open_noatime_readonly(dir_fd, &cname, 0);
+            if file_fd >= 0 {
+                let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(file_fd, &mut fst) } == 0
+                    && (fst.st_mode & libc::S_IFMT) == libc::S_IFREG
+                {
+                    out.push(scan_fd_fiemap(
+                        file_fd,
+                        fst.st_size.max(0) as u64,
+                        rel,
+                        probe_unwritten_zeros,
+                    ));
+                }
+                unsafe {
+                    libc::close(file_fd);
+                }
             }
         }
+    }
+}
+
+fn collect_fiemap_dir(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    probe_unwritten_zeros: bool,
+    out: &mut Vec<FileExtentMap>,
+    truncated: &mut bool,
+    depth: usize,
+) {
+    let Ok(c_dir) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    let dir_fd = open_noatime_readonly(libc::AT_FDCWD, &c_dir, libc::O_DIRECTORY);
+    if dir_fd < 0 {
+        return;
+    }
+    let rel_prefix = dir
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    collect_fiemap_dir_fd(
+        dir_fd,
+        &rel_prefix,
+        max_files,
+        probe_unwritten_zeros,
+        out,
+        truncated,
+        depth,
+    );
+    unsafe {
+        libc::close(dir_fd);
     }
 }
 

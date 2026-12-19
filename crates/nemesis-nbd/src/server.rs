@@ -80,6 +80,9 @@ pub enum NbdFaultMatcher {
     WriteShape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_marker: Option<String>,
+        /// Optional disarm marker: once stamped, this rule no longer matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_marker: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_len: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +99,9 @@ pub enum NbdFaultMatcher {
         cmd: NbdFaultCmd,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_marker: Option<String>,
+        /// Optional disarm marker: once stamped, this rule no longer matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_marker: Option<String>,
         start_byte: u64,
         /// Exclusive end byte offset; overlaps `[offset, offset + len)`.
         end_byte: u64,
@@ -107,6 +113,9 @@ pub enum NbdFaultMatcher {
         cmd: NbdFaultCmd,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_marker: Option<String>,
+        /// Optional disarm marker: once stamped, this rule no longer matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_marker: Option<String>,
         /// 1..=64 bytes hex-encoded magic pattern.
         magic_hex: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +128,9 @@ pub enum NbdFaultMatcher {
     },
     FlushAfterMarker {
         after_marker: String,
+        /// Optional disarm marker: once stamped, this rule no longer matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_marker: Option<String>,
         #[serde(default = "default_one")]
         nth: u64,
     },
@@ -226,6 +238,7 @@ impl NbdFaultSchedule {
                     }
                 }
                 NbdFaultMatcher::OffsetRange {
+                    cmd,
                     start_byte,
                     end_byte,
                     nth,
@@ -233,6 +246,11 @@ impl NbdFaultSchedule {
                 } => {
                     if *nth == 0 {
                         bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
+                    }
+                    if matches!(cmd, NbdFaultCmd::Flush) {
+                        bail!(
+                            "fault_schedule.rules[{i}].matcher OffsetRange cannot match Flush (flushes have length 0)"
+                        );
                     }
                     if start_byte >= end_byte {
                         bail!(
@@ -243,6 +261,8 @@ impl NbdFaultSchedule {
                 NbdFaultMatcher::ContentMagic {
                     cmd,
                     magic_hex,
+                    within_offset,
+                    page_aligned,
                     nth,
                     ..
                 } => {
@@ -254,9 +274,20 @@ impl NbdFaultSchedule {
                             "fault_schedule.rules[{i}].matcher ContentMagic only supports Write or Read commands"
                         );
                     }
-                    let _ = decode_hex_magic(magic_hex)?;
+                    let decoded = decode_hex_magic(magic_hex)?;
+                    if *page_aligned {
+                        let off = within_offset.unwrap_or(0) as usize;
+                        if off.saturating_add(decoded.len()) > 4096 {
+                            bail!(
+                                "fault_schedule.rules[{i}].matcher page_aligned ContentMagic within_offset ({off}) + len ({}) exceeds 4096 bytes",
+                                decoded.len()
+                            );
+                        }
+                    }
                 }
-                NbdFaultMatcher::FlushAfterMarker { after_marker, nth } => {
+                NbdFaultMatcher::FlushAfterMarker {
+                    after_marker, nth, ..
+                } => {
                     if *nth == 0 {
                         bail!("fault_schedule.rules[{i}].matcher.nth is 1-based and cannot be 0");
                     }
@@ -507,8 +538,10 @@ impl NbdServerHandle {
     pub fn set_op_marker(&self, marker_id: Option<String>, op_index: Option<u64>, quiesced: bool) {
         if let Some(arc) = &self.state {
             let mut guard = arc.lock().unwrap();
-            if let Some(id) = &marker_id {
-                guard.active_markers.insert(id.clone());
+            if quiesced {
+                if let Some(id) = &marker_id {
+                    guard.active_markers.insert(id.clone());
+                }
             }
             guard.store.set_op_marker(marker_id, op_index, quiesced);
         }
@@ -927,6 +960,7 @@ fn maybe_inject_fault(
             NbdFaultMatcher::NthCmd { cmd, nth } => (cmd.matches(cmd_class), *nth),
             NbdFaultMatcher::WriteShape {
                 after_marker,
+                before_marker,
                 min_len,
                 max_len,
                 inplace,
@@ -937,6 +971,11 @@ fn maybe_inject_fault(
                 if ok {
                     if let Some(m) = after_marker {
                         ok = guard.active_markers.contains(m);
+                    }
+                }
+                if ok {
+                    if let Some(bm) = before_marker {
+                        ok = !guard.active_markers.contains(bm);
                     }
                 }
                 if ok {
@@ -970,6 +1009,7 @@ fn maybe_inject_fault(
             NbdFaultMatcher::OffsetRange {
                 cmd,
                 after_marker,
+                before_marker,
                 start_byte,
                 end_byte,
                 nth,
@@ -981,11 +1021,17 @@ fn maybe_inject_fault(
                         ok = guard.active_markers.contains(m);
                     }
                 }
+                if ok {
+                    if let Some(bm) = before_marker {
+                        ok = !guard.active_markers.contains(bm);
+                    }
+                }
                 (ok, *nth)
             }
             NbdFaultMatcher::ContentMagic {
                 cmd,
                 after_marker,
+                before_marker,
                 within_offset,
                 page_aligned,
                 nth,
@@ -998,6 +1044,11 @@ fn maybe_inject_fault(
                     }
                 }
                 if ok {
+                    if let Some(bm) = before_marker {
+                        ok = !guard.active_markers.contains(bm);
+                    }
+                }
+                if ok {
                     ok = match (payload, rt.magic_bytes.as_deref()) {
                         (Some(buf), Some(magic)) => {
                             buffer_matches_magic(buf, magic, *within_offset, *page_aligned)
@@ -1007,9 +1058,18 @@ fn maybe_inject_fault(
                 }
                 (ok, *nth)
             }
-            NbdFaultMatcher::FlushAfterMarker { after_marker, nth } => {
-                let ok = cmd_class == FaultCmdClass::Flush
+            NbdFaultMatcher::FlushAfterMarker {
+                after_marker,
+                before_marker,
+                nth,
+            } => {
+                let mut ok = cmd_class == FaultCmdClass::Flush
                     && guard.active_markers.contains(after_marker);
+                if ok {
+                    if let Some(bm) = before_marker {
+                        ok = !guard.active_markers.contains(bm);
+                    }
+                }
                 (ok, *nth)
             }
         };
@@ -1466,8 +1526,8 @@ async fn handle_connection_inner(
                             .as_ref()
                             .is_some_and(|fs| fs.has_read_content_magic_rule());
                         if need_buf {
-                            match guard.store.read(offset, length) {
-                                Ok(data) => {
+                            match guard.store.peek_bytes(offset, length) {
+                                Ok(peeked) => {
                                     if let Some(err_code) = maybe_inject_fault(
                                         &mut guard,
                                         FaultCmdClass::Read,
@@ -1475,11 +1535,14 @@ async fn handle_connection_inner(
                                         offset,
                                         length,
                                         false,
-                                        Some(&data),
+                                        Some(&peeked),
                                     ) {
                                         ReadReply::ErrCode(err_code)
                                     } else {
-                                        ReadReply::Data(data)
+                                        match guard.store.read(offset, length) {
+                                            Ok(data) => ReadReply::Data(data),
+                                            Err(_) => ReadReply::ErrCode(NBD_EINVAL),
+                                        }
                                     }
                                 }
                                 Err(_) => ReadReply::ErrCode(NBD_EINVAL),
@@ -2482,6 +2545,7 @@ mod tests {
                 NbdFaultRule {
                     matcher: NbdFaultMatcher::WriteShape {
                         after_marker: Some("m2".into()),
+                        before_marker: Some("m3".into()),
                         min_len: Some(8192),
                         max_len: Some(8192),
                         inplace: Some(true),
@@ -2498,6 +2562,7 @@ mod tests {
                     matcher: NbdFaultMatcher::ContentMagic {
                         cmd: NbdFaultCmd::Write,
                         after_marker: Some("m2".into()),
+                        before_marker: Some("m3".into()),
                         magic_hex: "deadbeef".into(),
                         within_offset: Some(0x10),
                         page_aligned: true,
@@ -2513,6 +2578,7 @@ mod tests {
                     matcher: NbdFaultMatcher::OffsetRange {
                         cmd: NbdFaultCmd::Read,
                         after_marker: Some("m3".into()),
+                        before_marker: Some("m4".into()),
                         start_byte: 4096,
                         end_byte: 8192,
                         nth: 1,
@@ -2526,6 +2592,7 @@ mod tests {
                 NbdFaultRule {
                     matcher: NbdFaultMatcher::FlushAfterMarker {
                         after_marker: "m4".into(),
+                        before_marker: None,
                         nth: 1,
                     },
                     error: NbdErrKind::Eio,

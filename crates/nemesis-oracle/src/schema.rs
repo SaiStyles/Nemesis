@@ -432,6 +432,10 @@ pub struct BugSeed {
     pub nbd_summary: NbdSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_disk_patch_file: Option<String>,
+    /// 1-based workload op indices that failed during `continue_after_fault` live fault injection
+    /// (ambiguous: may or may not have persisted before the fault/crash).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_op_indices: Vec<u64>,
     /// Compact preview of non-KeepAll crash decisions (omitted when CrashPolicy::ExplicitMask already carries them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlighted_decisions: Vec<CrashDecision>,
@@ -516,12 +520,18 @@ impl BugSeed {
                 actual == *expected,
                 "WORKLOAD_HASH_MISMATCH: bug.seed invariant workload/crash parameters were modified (expected {expected}, got {actual})"
             );
+        } else if self.schema_version >= 2 {
+            bail!(
+                "WORKLOAD_HASH_MISSING: schema_version >= 2 bug.seed must carry workload_sha256 (anti-tamper guard)"
+            );
         }
         Ok(())
     }
 
-    /// Deterministic SHA-256 over invariant workload, crash, target semantics (excluding mutable
-    /// `tools_img`/`tools_sha256` artifact pointers), and failure signature.
+    /// Deterministic SHA-256 over ALL verdict-deciding invariant fields of the seed
+    /// (excluding mutable `tools_img` path, while pinning `tools_sha256`, `base_disk_sha256`,
+    /// `acked_op_count`, `in_flight_op`, `ambiguous_op_indices`, `config_sha256`, `workload`,
+    /// `crash`, and `expected_failure`).
     pub fn compute_workload_sha256(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let target_invariant = match &self.target {
@@ -531,6 +541,7 @@ impl BugSeed {
                 config_json,
                 mix_deletes,
                 memory_mb,
+                tools_sha256,
                 ..
             } => serde_json::json!({
                 "kind": "generic_pack",
@@ -539,6 +550,7 @@ impl BugSeed {
                 "config_json": config_json,
                 "mix_deletes": mix_deletes,
                 "memory_mb": memory_mb,
+                "tools_sha256": tools_sha256,
             }),
             other => serde_json::to_value(other)?,
         };
@@ -547,6 +559,12 @@ impl BugSeed {
             "workload": &self.workload,
             "crash": &self.crash,
             "expected_failure": &self.expected_failure,
+            "acked_op_count": self.acked_op_count,
+            "in_flight_op": self.in_flight_op,
+            "bootstrap_completed": self.bootstrap_completed,
+            "ambiguous_op_indices": &self.ambiguous_op_indices,
+            "base_disk_sha256": &self.nbd_summary.base_disk_sha256,
+            "config_sha256": &self.config_sha256,
         });
         let bytes = serde_json::to_vec(&payload)?;
         let digest = Sha256::digest(&bytes);

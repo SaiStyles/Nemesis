@@ -124,12 +124,17 @@ fn parse_search_modes(raw: &str) -> Result<Vec<SearchMode>> {
         match tok.to_ascii_lowercase().as_str() {
             "all" => return Ok(SearchMode::all()),
             "cow" => out.push(SearchMode::Cow),
+            "eio" => {
+                out.push(SearchMode::WriteEio);
+                out.push(SearchMode::FlushEio);
+                out.push(SearchMode::ReadEio);
+            }
             "write-eio" | "write_eio" => out.push(SearchMode::WriteEio),
             "flush-eio" | "flush_eio" => out.push(SearchMode::FlushEio),
             "read-eio" | "read_eio" => out.push(SearchMode::ReadEio),
             "enospc" => out.push(SearchMode::Enospc),
             other => bail!(
-                "invalid --modes entry {other:?} (expected all, cow, write-eio, flush-eio, read-eio, enospc)"
+                "invalid --modes entry {other:?} (expected all, cow, eio, write-eio, flush-eio, read-eio, enospc)"
             ),
         }
     }
@@ -256,16 +261,80 @@ fn resolve_default_cache_dir() -> PathBuf {
 
 fn parse_env_overrides(raw: &[String]) -> Result<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(raw.len());
-    for item in raw {
+    for (idx, item) in raw.iter().enumerate() {
         let Some((k, v)) = item.split_once('=') else {
-            bail!("invalid --env {item:?}: expected KEY=VAL");
+            bail!(
+                "invalid --env #{}: expected KEY=VAL (raw value suppressed for secret safety)",
+                idx + 1
+            );
         };
         if k.trim().is_empty() || k.contains('\0') || v.contains('\0') {
-            bail!("invalid --env {item:?}: key must be non-empty and values cannot contain NUL");
+            bail!(
+                "invalid --env #{} (key {:?}): key must be non-empty and values cannot contain NUL",
+                idx + 1,
+                k.trim()
+            );
         }
         out.push((k.to_string(), v.to_string()));
     }
     Ok(out)
+}
+
+/// Apply a `--target` override on `nemesis verify-fix` strictly preserving the seed's
+/// variant and all workload/oracle knobs (`checkpoint_every`, `wal_autocheckpoint`,
+/// `mix_deletes`, `verify_checkpoint`, `bootstrap_durable`, pack `adapter`/`config_json`/`memory_mb`).
+fn apply_target_override(
+    seed_target: &TargetSpec,
+    arg: TargetArg,
+    tools_img_override: Option<(&Path, String)>,
+) -> Result<TargetSpec> {
+    let mut patched = seed_target.clone();
+    match (&mut patched, arg) {
+        (TargetSpec::Kv { mode }, TargetArg::KvNaive) => *mode = KvSyncMode::NaiveNoFsync,
+        (TargetSpec::Kv { mode }, TargetArg::KvNoDirFsync) => *mode = KvSyncMode::NoDirFsync,
+        (TargetSpec::Kv { mode }, TargetArg::KvFullFsync) => *mode = KvSyncMode::FullFsync,
+        (TargetSpec::SqliteWal { synchronous, .. }, TargetArg::SqliteWalOff) => {
+            *synchronous = "OFF".to_string();
+        }
+        (TargetSpec::SqliteWal { synchronous, .. }, TargetArg::SqliteWalNormal) => {
+            *synchronous = "NORMAL".to_string();
+        }
+        (TargetSpec::SqliteWal { synchronous, .. }, TargetArg::SqliteWalFull) => {
+            *synchronous = "FULL".to_string();
+        }
+        (TargetSpec::DuckdbWal { fsync_mode, .. }, TargetArg::DuckdbWalNone) => {
+            *fsync_mode = "NONE".to_string();
+        }
+        (TargetSpec::DuckdbWal { fsync_mode, .. }, TargetArg::DuckdbWalStandard) => {
+            *fsync_mode = "STANDARD".to_string();
+        }
+        (TargetSpec::DuckdbWal { fsync_mode, .. }, TargetArg::DuckdbWalFull) => {
+            *fsync_mode = "FULL".to_string();
+        }
+        (
+            TargetSpec::GenericPack {
+                tools_img,
+                tools_sha256,
+                ..
+            },
+            TargetArg::Pack,
+        ) => {
+            let (p, sha) = tools_img_override.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--target pack on verify-fix requires --tools-img <path> or --pack-dir <dir>"
+                )
+            })?;
+            *tools_img = p.display().to_string();
+            *tools_sha256 = Some(sha);
+        }
+        _ => {
+            bail!(
+                "TARGET_VARIANT_MISMATCH: --target override cannot change seed target kind ({}); only durability mode or pack artifact may change",
+                seed_target.short_name()
+            );
+        }
+    }
+    Ok(patched)
 }
 
 fn parse_sidecar_overrides(raw: &[String], cache_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
@@ -813,6 +882,10 @@ enum Commands {
         /// Path to `nemesis.toml` for canonical invariant config SHA-256 verification (`CONFIG_HASH_MISMATCH` -> exit 1)
         #[arg(long)]
         config: Option<PathBuf>,
+
+        /// Pin the expected SHA-256 of `seed_file` externally (`SEED_SHA_MISMATCH` -> exit 1)
+        #[arg(long)]
+        expect_seed_sha256: Option<String>,
 
         /// Runtime secret env (`KEY=VAL`): accepted ONLY for keys in `seed.needs_env` unless `--allow-env-fix` is set
         #[arg(long = "env", value_name = "KEY=VAL")]
@@ -2779,6 +2852,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             tools_img,
             target,
             config,
+            expect_seed_sha256,
             env_overrides,
             allow_env_fix,
             sidecars,
@@ -2789,14 +2863,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             out_dir,
             json,
         } => {
-            // Ingest ALL `--env` values into `verify_redactor` BEFORE any validation so even early
-            // `Err` -> `check.md` paths never leak secrets!
+            // Ingest ALL raw `--env` strings into `verify_redactor` BEFORE parsing/validation
+            // so malformed `--env` values or non-obvious key names NEVER leak into stderr or `check.md`!
             let mut verify_redactor = Redactor::new();
-            let parsed_env = parse_env_overrides(&env_overrides)?;
-            if !parsed_env.is_empty() {
-                let env_map: BTreeMap<String, String> = parsed_env.iter().cloned().collect();
-                verify_redactor.ingest_kv_map(&env_map);
-            }
+            verify_redactor.ingest_raw_cli_env(&env_overrides);
 
             let fail_harness = |reason: String, redactor: &Redactor| -> Result<ExitCode> {
                 let tv = TrialVerdict::harness_error(
@@ -2816,6 +2886,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
                 Ok(ExitCode::from(1))
             };
+
+            let parsed_env = match parse_env_overrides(&env_overrides) {
+                Ok(v) => v,
+                Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+            };
+            if !parsed_env.is_empty() {
+                let env_map: BTreeMap<String, String> = parsed_env.iter().cloned().collect();
+                verify_redactor.ingest_kv_map(&env_map);
+            }
 
             if exact_disk {
                 return fail_harness(
@@ -3048,6 +3127,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     accel_override: accel.to_override_for_http(),
                     jobs: jobs.unwrap_or_else(default_parallel_jobs),
                     max_window_barriers,
+                    expect_seed_sha256: expect_seed_sha256.clone(),
                     expected_config_sha256,
                     target_override: None,
                     allow_env_fix,
@@ -3072,54 +3152,90 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     &verify_redactor,
                 );
             } else {
-                // BugSeed (KV, SQLite, DuckDB, GenericPack)
+                // BugSeed (KV, SQLite, DuckDB, GenericPack): reject HTTP-only flags explicitly!
+                if binary.is_some()
+                    || image.is_some()
+                    || !parsed_env.is_empty()
+                    || allow_env_fix
+                    || !sidecars.is_empty()
+                {
+                    return fail_harness(
+                        "--binary/--image/--env/--allow-env-fix/--sidecar apply only to http_service_seed; for bug.seed use --target, --pack-dir, or --tools-img".to_string(),
+                        &verify_redactor,
+                    );
+                }
                 let parsed_seed: BugSeed = match serde_json::from_str(&raw_seed) {
                     Ok(s) => s,
                     Err(e) => return fail_harness(format!("invalid bug.seed: {e}"), &verify_redactor),
                 };
                 let mut tmp_pack_dir: Option<PathBuf> = None;
                 let target_override = if let Some(t_arg) = target {
-                    Some(build_target(
+                    let tools_ov = if let Some(t_img) = &tools_img {
+                        Some((t_img.clone(), compute_file_sha256(t_img)?))
+                    } else if let Some(pdir) = &pack_dir {
+                        let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
+                        let tools_out = tmp_dir.join("override.tools.img");
+                        let (_, sha, _) = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                        tmp_pack_dir = Some(tmp_dir);
+                        Some((tools_out, sha))
+                    } else {
+                        None
+                    };
+                    let patched = match apply_target_override(
+                        &parsed_seed.target,
                         t_arg,
-                        4,
-                        0,
-                        parsed_seed.target.has_bootstrap_durable(),
-                        false,
-                        false,
-                        PackArgs {
-                            tools_img: tools_img.clone(),
-                            name: "override".into(),
-                            adapter: "bin/nemesis-adapter".into(),
-                            config_json: String::new(),
-                            memory_mb: 384,
-                        },
-                    )?)
+                        tools_ov.as_ref().map(|(p, s)| (p.as_path(), s.clone())),
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if let Some(d) = tmp_pack_dir {
+                                let _ = fs::remove_dir_all(d);
+                            }
+                            return fail_harness(format!("{e:#}"), &verify_redactor);
+                        }
+                    };
+                    Some(patched)
                 } else if let Some(t_img) = &tools_img {
                     let mut t = parsed_seed.target.clone();
-                    if let TargetSpec::GenericPack {
-                        ref mut tools_img,
-                        ref mut tools_sha256,
-                        ..
-                    } = t
-                    {
-                        *tools_img = t_img.display().to_string();
-                        *tools_sha256 = Some(compute_file_sha256(t_img)?);
+                    match &mut t {
+                        TargetSpec::GenericPack {
+                            tools_img,
+                            tools_sha256,
+                            ..
+                        } => {
+                            *tools_img = t_img.display().to_string();
+                            *tools_sha256 = Some(compute_file_sha256(t_img)?);
+                        }
+                        _ => {
+                            return fail_harness(
+                                "--tools-img requires a GenericPack bug.seed".to_string(),
+                                &verify_redactor,
+                            );
+                        }
                     }
                     Some(t)
                 } else if let Some(pdir) = &pack_dir {
-                    let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
-                    let tools_out = tmp_dir.join("override.tools.img");
-                    let (_, sha, _) = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
-                    tmp_pack_dir = Some(tmp_dir);
                     let mut t = parsed_seed.target.clone();
-                    if let TargetSpec::GenericPack {
-                        ref mut tools_img,
-                        ref mut tools_sha256,
-                        ..
-                    } = t
-                    {
-                        *tools_img = tools_out.display().to_string();
-                        *tools_sha256 = Some(sha);
+                    match &mut t {
+                        TargetSpec::GenericPack {
+                            tools_img,
+                            tools_sha256,
+                            ..
+                        } => {
+                            let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
+                            let tools_out = tmp_dir.join("override.tools.img");
+                            let (_, sha, _) =
+                                pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                            tmp_pack_dir = Some(tmp_dir);
+                            *tools_img = tools_out.display().to_string();
+                            *tools_sha256 = Some(sha);
+                        }
+                        _ => {
+                            return fail_harness(
+                                "--pack-dir requires a GenericPack bug.seed".to_string(),
+                                &verify_redactor,
+                            );
+                        }
                     }
                     Some(t)
                 } else {
@@ -3130,6 +3246,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     accel_override: accel.to_override(),
                     jobs: jobs.unwrap_or_else(default_parallel_jobs),
                     max_window_barriers,
+                    expect_seed_sha256,
                     expected_config_sha256,
                     target_override,
                     allow_env_fix,
@@ -4325,29 +4442,61 @@ async fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let check_out_on_err = cli.check_out.clone();
+    // Pre-populate top-level redactor from any `--env` flags so even unexpected errors never leak secrets.
+    let mut top_redactor = Redactor::new();
+    match &cli.command {
+        Commands::VerifyFix { env_overrides, .. } | Commands::Replay { env_overrides, .. } => {
+            top_redactor.ingest_raw_cli_env(env_overrides);
+        }
+        _ => {}
+    }
+
+    // Invalidate any stale `--check-out check.md` BEFORE execution AND install a panic hook so
+    // SIGINT, SIGTERM, or a panic can NEVER leave behind a stale `pass` from an earlier run!
+    let write_incomplete_check = |co: &Path, reason: &str, red: &Redactor| {
+        let tv = TrialVerdict::harness_error(
+            "nemesis",
+            AccelArg::Auto.into(),
+            0,
+            reason.to_string(),
+        );
+        let _ = write_check_md_atomic(co, &tv, red);
+    };
+    if let Some(co) = check_out_on_err.as_deref() {
+        write_incomplete_check(co, "run did not complete (in progress or aborted)", &top_redactor);
+        let co_panic = co.to_path_buf();
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let tv = TrialVerdict::harness_error(
+                "nemesis",
+                VmAccel::Kvm,
+                0,
+                "nemesis panicked before completing verification".to_string(),
+            );
+            let _ = write_check_md_atomic(&co_panic, &tv, &Redactor::default());
+            prev_hook(info);
+        }));
+    }
+
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
     tokio::select! {
         res = run_cli(cli) => match res {
             Ok(code) => code,
             Err(e) => {
-                let redactor = Redactor::default();
-                let scrubbed = redactor.scrub_untrusted_output(&format!("{e:#}"));
+                let scrubbed = top_redactor.scrub_untrusted_output(&format!("{e:#}"));
                 eprintln!("Error: {scrubbed}");
                 if let Some(co) = check_out_on_err.as_deref() {
-                    let tv = TrialVerdict::harness_error(
-                        "nemesis",
-                        AccelArg::Auto.into(),
-                        0,
-                        scrubbed,
-                    );
-                    let _ = write_check_md_atomic(co, &tv, &redactor);
+                    write_incomplete_check(co, &scrubbed, &top_redactor);
                 }
                 ExitCode::FAILURE
             }
         },
         _ = tokio::signal::ctrl_c() => {
             eprintln!("nemesis: received SIGINT — cancelling active microVMs and cleaning up...");
+            if let Some(co) = check_out_on_err.as_deref() {
+                write_incomplete_check(co, "interrupted by SIGINT before completion", &top_redactor);
+            }
             ExitCode::from(130)
         }
         _ = async {
@@ -4358,6 +4507,9 @@ async fn main() -> ExitCode {
             }
         } => {
             eprintln!("nemesis: received SIGTERM — cancelling active microVMs and cleaning up...");
+            if let Some(co) = check_out_on_err.as_deref() {
+                write_incomplete_check(co, "terminated by SIGTERM before completion", &top_redactor);
+            }
             ExitCode::from(143)
         }
     }

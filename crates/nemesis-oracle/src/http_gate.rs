@@ -393,7 +393,49 @@ pub struct HttpServiceSeed {
 
 impl HttpServiceSeed {
     pub fn compute_workload_sha256(&self) -> Result<String> {
+        let mut hashed_env: BTreeMap<&str, String> = BTreeMap::new();
+        for (k, v) in &self.service.env {
+            let d = Sha256::digest(v.as_bytes());
+            let mut h = String::with_capacity(64);
+            for b in d {
+                use std::fmt::Write as _;
+                let _ = write!(&mut h, "{b:02x}");
+            }
+            hashed_env.insert(k.as_str(), h);
+        }
+        let sidecars_inv: Vec<serde_json::Value> = self
+            .service
+            .sidecars
+            .iter()
+            .map(|sc| {
+                serde_json::json!({
+                    "name": &sc.name,
+                    "erofs_sha256": &sc.erofs_sha256,
+                    "program": &sc.program,
+                    "args": &sc.args,
+                    "data_mounts": &sc.data_mounts,
+                })
+            })
+            .collect();
         let payload = serde_json::json!({
+            "service_invariant": {
+                "name": &self.service.name,
+                "program": &self.service.program,
+                "args": &self.service.args,
+                "working_dir": &self.service.working_dir,
+                "user": &self.service.user,
+                "data_mounts": &self.service.data_mounts,
+                "memory_mb": self.service.memory_mb,
+                "tools_sha256": &self.service.tools_sha256,
+                "erofs_sha256": &self.service.erofs_sha256,
+                "env_hashes": hashed_env,
+                "sidecars": sidecars_inv,
+            },
+            "needs_env": &self.needs_env,
+            "live_committed_count": self.live_committed_count,
+            "base_disk_sha256": &self.base_disk_sha256,
+            "accel": &self.accel,
+            "config_sha256": &self.config_sha256,
             "workload": &self.workload,
             "webhook": &self.webhook,
             "faults": &self.faults,
@@ -417,6 +459,10 @@ impl HttpServiceSeed {
             ensure!(
                 actual == *expected,
                 "WORKLOAD_HASH_MISMATCH: http_service_seed invariant workload/fault parameters were modified (expected {expected}, got {actual})"
+            );
+        } else if self.schema_version >= 2 {
+            bail!(
+                "WORKLOAD_HASH_MISSING: schema_version >= 2 http_service_seed must carry workload_sha256 (anti-tamper guard)"
             );
         }
         Ok(())
@@ -1320,6 +1366,7 @@ fn build_http_fault_schedule(
             .unwrap_or(total_ops / 2)
             .min(total_ops.saturating_sub(1));
         let marker = format!("{prefix}:{target_idx}");
+        let disarm = format!("after_{prefix}:{target_idx}");
         let sched = NbdFaultSchedule {
             fail_write_at: None,
             fail_flush_at: None,
@@ -1329,6 +1376,7 @@ fn build_http_fault_schedule(
             rules: vec![NbdFaultRule {
                 matcher: NbdFaultMatcher::WriteShape {
                     after_marker: Some(marker),
+                    before_marker: Some(disarm),
                     min_len: Some(4096),
                     max_len: None,
                     inplace: None,
@@ -1356,7 +1404,7 @@ async fn stamp_http_marker(
     let quiesced = if fence != MarkerFence::None {
         matches!(srv_vm.op_marker(marker_id, fence).await, Ok((_, true)))
     } else {
-        false
+        true
     };
     srv_nbd.set_op_marker(Some(marker_id.to_string()), op_index, quiesced);
 }
@@ -1581,17 +1629,13 @@ async fn run_http_service_gate_inner(
         let mut attempt_seq = 1u64;
 
         for (idx, pt) in transfers.iter().enumerate() {
-            let fence = if eio_target_idx == Some(idx) {
-                MarkerFence::DrainDataWriteback
-            } else {
-                MarkerFence::QuiesceInflight
-            };
+            let _ = eio_target_idx;
             stamp_http_marker(
                 &mut srv_vm,
                 &srv_nbd,
                 &format!("tx:{idx}"),
                 Some(idx as u64),
-                fence,
+                MarkerFence::QuiesceInflight,
             )
             .await;
 
@@ -1904,7 +1948,6 @@ async fn run_http_service_gate_inner(
     let live_faults_expected = effective_fault_schedule.is_some();
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
-    let last_ok_barrier_op_seq = srv_store.last_ok_barrier_op_seq();
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
@@ -2013,6 +2056,7 @@ async fn run_http_service_gate_inner(
         is_torn_4k: bool,
         is_keep_all: bool,
         snapshot: DurableSnapshot,
+        pre_amnesia_durable: DurableSnapshot,
         attempts_at_cut: Vec<TransferAttempt>,
         do_post_crash_retry: bool,
         barrier_anchor: Option<BarrierAnchor>,
@@ -2053,16 +2097,16 @@ async fn run_http_service_gate_inner(
         let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 12usize };
         let mut sel = select_evenly_spaced(post_seed_barriers.len(), max_barriers);
         if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
-            if let Some(pos) = post_seed_barriers
-                .iter()
-                .position(|b| b.flush_epoch_after == target_f)
-            {
-                replay_target_found = true;
-                if !sel.contains(&pos) {
-                    sel.push(pos);
-                    sel.sort_unstable();
+            // Include ALL barriers matching `target_f` (FLUSH + any FUA barriers sharing that epoch!).
+            for (pos, b) in post_seed_barriers.iter().enumerate() {
+                if b.flush_epoch_after == target_f {
+                    replay_target_found = true;
+                    if !sel.contains(&pos) {
+                        sel.push(pos);
+                    }
                 }
             }
+            sel.sort_unstable();
         }
         sel
     };
@@ -2102,9 +2146,21 @@ async fn run_http_service_gate_inner(
     let mut total_volatile_ops_torn = 0usize;
     let mut window_multipage_ops = 0usize;
     let mut fua_writes_in_window = 0u64;
+    let mut marker_ordinals: BTreeMap<String, u64> = BTreeMap::new();
     for &b_idx in &selected_indices {
         let bar = post_seed_barriers[b_idx];
         let feat = analyze_barrier(bar);
+        let m_key = bar.op_marker_id.clone().unwrap_or_default();
+        let m_ord = {
+            let e = marker_ordinals.entry(m_key.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let mut m_hash: u64 = 0xcbf29ce484222325;
+        for b in m_key.as_bytes() {
+            m_hash ^= u64::from(*b);
+            m_hash = m_hash.wrapping_mul(0x100000001b3);
+        }
         if feat.max_write_bytes > 4096 {
             window_multipage_ops += 1;
         }
@@ -2191,7 +2247,11 @@ async fn run_http_service_gate_inner(
                 CrashPolicy::KeepAllUnflushed => 2,
                 _ => p_idx as u64,
             };
-            let seed = cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag;
+            let seed = if is_verify_fix {
+                cfg.faults.base_seed ^ m_hash ^ (m_ord << 16) ^ policy_tag
+            } else {
+                cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag
+            };
             let outcome = apply_crash(
                 &bar.durable_before_flush,
                 &bar.volatile_before_flush,
@@ -2208,6 +2268,7 @@ async fn run_http_service_gate_inner(
                     is_torn_4k,
                     is_keep_all,
                     snapshot: outcome.snapshot,
+                    pre_amnesia_durable: bar.durable_before_flush.clone(),
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
                     barrier_anchor: Some(anchor.clone()),
@@ -2238,6 +2299,7 @@ async fn run_http_service_gate_inner(
         is_torn_4k: false,
         is_keep_all: false,
         snapshot: final_outcome.snapshot,
+        pre_amnesia_durable: srv_store.durable_snapshot().clone(),
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: cfg.faults.network_chaos,
         barrier_anchor: Some(BarrierAnchor {
@@ -2370,9 +2432,9 @@ async fn run_http_service_gate_inner(
                 cfg.accel,
                 cfg.fs_type,
                 &cand.snapshot,
+                &cand.pre_amnesia_durable,
                 live_faults_injected,
                 first_fault_op_seq,
-                last_ok_barrier_op_seq,
                 mount_end_op_seq,
             )
             .await
@@ -2908,7 +2970,7 @@ fn finalize_http_failure(
     start: Instant,
 ) -> Result<HttpGateReport> {
     let redactor = build_service_redactor(&cfg.service);
-    let mut scrubbed_violations: Vec<Violation> = violations
+    let scrubbed_violations: Vec<Violation> = violations
         .into_iter()
         .map(|v| Violation {
             kind: v.kind,
@@ -2916,16 +2978,17 @@ fn finalize_http_failure(
         })
         .collect();
     let mut fiemap_quirk = false;
-    let mut fiemap_inconclusive: Option<String> = None;
     let mut partial_note = tcg_partial_coverage_note(cfg.accel, &cfg.faults);
     if let Some(attr) = &fiemap_attr {
         match attr {
             FiemapAttribution::KernelFsQuirk { reason, .. } => {
+                // Advisory-only diagnostic: NEVER silently downgrade real violations or pollute
+                // `failure_signature.violation_kinds` without an explicit `--fs xfs` differential!
                 fiemap_quirk = true;
-                fiemap_inconclusive = Some(reason.clone());
-                scrubbed_violations.push(Violation {
-                    kind: ViolationKind::KernelFsQuirk,
-                    message: redactor.scrub_untrusted_output(reason),
+                let scrubbed = redactor.scrub_untrusted_output(reason);
+                partial_note = Some(match partial_note {
+                    Some(prev) => format!("{prev}; {scrubbed}"),
+                    None => scrubbed,
                 });
             }
             FiemapAttribution::DioreadNolockSuspect { note, .. } => {
@@ -3093,7 +3156,7 @@ fn finalize_http_failure(
         wall_ms,
         Some(phase.to_string()),
         scrubbed_violations.clone(),
-        fiemap_inconclusive.clone(),
+        None,
         CoverageProof {
             ops_attempted: live_attempted as u64,
             ops_committed: live_committed as u64,
@@ -3104,7 +3167,7 @@ fn finalize_http_failure(
             volatile_bytes_evicted,
             trace_events_dropped,
             crash_states_evaluated: evaluated,
-            crash_states_failed: if fiemap_quirk { 0 } else { failed.max(1) },
+            crash_states_failed: failed.max(1),
             faults_expected,
             faults_injected,
             fiemap_quirk,
@@ -3122,8 +3185,8 @@ fn finalize_http_failure(
 
     Ok(HttpGateReport {
         passed: false,
-        budget_exceeded: fiemap_quirk,
-        inconclusive_reason: fiemap_inconclusive,
+        budget_exceeded: false,
+        inconclusive_reason: None,
         service_name: cfg.service.name.clone(),
         accel: cfg.accel,
         live_transfers_attempted: live_attempted,
@@ -3489,6 +3552,12 @@ pub async fn verify_fix_http_service_seed(
 ) -> Result<VerifyFixReport> {
     let start = Instant::now();
     let seed_sha256 = compute_file_sha256(seed_path)?;
+    if let Some(exp) = &cfg.expect_seed_sha256 {
+        ensure!(
+            seed_sha256.eq_ignore_ascii_case(exp.trim()),
+            "SEED_SHA_MISMATCH: http_service_seed SHA-256 ({seed_sha256}) does not match --expect-seed-sha256 ({exp})"
+        );
+    }
     let raw = std::fs::read_to_string(seed_path)
         .with_context(|| format!("failed to read HTTP service seed {}", seed_path.display()))?;
     let seed: HttpServiceSeed = serde_json::from_str(&raw)?;
@@ -3506,12 +3575,29 @@ pub async fn verify_fix_http_service_seed(
     );
     seed.validate_workload_hash()?;
 
-    if let (Some(seed_cfg_sha), Some(actual_cfg_sha)) =
-        (&seed.config_sha256, &cfg.expected_config_sha256)
-    {
+    // Fail closed if seed pins a `config_sha256`!
+    if let Some(seed_cfg_sha) = &seed.config_sha256 {
+        let actual_cfg_sha = cfg.expected_config_sha256.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "CONFIG_HASH_MISSING: http_service_seed pins config_sha256={seed_cfg_sha} — pass --config <nemesis.toml> to verify-fix"
+            )
+        })?;
         ensure!(
             seed_cfg_sha == actual_cfg_sha,
             "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing http_service_seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
+        );
+    }
+
+    // Reject unknown `--sidecar NAME=...` overrides so bogus sidecar flags cannot fake `artifact_changed`!
+    for name in sidecar_overrides.keys() {
+        ensure!(
+            seed.service.sidecars.iter().any(|sc| sc.name == *name),
+            "unknown --sidecar {name:?}: seed defines sidecars {:?}",
+            seed.service
+                .sidecars
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -3561,8 +3647,26 @@ pub async fn verify_fix_http_service_seed(
         }
     }
 
-    // Detect candidate artifact SHA-256 vs failing seed SHA-256 (anti-flake identical-artifact guard).
-    let (candidate_artifact_sha256, artifact_changed) = if let Some(slot) = &resolved_disks.app_slot
+    // Detect real candidate artifact/sidecar/env change vs failing seed (anti-flake & anti-cheat guard).
+    let mut sidecar_actually_changed = false;
+    for (idx, sc) in service.sidecars.iter().enumerate() {
+        if sidecar_overrides.contains_key(&sc.name) {
+            if let Some(ep) = sc.erofs_img.as_deref() {
+                if let Ok(cand_sc_sha) = compute_file_sha256(Path::new(ep)) {
+                    let orig_sc_sha = seed
+                        .service
+                        .sidecars
+                        .get(idx)
+                        .and_then(|s| s.erofs_sha256.as_deref());
+                    if orig_sc_sha.is_none_or(|o| o != cand_sc_sha) {
+                        sidecar_actually_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let env_actually_changed = cfg.allow_env_fix && service.env != seed.service.env;
+    let (candidate_artifact_sha256, primary_changed) = if let Some(slot) = &resolved_disks.app_slot
     {
         let cand_sha = slot
             .strip_prefix('c')
@@ -3570,20 +3674,30 @@ pub async fn verify_fix_http_service_seed(
             .and_then(|cidx| resolved_disks.container_disks.get(cidx))
             .and_then(|p| compute_file_sha256(p).ok());
         let changed = match (&cand_sha, &seed.service.erofs_sha256) {
-            (Some(c), Some(orig)) => Some(c != orig || !sidecar_overrides.is_empty()),
+            (Some(c), Some(orig)) => Some(c != orig),
             _ => None,
         };
         (cand_sha, changed)
     } else if !resolved_disks.tools_sha256.is_empty() {
         let cand_sha = Some(resolved_disks.tools_sha256.clone());
         let changed = match (&cand_sha, &seed.service.tools_sha256) {
-            (Some(c), Some(orig)) => Some(c != orig || !sidecar_overrides.is_empty()),
+            (Some(c), Some(orig)) => Some(c != orig),
             _ => None,
         };
         (cand_sha, changed)
     } else {
         (None, None)
     };
+    let artifact_changed = match primary_changed {
+        Some(p) => Some(p || sidecar_actually_changed || env_actually_changed),
+        None if sidecar_actually_changed || env_actually_changed => Some(true),
+        None => None,
+    };
+    if artifact_changed.is_none() {
+        anyhow::bail!(
+            "verify-fix requires a verifiable candidate artifact (--binary, --image, --pack-dir, --sidecar, or --allow-env-fix with changed --env)"
+        );
+    }
 
     let effective_cfg_sha = cfg
         .expected_config_sha256
@@ -3694,12 +3808,7 @@ pub async fn verify_fix_http_service_seed(
         verify_fix_mode: true,
         max_window_barriers: cfg.max_window_barriers.max(1),
         min_committed_ops: Some(seed.live_committed_count.unwrap_or(1).max(1)),
-        artifact_changed: if cfg.allow_env_fix {
-            // Allow env-fix overrides to pass even when binary SHA didn't change
-            Some(true)
-        } else {
-            artifact_changed
-        },
+        artifact_changed,
         seed_sha256: Some(seed_sha256.clone()),
         config_sha256: effective_cfg_sha.clone(),
         partial_coverage_note_extra: if cfg.allow_env_fix {
@@ -4094,17 +4203,13 @@ async fn run_webhook_http_gate(
         let mut attempt_seq = 1u64;
 
         for (idx, ev) in events.iter().enumerate() {
-            let fence = if eio_target_idx == Some(idx) {
-                MarkerFence::DrainDataWriteback
-            } else {
-                MarkerFence::QuiesceInflight
-            };
+            let _ = eio_target_idx;
             stamp_http_marker(
                 &mut srv_vm,
                 &srv_nbd,
                 &format!("wh:{idx}"),
                 Some(idx as u64),
-                fence,
+                MarkerFence::QuiesceInflight,
             )
             .await;
 
@@ -4386,7 +4491,6 @@ async fn run_webhook_http_gate(
     let live_faults_expected = effective_fault_schedule.is_some();
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
-    let last_ok_barrier_op_seq = srv_store.last_ok_barrier_op_seq();
     if !live_violations.is_empty() {
         return finalize_http_failure(
             cfg,
@@ -4494,6 +4598,7 @@ async fn run_webhook_http_gate(
         is_torn_4k: bool,
         is_keep_all: bool,
         snapshot: DurableSnapshot,
+        pre_amnesia_durable: DurableSnapshot,
         attempts_at_cut: Vec<WebhookAttempt>,
         do_post_crash_retry: bool,
         barrier_anchor: Option<BarrierAnchor>,
@@ -4534,16 +4639,15 @@ async fn run_webhook_http_gate(
         let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 8usize };
         let mut sel = select_evenly_spaced(post_init_barriers.len(), max_barriers);
         if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
-            if let Some(pos) = post_init_barriers
-                .iter()
-                .position(|b| b.flush_epoch_after == target_f)
-            {
-                replay_target_found = true;
-                if !sel.contains(&pos) {
-                    sel.push(pos);
-                    sel.sort_unstable();
+            for (pos, b) in post_init_barriers.iter().enumerate() {
+                if b.flush_epoch_after == target_f {
+                    replay_target_found = true;
+                    if !sel.contains(&pos) {
+                        sel.push(pos);
+                    }
                 }
             }
+            sel.sort_unstable();
         }
         sel
     };
@@ -4583,9 +4687,21 @@ async fn run_webhook_http_gate(
     let mut total_volatile_ops_torn = 0usize;
     let mut window_multipage_ops = 0usize;
     let mut fua_writes_in_window = 0u64;
+    let mut wh_marker_ordinals: BTreeMap<String, u64> = BTreeMap::new();
     for &b_idx in &selected_indices {
         let bar = post_init_barriers[b_idx];
         let feat = analyze_barrier(bar);
+        let m_key = bar.op_marker_id.clone().unwrap_or_default();
+        let m_ord = {
+            let e = wh_marker_ordinals.entry(m_key.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let mut m_hash: u64 = 0xcbf29ce484222325;
+        for b in m_key.as_bytes() {
+            m_hash ^= u64::from(*b);
+            m_hash = m_hash.wrapping_mul(0x100000001b3);
+        }
         if feat.max_write_bytes > 4096 {
             window_multipage_ops += 1;
         }
@@ -4671,7 +4787,11 @@ async fn run_webhook_http_gate(
                 CrashPolicy::KeepAllUnflushed => 2,
                 _ => p_idx as u64,
             };
-            let seed = cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag;
+            let seed = if is_verify_fix {
+                cfg.faults.base_seed ^ m_hash ^ (m_ord << 16) ^ policy_tag
+            } else {
+                cfg.faults.base_seed ^ (bar.flush_epoch_after << 16) ^ policy_tag
+            };
             let outcome = apply_crash(
                 &bar.durable_before_flush,
                 &bar.volatile_before_flush,
@@ -4688,6 +4808,7 @@ async fn run_webhook_http_gate(
                     is_torn_4k,
                     is_keep_all,
                     snapshot: outcome.snapshot,
+                    pre_amnesia_durable: bar.durable_before_flush.clone(),
                     attempts_at_cut: cut_attempts.clone(),
                     do_post_crash_retry: false,
                     barrier_anchor: Some(anchor.clone()),
@@ -4716,6 +4837,7 @@ async fn run_webhook_http_gate(
         is_torn_4k: false,
         is_keep_all: false,
         snapshot: final_outcome.snapshot,
+        pre_amnesia_durable: srv_store.durable_snapshot().clone(),
         attempts_at_cut: attempts.clone(),
         do_post_crash_retry: can_test_idempotency,
         barrier_anchor: Some(BarrierAnchor {
@@ -4834,9 +4956,9 @@ async fn run_webhook_http_gate(
                 cfg.accel,
                 cfg.fs_type,
                 &cand.snapshot,
+                &cand.pre_amnesia_durable,
                 live_faults_injected,
                 first_fault_op_seq,
-                last_ok_barrier_op_seq,
                 mount_end_op_seq,
             )
             .await

@@ -175,9 +175,10 @@ impl TrialVerdict {
     ) -> (Self, Option<PassProof>) {
         let target = target.into();
 
-        // 1. Any explicit inconclusive reason that indicates config/harness invalidity (like MisconfiguredDataMount)
-        // takes precedence when there are no genuine app violations.
-        if !violations.is_empty() && explicit_inconclusive.is_none() {
+        // 1. Genuine application/storage violations ALWAYS fail (`VerdictStatus::Fail`, exit 2).
+        // `explicit_inconclusive` (e.g. MisconfiguredDataMount or sampling shortfall) can NEVER
+        // downgrade or hide real application violations.
+        if !violations.is_empty() {
             let v = Self {
                 schema_version: SCHEMA_VERSION,
                 status: VerdictStatus::Fail,
@@ -311,6 +312,10 @@ impl TrialVerdict {
 
         let mut md = String::with_capacity(2048);
         md.push_str(&line1);
+        if let Some(seed_sha) = &self.artifacts.seed_sha256 {
+            md.push_str("\nseed_sha256: ");
+            md.push_str(&single_line(&redactor.scrub_text(seed_sha)));
+        }
         md.push_str("\n\n## Verdict\n");
         md.push_str(&format!(
             "- status: {} | exit_code: {} | schema: {} | target: {} | accel: {:?} | fs: {:?} | wall_ms: {}\n",

@@ -664,6 +664,7 @@ pub struct CostAwareUcb1Scheduler {
     seen_novelties: BTreeSet<u64>,
     total_budget_boots: u64,
     live_budget_boots: u64,
+    live_worst_case_boot_cost: u64,
     boots_spent: u64,
     live_boots_spent: u64,
     total_pulls: u64,
@@ -684,6 +685,10 @@ impl CostAwareUcb1Scheduler {
         let mut arms = Vec::with_capacity(arms_with_priors.len());
         let mut stats = HashMap::with_capacity(arms_with_priors.len());
         for (arm, raw_prior) in arms_with_priors {
+            // Respect explicit 0.0 prior as "excluded" (contract in `prior_for_multimodal_arm`).
+            if raw_prior.is_finite() && raw_prior <= 0.0 {
+                continue;
+            }
             let prior = sanitize_nonneg_finite(raw_prior, 0.30).clamp(0.25, 0.95);
             if let std::collections::hash_map::Entry::Vacant(e) = stats.entry(arm) {
                 arms.push(arm);
@@ -693,8 +698,17 @@ impl CostAwareUcb1Scheduler {
                 });
             }
         }
+        let has_cow_arms = arms
+            .iter()
+            .any(|a| a.fault.modality() == FaultModality::CowAmnesia);
         let pct = u64::from(live_budget_pct.min(100));
-        let live_budget_boots = (total_budget_boots * pct) / 100;
+        // When no CoW arms are registered (e.g. `--modes write-eio` or `--modes enospc`),
+        // grant the full total budget to live arms instead of wasting `(100 - pct)%`.
+        let live_budget_boots = if has_cow_arms {
+            (total_budget_boots * pct) / 100
+        } else {
+            total_budget_boots
+        };
         Self {
             arms,
             stats,
@@ -702,6 +716,7 @@ impl CostAwareUcb1Scheduler {
             seen_novelties: BTreeSet::new(),
             total_budget_boots,
             live_budget_boots,
+            live_worst_case_boot_cost: 2,
             boots_spent: 0,
             live_boots_spent: 0,
             total_pulls: 0,
@@ -711,6 +726,13 @@ impl CostAwareUcb1Scheduler {
             kappa: 2.0,
             cost_alpha: 0.5,
         }
+    }
+
+    /// Set worst-case live probe boot cost (`3` on ext4 due to forensic FIEMAP VM, `2` on XFS)
+    /// so `select()` never admits a live probe that can exceed `total_budget_boots` or `live_budget_boots`.
+    pub fn with_live_worst_case_boot_cost(mut self, boots: u64) -> Self {
+        self.live_worst_case_boot_cost = boots.max(2);
+        self
     }
 
     pub fn remaining_boots(&self) -> u64 {
@@ -736,17 +758,43 @@ impl CostAwareUcb1Scheduler {
         }
         let rem_live = self.remaining_live_boots();
         let ln_total = ((self.boots_spent + 2) as f64).ln();
-        let cold_window_limit = (self.total_budget_boots / 2).min(12);
-        let cold_active = self.total_budget_boots >= 10 && self.boots_spent < cold_window_limit;
+        // Activate cold-start modality floor whenever total budget covers at least one probe
+        // of every registered modality (no arbitrary `< 10` cutoff).
+        let mut mod_min_cost: BTreeMap<FaultModality, u64> = BTreeMap::new();
+        for &a in candidates {
+            let m = a.fault.modality();
+            let c = if m == FaultModality::CowAmnesia {
+                a.fault.boot_cost()
+            } else {
+                a.fault.boot_cost().max(self.live_worst_case_boot_cost)
+            };
+            mod_min_cost
+                .entry(m)
+                .and_modify(|cur| *cur = (*cur).min(c))
+                .or_insert(c);
+        }
+        let min_all_mods: u64 = mod_min_cost.values().copied().sum();
+        let cold_window_limit = (self.total_budget_boots / 2)
+            .max(min_all_mods)
+            .min(12)
+            .min(self.total_budget_boots);
+        let cold_active = self.total_budget_boots >= min_all_mods
+            && min_all_mods > 0
+            && self.boots_spent < cold_window_limit;
 
         let mut best: Option<(MultiModalArm, f64)> = None;
         for &arm in candidates {
-            let cost = arm.fault.boot_cost();
-            if cost > rem_total {
+            let modality = arm.fault.modality();
+            let nominal_cost = arm.fault.boot_cost();
+            let worst_cost = if modality == FaultModality::CowAmnesia {
+                nominal_cost
+            } else {
+                nominal_cost.max(self.live_worst_case_boot_cost)
+            };
+            if worst_cost > rem_total {
                 continue;
             }
-            let modality = arm.fault.modality();
-            if modality != FaultModality::CowAmnesia && cost > rem_live {
+            if modality != FaultModality::CowAmnesia && worst_cost > rem_live {
                 continue;
             }
             let Some(st) = self.stats.get(&arm) else {
@@ -762,7 +810,7 @@ impl CostAwareUcb1Scheduler {
             } else {
                 0.0
             };
-            let cost_denom = (cost as f64).powf(self.cost_alpha);
+            let cost_denom = (nominal_cost as f64).powf(self.cost_alpha);
             let quirk_damp = 1.0 / (1.0 + st.quirk_hits as f64);
             let score = ((mu_post + ucb + beta_cold) / cost_denom) * quirk_damp;
 

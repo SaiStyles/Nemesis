@@ -51,6 +51,22 @@ jobs:
           restore-keys: |
             nemesis-${{ runner.os }}-
 
+      - name: Verify Third-Party License Notices Parity
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          with open("scripts/build-guest.sh", "r", encoding="utf-8") as f:
+              script = f.read()
+          with open("THIRD_PARTY_NOTICES.txt", "r", encoding="utf-8") as f:
+              notices = f.read()
+          apks = re.findall(r'"(?:main|community)/x86_64/([a-z0-9_+.-]+?)-[0-9][^"]+\.apk\|', script)
+          assert apks, "failed to parse pinned Alpine APKs from scripts/build-guest.sh"
+          missing = [pkg for pkg in apks if pkg not in notices]
+          assert not missing, f"bundled Alpine package(s) missing from THIRD_PARTY_NOTICES.txt: {missing}"
+          print(f"[OK] All {len(apks)} bundled Alpine packages documented in THIRD_PARTY_NOTICES.txt")
+          PY
+
       - name: Locked Clippy (-D warnings) & Workspace Unit Tests
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings

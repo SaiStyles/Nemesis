@@ -1,4 +1,4 @@
-use crate::engine::{verify_snapshot_recovery_with_fault_mode, TrialArtifacts};
+use crate::engine::{verify_snapshot_recovery_with_ambiguous, TrialArtifacts};
 use crate::oracle::{OracleVerdict, ViolationKind};
 use anyhow::{bail, Result};
 use nemesis_nbd::{apply_crash, CrashOutcome, CrashPolicy, ExplicitOpAction, OpCrashAction};
@@ -115,7 +115,7 @@ pub async fn shrink_crash(
             trial.report.crash.seed,
         );
         candidate_boots += 1;
-        let (verdict, recovered, _) = verify_snapshot_recovery_with_fault_mode(
+        let (verdict, recovered, _) = verify_snapshot_recovery_with_ambiguous(
             assets,
             &trial.report.target,
             trial.report.crash.accel,
@@ -124,6 +124,7 @@ pub async fn shrink_crash(
             &trial.acknowledged,
             &trial.deleted,
             trial.in_flight.as_ref(),
+            &trial.ambiguous_ops,
             expected_db_exists,
             allow_preexisting_ext4_errors,
         )
@@ -315,7 +316,7 @@ async fn try_candidate(
             .map(|(v, r)| (policy, outcome, v.clone(), r.clone())));
     }
     *candidate_boots += 1;
-    let (verdict, recovered, _boot_ms) = verify_snapshot_recovery_with_fault_mode(
+    let (verdict, recovered, _boot_ms) = verify_snapshot_recovery_with_ambiguous(
         assets,
         &trial.report.target,
         trial.report.crash.accel,
@@ -324,6 +325,7 @@ async fn try_candidate(
         &trial.acknowledged,
         &trial.deleted,
         trial.in_flight.as_ref(),
+        &trial.ambiguous_ops,
         expected_db_exists,
         allow_preexisting_ext4_errors,
     )

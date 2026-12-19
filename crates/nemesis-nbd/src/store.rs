@@ -872,6 +872,19 @@ impl BlockStore {
         }
     }
 
+    /// Side-effect-free read of live bytes (used by `ContentMagic` read fault matching
+    /// before mutating read metrics or read-block attribution).
+    pub fn peek_bytes(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
+        let (start_sec, count) = self.validate_sector_range(offset, len, Some(MAX_BLOCK_IO_LEN))?;
+        let mut out = vec![0u8; len as usize];
+        for i in 0..count {
+            let buf = self.read_live_sector(start_sec + i);
+            let pos = (i as usize) * SECTOR_SIZE;
+            out[pos..pos + SECTOR_SIZE].copy_from_slice(&buf);
+        }
+        Ok(out)
+    }
+
     pub fn read(&mut self, offset: u64, len: u32) -> Result<Vec<u8>> {
         let (start_sec, count) = self.validate_sector_range(offset, len, Some(MAX_BLOCK_IO_LEN))?;
         let mut out = vec![0u8; len as usize];
@@ -976,11 +989,12 @@ impl BlockStore {
 
         if fua {
             // Prune any older volatile entries shadowed by this FUA write so no zombie ops remain.
+            // Note: FUA persists ONLY its own sectors — never bump `last_ok_barrier_op_seq`, which
+            // tracks full-disk `NBD_CMD_FLUSH` barriers.
             let end_sec = start_sec + count;
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
-            self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(seq);
         } else {
             let op_mem = (count as usize).saturating_mul(SECTOR_SIZE);
             self.volatile.push(VolatileOp {
@@ -1056,7 +1070,6 @@ impl BlockStore {
             self.volatile.retain_mut(|op| op.prune_range(start_sec, end_sec));
             self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
-            self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(seq);
         } else {
             self.volatile.push(VolatileOp {
                 op_seq: seq,

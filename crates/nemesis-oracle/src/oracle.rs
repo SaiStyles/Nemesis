@@ -1,9 +1,6 @@
 use crate::schema::{FailureSignature, FsType};
 use nemesis_nbd::DurableSnapshot;
-use nemesis_protocol::{
-    FileExtentMap, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_UNKNOWN,
-    FIEMAP_EXTENT_UNWRITTEN,
-};
+use nemesis_protocol::{FileExtentMap, FIEMAP_EXTENT_UNWRITTEN};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,15 +471,19 @@ pub enum FiemapAttribution {
 }
 
 /// Evaluate the exact 7-row FIEMAP + host NBD provenance decision table.
-/// Pure function over read-only guest FIEMAP extents and the host `DurableSnapshot` that
-/// Recovery VM booted from (zero mutation, zero false `Inconclusive` on `NaiveNoFsync` or Meilisearch).
+/// Pure function over read-only guest FIEMAP extents and the host **pre-amnesia durable snapshot**
+/// (`pre_amnesia_durable`) at the exact cut under inspection (NEVER post-amnesia `KeepAll`/`Torn`
+/// snapshots or global end-of-run scalar watermarks!).
+///
+/// Row 1 (`KernelFsQuirk`) is emitted ONLY when non-zero sectors were genuinely in `pre_amnesia_durable`
+/// after `first_fault_op_seq` AND is treated strictly as an advisory ext4 differential note (never
+/// silently downgrading real application violations to `Inconclusive` or `Pass` without `--fs xfs`).
 pub fn attribute_fiemap_quirk(
     fs_type: FsType,
     faults_injected: u64,
     first_fault_op_seq: Option<u64>,
-    last_ok_barrier_op_seq: u64,
     mount_end_op_seq: u64,
-    snap: &DurableSnapshot,
+    pre_amnesia_durable: &DurableSnapshot,
     files: &[FileExtentMap],
 ) -> FiemapAttribution {
     let mut row1_evidence = Vec::new();
@@ -496,13 +497,10 @@ pub fn attribute_fiemap_quirk(
         }
         let isize_aligned = f.size_bytes.div_ceil(512) * 512;
         for ext in &f.extents {
-            let flags = ext.flags;
-            let is_unwritten = (flags & FIEMAP_EXTENT_UNWRITTEN) != 0;
-            let is_unmapped = (flags
-                & (FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DATA_INLINE))
-                != 0;
-            // Strictly ignore tail preallocation at or past EOF (`FALLOC_FL_KEEP_SIZE`, Row 6).
-            if !is_unwritten || is_unmapped || ext.logical_offset >= f.size_bytes || ext.length == 0 {
+            let is_unwritten = (ext.flags & FIEMAP_EXTENT_UNWRITTEN) != 0;
+            // Strictly ignore non-unwritten, unmapped (`DELALLOC|UNKNOWN|DATA_INLINE|NOT_ALIGNED|ENCODED`),
+            // and tail preallocation at or past EOF (`FALLOC_FL_KEEP_SIZE`, Row 6).
+            if !is_unwritten || !ext.is_physically_mapped() || ext.logical_offset >= f.size_bytes {
                 continue;
             }
             saw_unwritten_in_isize = true;
@@ -519,18 +517,18 @@ pub fn attribute_fiemap_quirk(
 
             for delta in 0..num_secs {
                 let sec = p_start.saturating_add(delta);
-                if let Some(dur) = snap.get_sector(sec) {
+                if let Some(dur) = pre_amnesia_durable.get_sector(sec) {
                     if dur.data.iter().any(|&b| b != 0) {
                         nonzero_sectors += 1;
                         if dur.seq > max_seq {
                             max_seq = dur.seq;
                         }
                         if let Some(ff) = first_fault_op_seq {
-                            if dur.seq > ff && dur.seq <= last_ok_barrier_op_seq {
+                            if dur.seq > ff {
                                 post_fault_flushed_nonzero += 1;
                             }
                         }
-                        if dur.seq > mount_end_op_seq && dur.seq <= last_ok_barrier_op_seq {
+                        if dur.seq > mount_end_op_seq {
                             post_mount_flushed_nonzero += 1;
                         }
                     }
@@ -857,63 +855,54 @@ mod tests {
         let mut nonzero_sec = [0u8; 512];
         nonzero_sec[0] = 0xAB;
 
-        // Row 1: Ext4 + faults>0 + [u] in [0, i_size) + non-zero dur.seq > first_fault && <= last_ok_barrier + vfs_all_zero -> KernelFsQuirk!
+        // Row 1: Ext4 + faults>0 + [u] in [0, i_size) + non-zero sector in `pre_amnesia_durable` with seq > first_fault + vfs_all_zero -> KernelFsQuirk (advisory note!)
         let mut secs = BTreeMap::new();
         secs.insert(16, DurableSector { data: nonzero_sec, seq: 50 });
         let snap1 = DurableSnapshot::from_sectors(base.clone(), secs).unwrap();
         let f1 = make_file(0, 16 * 512, 4096, 4096, FIEMAP_EXTENT_UNWRITTEN, Some(true));
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap1, &f1),
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 10, &snap1, &f1),
             FiemapAttribution::KernelFsQuirk { .. }
         ));
 
-        // Row 2: Ext4 + faults>0 + [u] in [0, i_size) + all-zero physical sectors (Meilisearch #6813) -> ProvenAppBug row 2
+        // Row 2: Ext4 + faults>0 + [u] in [0, i_size) + all-zero pre-amnesia durable sectors (Meilisearch #6813 OR KeepAll volatile-only!) -> ProvenAppBug row 2
         let snap_zero = DurableSnapshot::from_base(base.clone());
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap_zero, &f1),
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 10, &snap_zero, &f1),
             FiemapAttribution::ProvenAppBug { row: 2, .. }
         ));
 
-        // Row 3a: Ext4 + faults>0 + non-zero sector BEFORE fault (seq 20 <= 30, recycled block spoofing) -> ProvenAppBug row 3
+        // Row 3: Ext4 + faults>0 + non-zero sector BEFORE fault (seq 20 <= 30, recycled block spoofing) -> ProvenAppBug row 3
         let mut secs3a = BTreeMap::new();
         secs3a.insert(16, DurableSector { data: nonzero_sec, seq: 20 });
         let snap3a = DurableSnapshot::from_sectors(base.clone(), secs3a).unwrap();
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap3a, &f1),
-            FiemapAttribution::ProvenAppBug { row: 3, .. }
-        ));
-
-        // Row 3b: Ext4 + faults>0 + non-zero sector AFTER last_ok_barrier (seq 70 > 60, unflushed retry) -> ProvenAppBug row 3
-        let mut secs3b = BTreeMap::new();
-        secs3b.insert(16, DurableSector { data: nonzero_sec, seq: 70 });
-        let snap3b = DurableSnapshot::from_sectors(base.clone(), secs3b).unwrap();
-        assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap3b, &f1),
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 10, &snap3a, &f1),
             FiemapAttribution::ProvenAppBug { row: 3, .. }
         ));
 
         // Row 4: Ext4 + faults==0 + all-zero -> ProvenAppBug row 4
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 0, None, 60, 10, &snap_zero, &f1),
+            attribute_fiemap_quirk(FsType::Ext4, 0, None, 10, &snap_zero, &f1),
             FiemapAttribution::ProvenAppBug { row: 4, .. }
         ));
 
         // Row 5: Ext4 + faults==0 + flushed post-mount non-zero + vfs_all_zero -> DioreadNolockSuspect (NOT KernelFsQuirk!)
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 0, None, 60, 10, &snap1, &f1),
+            attribute_fiemap_quirk(FsType::Ext4, 0, None, 10, &snap1, &f1),
             FiemapAttribution::DioreadNolockSuspect { .. }
         ));
 
         // Row 6: Ext4 + [u] strictly past EOF (logical 4096 >= size 4096, FALLOC_FL_KEEP_SIZE) -> ProvenAppBug row 6
         let f6 = make_file(4096, 16 * 512, 4096, 4096, FIEMAP_EXTENT_UNWRITTEN, Some(true));
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 60, 10, &snap1, &f6),
+            attribute_fiemap_quirk(FsType::Ext4, 1, Some(30), 10, &snap1, &f6),
             FiemapAttribution::ProvenAppBug { row: 6, .. }
         ));
 
         // Row 7: Xfs -> always ProvenAppBug row 7 (never auto-downgraded)
         assert!(matches!(
-            attribute_fiemap_quirk(FsType::Xfs, 1, Some(30), 60, 10, &snap1, &f1),
+            attribute_fiemap_quirk(FsType::Xfs, 1, Some(30), 10, &snap1, &f1),
             FiemapAttribution::ProvenAppBug { row: 7, .. }
         ));
     }

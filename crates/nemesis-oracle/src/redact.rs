@@ -34,6 +34,31 @@ impl Redactor {
         r
     }
 
+    /// Ingest raw CLI `--env` arguments (`KEY=VAL` or malformed `$SECRET`) BEFORE validation
+    /// so early parse errors or non-obvious key names (`DB_PW`, `UPSTREAM_URL_SUFFIX`) never leak.
+    /// Any value of length >= 8 (outside known safe dev fixtures) is tainted regardless of key name;
+    /// shorter values use the sensitive-key heuristic so benign flags like `1` or `full` stay readable.
+    pub fn ingest_raw_cli_env(&mut self, raw_items: &[String]) {
+        for item in raw_items {
+            if let Some((k, v)) = item.split_once('=') {
+                if !is_safe_dev_fixture_value(v) && (v.len() >= 8 || is_sensitive_key_name(k)) {
+                    self.taint_value(v);
+                }
+                if looks_like_secret_value(v) {
+                    self.taint_value(v);
+                }
+                for extracted in extract_uri_secrets(v) {
+                    self.taint_value(&extracted);
+                }
+                for extracted in extract_inline_auth_tokens(v) {
+                    self.taint_value(&extracted);
+                }
+            } else if item.len() >= 8 && !is_safe_dev_fixture_value(item) {
+                self.taint_value(item);
+            }
+        }
+    }
+
     /// Ingest all potentially sensitive values from an env or HTTP header map into the taint set.
     pub fn ingest_kv_map(&mut self, map: &BTreeMap<String, String>) {
         for (k, v) in map {

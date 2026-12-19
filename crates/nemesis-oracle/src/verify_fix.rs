@@ -16,8 +16,8 @@ use crate::schema::{
 use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
 use anyhow::{ensure, Context, Result};
 use nemesis_nbd::{
-    apply_crash, BaseDisk, BlockStore, CrashPolicy, NbdServerHandle, NbdServerOptions,
-    PreFlushBarrier, Tear4kPattern,
+    apply_crash, BaseDisk, BlockStore, CrashPolicy, ExplicitOpAction, NbdServerHandle,
+    NbdServerOptions, OpCrashAction, PreFlushBarrier, Tear4kPattern,
 };
 use nemesis_protocol::MarkerFence;
 use nemesis_search::{analyze_barrier, analyze_volatile_window};
@@ -36,6 +36,8 @@ pub struct VerifyFixConfig {
     pub accel_override: Option<VmAccel>,
     pub jobs: usize,
     pub max_window_barriers: usize,
+    /// Optional external seed SHA-256 pinning (`--expect-seed-sha256` -> `SEED_SHA_MISMATCH`).
+    pub expect_seed_sha256: Option<String>,
     /// Canonical SHA-256 of the caller's `--config nemesis.toml` invariant fields (anti-cheat check).
     pub expected_config_sha256: Option<String>,
     /// Optional target override for `BugSeed` (`GenericPack` with rebuilt `tools.img`).
@@ -51,6 +53,7 @@ impl Default for VerifyFixConfig {
             accel_override: None,
             jobs: 4,
             max_window_barriers: MAX_VERIFY_WINDOW_BARRIERS,
+            expect_seed_sha256: None,
             expected_config_sha256: None,
             target_override: None,
             allow_env_fix: false,
@@ -113,10 +116,6 @@ pub fn match_barrier_window(
             (Some(_), None) => true, // unmarked barriers: include so no blindspot occurs
         };
         let legacy_hit = legacy_freeze_flush.is_some_and(|f| bar.flush_epoch_after == f);
-        if !matched_in_window && !legacy_hit {
-            continue;
-        }
-
         let feat = analyze_barrier(bar);
         let feat_hash = format!("{:016x}", feat.extent_hash);
         let exact_marker = match (anchor_marker, bar.op_marker_id.as_deref()) {
@@ -126,7 +125,11 @@ pub fn match_barrier_window(
         let same_class = anchor_class.is_some_and(|c| c == feat.class.as_str());
         let same_hash = anchor_hash.is_some_and(|h| h == feat_hash);
 
-        let tier: u8 = if exact_marker && same_hash {
+        // Tiers 0..=4 prioritize the ±1 causal window fail-fast; Tier 5 appends ALL remaining
+        // eligible barriers so a candidate cannot special-case only the anchored op!
+        let tier: u8 = if !matched_in_window && !legacy_hit {
+            5
+        } else if exact_marker && same_hash {
             0
         } else if exact_marker && same_class {
             1
@@ -140,19 +143,104 @@ pub fn match_barrier_window(
         ranked.push((tier, idx));
     }
 
-    // If causal window yielded 0 barriers (e.g. a fix eliminated all fsyncs around op k
-    // or shifted all flushes to batch commit), include ALL remaining barriers so we still
-    // verify the new flush pattern instead of missing bugs!
-    if ranked.is_empty() && !barriers.is_empty() {
-        for idx in 0..barriers.len() {
-            ranked.push((4, idx));
-        }
-    }
-
     ranked.sort_by_key(|&(tier, idx)| (tier, idx));
     let overflowed = max_window_barriers > 0 && ranked.len() > max_window_barriers;
     let indices = ranked.into_iter().map(|(_, idx)| idx).collect();
     (indices, overflowed)
+}
+
+/// Deterministic, barrier-local crash-policy superset for `verify-fix` (`P0-1`).
+///
+/// For `ExplicitMask` seeds (e.g. produced by the `ddmin` shrinker), preserves the seed's own mask
+/// (re-applied by `(offset, len)` matching inside `apply_crash`), AND adds `DropAll`, `KeepAll`,
+/// every single-op drop + prefix cut within the barrier (for barriers with `<= 16` volatile ops),
+/// and `TornWrite4K` Head/Tail tears so selective "drop op A, keep op B" failures can NEVER slip through!
+pub fn verify_policies(seed_policy: &CrashPolicy, bar: &PreFlushBarrier) -> Vec<CrashPolicy> {
+    match seed_policy {
+        CrashPolicy::ExplicitMask { .. } => {
+            let mut out = vec![
+                seed_policy.clone(),
+                CrashPolicy::DropAllUnflushed,
+                CrashPolicy::KeepAllUnflushed,
+            ];
+            let ops = &bar.volatile_before_flush;
+            if ops.len() >= 2 && ops.len() <= 16 {
+                // Single-op drops: keep every op except `drop_i` (catches "drop DATA, keep COMMIT").
+                for drop_i in 0..ops.len() {
+                    let actions = ops
+                        .iter()
+                        .enumerate()
+                        .map(|(i, op)| ExplicitOpAction {
+                            op_seq: op.op_seq,
+                            offset: Some(op.offset),
+                            len: Some(op.len),
+                            action: if i == drop_i {
+                                OpCrashAction::Drop
+                            } else {
+                                OpCrashAction::KeepAll
+                            },
+                        })
+                        .collect();
+                    out.push(CrashPolicy::ExplicitMask { actions });
+                }
+                // Prefix cuts: keep ops `0..k`, drop `k..` (and reverse suffix cuts `k..` kept).
+                for k in 1..ops.len() {
+                    let pref_actions = ops
+                        .iter()
+                        .enumerate()
+                        .map(|(i, op)| ExplicitOpAction {
+                            op_seq: op.op_seq,
+                            offset: Some(op.offset),
+                            len: Some(op.len),
+                            action: if i < k {
+                                OpCrashAction::KeepAll
+                            } else {
+                                OpCrashAction::Drop
+                            },
+                        })
+                        .collect();
+                    out.push(CrashPolicy::ExplicitMask {
+                        actions: pref_actions,
+                    });
+                }
+            }
+            if ops.iter().any(|op| op.len > 4096) {
+                out.push(CrashPolicy::TornWrite4K {
+                    keep_prob_pct: 100,
+                    tear_prob_pct: 100,
+                    pattern: Tear4kPattern::HeadOnly,
+                });
+                out.push(CrashPolicy::TornWrite4K {
+                    keep_prob_pct: 100,
+                    tear_prob_pct: 100,
+                    pattern: Tear4kPattern::TailOnly,
+                });
+            }
+            out
+        }
+        p => vec![p.clone()],
+    }
+}
+
+/// Position-invariant deterministic seed derived from `(base_seed, op_marker_id, marker_local_ordinal, p_idx)`
+/// so inserting an extra fsync before the anchor NEVER shifts PRNG draws at the anchored barrier.
+pub fn shift_invariant_policy_seed(
+    base_seed: u64,
+    op_marker_id: Option<&str>,
+    marker_local_ordinal: u64,
+    p_idx: usize,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    if let Some(m) = op_marker_id {
+        for b in m.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    base_seed
+        ^ h
+        ^ marker_local_ordinal.wrapping_mul(0x9e3779b97f4a7c15)
+        ^ (p_idx as u64).wrapping_mul(0x517cc1b727220a95)
 }
 
 fn marker_in_causal_window(target: &CausalTarget, candidate: &CausalTarget) -> bool {
@@ -196,6 +284,12 @@ pub async fn verify_fix_bug_seed(
 ) -> Result<VerifyFixReport> {
     let start = Instant::now();
     let seed_sha256 = compute_file_sha256(seed_path)?;
+    if let Some(exp) = &cfg.expect_seed_sha256 {
+        ensure!(
+            seed_sha256.eq_ignore_ascii_case(exp.trim()),
+            "SEED_SHA_MISMATCH: seed file SHA-256 ({seed_sha256}) does not match --expect-seed-sha256 ({exp})"
+        );
+    }
     let raw = fs::read_to_string(seed_path)
         .with_context(|| format!("failed reading bug seed {}", seed_path.display()))?;
     let seed: BugSeed = serde_json::from_str(&raw)
@@ -208,10 +302,13 @@ pub async fn verify_fix_bug_seed(
     );
     seed.validate()?;
 
-    // Anti-cheat config hash check (`CONFIG_HASH_MISMATCH` -> exit 1 HarnessError).
-    if let (Some(seed_cfg_sha), Some(actual_cfg_sha)) =
-        (&seed.config_sha256, &cfg.expected_config_sha256)
-    {
+    // Anti-cheat config hash check: fail closed if seed locked a `config_sha256`!
+    if let Some(seed_cfg_sha) = &seed.config_sha256 {
+        let actual_cfg_sha = cfg.expected_config_sha256.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "CONFIG_HASH_MISSING: bug.seed pins config_sha256={seed_cfg_sha} — pass --config <nemesis.toml> to verify-fix"
+            )
+        })?;
         ensure!(
             seed_cfg_sha == actual_cfg_sha,
             "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing bug.seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
@@ -231,6 +328,12 @@ pub async fn verify_fix_bug_seed(
         .target_override
         .clone()
         .unwrap_or_else(|| seed.target.clone());
+    ensure!(
+        std::mem::discriminant(&effective_target) == std::mem::discriminant(&seed.target),
+        "TARGET_VARIANT_MISMATCH: verify-fix override cannot swap target kind (seed={}, override={})",
+        seed.target.short_name(),
+        effective_target.short_name()
+    );
     let mut candidate_artifact_sha256: Option<String> = None;
     let mut artifact_changed: Option<bool> = None;
 
@@ -260,6 +363,11 @@ pub async fn verify_fix_bug_seed(
         }
     } else if cfg.target_override.is_some() {
         artifact_changed = Some(effective_target != seed.target);
+    }
+    if artifact_changed.is_none() {
+        anyhow::bail!(
+            "verify-fix requires a candidate override (--target, --pack-dir, or --tools-img) with verifiable artifact identity"
+        );
     }
 
     validate_target_assets(assets, &effective_target)?;
@@ -314,11 +422,7 @@ pub async fn verify_fix_bug_seed(
             .trial_verdict
             .as_ref()
             .and_then(|tv| tv.inconclusive_reason.clone());
-        let committed_floor = if seed.crash.continue_after_fault {
-            seed.acked_op_count.min(1)
-        } else {
-            seed.acked_op_count
-        };
+        let committed_floor = seed.acked_op_count.max(1);
         let reqs = CoverageRequirements {
             min_committed_ops: committed_floor,
             require_nbd_writes: true,
@@ -649,29 +753,7 @@ pub async fn verify_fix_bug_seed(
         });
     }
 
-    // Build policies to apply per window barrier: preserve seed policy, plus if ExplicitMask
-    // (whose op_seq shifts on fixed binaries), test DropAll + Torn4KHead/Tail + KeepAll!
-    let policies: Vec<CrashPolicy> = match &seed.crash.policy {
-        CrashPolicy::ExplicitMask { .. } => vec![
-            CrashPolicy::DropAllUnflushed,
-            CrashPolicy::TornWrite4K {
-                keep_prob_pct: 100,
-                tear_prob_pct: 100,
-                pattern: Tear4kPattern::HeadOnly,
-            },
-            CrashPolicy::TornWrite4K {
-                keep_prob_pct: 100,
-                tear_prob_pct: 100,
-                pattern: Tear4kPattern::TailOnly,
-            },
-            CrashPolicy::KeepAllUnflushed,
-        ],
-        p => vec![p.clone()],
-    };
-    let torn_required = policies
-        .iter()
-        .any(|p| matches!(p, CrashPolicy::TornWrite4K { .. }));
-
+    let mut torn_required = matches!(seed.crash.policy, CrashPolicy::TornWrite4K { .. });
     let mut window_multipage_ops = 0usize;
     let mut fua_writes_in_window = 0u64;
     let mut total_volatile_ops_torn = 0usize;
@@ -681,8 +763,11 @@ pub async fn verify_fix_bug_seed(
     let mut observed_kinds: Vec<ViolationKind> = Vec::new();
     let mut nested_barrier_hit = seed.crash.nested_crash.is_none();
 
-    // Evaluate 100% of anchored window barriers in Tier 0..4 fail-fast order!
+    // Evaluate 100% of eligible barriers in Tier 0..5 fail-fast order (causal window FIRST,
+    // remaining barriers right after so special-casing anchored ops cannot pass!).
     let mut evaluated_barriers = 0usize;
+    let mut marker_ordinals: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
     'outer: for &b_idx in &window_indices {
         let bar = eligible_barriers[b_idx];
         let feat = analyze_barrier(bar);
@@ -691,6 +776,19 @@ pub async fn verify_fix_bug_seed(
         }
         if bar.is_fua {
             fua_writes_in_window += 1;
+        }
+        let m_ord = {
+            let key = bar.op_marker_id.clone().unwrap_or_default();
+            let e = marker_ordinals.entry(key).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let policies = verify_policies(&seed.crash.policy, bar);
+        if policies
+            .iter()
+            .any(|p| matches!(p, CrashPolicy::TornWrite4K { .. }))
+        {
+            torn_required = true;
         }
         let (acked, inflight_op, boot_done) = map_barrier_with_marker(
             bar,
@@ -705,7 +803,12 @@ pub async fn verify_fix_bug_seed(
         let expected_db_exists = boot_done || acked > 0;
 
         for (p_idx, pol) in policies.iter().enumerate() {
-            let p_seed = seed.crash.seed.wrapping_add((b_idx as u64) * 31 + p_idx as u64);
+            let p_seed = shift_invariant_policy_seed(
+                seed.crash.seed,
+                bar.op_marker_id.as_deref(),
+                m_ord,
+                p_idx,
+            );
             let outcome = apply_crash(
                 &bar.durable_before_flush,
                 &bar.volatile_before_flush,
@@ -777,10 +880,21 @@ pub async fn verify_fix_bug_seed(
 
     // Always also test post-workload cut if no failure was found yet (covers trailing unflushed data & post-op fixes!)
     if first_violations.is_empty() {
+        let trailing_bar = PreFlushBarrier {
+            flush_epoch_after: rec_metrics.flushes + 1,
+            durable_before_flush: trailing_dur.clone(),
+            volatile_before_flush: trailing_vol.clone(),
+            metrics_before_flush: rec_metrics.clone(),
+            trace_seq_before_flush: 0,
+            is_fua: false,
+            op_marker_id: Some("post_workload".to_string()),
+            op_index: None,
+        };
         let feat = analyze_volatile_window(rec_metrics.flushes + 1, &trailing_dur, &trailing_vol);
         if feat.max_write_bytes > 4096 {
             window_multipage_ops += 1;
         }
+        let trailing_policies = verify_policies(&seed.crash.policy, &trailing_bar);
         let (acknowledged, deleted) = reconstruct_expected_state(
             &effective_target,
             &seed.workload,
@@ -788,8 +902,13 @@ pub async fn verify_fix_bug_seed(
             bootstrap_completed,
         );
         let expected_db_exists = bootstrap_completed || cut_at > 0;
-        for (p_idx, pol) in policies.iter().enumerate() {
-            let p_seed = seed.crash.seed.wrapping_add(0xF1FA1 + p_idx as u64);
+        for (p_idx, pol) in trailing_policies.iter().enumerate() {
+            let p_seed = shift_invariant_policy_seed(
+                seed.crash.seed,
+                Some("post_workload"),
+                1,
+                p_idx,
+            );
             let outcome = apply_crash(&trailing_dur, &trailing_vol, pol, p_seed);
             total_volatile_ops_torn += outcome.volatile_ops_torn;
             let key = (
@@ -975,21 +1094,62 @@ mod tests {
         let (selected, overflow) =
             match_barrier_window(&refs, Some(&anchor), None, Some(9), MAX_VERIFY_WINDOW_BARRIERS);
         assert!(!overflow);
-        // Must include op:3 (idx 1), op:4 (idx 2), after_op:4 (idx 3), op:5 (idx 4)
-        // and EXCLUDE op:2 (idx 0) and op:7 (idx 5)!
-        assert!(selected.contains(&1));
-        assert!(selected.contains(&2));
-        assert!(selected.contains(&3));
-        assert!(selected.contains(&4));
-        assert!(!selected.contains(&0));
-        assert!(!selected.contains(&5));
-        // Exact marker op:4 (Tier 2 despite class change!) MUST be tested BEFORE op:5 (Tier 3) and op:3 (Tier 4)!
-        assert_eq!(selected[0], 2);
-        assert_eq!(selected[1], 4);
+        // Must include ALL 6 eligible barriers (preventing special-casing anchored ops!),
+        // with ±1 causal window barriers ranked FIRST (Tier 0..4) before out-of-window Tier 5!
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected[0], 2); // exact marker op:4 (Tier 2 despite class change!)
+        assert_eq!(selected[1], 4); // op:5 same class (Tier 3)
+        // Out-of-window op:2 (0) and op:7 (5) come strictly last (Tier 5):
+        assert_eq!(&selected[4..], &[0, 5]);
 
         // Overflow refuses subsampling!
         let (_, over) = match_barrier_window(&refs, Some(&anchor), None, Some(9), 2);
         assert!(over);
+    }
+
+    #[test]
+    fn verify_policies_reproduces_explicit_mask_selective_drop_and_seed_is_shift_invariant() {
+        let base = BaseDisk::zeroed(64 * 4096).unwrap();
+        let mut store = BlockStore::new(base).with_barrier_recording(true);
+        store.set_op_marker(Some("op:4".to_string()), Some(4), true);
+        store.write(4096, &[0xAA; 4096], false).unwrap(); // DATA @ 4096
+        store.write(8192, &[0xBB; 4096], false).unwrap(); // COMMIT @ 8192
+        store.flush();
+        let bar = store.take_barriers().pop().unwrap();
+
+        let seed_pol = CrashPolicy::ExplicitMask {
+            actions: vec![
+                ExplicitOpAction {
+                    op_seq: 99,
+                    offset: Some(4096),
+                    len: Some(4096),
+                    action: OpCrashAction::Drop,
+                },
+                ExplicitOpAction {
+                    op_seq: 100,
+                    offset: Some(8192),
+                    len: Some(4096),
+                    action: OpCrashAction::KeepAll,
+                },
+            ],
+        };
+        let pols = verify_policies(&seed_pol, &bar);
+        let saw_commit_without_data = pols.iter().any(|pol| {
+            let out = apply_crash(&bar.durable_before_flush, &bar.volatile_before_flush, pol, 42);
+            let data_sec = out.snapshot.get_sector(4096 / 512);
+            let commit_sec = out.snapshot.get_sector(8192 / 512);
+            data_sec.is_none() && commit_sec.is_some()
+        });
+        assert!(
+            saw_commit_without_data,
+            "verify_policies must express 'drop DATA, keep COMMIT' for ExplicitMask seeds"
+        );
+
+        // Shift-invariant seed depends on marker + local ordinal, NOT global barrier index:
+        let s1 = shift_invariant_policy_seed(1234, Some("op:4"), 1, 0);
+        let s2 = shift_invariant_policy_seed(1234, Some("op:4"), 1, 0);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, shift_invariant_policy_seed(1234, Some("op:4"), 2, 0));
     }
 
     #[test]

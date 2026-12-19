@@ -8,9 +8,18 @@ pub const PROTOCOL_VERSION: u32 = 9;
 pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
 pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
 pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+pub const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
+pub const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x0000_0100;
 pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
 pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0000_0800;
 pub const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+
+/// Bitmask of `FIEMAP_EXTENT_*` flags indicating an extent has NO valid aligned physical block offset.
+pub const FIEMAP_EXTENT_UNMAPPED_MASK: u32 = FIEMAP_EXTENT_UNKNOWN
+    | FIEMAP_EXTENT_DELALLOC
+    | FIEMAP_EXTENT_ENCODED
+    | FIEMAP_EXTENT_NOT_ALIGNED
+    | FIEMAP_EXTENT_DATA_INLINE;
 
 /// Ordering fence executed inside the guest before acknowledging an `OpMarker`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +95,19 @@ pub struct FileExtent {
     pub flags: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vfs_all_zero: Option<bool>,
+}
+
+impl FileExtent {
+    /// Single source of truth: true iff this extent has a real, sector-aligned physical block mapping
+    /// (excludes `DELALLOC`, `UNKNOWN`, `DATA_INLINE`, `NOT_ALIGNED`, `ENCODED`, and zero-length extents).
+    pub fn is_physically_mapped(&self) -> bool {
+        self.length > 0 && (self.flags & FIEMAP_EXTENT_UNMAPPED_MASK) == 0
+    }
+
+    /// Physical byte offset if and only if [`Self::is_physically_mapped`] holds.
+    pub fn physical_offset_mapped(&self) -> Option<u64> {
+        self.is_physically_mapped().then_some(self.physical_offset)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
