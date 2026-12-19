@@ -797,7 +797,6 @@ pub fn run_init(
         format!(
             "#!/bin/sh\n\
              set -eu\n\
-             # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
              # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
              for i in 1 2 3; do\n\
                echo \"NEMESIS_MARKER op_${{i}}\"\n\
@@ -809,7 +808,6 @@ pub fn run_init(
         format!(
             "#!/bin/sh\n\
              set -eu\n\
-             # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
              # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
              # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true; note guest HOME=/).\n\
              for i in 1 2 3; do\n\
@@ -822,7 +820,6 @@ pub fn run_init(
         write_file_nofollow(out_dir, workload_rel, workload_body.as_bytes(), Some(0o755), force)?;
     let verify_body = "#!/bin/sh\n\
          set -eu\n\
-         # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
          # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
          # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
          while IFS=' ' read -r rid payload; do\n\
