@@ -12,66 +12,78 @@ This roadmap captures the 4-wave architecture fusing **Nemesis** (a 100% determi
 
 ---
 
-## Wave 1 (`v0.2`) — Sealed Truth, Portability, Redaction & Clean Cuts
+## Wave 1 (`v0.2`) — Sealed Truth, Portability, Redaction & Clean Cuts *(SHIPPED: `2f6a129`)*
 
 **Goal:** Turn `nemesis` into an unbreakable, zero-secret, non-vacuous ICM `## Check` engine with portable seeds and clean module boundaries.
 
-- **NBD Store & Guest Hardening:**
-  - `crates/nemesis-nbd/src/store.rs`: `reset_to_durable()` clears `self.barriers`; add `trace_events_dropped` counter when `MAX_NBD_TRACE_EVENTS` is exceeded; capture FUA writes into barrier recording.
-  - `crates/nemesis-guest-agent/src/main.rs`: fix `FillDisk` non-root `f_bavail` calculation so UID-0 entrypoints that drop privileges internally (e.g. Postgres/`gosu`) still hit exact `-ENOSPC`.
-- **Locked `SCHEMA_VERSION = 2` (`crates/nemesis-oracle/src/schema.rs`):**
-  - Additive v2 extension slots (`#[serde(default, skip_serializing_if = "...")]`) keeping backward compatibility with v1 committed reproducers (`schema_version` 1 or 2 accepted on read, 2 emitted on write):
-    - `FsType` (`Ext4`, `Xfs`, default `Ext4`)
-    - `BarrierAnchor` (`op_marker_id`, `barrier_class`, `extent_hash`)
-    - `ArtifactRef { path, sha256 }`
-    - `ViolationKind` additive variants: `KernelFsQuirk`, `ExternalSideEffectDivergence`, `VerifyCmdFailed`
-- **Sealed `TrialVerdict` & `CoverageProof` (`RC-B`, `crates/nemesis-oracle/src/verdict.rs`):**
-  - Single sealed `TrialVerdict` (`Pass(PassProof)` | `Fail` | `Inconclusive` | `HarnessError`) with private `PassProof` minted only via `CoverageProof::verify(...)`.
-  - Enforce across ALL modes (`run`, `sweep`, `search`, `cluster`, `http_gate`, `replay`): `volatile_bytes_evicted == 0`, `barriers_dropped == 0`, `trace_events_dropped == 0`, `committed_ops >= min`, `nbd_writes_workload > 0`, armed faults/barriers/net-faults fired, `volatile_ops_torn > 0` when torn required, Porcupine `BudgetExceeded` -> `Inconclusive`, `MisconfiguredDataMount` -> exit `3` (`Inconclusive`), and KVM↔TCG guard on **both** `barrier_flush_*` AND `live_network` replay.
-  - Explicit TCG partial-coverage banner in CLI stdout, JSON, and PR markdown whenever TCG skips `network_chaos` / `torn_4k` / caps barriers.
-  - Native `--check-out <path>` (`<=6144 B`, atomic tmp+rename, 100% redacted) on `gate`, `run`, `sweep`, `search`, `cluster`, `replay`, and top-level CLI errors:
-    - Exit `0`: `pass`
-    - Exit `2`: `fail: violation: <ViolationKind> @ <phase> (<msg <=140B>)`
-    - Exit `3`: `fail: inconclusive: <reason <=140B>`
-    - Exit `1`: `fail: harness_error: <reason <=140B>`
-- **Single-Boundary Env-Taint `Redactor` (`RC-C`, `crates/nemesis-oracle/src/redact.rs`):**
-  - Built at config ingestion with an exact-value taint set (sensitive env/arg/URI values `>=8 B`, plus URL-encoded and Base64 forms) + unified case-insensitive patterns (`Bearer`/`BEARER`/`Token`/`X-Api-Key:`, `https://TOKEN@host`, spaced `password = x`, short flags `-a`/`-u`/`-p`, `whsec_`/`AIza`/`hf_`/`glpat-`/`SG.`).
-  - Enforced across ALL sinks: `bug.seed`, `verdict.json`, `trace.jsonl`, `summary.md`, `check.md`, CLI stdout, `--json`, and `inconclusive_reason`.
-- **Content-Addressed `ArtifactResolver` (`RC-A`, `crates/nemesis-oracle/src/artifacts.rs`):**
-  - Stop baking host-absolute `erofs_img` paths (`pack.rs:678`); store `erofs_sha256` / `tools_sha256` + relative path.
-  - One shared resolver across `engine`, `http_gate`, and `cluster` searching explicit CLI override (`--binary`, `--image`, `--sidecar name=spec`), `<cache_dir>/oci/by-sha/`, `<seed_dir>/<basename>`, and stripping `*/.nemesis-cache/`.
-  - Fix orphan `bug.seed.cow.json` cleanup when trimming seeds `>5120 B`.
-- **Surgical Monolith Cuts:**
-  - Split `crates/nemesis-oracle/src/http_gate.rs` into `http_gate/` (`spec.rs`, `topology.rs`, `runner.rs`, `ledger_driver.rs`, `webhook_driver.rs`, `replay.rs`) with a shared `ServicePodRunner` eliminating Ledger/Webhook duplication.
-  - Split `crates/nemesis-oracle/src/engine.rs` into `engine/` (`mod.rs`, `trial.rs`, `sweep.rs`, `search.rs`, `replay.rs`).
-- **Day-1 DX, Installer, CI, Action & Hygiene:**
-  - Add `[service]` `headers` (with `${ENV}` expansion via `Redactor`) and `setup_cmd` (migrations before workload).
-  - Fix `install.sh` (`zstd -dc | tar -xf -`, OS/arch check, `qemu-system-x86_64`/`zstd`/`curl`/`sha256sum` preflights, `$HOME/.local/bin` `PATH` check, resolved tag stamp).
-  - Fix `release.yml` (`workflow_dispatch` checks out `inputs.tag`, SHA-pin `actions/checkout`), `nemesis-action/action.yml` (`zstd -dc | tar`, `--check-out`, upload `check.md`/`verdict.json`, matrix-safe artifact names), `ci.yml` (SHA-pin `actions/checkout`, add `install.sh` & `--check-out` verification), `dx.rs` (`python:3.12-slim` instead of Alpine, streaming `oci-import`, `doctor` checks for `zstd`/`docker`/RAM/TCG coverage, unify PR markdown on `TrialVerdict`, repro-mode `inconclusive` -> exit `3`).
-  - Delete duplicate `base-ext4-256m.img` builder in `scripts/build-packs.sh`, remove orphaned `garage-2.6.0` seed from `docs/reproducers/` & `verify-week5.sh`, and tighten positioning copy in `README.md`/`docs/WEEK3_HUNT.md` (own rootless microVM crash-consistency CI with exact-disk replay; drop "deterministic DST" and circular "48× DuckDB" overclaims).
+- **Shipped:** NBD store hardening (`reset_to_durable` clears barriers, `trace_events_dropped`, FUA barrier capture), non-root `FillDisk` (`f_bavail`), locked `SCHEMA_VERSION = 2` (v1 back-compat), sealed `TrialVerdict` / `CoverageProof` / private `PassProof`, native `--check-out check.md` (`<=6144 B`), unified env-taint `Redactor`, content-addressed `ArtifactResolver`, `[service]` `headers` + `setup_cmd`, and CI/installer/Action hardening. *(Monolith split of `http_gate.rs` and `engine.rs` deferred cleanly to Wave 3 Phase 1.)*
 
 ---
 
-## Wave 2 (`v0.3`) — Causal Faults, Kernel Attribution & Semantic Verify-Fix
+## Wave 2 (`v0.3`) — Causal Faults, Kernel Attribution & Semantic Verify-Fix *(SHIPPED & AUDITED: `b0b914b`, `0382a70`)*
 
 **Goal:** Eliminate ±1–2 block live replay flakiness, resolve the ext4 kernel-quirk question permanently, and automate our #1 real-world bug class.
 
-- `OpMarker` trace events (`nemesis-protocol` v9) + `NbdFaultMatcher` (`WriteShape { after_marker, min_len, max_len, inplace, fua, nth }`, `OffsetRange`, `ContentMagic`, `NBD_CMD_READ` `EIO`, multi-fault schedules) + `EIO` in `HttpFaultsSpec` + `continue_after_fault` in `engine`.
-- Rootless guest `FS_IOC_FIEMAP` ioctl + host physical-sector diff automatic `KernelFsQuirk` detector (`[u]` extent + non-zero durable blocks written post-`EIO` -> `Inconclusive(KernelFsQuirk)` vs `[u]` + all-zero -> proven app bug) + `--fs ext4|xfs` (plus Linux 6.12 LTS cross-check).
-- Semantic `BarrierAnchor` (`op_idx` window, exhaustive verify-fix replay with zero subsampling) + first-class `nemesis verify-fix <bug.seed> --binary|--image` (hash-locks `nemesis.toml`, rejects `--exact-disk` on write-path fixes).
-- Multi-modal `nemesis-search` (CoW amnesia + `FIEMAP`-guided live `WriteEio`/`FlushEio`/`ReadEio`/`Enospc`/`KeepAll`).
+- **Shipped:** `PROTOCOL_VERSION = 9` (`OpMarker`, `MarkerFence`, `FsHealthInfo`, read-only `FS_IOC_FIEMAP` with `O_NOATIME` dir walk), causal `NbdFaultMatcher` (`NthCmd`, `WriteShape`, `OffsetRange`, `ContentMagic`, `FlushAfterMarker` + `before_marker` disarm + RFC zero-payload `NBD_CMD_READ` EIO), rootless deterministic `base-xfs-320m.img` + `--fs ext4|xfs` + case-insensitive XFS klog health, 7-row `attribute_fiemap_quirk()` over `pre_amnesia_durable` (advisory Row 1 advising `--fs xfs`, never silently suppressing violations), persisted `continue_after_fault` ambiguity (`ambiguous_op_indices`), first-class anti-cheat `nemesis verify-fix` (`verify_policies` superset, `shift_invariant_policy_seed`, Tier 0–4 window + Tier 5 remaining barriers zero-subsampling, `TARGET_VARIANT_MISMATCH`, mandatory v2 `workload_sha256`, fail-closed `config_sha256`, `--expect-seed-sha256`, Line-2 `seed_sha256:` in `check.md`, pre-parse secret redaction, SIGINT/SIGTERM/panic `check.md` invalidation), multi-modal Cost-Aware UCB1 `nemesis-search` (mapped-only FIEMAP + real VM boot accounting + observed-outcome novelty), and `THIRD_PARTY_NOTICES.txt` + CI parity gate.
 
 ---
 
-## Wave 3 (`v0.4`) — Destroy Hardcoded BS & Ship `skills/nemesis/` ICM Skill
+## Wave 3 (`v0.4`) — Zero-Hardcoded Generalization, Declarative Mocks & `skills/nemesis/` *(LOCKED BLUEPRINT)*
 
-**Goal:** Enable any coding agent (or human) to onboard, hunt, or repair **any** Linux repo in `<5 min` with zero LLM code inside `nemesis`.
+**Goal:** Enable any coding agent or human to onboard, hunt, and prove crash-consistency fixes on **any** stateful Linux repo (HTTP, gRPC, queues, worker daemons, multi-container OCI pods, or non-HTTP CLI/embedded DBs) in `<5 min`, with **zero hardcoded stacks/vendors/LLM code inside Rust**.
 
-- `ByoWorkloadDriver`: guest-isolated `workload_cmd` + `verify_cmd` over `nemesis.ctl` (zero host shell hooks) + **3-Part Anti-Tautology Canary** (NBD write/barrier floor + **Blank-Disk Negative Canary** -> `TAUTOLOGICAL_VERIFY_CMD` + host-captured receipt handoff).
-- `nemesis scan --json`: `<2 KB` static Rust Persistence Surface Manifest (Dockerfile `VOLUME`/ports, DB drivers, `fsync`/WAL/`persist` sites, routes) preventing 200k-LOC context blowup.
-- **DELETE** ~700 LOC of hardcoded stack/Dockerfile/webhook boilerplate in `dx.rs`; **FREEZE** legacy Ledger/Webhook JSON heuristics and custom `targets/*-adapter` pack writing.
-- `[[service.mocks]]`: built-in guest loopback chaos server with curated OpenAI/Anthropic/Stripe JSON/SSE presets (`429`, timeouts, mid-SSE drop + crash) and `ExternalSideEffectDivergence` oracle (`External Charges == DB Commits`).
-- Ship **`skills/nemesis/`** (open Agent Skill: `SKILL.md` L0 router -> 3 thin `<8k`-token playbooks `onboard`/`hunt`/`repair` + `_shared/patterns/` with 7 `<800`-token L3 bug-class cards from Weeks 2–5 + `ext4-uninit-guard.md` + Edit-Source §6.3 flywheel).
+### Locked Technical Specifications
+
+1. **Clean Monolith Split (Phase 1 — zero behavior diff):**
+   - Split `crates/nemesis-oracle/src/engine.rs` (~5.4k LOC) into `engine/{mod,common,recovery,trial,replay,sweep,search,tests}.rs`.
+   - Split `crates/nemesis-oracle/src/http_gate.rs` (~5.5k LOC) into `http_gate/{mod,spec,topology,runner,ledger_driver,webhook_driver,byo_driver,mocks,replay,tests}.rs`, extracting a shared `ServicePodRunner` + `ServiceWorkloadDriver` trait across frozen Ledger, frozen Webhook, and new BYO (~1.9k LOC duplication removed; 100% `lib.rs` re-export compatible).
+
+2. **Unified `PROTOCOL_VERSION = 10` & Guest Streaming/Mock Primitives (Phase 2 — one guest rebuild, 2× bit-identical):**
+   - `ContainerSpec.idle_init: bool`: for `oneshot = true` OCI targets (including distroless/scratch without `sleep`), PID-1 `mini_init` idles on signal wait keeping overlayfs + `/mnt/data` bind mounts alive for `setns` exec.
+   - `GuestRequest::RunCommand { target: Guest | Container(name), argv, env, receipt_content, ambiguous_content, watch_receipt_read, stream_markers, marker_fault_actions, timeout_ms }` + `GuestRequest::CmdMarkerAck { req_id, seq }` + `GuestResponse::{CmdStreamEvent, CmdResult { ..., receipt_opened, timed_out }}`:
+     - Switch `--container-exec` from stdin JSON to a `0o600` payload file arg (unlinked on read) freeing child stdin; `poll(2)` `stdout`, `stderr`, and `ctl_read` concurrently (zero deadlock).
+     - `marker_fault_actions` runs `FillDisk` synchronously inside guest on marker ordinal `k` (zero RTT race).
+     - `inotify_add_watch(receipt_path, IN_OPEN)` inside the execution mount namespace verifies `receipt_opened == true`.
+     - Bounded output caps (`256 KiB` stdout / `64 KiB` stderr / `16 KiB` line / `4096` receipts, fail closed -> `HarnessError`).
+   - Guest loopback chaos server (`crates/nemesis-guest-agent/src/mock_server.rs`): pure-Rust `std::net::TcpListener` on `127.0.0.1:<port>` (shared netns with `ManagedService` and `ManagedContainer`, zero admin/reset HTTP route), controlled via `GuestRequest::{MockStart, MockDrain, MockStop}` -> `GuestResponse::{MockStarted, MockLog, MockStopped}`.
+
+3. **Generic `[workload.byo]` + Causal Marker/Receipt Protocol + 4-Part Anti-Tautology Canary (Phase 3):**
+   - `[service]`: make `port: Option<u16>` and `health: Option<String>` optional (back-compat for legacy Ledger/Webhook); add `oneshot: bool = false`; allow `setup_cmd` on both OCI and binary/pack targets.
+   - `[workload.byo]` (mutually exclusive with Ledger/Webhook; hash-locked in `config_sha256` & `workload_sha256`): `workload_cmd = [...]` (direct `execve`, zero `/bin/sh` assumption), `verify_cmd = [...]`, `exec_in = "auto"|"guest"|"<container>"`, optional `scripts_dir` packed into a separate `MS_RDONLY` tools bundle locked by `byo_scripts_sha256` (defeats script-inside-image smuggling on `verify-fix`), `min_receipts >= 1`, `min_nbd_writes >= 1`, `min_barriers >= 1`, `pre_crash_verify = true`, `workload_timeout_ms`, `verify_timeout_ms`, `env`.
+   - `[faults]`: add `eio_at_marker: Option<String>` (default `disk_eio` arms on `byo_op:<k>`, disarms on `after_byo_op:<k>`).
+   - **Universal stdout line protocol (opaque UTF-8, zero JSON/HTTP assumption):**
+     - `NEMESIS_MARKER <id>` / `NEMESIS_MARKER_SYNC <id>` (host stamps `<id>` + alias `byo_op:<k>` on NBD; `_SYNC` awaits host `OK\n` on stdin for strict happens-before on fast local DBs).
+     - `NEMESIS_RECEIPT <id> <opaque_payload>` (host captures in RAM, never writes `/mnt/data`, auto-advances marker to `after_<id>` + `after_byo_op:<k>`).
+     - `NEMESIS_AMBIGUOUS <id> <opaque_payload>` (marks fault-uncertain ops).
+   - **Recovery handoff:** Host slices strictly committed prefix (`receipt.trace_seq <= barrier.trace_seq_before_flush`), writes `0o444` RAM tmpfs files (`NEMESIS_RECEIPT`, `NEMESIS_AMBIGUOUS`, `NEMESIS_RECEIPT_COUNT`, `NEMESIS_AMBIGUOUS_COUNT`, `NEMESIS_DATA`, `NEMESIS_TARGET_HOST`, `NEMESIS_TARGET_PORT`, `NEMESIS_SEED` — zero canary flags ever exposed). For daemon targets (`oneshot = false`), `workload_cmd` runs without direct `/mnt/data` write dependency; for embedded/CLI targets (`oneshot = true`), it receives `NEMESIS_DATA=/mnt/data`.
+   - **4-Part Anti-Tautology Canary (wired into sealed `CoverageProof`/`CoverageRequirements`):**
+     1. *Live Intact Check (`pre_crash_verify = true`, when `faults_injected == 0`):* Intact post-workload + real receipts -> MUST exit `0` (catches always-fail scripts).
+     2. *Pre-Workload Blank-Disk Canary (`TAUTOLOGICAL_VERIFY_CMD`):* Fresh Recovery VM on `post_setup_snapshot` (schema exists, 0 workload writes) + Boot-1's real receipts -> MUST exit `1..=125` (`0` -> `Inconclusive` exit `3`; `126/127` -> `HarnessError` exit `1`). Re-runs on every `verify-fix`.
+     3. *Zero-Boot Phantom-Receipt Canary:* Runs on live Boot-1 right after `pre_crash_verify` with `real_receipts + 1 synthetic phantom ID` -> MUST exit non-zero (kills `count > 0` receipt-ignoring checks for 0 extra boots).
+     4. *Receipt-Open & NBD Floors:* Requires `receipt_opened == true` (`inotify` `IN_OPEN`, else `RECEIPT_NOT_READ`), `nbd_writes_workload >= min_nbd_writes` post-setup/pre-`FillDisk`, and `barriers_captured >= min_barriers` on `Pass` (`post_workload_cut` still runs with 0 barriers so zero-fsync apps fail with exit `2`).
+   - **Wave 2 integration:** `CausalTarget::Byo(usize)`, `ViolationKind::VerifyCmdFailed`, `BarrierAnchor`, `--fs ext4|xfs`, FIEMAP forensics, `--exact-disk` replay (`<5 KB` seed cap), and anti-cheat `nemesis verify-fix`.
+
+4. **Declarative `[[service.mocks]]` Chaos Server + Data-Only Presets + `ExternalSideEffectDivergence` (Phase 4):**
+   - **100% generic declarative runtime** (`mock_server.rs` has ZERO vendor-specific code paths): `name`, `port` (`0` = auto `18000..18999`), `hosts`, `side_effect`, `dedup_by_effect_id`, `effect_id_header`, `effect_id_json`, `default_status`, plus ordered `[[service.mocks.rules]]` (`id`, `method`, `path` exact/prefix, `headers`, `json_match` dot-path, `on_call` `all|first|nth:N|every:N|range:A..=B`, `status`, `body` with `{{seq}}`/`{{effect_id}}`, `sse_chunks`, `commit_before_fault`, `fault = none|status:C|delay_ms:M|timeout_hang|reset_before_headers|drop_after_bytes:N|sse_drop_after_chunk:N`).
+   - **Data-only ergonomics upgrade:** Optional `preset = "stripe" | "openai-sse" | "anthropic-sse"` in `pack.rs` expands pure static data into the exact same generic `MockRule` structs (overridable by custom rules; zero custom vendor logic in the server).
+   - Auto-injects `NEMESIS_MOCK_<UPPER>_URL=http://127.0.0.1:<port>` + `/etc/hosts` aliases; hash-locked into `config_sha256` & `workload_sha256`.
+   - **Independent failure domain & oracle (`http_gate/mocks.rs`):** Mock effect ledger stays off `/mnt/data` NBD (metadata-only `MockEffectRecord`, max 4096 entries, secret-safe, stamped with active `OpMarker`). Host drains Boot-1 `pre_crash_effects` (sliced by barrier `marker_id` for CoW sweeps), re-seeds Boot-2 via `MockStart { seed_effects }`, and reconciles `E_ext` vs post-crash `E_db` (`$NEMESIS_EFFECTS_OUT` JSON `{"committed_effects":[{"mock","effect_id"}]}`):
+     - **Duplicate** (`ext_count(id) > 1` or `|E_ext| > ops_attempted`), **Orphan** (`id ∈ E_ext \ E_db`, incl. `commit_before_fault` + SSE/TCP drop + crash), **Phantom** (`id ∈ E_db \ E_ext`) -> `ViolationKind::ExternalSideEffectDivergence` (exit `2`).
+     - Anti-vacuity (`Inconclusive`, exit `3`): `MOCK_UNUSED`, `MOCK_FAULT_NEVER_FIRED`, `MOCK_LOG_OVERFLOW`.
+
+5. **Language-Agnostic `nemesis scan --json`, Scan-Powered `nemesis init` + `dx.rs` Diet, & `skills/nemesis/` (Phase 5):**
+   - **`nemesis scan --json` (`crates/nemesis-cli/src/scan.rs`, `<200ms`, hard `<=2048 B`):** Stdlib sorted iterative DFS (zero framework lists; skips binaries/`>256 KiB`/build dirs; `150ms` soft budget), extracting `manifests`, `containers` (`Dockerfile*` `FROM`/`EXPOSE`/`VOLUME`/`CMD` scrubbed via `Redactor`), `compose_services`, `entrypoints`, `migrations`, `storage_signals`, `sync_sites` (`file:line:token`), `api_files`, and `external_hints` (env key names only, never `.env` values), with deterministic ranking + progressive shedding (`truncated: true` if shed).
+   - **`dx.rs` diet (`-485 LOC`) + scan-powered `nemesis init`:** Delete `DetectedStack`, brittle Python/Node/Rust/Go stack heuristics, generated `.nemesis/Dockerfile` templates, and hardcoded Ledger/Webhook init scaffolding. Wire a slim 2-mode `nemesis init` (`--container` vs `--binary`) directly to `scan::scan_repo()` so humans still get detected `Dockerfile`, `port`, `VOLUME`, or binary path pre-filled into a working starter BYO `nemesis.toml` + starter script + universal workflow. Keep `run_doctor`, ELF `PT_INTERP` check, and redacted PR markdown renderers.
+   - **Ship `skills/nemesis/` (`<6.5k tok/step` max):**
+     - `skills/nemesis/SKILL.md` (L0 router, `<=60` lines / `<600 tok`)
+     - `skills/nemesis/playbooks/{onboard,hunt,repair}.md` (`<1.8k tok` each)
+     - `skills/nemesis/_shared/learning-loop.md` (Edit-Source §6.3 post-PASS card updates)
+     - `skills/nemesis/_shared/patterns/{INDEX.md, ext4-uninit-guard.md, in-place-multipage-torn.md, atomic-rename-dir-sync.md, checkpoint-truncate-order.md, swallowed-fsync-eio-compact.md, fsyncgate-errseq-poison.md, init-and-zero-pad-recovery.md, idempotency-and-side-effects.md}` (`<800 tok` each)
+     - `skills/nemesis/_shared/mocks/{stripe,openai-sse,anthropic-sse}.toml` (declarative reference templates)
+     - Zero target-repo pollution: ephemeral agent runs stay strictly inside gitignored `.nemesis-cache/runs/<git-sha>-<config-sha>/`.
+
+6. **Live KVM End-to-End Proofs & ICM Sync (Phase 6):**
+   - Full `cargo clippy --locked --workspace --all-targets -- -D warnings`, workspace tests, `verify-week6.sh` regression parity, guest double-build bit-reproducibility, plus live KVM E2E proofs for: (a) OCI service BYO, (b) non-HTTP `oneshot = true` embedded/CLI BYO on `ext4` + `xfs` with `disk_eio`, (c) 4-part Canary rejecting `verify_cmd = ["true"]` (`TAUTOLOGICAL_VERIFY_CMD`), `count > 0` phantom-ignoring verifier, and `RECEIPT_NOT_READ`, (d) declarative `[[service.mocks]]` SSE-drop + double-charge catching `ExternalSideEffectDivergence`, and (e) anti-cheat `nemesis verify-fix` locking `byo_scripts_sha256` + `config_sha256`.
 
 ---
 
