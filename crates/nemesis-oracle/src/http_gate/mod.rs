@@ -1,0 +1,72 @@
+//! Zero-adapter HTTP Service & Payment Ledger Merge Gate (`[service]` in `nemesis.toml`).
+//!
+//! Runs unmodified HTTP backend binaries inside rootless microVMs with ZERO Nemesis SDKs or
+//! custom stdin/stdout adapters:
+//! - Phase 1 (Live Network + Idempotency + NBD Barrier Capture): boots Server VM `1` (`10.77.0.1`)
+//!   and Client VM `10` (`10.77.0.10`) over `nemesis-net` (or single-VM loopback under TCG),
+//!   seeds accounts, runs deterministic transfers with asymmetric `1 -> 10` response blackholes,
+//!   fresh-TCP retries, and concurrent duplicate storms, and captures every `PreFlushBarrier`.
+//! - Phase 2 (NBD-Barrier CoW Power-Cut Sweep + Post-Crash Retry): evaluates crashed ext4 disk
+//!   states (parallel KVM pool or lean TCG smoke), restarts the unmodified HTTP binary on each
+//!   crashed disk, checks conservation / non-negativity / durability / ext4 health, and replays
+//!   the last acknowledged `Idempotency-Key` after reboot to kill in-memory idempotency caches.
+
+use crate::artifacts::{compute_file_sha256, normalize_artifact_path_for_seed, ArtifactResolver};
+use crate::engine::{
+    check_post_fs_health, resolve_confined_rel_path, run_forensic_fiemap_attribution,
+    select_base_disk_for_fs, TempDirGuard,
+};
+use crate::ledger::{
+    evaluate_ledger_oracle, BalanceSnapshot, LedgerSpec, TransferAttempt, TransferOutcome,
+};
+use crate::oracle::{FiemapAttribution, Violation, ViolationKind};
+use crate::redact::{
+    redact_args_vec, redact_env_map_with_keys, redact_query_string_secrets,
+    redact_raw_text_secrets, Redactor,
+};
+use crate::schema::{
+    parse_op_marker_id, BarrierAnchor, CausalTarget, FsType, MIN_SUPPORTED_SCHEMA_VERSION,
+    SCHEMA_VERSION,
+};
+use crate::verdict::{
+    write_verdict_json_atomic, ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict,
+};
+use crate::verify_fix::{
+    match_barrier_window, VerifyFixConfig, VerifyFixReport, MAX_VERIFY_WINDOW_BARRIERS,
+};
+use crate::webhook::{
+    evaluate_webhook_oracle, json_get_path, parse_webhook_list_json, HttpWebhookWorkloadSpec,
+    WebhookAttempt, WebhookListObservation, WebhookOutcome,
+};
+use anyhow::{bail, ensure, Context, Result};
+use nemesis_nbd::{
+    apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot, NbdErrKind,
+    NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule, NbdServerHandle, NbdServerOptions,
+    Tear4kPattern,
+};
+use nemesis_net::{NetSwitchConfig, NetSwitchHandle};
+use nemesis_protocol::{ContainerSpec, ContainerVolumeMount, MarkerFence};
+use nemesis_search::{analyze_barrier, analyze_volatile_window};
+use nemesis_vm::{ClientOpOutcome, GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+mod spec;
+mod topology;
+mod ledger;
+mod replay;
+mod webhook;
+#[cfg(test)]
+mod tests;
+
+pub use spec::*;
+pub use topology::*;
+pub use ledger::*;
+pub use replay::*;
+use webhook::*;

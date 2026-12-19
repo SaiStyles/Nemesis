@@ -1,0 +1,902 @@
+use super::*;
+
+/// Cap parallel microVM job count using `min(/proc/meminfo MemAvailable, cgroup v2 available RAM)`
+/// so containerized CI pods and laptops never hit OOM-kill / swap thrash.
+pub fn cap_jobs_for_memory(requested: usize, memory_mb: u32) -> usize {
+    let meminfo_mb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|raw| {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    });
+    let cgroup_mb = (|| -> Option<usize> {
+        let max_raw = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+        let max_bytes: usize = max_raw.trim().parse().ok()?;
+        let cur_raw = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok()?;
+        let cur_bytes: usize = cur_raw.trim().parse().ok()?;
+        Some(max_bytes.saturating_sub(cur_bytes) / (1024 * 1024))
+    })();
+    let avail_mb = match (meminfo_mb, cgroup_mb) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return requested.max(1),
+    };
+    let per_vm = (memory_mb as usize).saturating_add(256).max(256);
+    let headroom = 1536usize;
+    let safe_max = avail_mb.saturating_sub(headroom) / per_vm;
+    requested.min(safe_max.max(1)).max(1)
+}
+
+pub(super) fn parse_method_path(spec: &str) -> Result<(String, String)> {
+    let trimmed = spec.trim();
+    if let Some((m, p)) = trimmed.split_once(' ') {
+        Ok((m.trim().to_ascii_uppercase(), p.trim().to_string()))
+    } else {
+        Ok(("GET".to_string(), trimmed.to_string()))
+    }
+}
+
+pub(super) fn render_template(tpl: &str, vars: &[(&str, String)]) -> String {
+    let mut out = tpl.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GuestHttpResp {
+    pub(super) status: Option<u16>,
+    #[serde(default)]
+    pub(super) body: String,
+    #[serde(default)]
+    pub(super) attempts: Vec<GuestHttpAttempt>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GuestHttpAttempt {
+    pub(super) status: Option<u16>,
+    #[serde(default)]
+    pub(super) body: String,
+    #[serde(default)]
+    pub(super) timed_out: bool,
+    #[serde(default)]
+    pub(super) error: Option<String>,
+}
+
+pub(super) fn parse_balances_json(body: &str) -> Result<BTreeMap<String, i64>> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .with_context(|| format!("failed to parse balances JSON: {body:?}"))?;
+    let mut out = BTreeMap::new();
+    if let Some(obj) = v.get("accounts").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            let bal = val
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("non-integer balance for {k}: {val}"))?;
+            out.insert(k.clone(), bal);
+        }
+        return Ok(out);
+    }
+    if let Some(arr) = v.as_array().or_else(|| v.get("accounts").and_then(|x| x.as_array())) {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing account id in {item}"))?;
+            let bal = item
+                .get("balance")
+                .and_then(|x| x.as_i64())
+                .ok_or_else(|| anyhow::anyhow!("missing integer balance in {item}"))?;
+            out.insert(id.to_string(), bal);
+        }
+        return Ok(out);
+    }
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if let Some(bal) = val.as_i64() {
+                out.insert(k.clone(), bal);
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    bail!("unrecognized balances JSON shape: {body:?}")
+}
+
+pub(super) fn extract_tx_id(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("id")
+        .or_else(|| v.get("tx_id"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+}
+
+pub(super) fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
+    if att.timed_out || att.error.is_some() {
+        return TransferOutcome::Indeterminate {
+            reason: att
+                .error
+                .clone()
+                .unwrap_or_else(|| "HTTP timeout".to_string()),
+        };
+    }
+    match att.status {
+        Some(200..=299) => TransferOutcome::Committed {
+            tx_id: extract_tx_id(&att.body),
+        },
+        // 408 Request Timeout, 429 Too Many Requests, 499 Client Closed Request can occur
+        // after server commit or on overload — classify Indeterminate (0..=1) to prevent FPs!
+        Some(408 | 429 | 499) => TransferOutcome::Indeterminate {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(400..=499) => TransferOutcome::Rejected {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(code) => TransferOutcome::Indeterminate {
+            reason: format!("HTTP {code}: {}", att.body.trim()),
+        },
+        None => TransferOutcome::Indeterminate {
+            reason: "no HTTP status".to_string(),
+        },
+    }
+}
+
+pub(super) fn classify_webhook_attempt(att: &GuestHttpAttempt) -> WebhookOutcome {
+    if att.timed_out || att.error.is_some() {
+        return WebhookOutcome::Indeterminate {
+            reason: att
+                .error
+                .clone()
+                .unwrap_or_else(|| "HTTP timeout".to_string()),
+        };
+    }
+    match att.status {
+        Some(200..=299) => WebhookOutcome::Committed,
+        Some(408 | 429 | 499) => WebhookOutcome::Indeterminate {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(400..=499) => WebhookOutcome::Rejected {
+            reason: format!("HTTP {}: {}", att.status.unwrap(), att.body.trim()),
+        },
+        Some(code) => WebhookOutcome::Indeterminate {
+            reason: format!("HTTP {code}: {}", att.body.trim()),
+        },
+        None => WebhookOutcome::Indeterminate {
+            reason: "no HTTP status".to_string(),
+        },
+    }
+}
+
+/// On an explicit retry after a blackhole or duplicate attempt, a `duplicate_statuses` hit
+/// (such as `409 Conflict`) confirms the logical event WAS committed!
+pub(super) fn classify_webhook_retry_attempt(
+    att: &GuestHttpAttempt,
+    duplicate_statuses: &[u16],
+) -> WebhookOutcome {
+    if !att.timed_out && att.error.is_none() {
+        if let Some(code) = att.status {
+            if duplicate_statuses.contains(&code) {
+                return WebhookOutcome::Committed;
+            }
+        }
+    }
+    classify_webhook_attempt(att)
+}
+
+pub(super) fn sanitize_vol_prefix(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        s.push_str("svc");
+    }
+    s
+}
+
+pub(super) fn build_container_volume_mounts(svc_name: &str, data_mounts: &[String]) -> Vec<ContainerVolumeMount> {
+    let prefix = sanitize_vol_prefix(svc_name);
+    let mut mounts = Vec::new();
+    let mut has_mnt_data = false;
+    for (idx, raw) in data_mounts.iter().enumerate() {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            continue;
+        }
+        let cpath = if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        if cpath == "/mnt/data" {
+            has_mnt_data = true;
+        }
+        mounts.push(ContainerVolumeMount {
+            host_subdir: format!("vol-{prefix}-{idx}"),
+            container_path: cpath,
+        });
+    }
+    if !has_mnt_data {
+        mounts.push(ContainerVolumeMount {
+            host_subdir: format!("vol-{prefix}-data"),
+            container_path: "/mnt/data".to_string(),
+        });
+    }
+    mounts
+}
+
+pub(super) fn normalize_container_abs_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim().split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Translate a container/service `sqlite_integrity_check` path into its guest `/mnt/data/` relative path
+/// using longest-prefix matching with strict `/` path boundaries across BOTH main service & sidecars.
+pub(super) fn translate_sqlite_path_for_guest(db_path: &str, svc: &HttpServiceSpec) -> String {
+    let norm = normalize_container_abs_path(db_path);
+    let mut best: Option<(usize, String)> = None;
+
+    let mut check_mounts = |mounts: Vec<ContainerVolumeMount>| {
+        for m in mounts {
+            let mp = normalize_container_abs_path(&m.container_path);
+            let prefix_with_slash = format!("{mp}/");
+            if let Some(rel) = norm.strip_prefix(&prefix_with_slash) {
+                if !rel.is_empty() && best.as_ref().is_none_or(|(len, _)| mp.len() > *len) {
+                    best = Some((mp.len(), format!("{}/{rel}", m.host_subdir)));
+                }
+            }
+        }
+    };
+
+    if svc.erofs_img.is_some() {
+        check_mounts(build_container_volume_mounts(&svc.name, &svc.data_mounts));
+    }
+    for sc in &svc.sidecars {
+        if sc.erofs_img.is_some() {
+            check_mounts(build_container_volume_mounts(&sc.name, &sc.data_mounts));
+        }
+    }
+    if let Some((_, translated)) = best {
+        return translated;
+    }
+    norm.strip_prefix("/mnt/data/")
+        .unwrap_or(&norm)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+pub(super) struct ResolvedServiceDisks {
+    pub(super) tools_disk: Option<PathBuf>,
+    pub(super) tools_sha256: String,
+    pub(super) container_disks: Vec<PathBuf>,
+    pub(super) sidecar_slots: Vec<Option<String>>,
+    pub(super) app_slot: Option<String>,
+}
+
+pub(super) fn resolve_and_verify_service_disks(
+    svc: &HttpServiceSpec,
+    resolver: &ArtifactResolver,
+    verify_sha: bool,
+) -> Result<ResolvedServiceDisks> {
+    let (tools_disk, tools_sha256) = if !svc.tools_img.trim().is_empty() {
+        let (tp, sha) = resolver.resolve_and_verify(
+            "service tools_img",
+            &svc.tools_img,
+            svc.tools_sha256.as_deref(),
+            None,
+            verify_sha,
+        )?;
+        (Some(tp), sha)
+    } else {
+        (None, String::new())
+    };
+
+    let mut container_disks = Vec::new();
+    let mut sidecar_slots = Vec::with_capacity(svc.sidecars.len());
+    for sc in &svc.sidecars {
+        if let Some(erofs_raw) = &sc.erofs_img {
+            let (ep, _sha) = resolver.resolve_and_verify(
+                &format!("sidecar {:?} container EROFS image", sc.name),
+                erofs_raw,
+                sc.erofs_sha256.as_deref(),
+                Some(&sc.name),
+                verify_sha,
+            )?;
+            let slot = format!("c{}", container_disks.len());
+            container_disks.push(ep);
+            sidecar_slots.push(Some(slot));
+        } else {
+            sidecar_slots.push(None);
+        }
+    }
+
+    let app_slot = if let Some(erofs_raw) = &svc.erofs_img {
+        let (ep, _sha) = resolver.resolve_and_verify(
+            &format!("service {:?} container EROFS image", svc.name),
+            erofs_raw,
+            svc.erofs_sha256.as_deref(),
+            None,
+            verify_sha,
+        )?;
+        let slot = format!("c{}", container_disks.len());
+        container_disks.push(ep);
+        Some(slot)
+    } else {
+        None
+    };
+
+    anyhow::ensure!(
+        tools_disk.is_some() || app_slot.is_some(),
+        "HTTP service {:?} must specify either tools_img (binary/pack) or erofs_img (OCI container)",
+        svc.name
+    );
+
+    Ok(ResolvedServiceDisks {
+        tools_disk,
+        tools_sha256,
+        container_disks,
+        sidecar_slots,
+        app_slot,
+    })
+}
+
+pub(super) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
+    let mut r = Redactor::new();
+    r.ingest_kv_map(&svc.env);
+    r.ingest_kv_map(&svc.headers);
+    r.ingest_args(&svc.args);
+    if let Some(rc) = &svc.ready_cmd {
+        r.ingest_args(rc);
+    }
+    if let Some(sc) = &svc.setup_cmd {
+        r.ingest_args(sc);
+    }
+    for sidecar in &svc.sidecars {
+        r.ingest_kv_map(&sidecar.env);
+        r.ingest_args(&sidecar.args);
+        if let Some(rc) = &sidecar.ready_cmd {
+            r.ingest_args(rc);
+        }
+    }
+    r
+}
+
+pub(super) fn tcg_partial_coverage_note(accel: VmAccel, faults: &HttpFaultsSpec) -> Option<String> {
+    if !accel.is_tcg() {
+        return None;
+    }
+    let mut skipped = Vec::new();
+    if faults.network_chaos {
+        skipped.push("2-VM network_chaos");
+    }
+    if faults.torn_4k {
+        skipped.push("TornWrite4K");
+    }
+    if faults.branches_per_barrier >= 3 {
+        skipped.push("KeepAllUnflushed");
+    }
+    skipped.push("sampled <=2 barriers");
+    Some(format!(
+        "TCG partial coverage ({}): run on KVM for full fault matrix",
+        skipped.join(", ")
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn redact_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut keys = BTreeSet::new();
+    redact_env_map_with_keys(env, &mut keys)
+}
+
+#[cfg(test)]
+pub(super) fn cap_outcome_reason(raw: &str) -> String {
+    Redactor::default().cap_outcome_reason(raw)
+}
+
+pub(super) fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec, redactor: &Redactor) -> HttpWebhookWorkloadSpec {
+    let mut copy = wh.clone();
+    copy.mutate = redact_query_string_secrets(&redactor.apply_taint(&copy.mutate));
+    if let Some(l) = &copy.list {
+        copy.list = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
+    }
+    if let Some(l) = &copy.lookup {
+        copy.lookup = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
+    }
+    copy.body = redactor.scrub_json_string(&copy.body);
+    copy
+}
+
+pub(super) fn redact_ledger_workload_for_seed(
+    wl: &HttpLedgerWorkloadSpec,
+    redactor: &Redactor,
+) -> HttpLedgerWorkloadSpec {
+    let mut copy = wl.clone();
+    copy.http.seed = redact_query_string_secrets(&redactor.apply_taint(&copy.http.seed));
+    copy.http.seed_body = redactor.scrub_json_string(&copy.http.seed_body);
+    copy.http.transfer = redact_query_string_secrets(&redactor.apply_taint(&copy.http.transfer));
+    copy.http.transfer_body = redactor.scrub_json_string(&copy.http.transfer_body);
+    copy.http.balances = redact_query_string_secrets(&redactor.apply_taint(&copy.http.balances));
+    if let Some(l) = &copy.http.transfer_lookup {
+        copy.http.transfer_lookup = Some(redact_query_string_secrets(&redactor.apply_taint(l)));
+    }
+    copy
+}
+
+pub(super) fn redact_service_for_seed(
+    svc: &HttpServiceSpec,
+    cache_dir: Option<&Path>,
+) -> (HttpServiceSpec, Vec<String>) {
+    let mut redacted_keys = BTreeSet::new();
+    let mut copy = svc.clone();
+    if !copy.tools_img.trim().is_empty() {
+        copy.tools_img = normalize_artifact_path_for_seed(&copy.tools_img, cache_dir);
+    }
+    if let Some(ep) = &copy.erofs_img {
+        copy.erofs_img = Some(normalize_artifact_path_for_seed(ep, cache_dir));
+    }
+    copy.env = redact_env_map_with_keys(&copy.env, &mut redacted_keys);
+    let mut hdr_redacted = BTreeSet::new();
+    copy.headers = redact_env_map_with_keys(&copy.headers, &mut hdr_redacted);
+    copy.args = redact_args_vec(&copy.args);
+    copy.health = redact_query_string_secrets(&copy.health);
+    copy.program = redact_raw_text_secrets(&copy.program);
+    if let Some(rc) = &copy.ready_cmd {
+        copy.ready_cmd = Some(redact_args_vec(rc));
+    }
+    if let Some(sc) = &copy.setup_cmd {
+        copy.setup_cmd = Some(redact_args_vec(sc));
+    }
+    for sc in &mut copy.sidecars {
+        if let Some(ep) = &sc.erofs_img {
+            sc.erofs_img = Some(normalize_artifact_path_for_seed(ep, cache_dir));
+        }
+        sc.env = redact_env_map_with_keys(&sc.env, &mut redacted_keys);
+        sc.args = redact_args_vec(&sc.args);
+        sc.program = redact_raw_text_secrets(&sc.program);
+        if let Some(rc) = &sc.ready_cmd {
+            sc.ready_cmd = Some(redact_args_vec(rc));
+        }
+    }
+    (copy, redacted_keys.into_iter().collect())
+}
+
+pub(super) fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt, redactor: &Redactor) -> TransferAttempt {
+    let mut c = att.clone();
+    match &mut c.outcome {
+        TransferOutcome::Rejected { reason } | TransferOutcome::Indeterminate { reason } => {
+            *reason = redactor.cap_outcome_reason(reason);
+        }
+        TransferOutcome::Committed { tx_id } => {
+            if let Some(id) = tx_id {
+                *id = redactor.cap_outcome_reason(id);
+            }
+        }
+    }
+    c
+}
+
+pub(super) fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: &Redactor) -> WebhookAttempt {
+    let mut c = att.clone();
+    match &mut c.outcome {
+        WebhookOutcome::Rejected { reason } | WebhookOutcome::Indeterminate { reason } => {
+            *reason = redactor.cap_outcome_reason(reason);
+        }
+        WebhookOutcome::Committed => {}
+    }
+    c
+}
+
+pub(super) fn has_redacted_request_fields(
+    svc: &HttpServiceSpec,
+    wl: &HttpLedgerWorkloadSpec,
+    wh: Option<&HttpWebhookWorkloadSpec>,
+) -> bool {
+    if svc.headers.values().any(|v| v.contains("<REDACTED>")) {
+        return true;
+    }
+    if let Some(w) = wh {
+        w.mutate.contains("<REDACTED>")
+            || w.body.contains("<REDACTED>")
+            || w.list.as_deref().is_some_and(|s| s.contains("<REDACTED>"))
+            || w.lookup.as_deref().is_some_and(|s| s.contains("<REDACTED>"))
+    } else {
+        wl.http.seed.contains("<REDACTED>")
+            || wl.http.seed_body.contains("<REDACTED>")
+            || wl.http.transfer.contains("<REDACTED>")
+            || wl.http.transfer_body.contains("<REDACTED>")
+            || wl.http.balances.contains("<REDACTED>")
+            || wl
+                .http
+                .transfer_lookup
+                .as_deref()
+                .is_some_and(|s| s.contains("<REDACTED>"))
+    }
+}
+
+pub(super) fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
+    let mut hosts = vec![svc.name.clone()];
+    for sc in &svc.sidecars {
+        if !sc.name.is_empty() && !hosts.contains(&sc.name) {
+            hosts.push(sc.name.clone());
+        }
+    }
+    hosts
+}
+
+pub(super) async fn start_service_stack(
+    vm: &mut RunningVm,
+    svc: &HttpServiceSpec,
+    disks: &ResolvedServiceDisks,
+    accel: VmAccel,
+    probe_net_ip: bool,
+    run_setup: bool,
+) -> Result<()> {
+    let pod_hosts = build_pod_hosts(svc);
+    let upper_mb = (svc.memory_mb / 4).clamp(32, 128);
+    let default_sidecar_ms = if accel.is_tcg() { 60_000 } else { 20_000 };
+    let default_app_ms = if accel.is_tcg() { 45_000 } else { 15_000 };
+
+    for (idx, sc) in svc.sidecars.iter().enumerate() {
+        let ready_ms = sc.ready_timeout_ms.unwrap_or(default_sidecar_ms);
+        if let Some(slot) = &disks.sidecar_slots[idx] {
+            let mut argv = Vec::new();
+            if !sc.program.is_empty() {
+                argv.push(sc.program.clone());
+            }
+            argv.extend(sc.args.iter().cloned());
+            let spec = ContainerSpec {
+                name: sc.name.clone(),
+                disk_slot: slot.clone(),
+                argv,
+                env: sc.env.clone(),
+                working_dir: sc.working_dir.clone(),
+                user: sc.user.clone(),
+                volume_mounts: build_container_volume_mounts(&sc.name, &sc.data_mounts),
+                pod_hosts: pod_hosts.clone(),
+                upper_tmpfs_mb: upper_mb,
+                ready_tcp: sc.ready_tcp.clone(),
+                ready_http_path: None,
+                ready_cmd: sc.ready_cmd.clone(),
+                ready_timeout_ms: ready_ms,
+            };
+            vm.container_start(spec)
+                .await
+                .with_context(|| format!("failed to start container sidecar {}", sc.name))?;
+        } else {
+            vm.service_start(
+                &sc.program,
+                sc.args.clone(),
+                sc.env.clone(),
+                sc.ready_tcp.clone(),
+                None,
+                ready_ms,
+            )
+            .await
+            .with_context(|| format!("failed to start sidecar {}", sc.name))?;
+        }
+    }
+
+    let (_, health_path) = parse_method_path(&svc.health)?;
+    let probe_host = if probe_net_ip { "10.77.0.1" } else { "127.0.0.1" };
+    let ready_addr = format!("{probe_host}:{}", svc.port);
+    let app_ready_ms = svc.ready_timeout_ms.unwrap_or(default_app_ms);
+
+    let res = if let Some(slot) = &disks.app_slot {
+        let mut argv = Vec::new();
+        if !svc.program.is_empty() {
+            argv.push(svc.program.clone());
+        }
+        argv.extend(svc.args.iter().cloned());
+        let spec = ContainerSpec {
+            name: svc.name.clone(),
+            disk_slot: slot.clone(),
+            argv,
+            env: svc.env.clone(),
+            working_dir: svc.working_dir.clone(),
+            user: svc.user.clone(),
+            volume_mounts: build_container_volume_mounts(&svc.name, &svc.data_mounts),
+            pod_hosts,
+            upper_tmpfs_mb: upper_mb,
+            ready_tcp: Some(ready_addr.clone()),
+            ready_http_path: Some(health_path),
+            ready_cmd: svc.ready_cmd.clone(),
+            ready_timeout_ms: app_ready_ms,
+        };
+        vm.container_start(spec).await
+    } else {
+        vm.service_start(
+            &svc.program,
+            svc.args.clone(),
+            svc.env.clone(),
+            Some(ready_addr.clone()),
+            Some(health_path),
+            app_ready_ms,
+        )
+        .await
+    };
+    res.with_context(|| {
+        format!(
+            "failed to start HTTP service {} (ready_addr={ready_addr}; ensure your app binds 0.0.0.0:{})",
+            svc.name, svc.port
+        )
+    })?;
+    if run_setup {
+        if let Some(cmd) = svc.setup_cmd.as_ref().filter(|c| !c.is_empty()) {
+            anyhow::ensure!(
+                disks.app_slot.is_some(),
+                "service.setup_cmd requires an OCI container (`image` / `erofs_img`)"
+            );
+            let setup_timeout = if accel.is_tcg() { 60_000 } else { 20_000 };
+            let (code, stdout, stderr) = vm
+                .container_exec(&svc.name, cmd.clone(), setup_timeout)
+                .await
+                .with_context(|| format!("failed to run service.setup_cmd in {}", svc.name))?;
+            if code != 0 {
+                let redactor = build_service_redactor(svc);
+                let out_s = redactor.cap_outcome_reason(&stdout);
+                let err_s = redactor.cap_outcome_reason(&stderr);
+                bail!(
+                    "service.setup_cmd exited with code {code} in {} (stdout={out_s:?}, stderr={err_s:?})",
+                    svc.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn send_http_via_vm(
+    vm: &mut RunningVm,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: &str,
+    concurrent: usize,
+    timeout_ms: u64,
+) -> Result<(ClientOpOutcome, Option<GuestHttpResp>)> {
+    let op_json = serde_json::json!({
+        "method": method,
+        "url": url,
+        "headers": headers,
+        "body": body,
+        "concurrent": concurrent,
+    })
+    .to_string();
+    let out = vm.client_op(0, "@http", &op_json, timeout_ms).await?;
+    let parsed = serde_json::from_str::<GuestHttpResp>(&out.result_json).ok();
+    Ok((out, parsed))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn query_ledger_snapshot(
+    caller_vm: &mut RunningVm,
+    base_url: &str,
+    endpoints: &HttpEndpointsSpec,
+    base_headers: &BTreeMap<String, String>,
+    keys_to_lookup: &[String],
+    snapshot_id: u64,
+    phase: &str,
+    clock_origin: Instant,
+) -> Result<BalanceSnapshot> {
+    let (bal_method, bal_path) = parse_method_path(&endpoints.balances)?;
+    let url = format!("{base_url}{bal_path}");
+    let (out, parsed) =
+        send_http_via_vm(caller_vm, &bal_method, &url, base_headers, "", 1, 4_000).await?;
+    let resp = parsed.ok_or_else(|| {
+        anyhow::anyhow!(
+            "GET balances failed (ok={} timed_out={} err={:?}): {:?}",
+            out.ok,
+            out.timed_out,
+            out.error,
+            out.result_json
+        )
+    })?;
+    if !matches!(resp.status, Some(200..=299)) {
+        bail!(
+            "GET balances returned non-2xx {:?}: {}",
+            resp.status,
+            resp.body
+        );
+    }
+    let balances = parse_balances_json(&resp.body)?;
+
+    let committed_keys = if let Some(lookup_tpl) = &endpoints.transfer_lookup {
+        let (lk_method, lk_path_tpl) = parse_method_path(lookup_tpl)?;
+        let mut map = BTreeMap::new();
+        for key in keys_to_lookup {
+            let path = render_template(&lk_path_tpl, &[("idempotency_key", key.clone())]);
+            let lk_url = format!("{base_url}{path}");
+            let (lk_out, lk_parsed) = send_http_via_vm(
+                caller_vm,
+                &lk_method,
+                &lk_url,
+                base_headers,
+                "",
+                1,
+                3_000,
+            )
+            .await?;
+            let lr = lk_parsed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "transfer_lookup {lk_url} failed (ok={} timed_out={} err={:?})",
+                    lk_out.ok,
+                    lk_out.timed_out,
+                    lk_out.error
+                )
+            })?;
+            match lr.status {
+                Some(200..=299) => {
+                    // Pure standard HTTP presence (`count = 1`); double-charges are caught by
+                    // black-box balance reconciliation in `ledger.rs` without custom fields!
+                    map.insert(key.clone(), 1);
+                }
+                Some(404) => {}
+                other => {
+                    bail!(
+                        "transfer_lookup {lk_url} returned unexpected status {other:?}: {}",
+                        lr.body.trim()
+                    );
+                }
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    Ok(BalanceSnapshot {
+        snapshot_id,
+        taken_at_ns: clock_origin.elapsed().as_nanos() as u64,
+        node_id: 1,
+        phase: phase.to_string(),
+        balances,
+        committed_keys,
+    })
+}
+
+pub(super) fn compute_http_digest(kinds: &[ViolationKind], phase: &str, msg: &str) -> String {
+    let mut h = Sha256::new();
+    for k in kinds {
+        h.update(format!("{k:?}|").as_bytes());
+    }
+    h.update(format!("phase={phase}|").as_bytes());
+    h.update(msg.as_bytes());
+    let bytes = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(super) struct PlannedTransfer {
+    pub(super) key: String,
+    pub(super) from: String,
+    pub(super) to: String,
+    pub(super) amount: i64,
+}
+
+pub(super) fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>> {
+    anyhow::ensure!(
+        spec.accounts.len() >= 2,
+        "HTTP ledger workload requires at least 2 accounts"
+    );
+    let n_acct = spec.accounts.len();
+    let mut out = Vec::with_capacity(spec.ops);
+    for i in 0..spec.ops {
+        let from_idx = i % n_acct;
+        let to_idx = (i + 1 + ((i / n_acct) % (n_acct - 1))) % n_acct;
+        // Distinct deterministic amounts per logical transfer so double-charges and lost
+        // transfers can never cancel each other out under black-box balance reconciliation.
+        let amount = 100 + ((i as i64) * 37);
+        out.push(PlannedTransfer {
+            key: format!("tx-{:04}", i + 1),
+            from: spec.accounts[from_idx].clone(),
+            to: spec.accounts[to_idx].clone(),
+            amount,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct HttpReplayTarget {
+    pub(super) barrier_flush: Option<u64>,
+    pub(super) barrier_anchor: Option<BarrierAnchor>,
+    pub(super) expect_barrier_phase: bool,
+    pub(super) require_torn_4k: bool,
+    pub(super) require_keep_all: bool,
+    pub(super) verify_fix_mode: bool,
+    pub(super) max_window_barriers: usize,
+    pub(super) min_committed_ops: Option<u64>,
+    pub(super) artifact_changed: Option<bool>,
+    pub(super) seed_sha256: Option<String>,
+    pub(super) config_sha256: Option<String>,
+    pub(super) partial_coverage_note_extra: Option<String>,
+}
+
+pub(super) fn build_http_fault_schedule(
+    faults: &HttpFaultsSpec,
+    prefix: &str,
+    total_ops: usize,
+) -> Result<(Option<NbdFaultSchedule>, Option<usize>)> {
+    if let Some(sched) = &faults.nbd_fault_schedule {
+        sched.validate()?;
+        return Ok((Some(sched.clone()), faults.eio_at_op));
+    }
+    if faults.disk_eio && total_ops > 0 {
+        let target_idx = faults
+            .eio_at_op
+            .unwrap_or(total_ops / 2)
+            .min(total_ops.saturating_sub(1));
+        let marker = format!("{prefix}:{target_idx}");
+        let disarm = format!("after_{prefix}:{target_idx}");
+        let sched = NbdFaultSchedule {
+            fail_write_at: None,
+            fail_flush_at: None,
+            fail_read_at: None,
+            error: NbdErrKind::Eio,
+            sticky: false,
+            rules: vec![NbdFaultRule {
+                matcher: NbdFaultMatcher::WriteShape {
+                    after_marker: Some(marker),
+                    before_marker: Some(disarm),
+                    min_len: Some(4096),
+                    max_len: None,
+                    inplace: None,
+                    fua: None,
+                    nth: 1,
+                },
+                error: NbdErrKind::Eio,
+                count: 1,
+                sticky: false,
+                label: Some(format!("http_disk_eio:{prefix}:{target_idx}")),
+            }],
+        };
+        return Ok((Some(sched), Some(target_idx)));
+    }
+    Ok((None, None))
+}
+
+pub(super) async fn stamp_http_marker(
+    srv_vm: &mut RunningVm,
+    srv_nbd: &NbdServerHandle,
+    marker_id: &str,
+    op_index: Option<u64>,
+    fence: MarkerFence,
+) {
+    let quiesced = if fence != MarkerFence::None {
+        matches!(srv_vm.op_marker(marker_id, fence).await, Ok((_, true)))
+    } else {
+        true
+    };
+    srv_nbd.set_op_marker(Some(marker_id.to_string()), op_index, quiesced);
+}
+
