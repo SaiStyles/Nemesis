@@ -89,7 +89,7 @@ This roadmap captures the 4-wave architecture fusing **Nemesis** (a 100% determi
 
 ## Wave 4 (`v0.5 → v1.0`) — Category Dominance & The 11/10 Showdown
 
-- **`DurabilityBench`**: version-pinned multi-engine storage-fault scoreboard (`FAIL @ vX.Y.Z → PASS @ fixed`) generated directly from `verdict.json` v2.
-- **Breakthrough Proofs:** `cockroachdb/pebble` (proving real-kernel `ext4`/`XFS` catches bugs userspace VFS metamorphic DST cannot see) + `temporalio/temporal` (OCI pod + Postgres 18 via BYO-Workload).
-- **The Un-Fakeable 11/10 Showdown:** Unmodified stateful OSS repo with non-standard routes -> Agent A (`skills/nemesis/` + `nemesis scan`) onboards, clears Blank-Disk Canary, catches real bug -> Agent B (different model) patches & passes hash-locked `nemesis verify-fix` -> delete all AI agents and prove headless GitHub Actions (`nemesis-action`) catches buggy (`exit 2`) and passes fixed (`exit 0`).
-- **Upstream Distribution Moat:** Convert ≥2–3 tier-1 OSS repos to run Nemesis nightly in their own CI.
+- ✅ **The Un-Fakeable 11/10 Showdown *(DONE on unmodified `Nukesor/pueue v4.0.5`)*:** Agent A (`skills/nemesis/` + `nemesis scan`) onboarded a non-HTTP Unix-socket Rust daemon + CLI, cleared the 4-part anti-tautology canary, and caught real data loss on `ext4` (`2.06s`) and `XFS` (`3.50s`); blind Agent B diagnosed and fixed `InternalState::save` + bootstrap durability and passed hash-locked `nemesis verify-fix` (`exit 0`, `37/37` crash states on `ext4`, `25/25` on `XFS`); headless zero-AI `nemesis gate` verified `exit 2` (buggy) → `exit 0` (fixed) on both filesystems. All 5 live-discovered CLI/ICM friction fixes landed in `adb2cc5`..`f54365f`.
+- ⬜ **`DurabilityBench` *(Next after `v0.4.0` launch)*:** version-pinned multi-engine storage-fault scoreboard (`FAIL @ vX.Y.Z → PASS @ fixed`) generated directly from `verdict.json` v2 over committed `<5 KB` seeds.
+- ⬜ **Breakthrough Proofs:** `cockroachdb/pebble` (proving real-kernel `ext4`/`XFS` catches bugs userspace VFS metamorphic DST cannot see) + high-value OCI pod targets.
+- ⬜ **Upstream Distribution Moat:** Convert ≥2–3 tier-1 OSS repos to run `nemesis-action` nightly in their own CI.

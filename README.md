@@ -4,47 +4,68 @@
 [![Release](https://img.shields.io/github/v/release/SaiStyles/Nemesis)](https://github.com/SaiStyles/Nemesis/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-An open-source, rootless microVM crash-consistency and fault-injection CI engine for unmodified Linux binaries, databases, and OCI containers.
+An open-source, rootless Linux microVM crash-consistency and fault-injection engine for unmodified binaries, databases, and OCI containers.
 
-Nemesis runs your real app (PostgreSQL, SQLite, Python, Node, Go, Rust, or any Docker image) inside fast ~350 ms Linux microVMs without `sudo`, a Docker daemon, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), and asymmetric network partitions. When something loses data, double-charges a transfer, or fails to recover, Nemesis writes a `<5 KB` `bug.seed` file (plus an optional `.cow.json` crashed-disk sidecar) that replays the exact crashed disk bit-identically (`--exact-disk`) on any Linux laptop or in GitHub Actions, alongside machine-readable `verdict.json` and compact redacted `--check-out check.md` outputs. *(Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism; exact-disk replay reproduces the captured crashed block image deterministically.)*
+Nemesis runs your real app inside fast ~350 ms Linux microVMs on real `ext4` and `XFS` disks without `sudo`, Docker, or SDK changes. It hits your service with sudden power cuts, 4 KiB torn writes, causal disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network partitions, and mid-stream external API / LLM SSE drops. Whenever a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis writes a `<5 KB` `bug.seed` file (plus a `.cow.json` crashed-disk sidecar) that replays the crashed disk bit-identically (`--exact-disk`) on any Linux machine or in GitHub Actions, alongside machine-readable `verdict.json` and compact redacted `--check-out check.md` outputs.
+
+*(Live trials run on a real Linux kernel with real thread scheduling rather than simulated determinism; `--exact-disk` replays the captured post-crash block image deterministically.)*
 
 ## How it works
 
 ```text
 Host (100% rootless)                            Guest microVM (~350 ms KVM / TCG)
 +------------------------------------+          +-----------------------------------+
-| nemesis-nbd (Unix socket NBD)      |  virtio  | Real Linux kernel + ext4 disk     |
+| nemesis-nbd (Unix socket NBD)      |  virtio  | Real Linux kernel (ext4 or XFS)   |
 |  - 512B CoW snapshots & barriers   |<========>|  - unmodified binary or OCI pod   |
-|  - 4 KiB torn writes, EIO, ENOSPC  |   blk    |  - mmap(MAP_SHARED), fsync, WAL   |
+|  - 4 KiB torn writes, causal EIO   |   blk    |  - mmap(MAP_SHARED), fsync, WAL   |
+|  - FIEMAP kernel-quirk attribution |          |  - loopback mock chaos (HTTP/SSE) |
 +------------------------------------+          |  - optional multi-node clusters   |
 | nemesis-net (userspace L2 switch)  |<========>+-----------------------------------+
 |  - drops, reorders, partitions     |   eth0
 +------------------------------------+
                   |
                   v
-    bug.seed (<5 KB) -> `nemesis replay bug.seed`
+    bug.seed (<5 KB) -> `nemesis replay` & hash-locked `nemesis verify-fix`
 ```
 
-Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device catches every sector write, `fsync` barrier, and FUA flag from the outside, with zero modifications to the program under test.
+Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device catches every sector write, `fsync` barrier, and FUA flag from the outside, with zero modifications to the program under test.
+
+## What Nemesis tests
+
+- **Any stateful Linux target (`[workload.byo]`):** HTTP APIs, gRPC or Unix-socket daemons, multi-container OCI pods (with Postgres/Redis sidecars), or `oneshot = true` CLIs and embedded databases. A built-in **4-part anti-tautology canary** (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops weak verify scripts from passing vacuously.
+- **Real `ext4` and `XFS` + FIEMAP forensics:** Run the same `nemesis.toml` across `ext4` and `--fs xfs` without copying config files. Read-only `FS_IOC_FIEMAP` attribution separates `ext4` unwritten-extent kernel quirks from real application bugs.
+- **External API & LLM stream chaos (`[[service.mocks]]`):** Declarative loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets) inject TCP/SSE drops *after* external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
+- **Anti-cheat fix verification (`nemesis verify-fix`):** Hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates 100% of the anchored causal barrier window on a live rebooted binary or container, and forbids `--exact-disk` on write-path fixes.
+- **Guided search & multi-node clusters:** Multi-modal UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`) with Porcupine linearizability checking.
 
 ## Quickstart
 
-Requires Linux `x86_64` with `qemu-system-x86_64` and `zstd`. `/dev/kvm` is optional (Nemesis falls back to TCG automatically on non-KVM CI runners).
+Requires Linux `x86_64` with `qemu-system-x86_64` and `zstd`. `/dev/kvm` is optional (Nemesis falls back to TCG automatically on non-KVM runners).
 
 ### Install and scaffold a PR gate (60 seconds)
 
 ```bash
-# Install the static musl binary and pinned guest kernel/rootfs
+# Install the static musl binary and pinned guest kernel/rootfs (ext4 + XFS)
 curl -fsSL https://github.com/SaiStyles/Nemesis/releases/latest/download/install.sh | bash
 
-# Verify your environment
+# Verify your host environment
 nemesis doctor
 
-# Auto-detect your stack (Python, Node, Rust, Go, or Dockerfile) and generate nemesis.toml + workflow
-nemesis init
+# Map your repo's persistence surface in <200 ms (<=2 KB JSON)
+nemesis scan --dir . --json
+
+# Generate starter nemesis.toml, .nemesis/scripts/{workload,verify}.sh, and GitHub workflow
+nemesis init --container        # or: nemesis init --binary ./target/release/my-app
 ```
 
-Here is the container PR gate workflow that `nemesis init` generates in `.github/workflows/nemesis-gate.yml`:
+Run the gate locally on `ext4` and `XFS`:
+
+```bash
+nemesis gate nemesis.toml --accel auto
+nemesis gate nemesis.toml --fs xfs --accel auto
+```
+
+Here is the PR gate workflow that `nemesis init` writes to `.github/workflows/nemesis-gate.yml`:
 
 ```yaml
 name: Nemesis Crash-Consistency Gate
@@ -66,25 +87,41 @@ jobs:
           docker build --platform linux/amd64 -t my-app:nemesis .
           docker save my-app:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.1.0
+        uses: SaiStyles/Nemesis/nemesis-action@v0.4.0
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.1.0"
+          version: "v0.4.0"
           comment: "true"
 ```
 
-When a PR fails, Nemesis posts a sticky PR comment with the violation, attaches the `<5 KB` `bug.seed` (with secrets scrubbed), and lets you or a coding agent run a best-effort fix check locally in one command (for full coverage, run `nemesis gate` before merging):
+When a PR fails (`exit 2`), Nemesis posts a sticky PR comment with the violation, attaches the redacted `<5 KB` `bug.seed`, and prints the exact hash-locked verification command:
 
 ```bash
-docker save my-app:fixed | nemesis oci-import - --name my-app-fixed
-nemesis replay bug.seed --image oci:my-app-fixed
+# 1. Reproduce the crashed disk in <1 s
+nemesis replay bug.seed --exact-disk
+
+# 2. Prove your fix against the original causal barrier window (no config tampering)
+nemesis verify-fix bug.seed \
+  --config nemesis.toml \
+  --expect-seed-sha256 <SHA256> \
+  --binary ./my-app-fixed          # or --image .nemesis-app-fixed.tar / --pack-dir .nemesis-pack-fixed
 ```
+
+### Use with any coding agent (`skills/nemesis/`)
+
+Nemesis ships an optional, zero-API-key **Agent Skill** in [`skills/nemesis/SKILL.md`](skills/nemesis/SKILL.md) built on Interpretable Context Methodology (ICM). Point Claude Code, Codex, Cursor, or Gemini at `skills/nemesis/SKILL.md` to onboard a repo, hunt durability bugs, and verify fixes with zero LLM code inside Rust and zero ICM clutter committed to your repo:
+
+- `nemesis scan --dir . --json` (`<=2 KB`) points the agent straight at storage/sync sites.
+- `--check-out check.md` (`<=6 KB`, Line-1 `pass` / `fail: ...`, Line-2 `seed_sha256: ...`) gives a clean machine-checked stop gate at every step.
+- `nemesis verify-fix` blocks reward hacking (tampered configs, weakened verifiers, or `--exact-disk` shortcuts fail closed with exit `1` or `3`).
+
+In a blind end-to-end stress test on unmodified **`Nukesor/pueue v4.0.5`** (a Unix-socket Rust task-queue daemon + CLI), one agent scanned the repo in `22 ms`, onboarded it via `[workload.byo]`, and caught silent task loss on both `ext4` (`2.06 s`) and `XFS` (`3.50 s`). A second blind agent (handed only `SKILL.md` and `check.md`) fixed `InternalState::save` and bootstrap durability, passed all 54 upstream unit tests, and passed hash-locked `nemesis verify-fix` (`37/37` crash states on `ext4`, `25/25` on `XFS`), after which headless `nemesis gate` confirmed `exit 2` (original) → `exit 0` (fixed) with zero AI involved.
 
 ### Build from source and replay a real database bug
 
 ```bash
-# 1. Build the reproducible rootless Alpine guest kernel, ext4 base disk, and DuckDB disk
+# 1. Build the reproducible rootless Alpine guest kernel, ext4/XFS base disks, and DuckDB disk
 ./scripts/build-guest.sh
 
 # 2. Build the CLI
@@ -101,7 +138,7 @@ cargo build --locked --release --bin nemesis
 # Run the full rootless OCI container suite (Python 3.12 + SQLite WAL, Node 22 + official Postgres 18)
 ./scripts/verify-week6.sh
 
-# Guided UCB1 fault search (catches DuckDB #27837 in 1 boot / ~1.3 s under 4 KiB torn writes)
+# Multi-modal UCB1 fault search (catches DuckDB #27837 in 1 boot / ~1.3 s under 4 KiB torn writes)
 ./target/release/nemesis search --target duckdb-wal-standard --ops 8 --checkpoint-every 2 --torn-4k --budget 20 --stop-on-fail
 
 # Parallel KVM barrier sweep with nested crashes during recovery (0 false positives on SQLite 3.54.1)
@@ -128,7 +165,7 @@ cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-l
 
 ## Real bugs found
 
-Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 8 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 clean-restart durability bugs in Inngest `v1.57.0`.
+Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 8 storage crash-consistency bugs with committed `<2.5 KB` reproducers, plus 2 clean-restart durability bugs in Inngest `v1.57.0` and the `pueue v4.0.5` state-durability bug verified during the `v0.4` stress test.
 
 | Target | Upstream issue and root cause | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
@@ -151,20 +188,22 @@ Nemesis also reproduced two clean-restart durability bugs on the official **`inn
 
 | Crate / directory | Role |
 |---|---|
-| `crates/nemesis-nbd` | Async Unix-socket NBD server, 512B CoW block store, 4 KiB torn writes, live `EIO`/`ENOSPC` injection, flush-barrier recorder |
+| `crates/nemesis-nbd` | Async Unix-socket NBD server, 512B CoW block store, 4 KiB torn writes, causal `EIO`/`ENOSPC` injection, `OpMarker` + flush-barrier recorder |
 | `crates/nemesis-net` | Userspace L2 Ethernet switch over Unix sockets for multi-node partitions, packet drops, duplication, and delay |
-| `crates/nemesis-vm` | Rootless QEMU `microvm` runner (`KVM`, `TcgFast`, `TcgIcount`) and `SIGKILL` power-cut harness |
+| `crates/nemesis-vm` | Rootless QEMU `microvm` runner (`KVM`, `TcgFast`, `TcgIcount`), `ext4`/`XFS` boot, and `SIGKILL` power-cut harness |
 | `crates/nemesis-oci` | Rootless `docker save` / `oci-archive` converter to deterministic LZ4 EROFS images |
-| `crates/nemesis-guest-agent` | Static musl guest daemon managing container pods (`CLONE_NEWNS \| CLONE_NEWPID`), HTTP driver, `-ENOSPC` disk fill, and ext4 health checks |
-| `crates/nemesis-protocol` | Framed NDJSON control protocol shared between host and guest |
-| `crates/nemesis-search` | UCB1 guided fault optimizer prioritizing flush barriers and recovery windows |
-| `crates/nemesis-oracle` | Durability, Porcupine linearizability, payment-ledger conservation, and idempotent webhook/CRUD oracles plus `ddmin` shrinker |
-| `crates/nemesis-cli` | `nemesis` CLI (`init`, `doctor`, `oci-import`, `gate`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `crates/nemesis-guest-agent` | Static musl guest daemon: container pods (`CLONE_NEWNS \| CLONE_NEWPID`, `idle_init`), streaming `RunCommand` with `inotify` receipt watch, loopback HTTP/SSE chaos server, `FS_IOC_FIEMAP`, `-ENOSPC` disk fill, and `ext4`/`XFS` checks |
+| `crates/nemesis-protocol` | Framed NDJSON control protocol (`PROTOCOL_VERSION = 10`) shared between host and guest |
+| `crates/nemesis-search` | Multi-modal Cost-Aware UCB1 guided fault optimizer combining FIEMAP-guided CoW amnesia, live `EIO`, and `ENOSPC` |
+| `crates/nemesis-oracle` | Sealed `TrialVerdict` + `--check-out check.md`, FIEMAP attribution, anti-cheat `verify-fix`, env-taint `Redactor`, BYO + mock divergence, Porcupine linearizability, ledger/webhook oracles, and `ddmin` shrinker |
+| `crates/nemesis-cli` | `nemesis` CLI (`scan`, `init`, `doctor`, `oci-import`, `gate`, `verify-fix`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `skills/nemesis/` | Optional zero-API-key ICM Agent Skill (`SKILL.md`, `onboard`/`hunt`/`repair` playbooks, 8 bug-class pattern cards, declarative mock templates) |
 | `nemesis-action/` & `examples/` | GitHub Action PR gate plus runnable Python+SQLite, Node+Postgres 18, and Rust HTTP ledger examples |
 
 ## Documentation
 
 - Architecture roadmap (Nemesis × ICM 4-Wave Blueprint): [docs/ROADMAP.md](docs/ROADMAP.md)
+- Agent Skill entry point (zero-API-key ICM): [skills/nemesis/SKILL.md](skills/nemesis/SKILL.md)
 - Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
 - Posted upstream disclosures (including Inngest `#5492` & `#5335`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
 - Workspace context map: [CONTEXT.md](CONTEXT.md)

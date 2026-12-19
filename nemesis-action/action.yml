@@ -26,7 +26,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.1.0', or 'source' to build locally)"
+    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.4.0', or 'source' to build locally)"
     required: false
     default: "auto"
   release-repo:
