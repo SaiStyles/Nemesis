@@ -301,6 +301,9 @@ pub struct HttpFaultsSpec {
     pub enospc: bool,
     #[serde(default = "default_enospc_leave_bytes")]
     pub enospc_leave_bytes: u64,
+    /// When `enospc = true`, unlink the disk-filler file before crash so recovery boots with free space (default `false`: recovery boots on a still-full disk).
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub enospc_release_before_crash: bool,
     #[serde(default = "default_branches")]
     pub branches_per_barrier: usize,
     #[serde(default = "default_base_seed")]
@@ -335,6 +338,7 @@ impl Default for HttpFaultsSpec {
             torn_4k: true,
             enospc: false,
             enospc_leave_bytes: 4096,
+            enospc_release_before_crash: false,
             branches_per_barrier: 2,
             base_seed: 4000,
             disk_eio: false,

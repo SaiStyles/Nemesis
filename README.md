@@ -91,11 +91,11 @@ jobs:
           docker build --platform linux/amd64 -t my-app:nemesis .
           docker save my-app:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.4.1
+        uses: SaiStyles/Nemesis/nemesis-action@v0.4.2
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.4.1"
+          version: "v0.4.2"
           comment: "true"
 ```
 
@@ -114,7 +114,7 @@ nemesis verify-fix bug.seed \
 
 ### Use with any coding agent (`skills/nemesis/`)
 
-Nemesis ships an optional, zero-API-key **Agent Skill** in [`skills/nemesis/SKILL.md`](skills/nemesis/SKILL.md) (automatically installed to `~/.nemesis-cache/skills/nemesis/SKILL.md` by `install.sh`) built on Interpretable Context Methodology (ICM). Point Claude Code, Codex, Cursor, or Gemini at `~/.nemesis-cache/skills/nemesis/SKILL.md` to onboard a repo, hunt durability bugs, and verify fixes with zero LLM code inside Rust and zero ICM clutter committed to your repo:
+Nemesis ships an optional, zero-API-key **Agent Skill** in [`skills/nemesis/SKILL.md`](skills/nemesis/SKILL.md) (bundled by `install.sh` and printed anytime via `nemesis skill`) built on Interpretable Context Methodology (ICM). Point Claude Code, Codex, Cursor, or Gemini at `nemesis skill` (or `~/.nemesis-cache/skills/nemesis/SKILL.md`) to onboard a repo, hunt durability bugs, and verify fixes with zero LLM code inside Rust and zero ICM clutter committed to your repo:
 
 - `nemesis scan --dir . --json` (`<=2 KB`) points the agent straight at storage/sync sites.
 - `--check-out check.md` (`<=6 KB`, Line-1 `pass` / `fail: ...`, Line-2 `seed_sha256: ...`) gives a clean machine-checked stop gate at every step.
@@ -200,7 +200,7 @@ Nemesis also reproduced two clean-restart durability bugs on the official **`inn
 | `crates/nemesis-protocol` | Framed NDJSON control protocol (`PROTOCOL_VERSION = 10`) shared between host and guest |
 | `crates/nemesis-search` | Multi-modal Cost-Aware UCB1 guided fault optimizer combining FIEMAP-guided CoW amnesia, live `EIO`, and `ENOSPC` |
 | `crates/nemesis-oracle` | Sealed `TrialVerdict` + `--check-out check.md`, FIEMAP attribution, anti-cheat `verify-fix`, env-taint `Redactor`, BYO + mock divergence, Porcupine linearizability, ledger/webhook oracles, and `ddmin` shrinker |
-| `crates/nemesis-cli` | `nemesis` CLI (`scan`, `init`, `doctor`, `oci-import`, `gate`, `verify-fix`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `crates/nemesis-cli` | `nemesis` CLI (`scan`, `skill`, `init`, `doctor`, `oci-import`, `gate`, `verify-fix`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
 | `skills/nemesis/` | Optional zero-API-key ICM Agent Skill (`SKILL.md`, `onboard`/`hunt`/`repair` playbooks, 8 bug-class pattern cards, declarative mock templates) |
 | `nemesis-action/` & `examples/` | GitHub Action PR gate plus runnable Python+SQLite, Node+Postgres 18, and Rust HTTP ledger examples |
 

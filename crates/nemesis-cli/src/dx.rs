@@ -164,6 +164,16 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// Resolve the bundled ICM Agent Skill (`SKILL.md`) across cache and local repo locations.
+pub fn find_bundled_skill_path(cache_dir: &Path) -> Option<std::path::PathBuf> {
+    let mut candidates = vec![cache_dir.join("skills/nemesis/SKILL.md")];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(home).join(".nemesis-cache/skills/nemesis/SKILL.md"));
+    }
+    candidates.push(std::path::PathBuf::from("skills/nemesis/SKILL.md"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result<bool> {
     let mut checks = Vec::new();
 
@@ -304,6 +314,21 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         } else {
             Some("Run `./scripts/build-guest.sh` or the release `install.sh` to stage pinned mkfs.xfs and 320 MiB XFS base disk".into())
         },
+    });
+
+    // 3d. Optional bundled ICM Agent Skill (`skills/nemesis/SKILL.md`)
+    let skill_path = find_bundled_skill_path(cache_dir);
+    checks.push(DoctorCheck {
+        name: "agent-skill".into(),
+        ok: true,
+        detail: match skill_path {
+            Some(p) => format!(
+                "{} (run `nemesis skill` to print playbooks for coding agents & humans)",
+                p.display()
+            ),
+            None => "not bundled in cache (run release `install.sh` or `nemesis skill` inside repo checkout)".into(),
+        },
+        fix: None,
     });
 
     // 4. Temp dir writable check
@@ -772,6 +797,7 @@ pub fn run_init(
         format!(
             "#!/bin/sh\n\
              set -eu\n\
+             # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
              # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
              for i in 1 2 3; do\n\
                echo \"NEMESIS_MARKER op_${{i}}\"\n\
@@ -783,8 +809,9 @@ pub fn run_init(
         format!(
             "#!/bin/sh\n\
              set -eu\n\
+             # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
              # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
-             # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true).\n\
+             # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true; note guest HOME=/).\n\
              for i in 1 2 3; do\n\
                echo \"NEMESIS_MARKER op_${{i}}\"\n\
                echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
@@ -795,6 +822,7 @@ pub fn run_init(
         write_file_nofollow(out_dir, workload_rel, workload_body.as_bytes(), Some(0o755), force)?;
     let verify_body = "#!/bin/sh\n\
          set -eu\n\
+         # Nemesis playbooks & recipes (for humans & coding agents): run `nemesis skill`\n\
          # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
          # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
          while IFS=' ' read -r rid payload; do\n\
@@ -810,6 +838,7 @@ pub fn run_init(
         updated_dockerignore = ensure_dockerignore_entries(out_dir)?;
         format!(
             r#"# Nemesis Rootless Container Crash-Consistency Gate (scan-powered BYO starter)
+# Playbooks & recipes (for humans & coding agents): run `nemesis skill` (or read ~/.nemesis-cache/skills/nemesis/SKILL.md)
 # Build & test locally (zero sudo, zero Docker daemon inside Nemesis):
 #   docker build --platform linux/amd64{dockerfile_flag} -t {docker_tag}:nemesis .
 #   docker save {docker_tag}:nemesis -o .nemesis-app.tar
@@ -847,6 +876,7 @@ branches_per_barrier = 2
         let bin_lit = serde_json::to_string(&bin_str)?;
         format!(
             r#"# Nemesis Rootless Binary Crash-Consistency Gate (scan-powered BYO starter)
+# Playbooks & recipes (for humans & coding agents): run `nemesis skill` (or read ~/.nemesis-cache/skills/nemesis/SKILL.md)
 # Build a static Linux x86_64 binary, edit .nemesis/scripts/{{workload,verify}}.sh, then run:
 #   nemesis gate nemesis.toml --accel auto
 
@@ -965,12 +995,12 @@ jobs:
     );
     if use_container {
         println!(
-            "Next: (1) build & export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t {name}:nemesis . && docker save {name}:nemesis -o .nemesis-app.tar`), (2) customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at ~/.nemesis-cache/skills/nemesis/SKILL.md), then (3) run `nemesis gate {} --accel auto`",
+            "Next: (1) build & export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t {name}:nemesis . && docker save {name}:nemesis -o .nemesis-app.tar`), (2) customize .nemesis/scripts/{{workload,verify}}.sh (run `nemesis skill` for coding-agent playbooks), then (3) run `nemesis gate {} --accel auto`",
             toml_path.display()
         );
     } else {
         println!(
-            "Next: (1) customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at ~/.nemesis-cache/skills/nemesis/SKILL.md), then (2) run `nemesis gate {} --accel auto`",
+            "Next: (1) customize .nemesis/scripts/{{workload,verify}}.sh (run `nemesis skill` for coding-agent playbooks), then (2) run `nemesis gate {} --accel auto`",
             toml_path.display()
         );
     }

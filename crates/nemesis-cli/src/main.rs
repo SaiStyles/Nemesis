@@ -34,7 +34,8 @@ use std::sync::Arc;
 #[command(
     name = "nemesis",
     version,
-    about = "Open-Core Rootless Deterministic Crash-Consistency & Chaos-Replay Engine"
+    about = "Open-Core Rootless Deterministic Crash-Consistency & Chaos-Replay Engine",
+    after_help = "Agent skill & playbooks (optional ICM workflow for coding agents & humans):\n  Run `nemesis skill` (or read ~/.nemesis-cache/skills/nemesis/SKILL.md)"
 )]
 struct Cli {
     /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
@@ -972,6 +973,18 @@ enum Commands {
         #[arg(long, value_enum)]
         fs: Option<FsArg>,
 
+        /// Enable live block-layer `-EIO` injection without editing `nemesis.toml` (preserves `config_sha256` lock for `verify-fix`)
+        #[arg(long)]
+        disk_eio: bool,
+
+        /// Enable true guest `-ENOSPC` full-disk injection without editing `nemesis.toml` (preserves `config_sha256` lock for `verify-fix`)
+        #[arg(long)]
+        enospc: bool,
+
+        /// When `--enospc` (or `[faults].enospc`) is active, release the filler file before crash so recovery boots with free space
+        #[arg(long)]
+        enospc_release_before_crash: bool,
+
         #[arg(long)]
         jobs: Option<usize>,
 
@@ -1079,13 +1092,24 @@ enum Commands {
 
     /// Statically scan a repository's persistence surface (manifests, Dockerfiles, storage signals, sync sites, external env hints) in <200ms (`<= 2048 B` JSON)
     Scan {
-        /// Target repository directory to scan
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
+        /// Target repository directory to scan (positional or `--dir`, defaults to `.`)
+        #[arg(value_name = "DIR")]
+        dir_pos: Option<PathBuf>,
+
+        /// Target repository directory to scan (alternative to positional `[DIR]`)
+        #[arg(long)]
+        dir: Option<PathBuf>,
 
         /// Emit compact machine-readable JSON (`<= 2048 B`)
         #[arg(long)]
         json: bool,
+    },
+
+    /// Print the bundled ICM Agent Skill path and L0 router (`SKILL.md`) for coding agents and humans
+    Skill {
+        /// Print only the resolved file path to `SKILL.md`
+        #[arg(long)]
+        path: bool,
     },
 
     /// Scaffold a scan-powered starter `nemesis.toml` (`[workload.byo]`), `.nemesis/scripts/`, and `.github/workflows/nemesis-gate.yml`
@@ -3490,6 +3514,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             config_file,
             accel,
             fs,
+            disk_eio,
+            enospc,
+            enospc_release_before_crash,
             jobs,
             out_dir,
             markdown,
@@ -3511,6 +3538,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if let Some(tgt) = cfg_toml.target.as_mut() {
                     tgt.fs = ov;
                 }
+            }
+            if disk_eio {
+                cfg_toml.faults.disk_eio = true;
+            }
+            if enospc {
+                cfg_toml.faults.enospc = true;
+            }
+            if enospc_release_before_crash {
+                cfg_toml.faults.enospc_release_before_crash = true;
             }
             let cfg_dir = config_file
                 .parent()
@@ -3983,6 +4019,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 });
                 let safe_jobs = cap_jobs_for_memory(desired_jobs, service_spec.memory_mb);
 
+                let is_oneshot_svc = service_spec.oneshot;
+                let is_byo_svc = cfg_toml.workload.byo.is_some();
+                if is_oneshot_svc {
+                    cfg_toml.faults.network_chaos = false;
+                }
                 let gate_cfg = HttpGateConfig {
                     service: service_spec,
                     workload: HttpLedgerWorkloadSpec {
@@ -4028,8 +4069,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     } else {
                         "BUG CAUGHT"
                     };
+                    let mode_tag = if is_oneshot_svc {
+                        "CLI"
+                    } else if is_byo_svc {
+                        "BYO"
+                    } else {
+                        "HTTP"
+                    };
                     println!(
-                        "[GATE HTTP {st}] service={} accel={:?} live_committed={} crash_states={} failed={} barriers={} wall={:.2}s",
+                        "[GATE {mode_tag} {st}] service={} accel={:?} live_committed={} crash_states={} failed={} barriers={} wall={:.2}s",
                         report.service_name,
                         report.accel,
                         report.live_transfers_committed,
@@ -4568,8 +4616,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 ExitCode::from(1)
             })
         }
-        Commands::Scan { dir, json } => {
-            let manifest = scan::scan_repo(&dir)?;
+        Commands::Scan { dir_pos, dir, json } => {
+            let target_dir = dir
+                .or(dir_pos)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let manifest = scan::scan_repo(&target_dir)?;
             if json {
                 println!("{}", serde_json::to_string(&manifest)?);
             } else {
@@ -4595,6 +4646,30 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Skill { path } => {
+            let Some(skill_md) = dx::find_bundled_skill_path(&cache_dir) else {
+                bail!(
+                    "bundled SKILL.md not found in {}/skills/nemesis/SKILL.md or ./skills/nemesis/SKILL.md (re-run release `install.sh` to install the bundled skill)",
+                    cache_dir.display()
+                );
+            };
+            if path {
+                println!("{}", skill_md.display());
+            } else {
+                let root_dir = skill_md
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                println!("# Nemesis Agent Skill path: {}", skill_md.display());
+                println!("# Playbooks dir:            {}/playbooks/", root_dir.display());
+                println!("# Pattern cards dir:        {}/_shared/patterns/\n", root_dir.display());
+                let content = fs::read_to_string(&skill_md)
+                    .with_context(|| format!("failed reading {}", skill_md.display()))?;
+                print!("{content}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Init {
             http,
             container,
@@ -4806,18 +4881,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gate_cli_parses_fs_override_without_editing_config() {
-        let cli = Cli::try_parse_from(["nemesis", "gate", "nemesis.toml", "--fs", "xfs"])
-            .expect("nemesis gate --fs xfs should parse");
+    fn gate_cli_parses_fs_and_fault_overrides_without_editing_config() {
+        let cli = Cli::try_parse_from([
+            "nemesis",
+            "gate",
+            "nemesis.toml",
+            "--fs",
+            "xfs",
+            "--disk-eio",
+            "--enospc",
+            "--enospc-release-before-crash",
+        ])
+        .expect("nemesis gate fault overrides should parse");
         match cli.command {
             Commands::Gate {
-                config_file, fs, ..
+                config_file,
+                fs,
+                disk_eio,
+                enospc,
+                enospc_release_before_crash,
+                ..
             } => {
                 assert_eq!(config_file, PathBuf::from("nemesis.toml"));
                 assert!(matches!(fs, Some(FsArg::Xfs)));
+                assert!(disk_eio);
+                assert!(enospc);
+                assert!(enospc_release_before_crash);
             }
             _ => panic!("expected Commands::Gate"),
         }
+
+        let scan_pos = Cli::try_parse_from(["nemesis", "scan", "zoxide", "--json"])
+            .expect("positional nemesis scan <dir> should parse");
+        match scan_pos.command {
+            Commands::Scan { dir_pos, dir, json } => {
+                assert_eq!(dir_pos, Some(PathBuf::from("zoxide")));
+                assert!(dir.is_none());
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Scan"),
+        }
+
+        let skill_cmd = Cli::try_parse_from(["nemesis", "skill", "--path"])
+            .expect("nemesis skill --path should parse");
+        assert!(matches!(skill_cmd.command, Commands::Skill { path: true }));
     }
 }
 

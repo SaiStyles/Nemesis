@@ -393,7 +393,7 @@ impl TrialVerdict {
                     "- `{:?}` [{}]: {}\n",
                     v.kind,
                     phase,
-                    cap_utf8_bytes(&clean, 240)
+                    cap_utf8_bytes(&clean, 480)
                 ));
             }
         }

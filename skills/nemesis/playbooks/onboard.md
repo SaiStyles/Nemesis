@@ -7,7 +7,7 @@
 ```bash
 # If guest/OCI cache lives in another workspace, export NEMESIS_CACHE_DIR=/path/to/.nemesis-cache first.
 nemesis doctor
-nemesis scan --dir . --json
+nemesis scan . --json          # or: nemesis scan --dir . --json
 ```
 
 Read the `<2 KB` JSON manifest:
@@ -26,6 +26,8 @@ Read the `<2 KB` JSON manifest:
 | Non-HTTP daemon (Unix socket / gRPC / queue) | Omit `port` and `health`; set `ready_cmd` to probe the socket/CLI | Put ephemeral sockets & PID files in `/tmp` (writable RAM tmpfs, never `/mnt/data` or non-existent subdirs) and keep durable state under `/mnt/data`. |
 | Non-HTTP CLI, embedded DB, queue worker, batch job | Add `oneshot = true`, omit `port` and `health` | For OCI containers, Nemesis runs PID-1 `idle_init` so `workload_cmd` / `verify_cmd` exec into the live container namespace with `$NEMESIS_DATA=/mnt/data`. |
 | App needs Postgres/Redis/etc. | Add `[[service.sidecars]]` + `setup_cmd` (migrations) | Sidecars share localhost inside the microVM pod; `setup_cmd` runs once before the post-setup snapshot. |
+
+> **Guest Environment & Config Rule:** Always use **`[service]` + `[workload.byo]`** for any app, daemon, container, or CLI (`[target]` is only for legacy built-in KV packs). Inside the guest microVM, `HOME=/` (set `HOME=/tmp` or an explicit data-dir env var if your app ignores `/`), `/tmp` is writable RAM tmpfs, `/mnt/data` is the crash-tested `ext4`/`XFS` disk, and `/mnt/tools` is read-only packed binaries/scripts.
 
 ## Step 3 — Scaffold & Write `[workload.byo]` Scripts
 

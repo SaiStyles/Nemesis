@@ -18,16 +18,17 @@ Read ONLY `$RUN_DIR/check.md` first (`<= 6144 B`):
 
 ## Step 2 — Escalate Fault Matrix (When Baseline Passes)
 
-If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage systematically (use CLI flags like `--fs xfs` directly, or test fault toggles in `nemesis.toml` and only commit those that prove valuable for CI):
+If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage systematically using **CLI override flags** (`--fs xfs`, `--disk-eio`, `--enospc`, `--enospc-release-before-crash`) so `nemesis.toml` stays untouched and `config_sha256` matches seamlessly during `nemesis verify-fix --config nemesis.toml`:
 
 1. **Filesystem matrix (`ext4` vs `xfs`):**
    - Run `nemesis gate nemesis.toml --fs xfs --accel auto --out-dir "$RUN_DIR-xfs" --check-out "$RUN_DIR-xfs/check.md"` (no temp config copy needed — `config_sha256` stays locked to `nemesis.toml` while `bug.seed` records `fs_type = "xfs"`).
    - XFS enforces strict delayed-allocation / zeroing semantics and surfaces bugs masked by `ext4` `data=ordered` metadata commits — AND resolves `ext4` uninit-extent kernel advisories cleanly.
-2. **Mid-operation block `EIO` (`disk_eio = true`):**
-   - Target checkpoint, compaction, WAL flush, or rename paths via `eio_at_marker = "<marker_id>"` (defaults to `byo_op:0` when `min_receipts <= 1`, else `byo_op:1`).
+2. **Mid-operation block `EIO` (`--disk-eio` or `[faults] disk_eio = true`):**
+   - Run `nemesis gate nemesis.toml --disk-eio --accel auto --out-dir "$RUN_DIR-eio" --check-out "$RUN_DIR-eio/check.md"` (or set `eio_at_marker = "<marker_id>"` in `nemesis.toml`).
    - High-yield bug class: swallowed `fsync()`/`Close()` `EIO` returning `Ok(nil)` and deleting source WAL segments or promoting zero-filled files.
-3. **Disk full (`enospc = true`):**
-   - Exposes partial temp files persisted over live state, uncleaned locks, or panic loops on restart when `/mnt/data` hits 0 free blocks.
+   - **Tip for `workload.sh`:** When an app correctly returns an error on `EIO`, catch the non-zero exit in `workload.sh` and emit `NEMESIS_AMBIGUOUS <id> <payload>` instead of letting `set -eu` abort before reaching `min_receipts`!
+3. **Disk full (`--enospc` or `[faults] enospc = true`):**
+   - By default, `--enospc` fills `/mnt/data` mid-workload and **keeps it full during recovery** (tests whether reads/startup survive a full disk). Pass `--enospc-release-before-crash` (or `enospc_release_before_crash = true`) to free space before reboot so you isolate pure **crash-consistency corruption** (partial/0-byte files overwriting live state) from read-path full-disk errors.
 4. **External side-effect & stream chaos (`[[service.mocks]]`):**
    - Configure `commit_before_fault = true` with `fault = "drop_after_bytes:12"` (payments/webhooks) or `fault = "sse_drop_after_chunk:1"` (LLM streams), plus `dedup_by_effect_id = true`.
    - Catches `ExternalSideEffectDivergence`: **Orphan** (external committed, DB rolled back on crash), **Duplicate** (retry without idempotency key double-charged), **Phantom** (DB claims effect external never saw).

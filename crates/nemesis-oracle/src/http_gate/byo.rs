@@ -248,6 +248,7 @@ pub(super) fn build_byo_fault_schedule(
 
 pub(super) struct ByoRecoveryOutcome {
     pub(super) violations: Vec<Violation>,
+    pub(super) verify_stderr: Option<String>,
     pub(super) receipt_opened: bool,
     pub(super) verify_exit_code: Option<i32>,
     pub(super) mock_dropped: u64,
@@ -304,6 +305,7 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     };
 
     let mut violations = Vec::new();
+    let mut verify_stderr: Option<String> = None;
     let mut receipt_opened = false;
     let mut verify_exit_code = None;
     let mut mock_dropped = 0u64;
@@ -427,10 +429,17 @@ pub(super) async fn evaluate_byo_recovery_candidate(
 
         if out.exit_code != 0 {
             let redactor = build_service_redactor(svc);
-            let detail = if !out.stderr.trim().is_empty() {
-                redactor.cap_outcome_reason(out.stderr.trim())
+            let raw_out = if !out.stderr.trim().is_empty() {
+                out.stderr.trim()
             } else if !out.stdout.trim().is_empty() {
-                redactor.cap_outcome_reason(out.stdout.trim())
+                out.stdout.trim()
+            } else {
+                ""
+            };
+            let detail = if !raw_out.is_empty() {
+                let scrubbed = redactor.scrub_untrusted_output(raw_out);
+                verify_stderr = Some(crate::redact::cap_utf8_bytes(&scrubbed, 4096));
+                crate::redact::cap_utf8_bytes(&scrubbed, 512)
             } else {
                 "no output".to_string()
             };
@@ -559,6 +568,7 @@ pub(super) async fn evaluate_byo_recovery_candidate(
 
     Ok(ByoRecoveryOutcome {
         violations,
+        verify_stderr,
         receipt_opened,
         verify_exit_code,
         mock_dropped,
@@ -839,6 +849,10 @@ pub(super) async fn run_byo_gate(
                 "BYO workload_cmd exited {} on clean Boot-1 (stdout={out_tail:?}, stderr={err_tail:?})",
                 wl_out.exit_code
             );
+        }
+
+        if cfg.faults.enospc && cfg.faults.enospc_release_before_crash && live_enospc_fired {
+            let _ = srv_vm.release_disk().await;
         }
 
         // Flush dirty page cache to NBD volatile queue (NO fsync) before checking write counts.
@@ -1687,7 +1701,7 @@ pub(super) async fn run_byo_gate(
 
     let mut evaluated = 0usize;
     let mut failed = 0usize;
-    let mut first_fail: Option<(usize, Vec<Violation>)> = None;
+    let mut first_fail: Option<(usize, Vec<Violation>, Option<String>)> = None;
     let mut recovery_inconclusive: Option<String> = None;
     let mut any_rec_phantom_passed = false;
     let mut any_rec_phantom_failed = false;
@@ -1708,8 +1722,8 @@ pub(super) async fn run_byo_gate(
         }
         if !outcome.violations.is_empty() {
             failed += 1;
-            if first_fail.is_none() || first_fail.as_ref().is_some_and(|(prev, _)| idx < *prev) {
-                first_fail = Some((idx, outcome.violations));
+            if first_fail.is_none() || first_fail.as_ref().is_some_and(|(prev, _, _)| idx < *prev) {
+                first_fail = Some((idx, outcome.violations, outcome.verify_stderr));
             }
         } else if !outcome.receipt_opened {
             receipt_read_verified = false;
@@ -1764,7 +1778,7 @@ pub(super) async fn run_byo_gate(
         ));
     }
 
-    if let Some((idx, viols)) = first_fail {
+    if let Some((idx, viols, verify_stderr)) = first_fail {
         let meta = &cand_meta[idx];
         let label = &meta.label;
         let flush_num = meta.flush_num;
@@ -1803,6 +1817,8 @@ pub(super) async fn run_byo_gate(
             cache_dir,
             &tools_sha256,
             viols,
+            verify_stderr,
+            srv_store.trace(),
             label,
             Some(flush_num),
             anchor.clone(),
@@ -1815,6 +1831,7 @@ pub(super) async fn run_byo_gate(
             live_attempted,
             live_committed,
             nbd_writes_delta,
+            selected_indices.len(),
             evaluated,
             failed,
             post_setup_barriers.len(),
@@ -2016,6 +2033,8 @@ fn finalize_byo_failure(
     cache_dir: Option<&Path>,
     tools_sha256: &str,
     violations: Vec<Violation>,
+    verify_stderr: Option<String>,
+    nbd_trace: &[nemesis_nbd::NbdTraceEvent],
     phase: &str,
     failing_barrier_flush: Option<u64>,
     barrier_anchor: Option<BarrierAnchor>,
@@ -2028,6 +2047,7 @@ fn finalize_byo_failure(
     live_attempted: usize,
     live_committed: usize,
     nbd_writes_delta: u64,
+    barriers_evaluated: usize,
     evaluated: usize,
     failed: usize,
     barriers_captured: usize,
@@ -2177,6 +2197,26 @@ fn finalize_byo_failure(
 
         let trace_path = out_dir.join("trace.jsonl");
         let mut trace_lines = String::new();
+        // Emit chronological NBD write/flush/FUA/marker timeline (matching `nemesis inspect --trace`).
+        let mut emitted_nbd = 0usize;
+        for ev in nbd_trace {
+            let is_key = matches!(
+                ev.kind,
+                nemesis_nbd::NbdEventKind::Flush { .. }
+                    | nemesis_nbd::NbdEventKind::Write { fua: true, .. }
+                    | nemesis_nbd::NbdEventKind::OpMarker { .. }
+                    | nemesis_nbd::NbdEventKind::FaultInjected { .. }
+            );
+            if emitted_nbd < 2000 || is_key {
+                if let Ok(raw_ev) = serde_json::to_string(&crate::TraceRecord::NbdEvent {
+                    event: ev.clone(),
+                }) {
+                    trace_lines.push_str(&raw_ev);
+                    trace_lines.push('\n');
+                    emitted_nbd += 1;
+                }
+            }
+        }
         for r in cut_receipts {
             let line = serde_json::json!({
                 "kind": "byo_receipt",
@@ -2203,6 +2243,7 @@ fn finalize_byo_failure(
                 "violation_kind": v.kind,
                 "phase": phase,
                 "message": &v.message,
+                "stderr": &verify_stderr,
             });
             trace_lines.push_str(&line.to_string());
             trace_lines.push('\n');
@@ -2251,7 +2292,7 @@ fn finalize_byo_failure(
             ops_committed: live_committed as u64,
             nbd_writes_workload: nbd_writes_delta,
             barriers_captured,
-            barriers_evaluated: evaluated,
+            barriers_evaluated,
             barriers_dropped,
             volatile_bytes_evicted,
             trace_events_dropped,
@@ -2288,7 +2329,7 @@ fn finalize_byo_failure(
             seed_sha256: saved_seed_sha,
             config_sha256: cfg.config_sha256.clone(),
         },
-        None,
+        verify_stderr,
     );
     if let Some(out_dir) = &cfg.out_dir {
         let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);

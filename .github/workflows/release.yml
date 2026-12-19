@@ -201,7 +201,7 @@ jobs:
             *":${BIN_DIR}:"*) ;;
             *) echo "Note: add $BIN_DIR to your PATH -> export PATH=\"$BIN_DIR:\$PATH\"" ;;
           esac
-          echo "Run: $BIN_DIR/nemesis doctor"
+          echo "Run: $BIN_DIR/nemesis doctor   (or \`$BIN_DIR/nemesis skill\` for coding-agent playbooks)"
           INSTALL_EOF
           chmod 0755 "$DIST/install.sh"
           bash -n "$DIST/install.sh"
