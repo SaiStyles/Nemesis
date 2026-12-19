@@ -25,4 +25,4 @@ Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` powe
    - `1` = `HARNESS / ANTI-CHEAT / CLI USAGE ERROR` (bad flags/config, hash mismatch, missing tools)
 3. **Never weaken invariants to pass:** `nemesis verify-fix` hash-locks `config_sha256`, `workload_sha256`, `byo_scripts_sha256`, and `--expect-seed-sha256`. Fix the target's root cause — never edit `nemesis.toml` or `verify_cmd` during repair.
 4. **Never leak secrets:** Never read `.env` values or commit credentials in `nemesis.toml`; use `${ENV_VAR}` placeholders in `[service].env`/`headers` or pass `--env KEY=VAL` on `gate`/`verify-fix`/`replay`.
-5. **Context budget:** Load only 1 playbook plus at most 2 pattern cards from `_shared/patterns/INDEX.md` (`<6.5k tok/step` total).
+5. **Context budget:** Load only 1 playbook plus at most 2 pattern cards from `_shared/patterns/INDEX.md` (`<6.5k tok/step` total); only after `verify-fix` exits `0`, consult `_shared/learning-loop.md`.

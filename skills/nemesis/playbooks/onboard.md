@@ -5,6 +5,7 @@
 ## Step 1 — Run the Static Scanner (Do NOT Grep the Whole Repo First)
 
 ```bash
+# If guest/OCI cache lives in another workspace, export NEMESIS_CACHE_DIR=/path/to/.nemesis-cache first.
 nemesis doctor
 nemesis scan --dir . --json
 ```
@@ -20,7 +21,9 @@ Read the `<2 KB` JSON manifest:
 | Target Kind | `[service]` Config | Notes |
 |---|---|---|
 | Existing `Dockerfile` / dynamic runtime (Python, Node, JVM, Ruby, multi-file) | `image = ".nemesis-app.tar"` + `data_mounts = ["..."]` | Build with `docker build --platform linux/amd64 -t <tag>:nemesis . && docker save <tag>:nemesis -o .nemesis-app.tar` (or pipe into `nemesis oci-import - --name <tag>` and set `image = "oci:<tag>"`). |
-| Static Linux `x86_64` musl/CGO=0 binary | `binary = "./path/to/bin"` + `args = [...]` | Verify static ELF via `nemesis doctor --binary ./path/to/bin` (zero glibc `PT_INTERP`). |
+| Static Linux `x86_64` musl/CGO=0 single binary | `binary = "./path/to/bin"` + `args = [...]` | Verify static ELF via `nemesis doctor --binary ./path/to/bin` (zero glibc `PT_INTERP`). For Rust crates with C deps (`ring`, `zstd-sys`) on glibc hosts, pass `CC_x86_64_unknown_linux_musl=gcc`. |
+| Multi-binary static pack (e.g., daemon + CLI client) | `pack_dir = ".nemesis-pack"` + `program = "bin/<daemon>"` | Stage static binaries under `.nemesis-pack/bin/`; guest mounts them at `/mnt/tools/bin/<name>`. |
+| Non-HTTP daemon (Unix socket / gRPC / queue) | Omit `port` and `health`; set `ready_cmd` to probe the socket/CLI | Put ephemeral sockets & PID files in `/tmp` (writable RAM tmpfs, never `/mnt/data` or non-existent subdirs) and keep durable state under `/mnt/data`. |
 | Non-HTTP CLI, embedded DB, queue worker, batch job | Add `oneshot = true`, omit `port` and `health` | For OCI containers, Nemesis runs PID-1 `idle_init` so `workload_cmd` / `verify_cmd` exec into the live container namespace with `$NEMESIS_DATA=/mnt/data`. |
 | App needs Postgres/Redis/etc. | Add `[[service.sidecars]]` + `setup_cmd` (migrations) | Sidecars share localhost inside the microVM pod; `setup_cmd` runs once before the post-setup snapshot. |
 

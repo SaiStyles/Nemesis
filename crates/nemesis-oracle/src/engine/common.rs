@@ -7,6 +7,11 @@ pub(super) const MAX_WORKLOAD_VALUE_BYTES: usize = 16 * 1024 * 1024;
 /// Resolve a relative path strictly confined within `base_dir` (rejecting absolute paths,
 /// `..` traversal, NUL bytes, and symlinks that escape `base_dir`).
 pub fn resolve_confined_rel_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
+    let base_dir = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
     if rel.is_empty() || rel.contains('\0') {
         bail!("invalid empty or NUL-containing relative path: {rel:?}");
     }
@@ -1029,4 +1034,19 @@ pub(super) fn drain_nbd_trace(
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_confined_rel_path_handles_empty_parent_as_cwd() -> Result<()> {
+        let p = resolve_confined_rel_path(Path::new(""), "Cargo.toml")?;
+        assert!(p.is_absolute());
+        assert!(p.ends_with("Cargo.toml"));
+        assert!(resolve_confined_rel_path(Path::new(""), "../outside").is_err());
+        Ok(())
+    }
+}
+
 

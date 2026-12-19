@@ -1776,8 +1776,10 @@ pub(super) fn finalize_http_failure(
         verify_fix_cmd: saved_seed.as_ref().map(|p| {
             if cfg.service.has_containers() {
                 format!("nemesis verify-fix {p} --image <patched.tar>")
-            } else {
+            } else if cfg.service.program == "bin/app" {
                 format!("nemesis verify-fix {p} --binary <patched-binary>")
+            } else {
+                format!("nemesis verify-fix {p} --pack-dir <patched-pack-dir>")
             }
         }),
         seed_sha256: replay_target.and_then(|rt| rt.seed_sha256.clone()),

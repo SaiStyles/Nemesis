@@ -4,7 +4,7 @@
 
 ## Step 1 — Lock Your Baseline Evidence
 
-Record the failing seed path and its exact SHA-256 from `check.md` line 2 (`seed_sha256: <hex>`) or:
+Record the failing seed path and its exact SHA-256 from `check.md` line 2 (`seed_sha256: <hex>`) and inspect `verdict.json` / `nemesis inspect` for the full failure details:
 
 ```bash
 SEED_PATH=".nemesis-cache/runs/<run>/<bug>.seed"
@@ -44,6 +44,10 @@ nemesis verify-fix "$SEED_PATH" \
   --out-dir "$RUN_DIR" \
   --check-out "$RUN_DIR/check.md"
 
+# For multi-binary `pack_dir` targets (stage fixed binaries into a new directory):
+# nemesis verify-fix "$SEED_PATH" --config nemesis.toml --expect-seed-sha256 "$SEED_SHA" \
+#   --pack-dir .nemesis-pack-fixed --out-dir "$RUN_DIR" --check-out "$RUN_DIR/check.md"
+
 # For OCI container targets:
 # nemesis verify-fix "$SEED_PATH" --config nemesis.toml --expect-seed-sha256 "$SEED_SHA" \
 #   --image .nemesis-app-fixed.tar --out-dir "$RUN_DIR" --check-out "$RUN_DIR/check.md"
@@ -57,5 +61,5 @@ nemesis verify-fix "$SEED_PATH" \
    - If `exit 2`: inspect the newly caught barrier/violation, refine the root fix, and re-run.
    - If `exit 3`: fix coverage/canary regression (never ignore `Inconclusive`).
    - If `exit 1`: fix hash/config/artifact mismatch without bypassing locks.
-2. Run a full fresh `nemesis gate nemesis.toml --accel auto --check-out "$RUN_DIR/gate-check.md"` (and test `[service] fs = "xfs"` in a temporary `$RUN_DIR/nemesis-xfs.toml` copy if applicable) to confirm zero regressions on fresh barriers.
+2. Stage your fixed build back into the path configured in `nemesis.toml` (e.g., overwrite the binary/pack_dir/image), then run a full fresh `nemesis gate nemesis.toml --accel auto --check-out "$RUN_DIR/gate-check.md"` — and `nemesis gate nemesis.toml --fs xfs --accel auto --check-out "$RUN_DIR/gate-xfs-check.md"` — to confirm zero regressions on fresh `ext4` and `xfs` barriers.
 3. Only after `verify-fix` exits `0`, consult `_shared/learning-loop.md` to decide whether a generalizable pattern lesson belongs in `_shared/patterns/`.

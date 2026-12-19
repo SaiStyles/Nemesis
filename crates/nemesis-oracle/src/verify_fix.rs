@@ -353,9 +353,13 @@ pub async fn verify_fix_bug_seed(
         ..
     } = &mut effective_target
     {
+        let seed_dir = seed_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let resolver = ArtifactResolver::new(
             cache_dir.map(Path::to_path_buf),
-            seed_path.parent().map(Path::to_path_buf),
+            Some(seed_dir.to_path_buf()),
         );
         let resolved = resolver.resolve_path(tools_img, tools_sha256.as_deref(), None);
         *tools_img = resolved.display().to_string();

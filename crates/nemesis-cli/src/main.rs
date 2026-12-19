@@ -968,6 +968,10 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
+        /// Override the target filesystem (`ext4` or `xfs`) without editing `nemesis.toml`
+        #[arg(long, value_enum)]
+        fs: Option<FsArg>,
+
         #[arg(long)]
         jobs: Option<usize>,
 
@@ -2439,7 +2443,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     bail!("--check-history is an offline zero-VM check and cannot be combined with --exact-disk");
                 }
                 // Accept either a raw `cluster-history.jsonl` OR a `cluster.seed` (auto-resolving confined `recorded_history_file`).
-                let seed_dir = seed_file.parent().unwrap_or_else(|| Path::new("."));
+                let seed_dir = seed_file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
                 let history_path = match fs::read_to_string(&seed_file)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -3007,7 +3014,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             )
                         }
                     };
-                    let cfg_parent = cfg_p.parent().unwrap_or_else(|| Path::new("."));
+                    let cfg_parent = cfg_p
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
                     let (sdir_opt, ssha_opt) = if let Some(rel_sdir) = parsed_cfg
                         .workload
                         .byo
@@ -3479,6 +3489,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Gate {
             config_file,
             accel,
+            fs,
             jobs,
             out_dir,
             markdown,
@@ -3492,6 +3503,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let mut cfg_toml: pack::NemesisToml = toml::from_str(&raw)
                 .with_context(|| format!("invalid TOML in {}", config_file.display()))?;
             let canonical_config_sha256 = cfg_toml.compute_canonical_config_sha256()?;
+            let fs_override: Option<FsType> = fs.map(Into::into);
+            if let Some(ov) = fs_override {
+                if let Some(svc) = cfg_toml.service.as_mut() {
+                    svc.fs = ov;
+                }
+                if let Some(tgt) = cfg_toml.target.as_mut() {
+                    tgt.fs = ov;
+                }
+            }
             let cfg_dir = config_file
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -4780,3 +4800,24 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_cli_parses_fs_override_without_editing_config() {
+        let cli = Cli::try_parse_from(["nemesis", "gate", "nemesis.toml", "--fs", "xfs"])
+            .expect("nemesis gate --fs xfs should parse");
+        match cli.command {
+            Commands::Gate {
+                config_file, fs, ..
+            } => {
+                assert_eq!(config_file, PathBuf::from("nemesis.toml"));
+                assert!(matches!(fs, Some(FsArg::Xfs)));
+            }
+            _ => panic!("expected Commands::Gate"),
+        }
+    }
+}
+

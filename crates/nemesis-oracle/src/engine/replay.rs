@@ -70,10 +70,14 @@ pub async fn replay_seed_with_overrides(
         ..
     } = &mut effective_target
     {
+        let seed_dir = seed_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let resolved = resolve_tools_img_path(
             tools_img,
             tools_sha256.as_deref(),
-            seed_path.parent(),
+            Some(seed_dir),
             cache_dir,
         );
         *tools_img = resolved.display().to_string();
@@ -141,7 +145,10 @@ pub async fn replay_seed_with_overrides(
             let Some(patch_rel) = &seed.exact_disk_patch_file else {
                 bail!("bug.seed has no `exact_disk_patch_file` sidecar — re-run without --exact-disk");
             };
-            let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+            let seed_dir = seed_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let patch_path = resolve_confined_rel_path(seed_dir, patch_rel)?;
             let patch_raw = fs::read_to_string(&patch_path).with_context(|| {
                 format!("failed reading exact-disk patch {}", patch_path.display())

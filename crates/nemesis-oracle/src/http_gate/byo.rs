@@ -2230,8 +2230,12 @@ fn finalize_byo_failure(
             .unwrap_or_default();
         if cfg.service.erofs_img.is_some() {
             format!("nemesis verify-fix {p} --config nemesis.toml{sha_flag} --image <PATCHED_TAR>")
-        } else {
+        } else if cfg.service.program == "bin/app" {
             format!("nemesis verify-fix {p} --config nemesis.toml{sha_flag} --binary <FIXED_BIN>")
+        } else {
+            format!(
+                "nemesis verify-fix {p} --config nemesis.toml{sha_flag} --pack-dir <PATCHED_PACK_DIR>"
+            )
         }
     });
     let (tv, _) = TrialVerdict::finalize(

@@ -717,11 +717,15 @@ pub(super) async fn start_service_stack(
             )
             .await
         };
-        res.with_context(|| {
-            format!(
-                "failed to start service {} (ready_addr={ready_addr:?}; ensure your app binds 0.0.0.0:{:?})",
-                svc.name, svc.port
-            )
+        res.with_context(|| match svc.port {
+            Some(p) => format!(
+                "failed to start service {} (ready_addr={ready_addr:?}; ensure your app binds 0.0.0.0:{p})",
+                svc.name
+            ),
+            None => format!(
+                "failed to start service {} (ready_addr={ready_addr:?}; check ready_cmd and daemon logs)",
+                svc.name
+            ),
         })?;
     }
 

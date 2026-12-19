@@ -2015,9 +2015,13 @@ pub async fn replay_cluster_seed(
     validate_topology(&seed.topology)?;
     let accel = accel_override.unwrap_or(seed.accel);
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let seed_dir = seed_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let tools_path = ArtifactResolver::new(
         cache_dir.map(Path::to_path_buf),
-        seed_path.parent().map(Path::to_path_buf),
+        Some(seed_dir.to_path_buf()),
     )
     .resolve_path(
         &seed.target.tools_img,
@@ -2130,7 +2134,10 @@ pub async fn replay_cluster_seed(
                     seed_path.display()
                 )
             })?;
-            let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+            let seed_dir = seed_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let sidecar_path = resolve_confined_rel_path(seed_dir, sidecar_rel)?;
             let sidecar: ClusterDisksSidecar =
                 serde_json::from_str(&std::fs::read_to_string(&sidecar_path)?)?;

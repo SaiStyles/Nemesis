@@ -61,7 +61,10 @@ pub async fn replay_http_service_seed_with_sidecars(
 
     let accel = accel_override.unwrap_or(seed.accel);
     let mut service = service_override.unwrap_or_else(|| seed.service.clone());
-    let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+    let seed_dir = seed_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let resolver = ArtifactResolver::new(
         cache_dir.map(Path::to_path_buf),
@@ -476,7 +479,10 @@ pub async fn verify_fix_http_service_seed(
 
     let accel = cfg.accel_override.unwrap_or(seed.accel);
     let mut service = service_override.unwrap_or_else(|| seed.service.clone());
-    let seed_dir = seed_path.parent().unwrap_or_else(|| Path::new("."));
+    let seed_dir = seed_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let resolver = ArtifactResolver::new(
         cache_dir.map(Path::to_path_buf),
