@@ -1569,6 +1569,7 @@ async fn run_http_service_gate_inner(
     let mut op_trace_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
     let mut post_seed_trace_seq = 0u64;
     let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
+    let mount_end_writes = srv_nbd.writes_seen();
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
     let mut live_violations = Vec::new();
@@ -1945,6 +1946,7 @@ async fn run_http_service_gate_inner(
         .len();
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
+    let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);
     let live_faults_expected = effective_fault_schedule.is_some();
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
@@ -1981,8 +1983,13 @@ async fn run_http_service_gate_inner(
         );
     }
 
-    // Zero-Write Blindspot Guard (`RC-B`): MisconfiguredDataMount is `exit 3 INCONCLUSIVE`, NOT an app violation!
-    if live_committed > 0 && nbd_writes_delta == 0 {
+    // Zero-Write Blindspot Guard (`RC-B`): short-circuit as `MisconfiguredDataMount` (`exit 3`) ONLY
+    // when the service wrote 0 sectors to `/mnt/data` across the ENTIRE post-mount run (startup +
+    // setup_cmd + seed + workload). If the DB WAS initialized on `/mnt/data` (`total_post_mount_writes > 0`)
+    // but workload commits wrote 0 sectors (e.g. `redb Durability::None` userspace buffering), proceed
+    // into `post_workload_cut` to catch genuine `LostAcknowledgedWrite` (`exit 2`), while `TrialVerdict`
+    // (`require_nbd_writes: true`) still refuses any vacuous `Pass` if `nbd_writes_delta == 0`.
+    if live_committed > 0 && total_post_mount_writes == 0 {
         return Ok(finalize_http_non_failure(
             cfg,
             "live_network",
@@ -4168,6 +4175,7 @@ async fn run_webhook_http_gate(
     let mut op_trace_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
     let mut post_init_trace_seq = 0u64;
     let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
+    let mount_end_writes = srv_nbd.writes_seen();
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
     let mut live_violations = Vec::new();
@@ -4488,6 +4496,7 @@ async fn run_webhook_http_gate(
         .len();
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
+    let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);
     let live_faults_expected = effective_fault_schedule.is_some();
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
@@ -4524,8 +4533,13 @@ async fn run_webhook_http_gate(
         );
     }
 
-    // Zero-Write Blindspot Guard (`RC-B`): MisconfiguredDataMount is `exit 3 INCONCLUSIVE`, NOT an app violation!
-    if live_committed > 0 && nbd_writes_delta == 0 {
+    // Zero-Write Blindspot Guard (`RC-B`): short-circuit as `MisconfiguredDataMount` (`exit 3`) ONLY
+    // when the service wrote 0 sectors to `/mnt/data` across the ENTIRE post-mount run (startup +
+    // setup_cmd + seed + workload). If the DB WAS initialized on `/mnt/data` (`total_post_mount_writes > 0`)
+    // but workload commits wrote 0 sectors (e.g. `redb Durability::None` userspace buffering), proceed
+    // into `post_workload_cut` to catch genuine `LostAcknowledgedWrite` (`exit 2`), while `TrialVerdict`
+    // (`require_nbd_writes: true`) still refuses any vacuous `Pass` if `nbd_writes_delta == 0`.
+    if live_committed > 0 && total_post_mount_writes == 0 {
         return Ok(finalize_http_non_failure(
             cfg,
             "live_network",
