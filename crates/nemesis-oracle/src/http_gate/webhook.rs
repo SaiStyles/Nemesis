@@ -292,6 +292,7 @@ pub(super) async fn run_webhook_http_gate(
     let mount_end_writes = srv_nbd.writes_seen();
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
+    let mut data_has_reg_files = true;
     let mut live_violations = Vec::new();
     let mut live_inconclusive = false;
 
@@ -584,6 +585,17 @@ pub(super) async fn run_webhook_http_gate(
         if writes_after_workload == 0 {
             writes_after_workload = srv_nbd.writes_seen();
         }
+        if writes_after_workload.saturating_sub(writes_before_workload) == 0 {
+            // Read-only O_NOATIME check for any regular file under `/mnt/data` (ignoring empty
+            // guest-created OCI volume subdirs and `lost+found`), so OCI `mkdir` metadata writes
+            // never mask `MisconfiguredDataMount` while real on-disk buffered DBs (`redb`) still
+            // proceed to `post_workload_cut`.
+            data_has_reg_files = srv_vm
+                .fiemap_scan(None, 8, false)
+                .await
+                .map(|(files, _)| !files.is_empty())
+                .unwrap_or(true);
+        }
         Ok(())
     }
     .await;
@@ -654,7 +666,10 @@ pub(super) async fn run_webhook_http_gate(
     // but workload commits wrote 0 sectors (e.g. `redb Durability::None` userspace buffering), proceed
     // into `post_workload_cut` to catch genuine `LostAcknowledgedWrite` (`exit 2`), while `TrialVerdict`
     // (`require_nbd_writes: true`) still refuses any vacuous `Pass` if `nbd_writes_delta == 0`.
-    if live_committed > 0 && total_post_mount_writes == 0 {
+    if live_committed > 0
+        && nbd_writes_delta == 0
+        && (total_post_mount_writes == 0 || !data_has_reg_files)
+    {
         return Ok(finalize_http_non_failure(
             cfg,
             "live_network",

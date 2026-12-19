@@ -4,7 +4,7 @@
 
 [[service.mocks]]
 name = "anthropic"
-preset = "anthropic-sse"    # sets host api.anthropic.com, side_effect=true, dedup_by_effect_id=true, X-Idempotency-Key
+preset = "anthropic-sse"    # sets host api.anthropic.com, side_effect=true, effect_id_header="X-Request-ID" (dedup_by_effect_id=false by default)
 port = 0                    # auto-assigned -> $NEMESIS_MOCK_ANTHROPIC_URL
 
 # Custom chaos rule evaluated BEFORE preset fallback rules:
@@ -15,9 +15,9 @@ path = "/v1/messages*"
 on_call = "first"
 status = 200
 sse_chunks = [
-  '{"type":"message_start","message":{"id":"msg_{{seq}}","role":"assistant"}}',
-  '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}',
-  '{"type":"message_stop"}'
+  "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_{{seq}}\",\"role\":\"assistant\"}}\n\n",
+  "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 ]
 commit_before_fault = true
 fault = "sse_drop_after_chunk:1"

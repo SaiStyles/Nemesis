@@ -7,12 +7,12 @@
 //! ZERO admin/reset HTTP routes — state is drained strictly over `nemesis.ctl`.
 
 use nemesis_protocol::{MockEffectRecord, MockFaultSpec, MockRuleSpec, MockServerSpec};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ struct SharedMockState {
 impl SharedMockState {
     fn new(seed_effects: &[MockEffectRecord]) -> Self {
         let mut committed_ids = BTreeSet::new();
+        let mut rule_match_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
         let mut max_seq = 0u64;
         for rec in seed_effects {
             max_seq = max_seq.max(rec.seq);
@@ -42,13 +43,98 @@ impl SharedMockState {
                     committed_ids.insert((rec.mock.clone(), eid.clone()));
                 }
             }
+            // The mock server is an independent failure domain: advance per-rule match
+            // counts from Boot-1 `seed_effects` so `on_call = "first"` does not re-fire
+            // on Boot-2 retries of already-handled calls.
+            if rec.rule_id != "_default" {
+                *rule_match_counts
+                    .entry((rec.mock.clone(), rec.rule_id.clone()))
+                    .or_insert(0) += 1;
+            }
         }
         Self {
             records: Vec::new(),
             dropped: 0,
             committed_ids,
-            rule_match_counts: BTreeMap::new(),
+            rule_match_counts,
             next_seq: max_seq + 1,
+        }
+    }
+}
+
+pub struct PendingMockSync {
+    pub mock: String,
+    pub effect_seq: u64,
+    pub done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+pub struct MockEffectHook {
+    notify_w: libc::c_int,
+    closed: AtomicBool,
+    pub queue: Mutex<VecDeque<PendingMockSync>>,
+}
+
+impl MockEffectHook {
+    fn notify_and_wait(&self, mock: &str, effect_seq: u64) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            q.push_back(PendingMockSync {
+                mock: mock.to_string(),
+                effect_seq,
+                done: Arc::clone(&done),
+            });
+        }
+        let b: [u8; 1] = [1];
+        unsafe {
+            let _ = libc::write(self.notify_w, b.as_ptr() as *const libc::c_void, 1);
+        }
+        let (lock, cvar) = &*done;
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready);
+    }
+}
+
+pub struct MockEffectHookGuard {
+    slot: Arc<Mutex<Option<Arc<MockEffectHook>>>>,
+    hook: Arc<MockEffectHook>,
+    read_fd: libc::c_int,
+}
+
+impl MockEffectHookGuard {
+    pub fn read_fd(&self) -> libc::c_int {
+        self.read_fd
+    }
+
+    pub fn pop_pending(&self) -> Vec<PendingMockSync> {
+        let mut q = self.hook.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.drain(..).collect()
+    }
+}
+
+impl Drop for MockEffectHookGuard {
+    fn drop(&mut self) {
+        self.hook.closed.store(true, Ordering::Release);
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let leftover: Vec<PendingMockSync> = {
+            let mut q = self.hook.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.drain(..).collect()
+        };
+        for item in leftover {
+            let (lock, cvar) = &*item.done;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *g = true;
+            cvar.notify_all();
+        }
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.hook.notify_w);
         }
     }
 }
@@ -64,6 +150,7 @@ pub struct MockManager {
     state: Arc<Mutex<SharedMockState>>,
     active_conns: Arc<AtomicUsize>,
     current_marker: Arc<Mutex<Option<String>>>,
+    effect_hook: Arc<Mutex<Option<Arc<MockEffectHook>>>>,
 }
 
 impl MockManager {
@@ -73,7 +160,27 @@ impl MockManager {
             state: Arc::new(Mutex::new(SharedMockState::new(&[]))),
             active_conns: Arc::new(AtomicUsize::new(0)),
             current_marker,
+            effect_hook: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn install_effect_hook(&self) -> Result<MockEffectHookGuard, String> {
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(format!("pipe2 failed: {}", io::Error::last_os_error()));
+        }
+        let hook = Arc::new(MockEffectHook {
+            notify_w: fds[1],
+            closed: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+        });
+        *self.effect_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&hook));
+        Ok(MockEffectHookGuard {
+            slot: Arc::clone(&self.effect_hook),
+            hook,
+            read_fd: fds[0],
+        })
     }
 
     pub fn start(
@@ -108,6 +215,7 @@ impl MockManager {
             let state_t = Arc::clone(&shared);
             let conns_t = Arc::clone(&self.active_conns);
             let marker_t = Arc::clone(&self.current_marker);
+            let hook_t = Arc::clone(&self.effect_hook);
             let spec_arc = Arc::new(spec.clone());
 
             let handle = thread::spawn(move || {
@@ -133,9 +241,10 @@ impl MockManager {
                             let sp = Arc::clone(&spec_arc);
                             let cn = Arc::clone(&conns_t);
                             let mk = Arc::clone(&marker_t);
+                            let hk = Arc::clone(&hook_t);
                             let sh = Arc::clone(&shut_t);
                             thread::spawn(move || {
-                                handle_mock_connection(stream, &sp, &st, &mk, &sh);
+                                handle_mock_connection(stream, &sp, &st, &mk, &hk, &sh);
                                 cn.fetch_sub(1, Ordering::AcqRel);
                             });
                         }
@@ -473,6 +582,7 @@ fn handle_mock_connection(
     spec: &MockServerSpec,
     state: &Arc<Mutex<SharedMockState>>,
     current_marker: &Arc<Mutex<Option<String>>>,
+    effect_hook: &Arc<Mutex<Option<Arc<MockEffectHook>>>>,
     shutdown: &Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -605,6 +715,12 @@ fn handle_mock_connection(
         (rule.clone(), seq, dedup_hit, fault_fired, committed, status_out)
     };
     let _ = (dedup_hit, fault_fired, committed);
+
+    // Stamp exact host NBD `trace_seq` happens-before BEFORE replying or injecting fault
+    // so barriers before this external call never see this effect and barriers after always do.
+    if let Some(hook) = effect_hook.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        hook.notify_and_wait(&spec.name, seq);
+    }
 
     let eff_str = effect_id
         .clone()

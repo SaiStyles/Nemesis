@@ -4133,6 +4133,7 @@ fn run_agent() -> i32 {
                 data2_mounted,
                 &mut containers,
                 &current_marker,
+                &mock_mgr,
                 &mut ctl_reader,
                 &ctl_write,
             ),
@@ -4377,6 +4378,7 @@ fn handle_run_command(
     data2_mounted: bool,
     containers: &mut [container::ManagedContainer],
     current_marker: &Arc<Mutex<Option<String>>>,
+    mock_manager: &mock_server::MockManager,
     ctl_reader: &mut CtlLineReader,
     ctl_write: &Arc<Mutex<File>>,
 ) -> GuestResponse {
@@ -4575,6 +4577,17 @@ fn handle_run_command(
     let mut marker_ordinal: usize = 0;
     let mut receipt_count: usize = 0;
     let mut waiting_ack: Option<u64> = None;
+    let mock_hook_guard = if stream_markers {
+        mock_manager.install_effect_hook().ok()
+    } else {
+        None
+    };
+    let mock_hook_fd: libc::c_int = mock_hook_guard
+        .as_ref()
+        .map(|g| g.read_fd())
+        .unwrap_or(-1);
+    let mut pending_mock_acks: BTreeMap<u64, Arc<(Mutex<bool>, std::sync::Condvar)>> =
+        BTreeMap::new();
 
     let emit_event = |seq: u64, event: CmdStreamEventKind| -> Result<(), String> {
         let resp = RpcResponse {
@@ -4737,7 +4750,7 @@ fn handle_run_command(
 
     loop {
         // 1. Drain any already-buffered CmdMarkerAck lines before sleeping in poll.
-        if let Some(expected_seq) = waiting_ack {
+        if waiting_ack.is_some() || !pending_mock_acks.is_empty() {
             while let Some(ctl_line) = ctl_reader.take_buffered_line() {
                 let t = ctl_line.trim();
                 if t.is_empty() {
@@ -4748,10 +4761,16 @@ fn handle_run_command(
                     ..
                 }) = serde_json::from_str::<RpcRequest>(t)
                 {
-                    if r == req_id && s == expected_seq {
-                        waiting_ack = None;
-                        stdin_pending.extend_from_slice(b"OK\n");
-                        break;
+                    if r == req_id {
+                        if waiting_ack == Some(s) {
+                            waiting_ack = None;
+                            stdin_pending.extend_from_slice(b"OK\n");
+                        } else if let Some(done) = pending_mock_acks.remove(&s) {
+                            let (lock, cvar) = &*done;
+                            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            *g = true;
+                            cvar.notify_all();
+                        }
                     }
                 }
             }
@@ -4788,7 +4807,7 @@ fn handle_run_command(
         }
 
         // 3. Exit loop once child closed both pipes and no sync ack is still pending.
-        if out_eof && err_eof && waiting_ack.is_none() {
+        if out_eof && err_eof && waiting_ack.is_none() && pending_mock_acks.is_empty() {
             if stream_markers && !line_buf.is_empty() {
                 let tail = String::from_utf8_lossy(&line_buf).into_owned();
                 line_buf.clear();
@@ -4825,6 +4844,7 @@ fn handle_run_command(
         } else {
             -1
         };
+        let need_ctl_ack = waiting_ack.is_some() || !pending_mock_acks.is_empty();
         let mut fds = [
             libc::pollfd {
                 fd: if out_eof || (stream_markers && waiting_ack.is_some()) {
@@ -4846,12 +4866,17 @@ fn handle_run_command(
                 revents: 0,
             },
             libc::pollfd {
-                fd: if waiting_ack.is_some() { ctl_fd } else { -1 },
+                fd: if need_ctl_ack { ctl_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: mock_hook_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 4, rem_ms) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 5, rem_ms) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == ErrorKind::Interrupted {
@@ -4862,6 +4887,54 @@ fn handle_run_command(
         }
         if rc == 0 {
             continue;
+        }
+
+        if fds[4].revents != 0 {
+            let mut drain_buf = [0u8; 64];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        mock_hook_fd,
+                        drain_buf.as_mut_ptr() as *mut libc::c_void,
+                        drain_buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            if let Some(ref guard) = mock_hook_guard {
+                let pending = guard.pop_pending();
+                if !pending.is_empty() {
+                    let _ = quiesce_block_inflight(block_name);
+                    if data2_mounted {
+                        if let Some(b2) = block_name2 {
+                            let _ = quiesce_block_inflight(b2);
+                        }
+                    }
+                    for item in pending {
+                        stream_seq += 1;
+                        let seq_now = stream_seq;
+                        pending_mock_acks.insert(seq_now, item.done);
+                        if let Err(e) = emit_event(
+                            seq_now,
+                            CmdStreamEventKind::Marker {
+                                marker_id: format!(
+                                    "__nemesis_mock_effect:{}:{}",
+                                    item.mock, item.effect_seq
+                                ),
+                                sync: true,
+                            },
+                        ) {
+                            protocol_error = Some(e);
+                            break;
+                        }
+                    }
+                    if protocol_error.is_some() {
+                        break;
+                    }
+                }
+            }
         }
 
         if fds[2].revents != 0 && !stdin_pending.is_empty() {
@@ -4883,7 +4956,7 @@ fn handle_run_command(
             }
         }
 
-        if fds[3].revents != 0 && waiting_ack.is_some() {
+        if fds[3].revents != 0 && need_ctl_ack {
             match ctl_reader.read_once() {
                 Ok(0) => {
                     protocol_error = Some("virtio-serial EOF while waiting for CmdMarkerAck".to_string());

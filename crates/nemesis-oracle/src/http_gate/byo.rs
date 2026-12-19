@@ -473,6 +473,7 @@ pub(super) async fn run_byo_gate(
     let mut receipts: Vec<ByoReceipt> = Vec::new();
     let mut ambiguous: Vec<ByoReceipt> = Vec::new();
     let mut marker_order: Vec<String> = Vec::new();
+    let mut effect_trace_seqs: BTreeMap<(String, u64), u64> = BTreeMap::new();
     let mut boot1_mock_records: Vec<MockEffectRecord> = Vec::new();
     let mut boot1_mock_dropped: u64 = 0;
     let mut post_setup_trace_seq = 0u64;
@@ -561,6 +562,15 @@ pub(super) async fn run_byo_gate(
                 workload_timeout_ms,
                 |_seq, event| match event {
                     CmdStreamEventKind::Marker { marker_id, .. } => {
+                        if let Some(rest) = marker_id.strip_prefix("__nemesis_mock_effect:") {
+                            if let Some((mock_name, seq_s)) = rest.rsplit_once(':') {
+                                if let Ok(eff_seq) = seq_s.parse::<u64>() {
+                                    let tseq = srv_nbd.with_store(|st| st.trace_seq());
+                                    effect_trace_seqs.insert((mock_name.to_string(), eff_seq), tseq);
+                                }
+                            }
+                            return;
+                        }
                         let ord = marker_ordinal;
                         marker_ordinal += 1;
                         current_op_ordinal = ord;
@@ -1148,8 +1158,10 @@ pub(super) async fn run_byo_gate(
             let effects_at_cut = if boot1_mock_records.is_empty() {
                 Vec::new()
             } else {
-                slice_effects_at_marker(
+                slice_effects_at_cut(
                     &boot1_mock_records,
+                    &effect_trace_seqs,
+                    bar.trace_seq_before_flush,
                     bar.op_marker_id.as_deref(),
                     &marker_order,
                 )

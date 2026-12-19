@@ -9,7 +9,7 @@ Linux `ext4` preallocation (`fallocate`) and delayed allocation separate extent 
 
 ## How Nemesis Catches & Disambiguates It
 1. Boot-1 records `FS_IOC_FIEMAP` extents and compares them against `pre_amnesia_durable` NBD blocks.
-2. When Row-1 triggers, re-run the exact same workload on **XFS** (`fs = "xfs"` under `[faults]`, or `--fs xfs`).
+2. When Row-1 triggers, re-run the exact same workload on **XFS** (`fs = "xfs"` under `[service]`, or `--fs xfs`).
    - If it **fails on both `ext4` and `xfs`**: confirmed filesystem-independent application durability bug (missing `fsync`, unchecksummed tail, or unsafe `fallocate` assumption).
    - If it **only happens on `ext4` without `fsync`**: the app relied on `ext4` `data=ordered` accident instead of explicit `fsync`.
 

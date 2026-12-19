@@ -72,6 +72,30 @@ pub(super) async fn start_service_mocks(
         .context("failed starting guest [[service.mocks]] servers")
 }
 
+/// Slice Boot-1 recorded mock effects using exact NBD `trace_seq` happens-before when captured
+/// via guest `MockEffectHook`, falling back to marker ordering only when `effect_trace_seqs` is empty.
+pub(super) fn slice_effects_at_cut(
+    all_records: &[MockEffectRecord],
+    effect_trace_seqs: &BTreeMap<(String, u64), u64>,
+    barrier_trace_seq: u64,
+    barrier_marker_id: Option<&str>,
+    marker_order: &[String],
+) -> Vec<MockEffectRecord> {
+    if !effect_trace_seqs.is_empty() {
+        return all_records
+            .iter()
+            .filter(
+                |rec| match effect_trace_seqs.get(&(rec.mock.clone(), rec.seq)) {
+                    Some(&tseq) => tseq <= barrier_trace_seq,
+                    None => true,
+                },
+            )
+            .cloned()
+            .collect();
+    }
+    slice_effects_at_marker(all_records, barrier_marker_id, marker_order)
+}
+
 /// Slice Boot-1 recorded mock effects up to (and including) the active marker at a CoW barrier cut.
 pub(super) fn slice_effects_at_marker(
     all_records: &[MockEffectRecord],

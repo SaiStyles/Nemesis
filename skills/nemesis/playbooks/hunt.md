@@ -21,7 +21,7 @@ Read ONLY `$RUN_DIR/check.md` first (`<= 6144 B`):
 If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage systematically in a temporary copy of `nemesis.toml` inside `$RUN_DIR/` (only commit back to `nemesis.toml` once a fault mode proves valuable for CI):
 
 1. **Filesystem matrix (`ext4` vs `xfs`):**
-   - Set `fs = "xfs"` under `[faults]` (or pass `--fs xfs` on direct CLI sweeps).
+   - Set `fs = "xfs"` under `[service]` (or pass `--fs xfs` on direct CLI sweeps).
    - XFS enforces strict delayed-allocation / zeroing semantics and surfaces bugs masked by `ext4` `data=ordered` metadata commits — AND resolves `ext4` uninit-extent kernel advisories cleanly.
 2. **Mid-operation block `EIO` (`disk_eio = true`):**
    - Target checkpoint, compaction, WAL flush, or rename paths via `eio_at_marker = "<marker_id>"` (defaults to `byo_op:1`).
