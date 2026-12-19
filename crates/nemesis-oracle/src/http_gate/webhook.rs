@@ -280,9 +280,9 @@ pub(super) async fn run_webhook_http_gate(
     };
 
     let base_url = if client_vm_opt.is_some() {
-        format!("http://10.77.0.1:{}", cfg.service.port)
+        format!("http://10.77.0.1:{}", cfg.service.effective_port())
     } else {
-        format!("http://127.0.0.1:{}", cfg.service.port)
+        format!("http://127.0.0.1:{}", cfg.service.effective_port())
     };
 
     let mut attempts: Vec<WebhookAttempt> = Vec::new();
@@ -1270,7 +1270,7 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
             return Ok(());
         }
 
-        let base_url = format!("http://127.0.0.1:{}", svc.port);
+        let base_url = format!("http://127.0.0.1:{}", svc.effective_port());
         let ids: Vec<String> = cut_attempts
             .iter()
             .map(|a| a.event_id.clone())

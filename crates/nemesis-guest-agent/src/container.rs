@@ -1265,6 +1265,33 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             )?;
         }
 
+        // If the host guest mounted a read-only tools/scripts bundle at `/mnt/tools`, expose it
+        // read-only inside the container at `/mnt/tools` so `[workload.byo] scripts_dir` executes
+        // identically across guest and OCI containers without allowing target tampering.
+        let host_tools = Path::new("/mnt/tools");
+        if host_tools.is_dir()
+            && fs::read_dir(host_tools)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        {
+            if let Ok(confined_tools) = ensure_confined_dir(&merged_dir, "mnt/tools") {
+                if mount_sys("/mnt/tools", &confined_tools, None, libc::MS_BIND, None).is_ok() {
+                    let _ = mount_sys(
+                        "/mnt/tools",
+                        &confined_tools,
+                        None,
+                        libc::MS_BIND
+                            | libc::MS_REMOUNT
+                            | libc::MS_RDONLY
+                            | libc::MS_NOSUID
+                            | libc::MS_NODEV,
+                        None,
+                    );
+                }
+            }
+        }
+
         // Write IPv4-only `/etc/hosts` and fail-fast `/etc/resolv.conf` strictly inside `merged_dir`,
         // unlinking any existing symlink first (e.g. systemd's dangling `/etc/resolv.conf`).
         let etc_dir = ensure_confined_dir(&merged_dir, "etc")?;

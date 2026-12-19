@@ -108,7 +108,27 @@ pub async fn replay_http_service_seed_with_sidecars(
         let patch: CowDiskPatch = serde_json::from_str(&std::fs::read_to_string(&patch_path)?)?;
         let snap = patch.apply_to_base(effective_base_disk.as_ref().clone())?;
         let tmp = TempDirGuard::new("nemesis-http-exact")?;
-        let (viols, inconclusive) = if let Some(wh) = &seed.webhook {
+        let (viols, inconclusive) = if let Some(byo) = &seed.byo {
+            let outcome = evaluate_byo_recovery_candidate(
+                assets,
+                &service,
+                byo,
+                &resolved_disks,
+                seed.sqlite_integrity_check.as_deref(),
+                accel,
+                seed.fs_type,
+                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                seed.faults.base_seed,
+                tmp.path(),
+                snap,
+                &seed.exact_disk_byo_receipts,
+                &seed.exact_disk_byo_ambiguous,
+                &seed.expected_failure.phase,
+            )
+            .await?;
+            let inc = outcome.violations.is_empty() && !outcome.receipt_opened;
+            (outcome.violations, inc)
+        } else if let Some(wh) = &seed.webhook {
             let retry_evt = seed.post_crash_replay_key.as_deref().and_then(|rk| {
                 plan_webhook_events(seed.workload.ops, wh)
                     .into_iter()
@@ -205,7 +225,7 @@ pub async fn replay_http_service_seed_with_sidecars(
     }
 
     // Refuse live replay if executable request payloads/URLs/headers still contain `<REDACTED>` placeholders (`RC-1 / O-3`).
-    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref()) {
+    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref(), seed.byo.as_ref()) {
         let reason =
             "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify live replay cleanly"
                 .to_string();
@@ -292,6 +312,8 @@ pub async fn replay_http_service_seed_with_sidecars(
         service,
         workload: seed.workload,
         webhook: seed.webhook,
+        byo: seed.byo,
+        byo_scripts_sha256: seed.byo_scripts_sha256,
         faults: seed.faults,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
@@ -383,6 +405,23 @@ pub async fn verify_fix_http_service_seed(
             seed_cfg_sha == actual_cfg_sha,
             "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing http_service_seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
         );
+    }
+
+    // Fail closed if BYO seed pins `byo_scripts_sha256` and scripts changed!
+    if let Some(seed_scripts_sha) = &seed.byo_scripts_sha256 {
+        if let Some(actual_scripts_sha) = cfg.expected_byo_scripts_sha256.as_deref() {
+            ensure!(
+                seed_scripts_sha == actual_scripts_sha,
+                "BYO_SCRIPTS_HASH_MISMATCH: [workload.byo].scripts_dir changed since failing seed was captured (seed={seed_scripts_sha}, current={actual_scripts_sha})"
+            );
+        } else if service_override
+            .as_ref()
+            .is_some_and(|s| s.tools_sha256 != seed.service.tools_sha256)
+        {
+            bail!(
+                "BYO_SCRIPTS_HASH_MISSING: seed pins byo_scripts_sha256={seed_scripts_sha} — pass --config <nemesis.toml> when overriding a BYO binary/pack"
+            );
+        }
     }
 
     // Reject unknown `--sidecar NAME=...` overrides so bogus sidecar flags cannot fake `artifact_changed`!
@@ -502,7 +541,7 @@ pub async fn verify_fix_http_service_seed(
         .or_else(|| seed.config_sha256.clone());
 
     // Refuse verify-fix if executable HTTP request fields still contain `<REDACTED>`.
-    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref()) {
+    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref(), seed.byo.as_ref()) {
         let reason =
             "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify fix cleanly"
                 .to_string();
@@ -618,6 +657,8 @@ pub async fn verify_fix_http_service_seed(
         service,
         workload: seed.workload,
         webhook: seed.webhook,
+        byo: seed.byo,
+        byo_scripts_sha256: seed.byo_scripts_sha256,
         faults: seed.faults,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,

@@ -103,13 +103,23 @@ pub struct HttpServiceSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    pub port: u16,
-    #[serde(default = "default_health")]
-    pub health: String,
+    /// Optional service port (`None` for non-HTTP / `oneshot` CLI / worker daemon targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional HTTP health check endpoint (e.g. `"GET /healthz"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// When true, target is a one-shot CLI / embedded DB (not a persistent network daemon).
+    /// OCI containers use PID-1 `idle_init` to keep overlayfs + `/mnt/data` alive for `RunCommand`.
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub oneshot: bool,
     #[serde(default = "default_mem")]
     pub memory_mb: u32,
     #[serde(default)]
     pub sidecars: Vec<HttpSidecarSpec>,
+    /// Declarative guest loopback HTTP/1.1 + SSE chaos mock servers (`[[service.mocks]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mocks: Vec<MockServerSpec>,
     /// Optional read-only EROFS image path for OCI container apps (attached as `nemesis-c*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_img: Option<String>,
@@ -138,6 +148,76 @@ impl HttpServiceSpec {
     pub fn has_containers(&self) -> bool {
         self.erofs_img.is_some() || self.sidecars.iter().any(|s| s.erofs_img.is_some())
     }
+
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or(8080)
+    }
+
+    pub fn effective_health(&self) -> String {
+        self.health.clone().unwrap_or_else(default_health)
+    }
+}
+
+pub(super) fn default_byo_exec_in() -> String {
+    "auto".to_string()
+}
+
+pub(super) fn default_byo_min_one() -> usize {
+    1
+}
+
+pub(super) fn default_byo_min_one_u64() -> u64 {
+    1
+}
+
+pub(super) fn default_byo_workload_timeout_ms() -> u64 {
+    60_000
+}
+
+pub(super) fn default_byo_verify_timeout_ms() -> u64 {
+    30_000
+}
+
+/// Generic, zero-hardcoded Bring-Your-Own (`[workload.byo]`) workload & recovery verifier spec.
+/// Executes `workload_cmd` and `verify_cmd` strictly inside the network-isolated microVM via
+/// `GuestRequest::RunCommand` (zero host shell execution), speaking the opaque UTF-8 line protocol
+/// (`NEMESIS_MARKER`, `NEMESIS_MARKER_SYNC`, `NEMESIS_RECEIPT`, `NEMESIS_AMBIGUOUS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByoWorkloadSpec {
+    pub workload_cmd: Vec<String>,
+    pub verify_cmd: Vec<String>,
+    #[serde(default = "default_byo_exec_in")]
+    pub exec_in: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts_dir: Option<String>,
+    #[serde(default = "default_byo_min_one")]
+    pub min_receipts: usize,
+    #[serde(default = "default_byo_min_one_u64")]
+    pub min_nbd_writes: u64,
+    #[serde(default = "default_byo_min_one")]
+    pub min_barriers: usize,
+    #[serde(default = "default_true")]
+    pub pre_crash_verify: bool,
+    #[serde(default = "default_byo_workload_timeout_ms")]
+    pub workload_timeout_ms: u64,
+    #[serde(default = "default_byo_verify_timeout_ms")]
+    pub verify_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Single opaque committed or ambiguous operation receipt captured from `NEMESIS_RECEIPT` / `NEMESIS_AMBIGUOUS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByoReceipt {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub payload: String,
+    #[serde(default)]
+    pub trace_before: u64,
+    #[serde(default)]
+    pub trace_seq: u64,
+    #[serde(default)]
+    pub op_ordinal: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +314,9 @@ pub struct HttpFaultsSpec {
     /// Optional 0-based op index at which `disk_eio` arms its causal matcher (default `ops / 2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eio_at_op: Option<usize>,
+    /// Optional explicit BYO marker name at which `disk_eio` arms (disarms at `after_<marker>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eio_at_marker: Option<String>,
 }
 
 pub(super) fn default_enospc_leave_bytes() -> u64 {
@@ -257,6 +340,7 @@ impl Default for HttpFaultsSpec {
             disk_eio: false,
             nbd_fault_schedule: None,
             eio_at_op: None,
+            eio_at_marker: None,
         }
     }
 }
@@ -267,6 +351,10 @@ pub struct HttpGateConfig {
     pub workload: HttpLedgerWorkloadSpec,
     /// When `Some(...)`, runs the unified 0-FP idempotent webhook / CRUD gate instead of the Payment Ledger gate.
     pub webhook: Option<HttpWebhookWorkloadSpec>,
+    /// When `Some(...)`, runs the generic BYO workload/verifier gate (`[workload.byo]`).
+    pub byo: Option<ByoWorkloadSpec>,
+    /// Canonical SHA-256 of packed `[workload.byo].scripts_dir` (anti-smuggling lock for `verify-fix`).
+    pub byo_scripts_sha256: Option<String>,
     pub faults: HttpFaultsSpec,
     pub sqlite_integrity_check: Option<String>,
     pub accel: VmAccel,
@@ -302,6 +390,10 @@ pub struct HttpServiceSeed {
     pub workload: HttpLedgerWorkloadSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<HttpWebhookWorkloadSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byo: Option<ByoWorkloadSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byo_scripts_sha256: Option<String>,
     pub faults: HttpFaultsSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_integrity_check: Option<String>,
@@ -318,6 +410,12 @@ pub struct HttpServiceSeed {
     pub exact_disk_attempts: Vec<TransferAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact_disk_webhook_attempts: Vec<WebhookAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_disk_byo_receipts: Vec<ByoReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_disk_byo_ambiguous: Vec<ByoReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_disk_mock_effects: Vec<MockEffectRecord>,
     /// Secret env keys redacted to `<REDACTED>` when this seed was saved; pass `--env KEY=VAL` on replay if required by the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_env: Vec<String>,
@@ -360,7 +458,7 @@ impl HttpServiceSeed {
                 })
             })
             .collect();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "service_invariant": {
                 "name": &self.service.name,
                 "program": &self.service.program,
@@ -386,6 +484,29 @@ impl HttpServiceSeed {
             "fs_type": &self.fs_type,
             "expected_failure": &self.expected_failure,
         });
+        // Preserve 100% hash compatibility with existing v2 ledger/webhook seeds while
+        // tamper-locking BYO, oneshot, scripts_sha256, and mocks whenever present!
+        if self.byo.is_some()
+            || self.byo_scripts_sha256.is_some()
+            || self.service.oneshot
+            || !self.service.mocks.is_empty()
+        {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("byo".to_string(), serde_json::to_value(&self.byo)?);
+                obj.insert(
+                    "byo_scripts_sha256".to_string(),
+                    serde_json::to_value(&self.byo_scripts_sha256)?,
+                );
+                obj.insert(
+                    "oneshot".to_string(),
+                    serde_json::Value::Bool(self.service.oneshot),
+                );
+                obj.insert(
+                    "mocks".to_string(),
+                    serde_json::to_value(&self.service.mocks)?,
+                );
+            }
+        }
         let bytes = serde_json::to_vec(&payload)?;
         let digest = Sha256::digest(&bytes);
         let mut hex = String::with_capacity(64);

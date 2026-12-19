@@ -17,6 +17,9 @@ pub(super) async fn run_http_service_gate_inner(
     cfg: &HttpGateConfig,
     replay_target: Option<&HttpReplayTarget>,
 ) -> Result<HttpGateReport> {
+    if let Some(byo) = &cfg.byo {
+        return run_byo_gate(assets, base_disk, cfg, byo, replay_target).await;
+    }
     if let Some(wh) = &cfg.webhook {
         return run_webhook_http_gate(assets, base_disk, cfg, wh, replay_target).await;
     }
@@ -149,9 +152,9 @@ pub(super) async fn run_http_service_gate_inner(
     };
 
     let base_url = if client_vm_opt.is_some() {
-        format!("http://10.77.0.1:{}", cfg.service.port)
+        format!("http://10.77.0.1:{}", cfg.service.effective_port())
     } else {
-        format!("http://127.0.0.1:{}", cfg.service.port)
+        format!("http://127.0.0.1:{}", cfg.service.effective_port())
     };
 
     // Execute live phase inside a closure-equivalent async block so ANY early `?` error
@@ -1245,7 +1248,7 @@ pub(super) async fn evaluate_http_recovery_candidate(
             return Ok(());
         }
 
-        let base_url = format!("http://127.0.0.1:{}", svc.port);
+        let base_url = format!("http://127.0.0.1:{}", svc.effective_port());
         let keys: Vec<String> = cut_attempts
             .iter()
             .map(|a| a.idempotency_key.clone())
@@ -1473,6 +1476,7 @@ pub(super) fn finalize_http_non_failure(
         window_multipage_ops,
         fua_writes_in_window,
         artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
+        ..Default::default()
     };
     let min_committed = replay_target
         .and_then(|rt| rt.min_committed_ops)
@@ -1489,6 +1493,7 @@ pub(super) fn finalize_http_non_failure(
         require_artifact_changed: is_verify_fix
             && replay_target.is_some_and(|rt| rt.artifact_changed.is_some()),
         accel_parity: None,
+        ..Default::default()
     };
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
@@ -1653,6 +1658,8 @@ pub(super) fn finalize_http_failure(
                 .webhook
                 .as_ref()
                 .map(|w| redact_webhook_for_seed(w, &redactor)),
+            byo: None,
+            byo_scripts_sha256: None,
             faults: cfg.faults.clone(),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
             accel: cfg.accel,
@@ -1662,6 +1669,9 @@ pub(super) fn finalize_http_failure(
             exact_disk_patch_file: patch_name.clone(),
             exact_disk_attempts,
             exact_disk_webhook_attempts,
+            exact_disk_byo_receipts: Vec::new(),
+            exact_disk_byo_ambiguous: Vec::new(),
+            exact_disk_mock_effects: Vec::new(),
             needs_env,
             fs_type: cfg.fs_type,
             config_sha256: cfg.config_sha256.clone(),

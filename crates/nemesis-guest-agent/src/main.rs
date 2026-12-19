@@ -4139,13 +4139,41 @@ fn run_agent() -> i32 {
             GuestRequest::MockStart {
                 specs,
                 seed_effects,
-            } => match mock_mgr.start(specs, seed_effects) {
-                Ok(endpoints) => GuestResponse::MockStarted {
-                    ok: true,
-                    endpoints,
-                },
-                Err(error) => GuestResponse::Error { ok: false, error },
-            },
+            } => {
+                let mut host_aliases: Vec<String> = Vec::new();
+                for sp in &specs {
+                    for h in &sp.hosts {
+                        let ht = h.trim();
+                        if !ht.is_empty()
+                            && ht != "localhost"
+                            && ht.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
+                            && !host_aliases.iter().any(|x| x == ht)
+                        {
+                            host_aliases.push(ht.to_string());
+                        }
+                    }
+                }
+                match mock_mgr.start(specs, seed_effects) {
+                    Ok(endpoints) => {
+                        if !host_aliases.is_empty() {
+                            let mut hosts_txt = String::from("127.0.0.1 localhost");
+                            for h in &host_aliases {
+                                hosts_txt.push(' ');
+                                hosts_txt.push_str(h);
+                            }
+                            hosts_txt.push('\n');
+                            let _ = fs::write("/etc/hosts", hosts_txt.as_bytes());
+                        }
+                        GuestResponse::MockStarted {
+                            ok: true,
+                            endpoints,
+                        }
+                    }
+                    Err(error) => GuestResponse::Error { ok: false, error },
+                }
+            }
             GuestRequest::MockDrain { reset } => {
                 let (records, dropped) = mock_mgr.drain(reset);
                 GuestResponse::MockLog {

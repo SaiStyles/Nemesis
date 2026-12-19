@@ -1,0 +1,1827 @@
+use super::*;
+
+pub(super) fn resolve_byo_exec_target(
+    exec_in: &str,
+    svc: &HttpServiceSpec,
+    disks: &ResolvedServiceDisks,
+) -> Result<CommandExecTarget> {
+    let mode = exec_in.trim();
+    if mode.eq_ignore_ascii_case("guest") {
+        return Ok(CommandExecTarget::Guest);
+    }
+    if mode.is_empty() || mode.eq_ignore_ascii_case("auto") {
+        if disks.app_slot.is_some() {
+            return Ok(CommandExecTarget::Container {
+                name: svc.name.clone(),
+            });
+        }
+        return Ok(CommandExecTarget::Guest);
+    }
+    if disks.app_slot.is_some() && mode == svc.name {
+        return Ok(CommandExecTarget::Container {
+            name: svc.name.clone(),
+        });
+    }
+    for (idx, sc) in svc.sidecars.iter().enumerate() {
+        if sc.name == mode && disks.sidecar_slots.get(idx).and_then(|s| s.as_ref()).is_some() {
+            return Ok(CommandExecTarget::Container {
+                name: sc.name.clone(),
+            });
+        }
+    }
+    bail!(
+        "invalid [workload.byo].exec_in={exec_in:?}: expected \"auto\", \"guest\", or a running OCI container name (app={:?}, sidecars={:?})",
+        disks.app_slot.as_ref().map(|_| svc.name.as_str()),
+        svc.sidecars
+            .iter()
+            .filter(|s| s.erofs_img.is_some())
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+    )
+}
+
+pub(super) fn format_byo_receipts(receipts: &[ByoReceipt]) -> String {
+    let mut out = String::new();
+    for r in receipts {
+        out.push_str(&r.id);
+        if !r.payload.is_empty() {
+            out.push(' ');
+            out.push_str(&r.payload);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub(super) fn build_byo_env(
+    svc: &HttpServiceSpec,
+    byo: &ByoWorkloadSpec,
+    disks: &ResolvedServiceDisks,
+    seed: u64,
+    mock_endpoints: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = byo.env.clone();
+    env.insert("NEMESIS_TARGET_HOST".to_string(), "127.0.0.1".to_string());
+    if let Some(port) = svc.port {
+        env.insert("NEMESIS_TARGET_PORT".to_string(), port.to_string());
+    }
+    env.insert("NEMESIS_SEED".to_string(), seed.to_string());
+    if disks.tools_disk.is_some() {
+        env.insert(
+            "NEMESIS_SCRIPTS".to_string(),
+            "/mnt/tools/scripts".to_string(),
+        );
+    }
+    if svc.oneshot {
+        env.insert("NEMESIS_DATA".to_string(), "/mnt/data".to_string());
+    }
+    for (name, url) in mock_endpoints {
+        let key: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        env.insert(format!("NEMESIS_MOCK_{key}_URL"), url.clone());
+    }
+    env
+}
+
+pub(super) fn build_byo_fault_schedule(
+    faults: &HttpFaultsSpec,
+    min_receipts: usize,
+) -> Result<Option<NbdFaultSchedule>> {
+    if let Some(sched) = &faults.nbd_fault_schedule {
+        sched.validate()?;
+        return Ok(Some(sched.clone()));
+    }
+    if faults.disk_eio {
+        let (after_marker, before_marker, label) = if let Some(m) = &faults.eio_at_marker {
+            (
+                m.clone(),
+                format!("after_{m}"),
+                format!("byo_disk_eio:{m}"),
+            )
+        } else {
+            let k = faults
+                .eio_at_op
+                .unwrap_or(if min_receipts <= 1 { 0 } else { 1 });
+            (
+                format!("byo_op:{k}"),
+                format!("after_byo_op:{k}"),
+                format!("byo_disk_eio:byo_op:{k}"),
+            )
+        };
+        let sched = NbdFaultSchedule {
+            fail_write_at: None,
+            fail_flush_at: None,
+            fail_read_at: None,
+            error: NbdErrKind::Eio,
+            sticky: false,
+            rules: vec![NbdFaultRule {
+                matcher: NbdFaultMatcher::WriteShape {
+                    after_marker: Some(after_marker),
+                    before_marker: Some(before_marker),
+                    min_len: Some(4096),
+                    max_len: None,
+                    inplace: None,
+                    fua: None,
+                    nth: 1,
+                },
+                error: NbdErrKind::Eio,
+                count: 1,
+                sticky: false,
+                label: Some(label),
+            }],
+        };
+        return Ok(Some(sched));
+    }
+    Ok(None)
+}
+
+pub(super) struct ByoRecoveryOutcome {
+    pub(super) violations: Vec<Violation>,
+    pub(super) receipt_opened: bool,
+    pub(super) verify_exit_code: Option<i32>,
+    #[allow(dead_code)]
+    pub(super) effects_json: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_byo_recovery_candidate(
+    assets: &GuestAssets,
+    svc: &HttpServiceSpec,
+    byo: &ByoWorkloadSpec,
+    disks: &ResolvedServiceDisks,
+    sqlite_integrity_check: Option<&str>,
+    accel: VmAccel,
+    fs_type: FsType,
+    allow_eio_mount_errors: bool,
+    base_seed: u64,
+    work_dir: &Path,
+    snapshot: DurableSnapshot,
+    receipts: &[ByoReceipt],
+    ambiguous: &[ByoReceipt],
+    phase: &str,
+) -> Result<ByoRecoveryOutcome> {
+    let target = resolve_byo_exec_target(&byo.exec_in, svc, disks)?;
+    let pre_sb_errors = snapshot
+        .read_fs_superblock_health()
+        .map(|sb| u64::from(sb.error_count))
+        .unwrap_or(0);
+    let nbd_sock = work_dir.join("nbd.sock");
+    let nbd = NbdServerHandle::start(
+        nbd_sock.clone(),
+        BlockStore::from_durable_snapshot(snapshot),
+        NbdServerOptions::default(),
+    )
+    .await?;
+
+    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    vm_cfg.fs_type = fs_type.as_str().to_string();
+    vm_cfg.memory_mb = svc.memory_mb;
+    vm_cfg.tools_disk = disks.tools_disk.clone();
+    vm_cfg.container_disks = disks.container_disks.clone();
+    vm_cfg.require_mount_ok = false;
+
+    let mut vm = match RunningVm::boot(vm_cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = nbd.shutdown().await;
+            return Err(e).with_context(|| format!("failed booting BYO recovery VM at {phase}"));
+        }
+    };
+
+    let mut violations = Vec::new();
+    let mut receipt_opened = false;
+    let mut verify_exit_code = None;
+    let mut effects_json = None;
+
+    let body_res: Result<()> = async {
+        let ready = vm.ready_info().clone();
+        if !ready.mount_ok {
+            violations.push(Violation {
+                kind: ViolationKind::MountFailure,
+                message: format!(
+                    "data filesystem failed to mount at {phase}: {:?}",
+                    ready.mount_err
+                ),
+            });
+            return Ok(());
+        }
+        let allowed_errors = if allow_eio_mount_errors {
+            pre_sb_errors.max(ready.fs_health.fs_errors_count)
+        } else {
+            pre_sb_errors
+        };
+        if let Some(reason) = ready.fs_health.degraded_reason(allowed_errors) {
+            violations.push(Violation {
+                kind: ViolationKind::IntegrityCorruption,
+                message: format!("filesystem degraded on boot at {phase}: {reason}"),
+            });
+            return Ok(());
+        }
+
+        // Start service stack (oneshot OCI containers start in `idle_init`; binaries skip daemon start).
+        if let Err(e) = start_service_stack(&mut vm, svc, disks, accel, false, false).await {
+            if let Ok(h) = vm.fs_health().await {
+                if let Some(reason) = h.degraded_reason(allowed_errors) {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!("filesystem degraded starting service at {phase}: {reason}"),
+                    });
+                }
+            }
+            violations.push(Violation {
+                kind: ViolationKind::RecoveryHealthViolation,
+                message: format!("service failed to restart after crash at {phase}: {e:#}"),
+            });
+            return Ok(());
+        }
+
+        // Optional SQLite B-tree/freelist integrity check on the crashed disk.
+        if let Some(db_rel_raw) = sqlite_integrity_check {
+            let db_rel = translate_sqlite_path_for_guest(db_rel_raw, svc);
+            if let Ok(sq) = vm.sqlite_verify_integrity_only(&db_rel).await {
+                if !sq.integrity_ok {
+                    violations.push(Violation {
+                        kind: ViolationKind::IntegrityCorruption,
+                        message: format!(
+                            "SQLite PRAGMA integrity_check failed on {db_rel} at {phase}: {}",
+                            sq.integrity_output
+                        ),
+                    });
+                }
+            }
+        }
+
+        let rcpt_text = format_byo_receipts(receipts);
+        let amb_text = format_byo_receipts(ambiguous);
+        let env = build_byo_env(svc, byo, disks, base_seed, &BTreeMap::new());
+        let verify_timeout_ms = if accel.is_tcg() {
+            byo.verify_timeout_ms.saturating_mul(3).max(60_000)
+        } else {
+            byo.verify_timeout_ms
+        };
+        let out = vm
+            .run_command_streaming(
+                target,
+                byo.verify_cmd.clone(),
+                env,
+                Some(rcpt_text),
+                Some(amb_text),
+                true,
+                !svc.mocks.is_empty(),
+                false,
+                Vec::new(),
+                verify_timeout_ms,
+                |_, _| {},
+            )
+            .await
+            .with_context(|| format!("BYO verify_cmd RPC failed at {phase}"))?;
+
+        if out.timed_out {
+            bail!("BYO verify_cmd timed out after {verify_timeout_ms}ms at {phase}");
+        }
+        if let Some(pe) = out.protocol_error {
+            bail!("BYO verify_cmd protocol/output error at {phase}: {pe}");
+        }
+        if matches!(out.exit_code, 126 | 127) {
+            bail!(
+                "BYO verify_cmd could not execute (exit {}) at {phase}: {}",
+                out.exit_code,
+                out.stderr.trim()
+            );
+        }
+
+        receipt_opened = out.receipt_opened;
+        verify_exit_code = Some(out.exit_code);
+        effects_json = out.effects_json;
+
+        if out.exit_code != 0 {
+            let redactor = build_service_redactor(svc);
+            let detail = if !out.stderr.trim().is_empty() {
+                redactor.cap_outcome_reason(out.stderr.trim())
+            } else if !out.stdout.trim().is_empty() {
+                redactor.cap_outcome_reason(out.stdout.trim())
+            } else {
+                "no output".to_string()
+            };
+            violations.push(Violation {
+                kind: ViolationKind::VerifyCmdFailed,
+                message: format!(
+                    "BYO verify_cmd exited {} at {phase} (expected {} receipts): {detail}",
+                    out.exit_code,
+                    receipts.len()
+                ),
+            });
+        }
+
+        if let Ok(post_h) = vm.fs_health().await {
+            if let Some(reason) = check_post_fs_health(&post_h, allowed_errors) {
+                violations.push(Violation {
+                    kind: ViolationKind::IntegrityCorruption,
+                    message: format!("{reason} at {phase}"),
+                });
+            }
+        }
+
+        let _ = vm.service_stop().await;
+        if let Ok((fc, fout)) = vm.fsck().await {
+            if fc != 0 {
+                violations.push(Violation {
+                    kind: ViolationKind::IntegrityCorruption,
+                    message: format!("read-only fsck failed (exit {fc}) at {phase}: {}", fout.trim()),
+                });
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    let _ = vm.shutdown_graceful().await;
+    let _ = nbd.shutdown().await;
+    body_res?;
+
+    Ok(ByoRecoveryOutcome {
+        violations,
+        receipt_opened,
+        verify_exit_code,
+        effects_json,
+    })
+}
+
+/// Run the generic, zero-hardcoded `[workload.byo]` crash-consistency gate with the
+/// 4-part Anti-Tautology Canary (live intact check, zero-boot phantom-receipt canary,
+/// fresh-VM `post_setup_snapshot` blank-disk canary, and `inotify(IN_OPEN)` receipt-read check).
+pub(super) async fn run_byo_gate(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &HttpGateConfig,
+    byo: &ByoWorkloadSpec,
+    replay_target: Option<&HttpReplayTarget>,
+) -> Result<HttpGateReport> {
+    ensure!(
+        !byo.workload_cmd.is_empty() && !byo.workload_cmd[0].is_empty(),
+        "[workload.byo].workload_cmd must not be empty"
+    );
+    ensure!(
+        !byo.verify_cmd.is_empty() && !byo.verify_cmd[0].is_empty(),
+        "[workload.byo].verify_cmd must not be empty"
+    );
+    ensure!(
+        byo.min_receipts >= 1,
+        "[workload.byo].min_receipts must be >= 1"
+    );
+    ensure!(
+        byo.min_nbd_writes >= 1,
+        "[workload.byo].min_nbd_writes must be >= 1"
+    );
+    ensure!(
+        byo.min_barriers >= 1,
+        "[workload.byo].min_barriers must be >= 1"
+    );
+
+    assets.validate()?;
+    if cfg.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
+
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
+    let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
+    let tools_sha256 = resolved_disks.tools_sha256.clone();
+    let exec_target = resolve_byo_exec_target(&byo.exec_in, &cfg.service, &resolved_disks)?;
+    let effective_fault_schedule = build_byo_fault_schedule(&cfg.faults, byo.min_receipts)?;
+    let live_faults_expected = effective_fault_schedule.is_some();
+
+    let start = Instant::now();
+    let tmp = TempDirGuard::new("nemesis-byo-gate")?;
+    let work_root = tmp.path().to_path_buf();
+
+    let srv_dir = work_root.join("boot1");
+    std::fs::create_dir_all(&srv_dir)?;
+    let srv_nbd_sock = srv_dir.join("nbd.sock");
+    let srv_store = BlockStore::new(base_disk.as_ref().clone()).with_barrier_recording(false);
+    let srv_nbd = NbdServerHandle::start(
+        srv_nbd_sock.clone(),
+        srv_store,
+        NbdServerOptions {
+            export_name: "main".to_string(),
+            freeze_before_flush: None,
+            fault_schedule: effective_fault_schedule.clone(),
+        },
+    )
+    .await?;
+
+    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
+    srv_vm_cfg.memory_mb = cfg.service.memory_mb;
+    srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
+    srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
+
+    let mut srv_vm = match RunningVm::boot(srv_vm_cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = srv_nbd.shutdown().await;
+            return Err(e).context("failed booting BYO Boot-1 microVM");
+        }
+    };
+
+    let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
+    let mount_end_writes = srv_nbd.writes_seen();
+    let mut receipts: Vec<ByoReceipt> = Vec::new();
+    let mut ambiguous: Vec<ByoReceipt> = Vec::new();
+    let mut post_setup_trace_seq = 0u64;
+    let mut writes_before_workload = 0u64;
+    let mut writes_after_workload = 0u64;
+    let mut writes_before_enospc_fill: Option<u64> = None;
+    let mut post_setup_snapshot: Option<DurableSnapshot> = None;
+    let mut early_inconclusive: Option<String> = None;
+    let mut live_canary_receipt_read = false;
+    let mut live_phantom_passed = false;
+    let mut live_enospc_fired = false;
+
+    let phase1_res: Result<()> = async {
+        start_service_stack(&mut srv_vm, &cfg.service, &resolved_disks, cfg.accel, false, true)
+            .await?;
+
+        // Capture `post_setup_snapshot` (schema/migrations intact, ZERO workload writes) WITHOUT
+        // flushing the live Boot-1 BlockStore so we never inject an artificial fsync!
+        let _ = srv_vm.trigger_writeback().await;
+        let _ = srv_vm
+            .op_marker("post_setup", MarkerFence::QuiesceInflight)
+            .await;
+        post_setup_snapshot = Some(srv_nbd.with_store(|st| {
+            apply_crash(
+                st.durable_snapshot(),
+                st.volatile_ops(),
+                &CrashPolicy::KeepAllUnflushed,
+                0,
+            )
+            .snapshot
+        }));
+        post_setup_trace_seq = srv_nbd.with_store(|st| st.trace_seq());
+        writes_before_workload = srv_nbd.writes_seen();
+
+        srv_nbd.set_barrier_recording(true);
+        srv_nbd.set_op_marker(Some("byo_start".to_string()), None, true);
+
+        let marker_actions = if cfg.faults.enospc {
+            let ord = if byo.min_receipts <= 1 { 0 } else { 1 };
+            vec![GuestMarkerAction::FillDiskAtOrdinal {
+                ordinal: ord,
+                leave_bytes: cfg.faults.enospc_leave_bytes,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let workload_timeout_ms = if cfg.accel.is_tcg() {
+            byo.workload_timeout_ms.saturating_mul(3).max(90_000)
+        } else {
+            byo.workload_timeout_ms
+        };
+        let wl_env = build_byo_env(
+            &cfg.service,
+            byo,
+            &resolved_disks,
+            cfg.faults.base_seed,
+            &BTreeMap::new(),
+        );
+
+        let mut marker_ordinal: usize = 0;
+        let mut current_op_trace_before = post_setup_trace_seq;
+        let mut current_op_ordinal: usize = 0;
+
+        let wl_out = srv_vm
+            .run_command_streaming(
+                exec_target.clone(),
+                byo.workload_cmd.clone(),
+                wl_env.clone(),
+                None,
+                None,
+                false,
+                false,
+                true,
+                marker_actions,
+                workload_timeout_ms,
+                |_seq, event| match event {
+                    CmdStreamEventKind::Marker { marker_id, .. } => {
+                        let ord = marker_ordinal;
+                        marker_ordinal += 1;
+                        current_op_ordinal = ord;
+                        current_op_trace_before = srv_nbd.with_store(|st| st.trace_seq());
+                        srv_nbd.set_op_marker(Some(marker_id), Some(ord as u64), true);
+                        srv_nbd.add_active_marker_alias(format!("byo_op:{ord}"));
+                    }
+                    CmdStreamEventKind::Receipt {
+                        receipt_id,
+                        payload,
+                    } => {
+                        let trace_seq = srv_nbd.with_store(|st| st.trace_seq());
+                        let op_ord = current_op_ordinal;
+                        receipts.push(ByoReceipt {
+                            id: receipt_id.clone(),
+                            payload,
+                            trace_before: current_op_trace_before,
+                            trace_seq,
+                            op_ordinal: op_ord,
+                        });
+                        srv_nbd.set_op_marker(
+                            Some(format!("after_{receipt_id}")),
+                            Some(op_ord as u64),
+                            true,
+                        );
+                        srv_nbd.add_active_marker_alias(format!("after_byo_op:{op_ord}"));
+                    }
+                    CmdStreamEventKind::Ambiguous {
+                        receipt_id,
+                        payload,
+                    } => {
+                        let trace_seq = srv_nbd.with_store(|st| st.trace_seq());
+                        let op_ord = current_op_ordinal;
+                        ambiguous.push(ByoReceipt {
+                            id: receipt_id.clone(),
+                            payload,
+                            trace_before: current_op_trace_before,
+                            trace_seq,
+                            op_ordinal: op_ord,
+                        });
+                        srv_nbd.set_op_marker(
+                            Some(format!("after_{receipt_id}")),
+                            Some(op_ord as u64),
+                            true,
+                        );
+                        srv_nbd.add_active_marker_alias(format!("after_byo_op:{op_ord}"));
+                    }
+                    CmdStreamEventKind::MarkerActionResult { ok, .. } => {
+                        if ok {
+                            live_enospc_fired = true;
+                            if writes_before_enospc_fill.is_none() {
+                                writes_before_enospc_fill = Some(srv_nbd.writes_seen());
+                            }
+                        }
+                    }
+                },
+            )
+            .await
+            .context("BYO workload_cmd RPC failed")?;
+
+        if wl_out.timed_out {
+            bail!("BYO workload_cmd timed out after {workload_timeout_ms}ms");
+        }
+        if let Some(pe) = wl_out.protocol_error {
+            bail!("BYO workload_cmd protocol/output error: {pe}");
+        }
+        let faults_now = srv_nbd.faults_injected();
+        if wl_out.exit_code != 0 && faults_now == 0 && !live_enospc_fired {
+            let redactor = build_service_redactor(&cfg.service);
+            let err_tail = redactor.cap_outcome_reason(wl_out.stderr.trim());
+            let out_tail = redactor.cap_outcome_reason(wl_out.stdout.trim());
+            bail!(
+                "BYO workload_cmd exited {} on clean Boot-1 (stdout={out_tail:?}, stderr={err_tail:?})",
+                wl_out.exit_code
+            );
+        }
+
+        // Flush dirty page cache to NBD volatile queue (NO fsync) before checking write counts.
+        let _ = srv_vm.trigger_writeback().await;
+        let _ = srv_vm
+            .op_marker("post_workload", MarkerFence::QuiesceInflight)
+            .await;
+        writes_after_workload = srv_nbd.writes_seen();
+
+        // Anti-Tautology Part 1 (Live Intact Check) & Part 3 (Zero-Boot Phantom-Receipt Canary).
+        // Run ONLY when Boot-1 had zero injected disk/ENOSPC faults and at least 1 real receipt.
+        let verify_timeout_ms = if cfg.accel.is_tcg() {
+            byo.verify_timeout_ms.saturating_mul(3).max(60_000)
+        } else {
+            byo.verify_timeout_ms
+        };
+        if !receipts.is_empty() && faults_now == 0 && !live_enospc_fired {
+            let real_text = format_byo_receipts(&receipts);
+            let amb_text = format_byo_receipts(&ambiguous);
+
+            if byo.pre_crash_verify {
+                let intact = srv_vm
+                    .run_command_streaming(
+                        exec_target.clone(),
+                        byo.verify_cmd.clone(),
+                        wl_env.clone(),
+                        Some(real_text.clone()),
+                        Some(amb_text.clone()),
+                        true,
+                        false,
+                        false,
+                        Vec::new(),
+                        verify_timeout_ms,
+                        |_, _| {},
+                    )
+                    .await
+                    .context("BYO pre_crash_verify RPC failed")?;
+                if intact.timed_out {
+                    bail!("BYO pre_crash_verify timed out after {verify_timeout_ms}ms");
+                }
+                if let Some(pe) = intact.protocol_error {
+                    bail!("BYO pre_crash_verify protocol error: {pe}");
+                }
+                if matches!(intact.exit_code, 126 | 127) {
+                    bail!(
+                        "BYO verify_cmd could not execute (exit {}): {}",
+                        intact.exit_code,
+                        intact.stderr.trim()
+                    );
+                }
+                if !intact.receipt_opened {
+                    early_inconclusive = Some(
+                        "RECEIPT_NOT_READ: verify_cmd never opened $NEMESIS_RECEIPT during live pre_crash_verify (inotify IN_OPEN=false)"
+                            .to_string(),
+                    );
+                } else if intact.exit_code != 0 {
+                    let redactor = build_service_redactor(&cfg.service);
+                    let detail = redactor.cap_outcome_reason(intact.stderr.trim());
+                    early_inconclusive = Some(format!(
+                        "PRE_CRASH_VERIFY_FAILED: verify_cmd exited {} on intact pre-crash state ({detail})",
+                        intact.exit_code
+                    ));
+                } else {
+                    live_canary_receipt_read = true;
+                }
+            }
+
+            if early_inconclusive.is_none() {
+                // Zero-Boot Phantom-Receipt Canary: append synthetic phantom ID to real receipts
+                // on live intact Boot-1 — MUST exit 1..=125 (kills `count > 0` receipt-ignoring checks!).
+                let mut phantom_text = real_text;
+                phantom_text.push_str("nemesis-phantom-canary-deadbeef phantom\n");
+                let phantom = srv_vm
+                    .run_command_streaming(
+                        exec_target.clone(),
+                        byo.verify_cmd.clone(),
+                        wl_env,
+                        Some(phantom_text),
+                        Some(amb_text),
+                        true,
+                        false,
+                        false,
+                        Vec::new(),
+                        verify_timeout_ms,
+                        |_, _| {},
+                    )
+                    .await
+                    .context("BYO phantom-receipt canary RPC failed")?;
+                if phantom.timed_out {
+                    bail!("BYO phantom-receipt canary timed out after {verify_timeout_ms}ms");
+                }
+                if let Some(pe) = phantom.protocol_error {
+                    bail!("BYO phantom-receipt canary protocol error: {pe}");
+                }
+                if matches!(phantom.exit_code, 126 | 127) {
+                    bail!(
+                        "BYO verify_cmd could not execute (exit {}): {}",
+                        phantom.exit_code,
+                        phantom.stderr.trim()
+                    );
+                }
+                if !phantom.receipt_opened {
+                    early_inconclusive = Some(
+                        "RECEIPT_NOT_READ: verify_cmd never opened $NEMESIS_RECEIPT during phantom-receipt canary (inotify IN_OPEN=false)"
+                            .to_string(),
+                    );
+                } else if phantom.exit_code == 0 {
+                    early_inconclusive = Some(
+                        "TAUTOLOGICAL_VERIFY_CMD: verify_cmd exited 0 when given synthetic phantom receipt 'nemesis-phantom-canary-deadbeef' (verify_cmd is ignoring $NEMESIS_RECEIPT IDs)"
+                            .to_string(),
+                    );
+                } else {
+                    live_phantom_passed = true;
+                    live_canary_receipt_read = true;
+                }
+            }
+        }
+
+        if live_enospc_fired {
+            let _ = srv_vm.release_disk().await;
+        }
+        Ok(())
+    }
+    .await;
+
+    srv_nbd.freeze();
+    let _ = srv_vm.kill_hard().await;
+    let srv_store_res = srv_nbd.shutdown().await;
+    phase1_res?;
+    let srv_store = srv_store_res?;
+    let live_faults_injected = srv_store.metrics().faults_injected;
+    let first_fault_op_seq = srv_store.first_fault_op_seq();
+
+    let nbd_writes_delta = if let Some(pre_fill) = writes_before_enospc_fill {
+        pre_fill.saturating_sub(writes_before_workload)
+    } else {
+        writes_after_workload.saturating_sub(writes_before_workload)
+    };
+    let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);
+    let live_attempted = receipts.len() + ambiguous.len();
+    let live_committed = receipts.len();
+    let post_setup_barriers: Vec<_> = srv_store
+        .barriers()
+        .iter()
+        .filter(|b| b.trace_seq_before_flush > post_setup_trace_seq)
+        .collect();
+
+    if let Some(reason) = early_inconclusive {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "byo_live_canary",
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            0,
+            0,
+            true,
+            false,
+            live_canary_receipt_read,
+            Some(reason),
+            replay_target,
+            start,
+        ));
+    }
+
+    if live_committed == 0 && !live_faults_expected && !cfg.faults.enospc {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "byo_workload",
+            live_attempted,
+            0,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            0,
+            0,
+            true,
+            false,
+            false,
+            Some(format!(
+                "BYO workload_cmd emitted 0 NEMESIS_RECEIPT lines (minimum required: {})",
+                byo.min_receipts
+            )),
+            replay_target,
+            start,
+        ));
+    }
+
+    // Short-circuit ONLY when the service never wrote a single block to `/mnt/data` since mount
+    // (preserving userspace-buffered `sync-off` durability bugs for Phase 2 `post_workload_cut`!).
+    if live_committed > 0 && total_post_mount_writes == 0 {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "byo_workload",
+            live_attempted,
+            live_committed,
+            0,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            0,
+            0,
+            true,
+            false,
+            live_canary_receipt_read,
+            Some(format!(
+                "MisconfiguredDataMount: BYO workload emitted {live_committed} receipts but wrote 0 sectors to the NBD data disk (ensure target data lives under /mnt/data)"
+            )),
+            replay_target,
+            start,
+        ));
+    }
+
+    // Anti-Tautology Part 2: Pre-Workload Blank-Disk Canary (`post_setup_snapshot` + Boot-1 real receipts).
+    // Runs on EVERY BYO run (including `verify-fix`!) whenever at least 1 real receipt was emitted.
+    let canary_expected = !receipts.is_empty();
+    let mut canary_passed = !canary_expected;
+    let mut receipt_read_verified = live_canary_receipt_read;
+
+    if canary_expected {
+        let blank_snap = post_setup_snapshot
+            .take()
+            .unwrap_or_else(|| DurableSnapshot::from_base(base_disk.as_ref().clone()));
+        let canary_dir = work_root.join("blank_disk_canary");
+        std::fs::create_dir_all(&canary_dir)?;
+        let canary_res = evaluate_byo_recovery_candidate(
+            assets,
+            &cfg.service,
+            byo,
+            &resolved_disks,
+            None,
+            cfg.accel,
+            cfg.fs_type,
+            false,
+            cfg.faults.base_seed,
+            &canary_dir,
+            blank_snap,
+            &receipts,
+            &[],
+            "blank_disk_canary",
+        )
+        .await?;
+
+        if !canary_res.receipt_opened {
+            return Ok(finalize_byo_non_failure(
+                cfg,
+                byo,
+                "blank_disk_canary",
+                live_attempted,
+                live_committed,
+                nbd_writes_delta,
+                post_setup_barriers.len(),
+                0,
+                0,
+                srv_store.barriers_dropped(),
+                srv_store.volatile_bytes_evicted(),
+                srv_store.trace_events_dropped(),
+                live_faults_expected,
+                live_faults_injected,
+                false,
+                0,
+                None,
+                0,
+                0,
+                0,
+                true,
+                false,
+                false,
+                Some(
+                    "RECEIPT_NOT_READ: verify_cmd never opened $NEMESIS_RECEIPT during blank-disk canary (inotify IN_OPEN=false)"
+                        .to_string(),
+                ),
+                replay_target,
+                start,
+            ));
+        }
+
+        if canary_res.verify_exit_code == Some(0) {
+            return Ok(finalize_byo_non_failure(
+                cfg,
+                byo,
+                "blank_disk_canary",
+                live_attempted,
+                live_committed,
+                nbd_writes_delta,
+                post_setup_barriers.len(),
+                0,
+                0,
+                srv_store.barriers_dropped(),
+                srv_store.volatile_bytes_evicted(),
+                srv_store.trace_events_dropped(),
+                live_faults_expected,
+                live_faults_injected,
+                false,
+                0,
+                None,
+                0,
+                0,
+                0,
+                true,
+                false,
+                true,
+                Some(format!(
+                    "TAUTOLOGICAL_VERIFY_CMD: verify_cmd exited 0 on pre-workload blank disk (post_setup_snapshot with 0 workload writes) when given {} real receipts",
+                    receipts.len()
+                )),
+                replay_target,
+                start,
+            ));
+        }
+
+        // Blank-disk canary exited 1..=125 AND opened `$NEMESIS_RECEIPT`!
+        let live_ok = if live_faults_injected == 0 && !live_enospc_fired {
+            live_phantom_passed
+        } else {
+            true
+        };
+        canary_passed = live_ok;
+        receipt_read_verified = true;
+    }
+
+    // Phase 2: Build deduplicated post-setup crash candidates from NBD barriers + `post_workload_cut`.
+    struct ByoCrashCandidate {
+        label: String,
+        flush_num: u64,
+        is_torn_4k: bool,
+        is_keep_all: bool,
+        snapshot: DurableSnapshot,
+        pre_amnesia_durable: DurableSnapshot,
+        receipts_at_cut: Vec<ByoReceipt>,
+        ambiguous_at_cut: Vec<ByoReceipt>,
+        barrier_anchor: Option<BarrierAnchor>,
+    }
+
+    let mut candidates: Vec<ByoCrashCandidate> = Vec::new();
+    let mut seen_disks: BTreeSet<(String, usize)> = BTreeSet::new();
+
+    let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+    let mut replay_target_found = false;
+    let mut window_overflowed = false;
+    let mut anchored_window_captured = 0usize;
+
+    let selected_indices = if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
+        let max_win = if rt.max_window_barriers == 0 {
+            MAX_VERIFY_WINDOW_BARRIERS
+        } else {
+            rt.max_window_barriers
+        };
+        let (win, over) = match_barrier_window(
+            &post_setup_barriers,
+            rt.barrier_anchor.as_ref(),
+            None,
+            rt.barrier_flush,
+            max_win,
+        );
+        anchored_window_captured = win.len();
+        window_overflowed = over;
+        replay_target_found = !win.is_empty();
+        win
+    } else {
+        let max_barriers = if cfg.accel.is_tcg() { 2usize } else { 12usize };
+        let mut sel = select_evenly_spaced(post_setup_barriers.len(), max_barriers);
+        if let Some(target_f) = replay_target.and_then(|rt| rt.barrier_flush) {
+            for (pos, b) in post_setup_barriers.iter().enumerate() {
+                if b.flush_epoch_after == target_f {
+                    replay_target_found = true;
+                    if !sel.contains(&pos) {
+                        sel.push(pos);
+                    }
+                }
+            }
+            sel.sort_unstable();
+        }
+        sel
+    };
+
+    if is_verify_fix && window_overflowed {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "verify_fix_window",
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            anchored_window_captured,
+            0,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            Some(format!(
+                "anchored causal barrier window ({anchored_window_captured}) exceeded --max-window-barriers cap; refusing to silently subsample"
+            )),
+            replay_target,
+            start,
+        ));
+    }
+
+    let mut total_volatile_ops_torn = 0usize;
+    let mut window_multipage_ops = 0usize;
+    let mut fua_writes_in_window = 0u64;
+    let mut anchored_window_evaluated = 0usize;
+    let mut marker_ordinals: BTreeMap<String, u64> = BTreeMap::new();
+
+    if cfg.faults.power_cut {
+        for &pos in &selected_indices {
+            let bar = post_setup_barriers[pos];
+            let bar_feat = analyze_barrier(bar);
+            let bar_anchor = Some(BarrierAnchor {
+                op_marker_id: bar.op_marker_id.clone(),
+                barrier_class: Some(bar_feat.class.as_str().to_string()),
+                extent_hash: Some(format!("{:016x}", bar_feat.extent_hash)),
+            });
+            let multipage_cnt = bar
+                .volatile_before_flush
+                .iter()
+                .filter(|op| op.len > 4096)
+                .count();
+            window_multipage_ops = window_multipage_ops.saturating_add(multipage_cnt);
+            if bar.is_fua {
+                fua_writes_in_window = fua_writes_in_window.saturating_add(1);
+            }
+            if is_verify_fix {
+                anchored_window_evaluated += 1;
+            }
+
+            // Strictly slice receipts committed BEFORE this barrier vs in-flight/ambiguous at this barrier.
+            let mut receipts_at_cut = Vec::new();
+            let mut ambiguous_at_cut = Vec::new();
+            for r in &receipts {
+                if r.trace_seq <= bar.trace_seq_before_flush {
+                    receipts_at_cut.push(r.clone());
+                } else if r.trace_before < bar.trace_seq_before_flush {
+                    ambiguous_at_cut.push(r.clone());
+                }
+            }
+            for a in &ambiguous {
+                if a.trace_before < bar.trace_seq_before_flush {
+                    ambiguous_at_cut.push(a.clone());
+                }
+            }
+
+            let want_torn = cfg.faults.torn_4k && !cfg.accel.is_tcg()
+                || replay_target.is_some_and(|rt| rt.require_torn_4k);
+            let want_keep = (cfg.faults.branches_per_barrier >= 3 && !cfg.accel.is_tcg())
+                || replay_target.is_some_and(|rt| rt.require_keep_all);
+
+            let mut policies = vec![CrashPolicy::DropAllUnflushed];
+            if want_torn {
+                policies.push(CrashPolicy::TornWrite4K {
+                    keep_prob_pct: 100,
+                    tear_prob_pct: 100,
+                    pattern: Tear4kPattern::HeadOnly,
+                });
+                policies.push(CrashPolicy::TornWrite4K {
+                    keep_prob_pct: 100,
+                    tear_prob_pct: 100,
+                    pattern: Tear4kPattern::TailOnly,
+                });
+            }
+            if want_keep {
+                policies.push(CrashPolicy::KeepAllUnflushed);
+            }
+            if is_verify_fix {
+                let mut expanded = Vec::new();
+                for p in policies {
+                    for ep in crate::verify_fix::verify_policies(&p, bar) {
+                        if !expanded.contains(&ep) {
+                            expanded.push(ep);
+                        }
+                    }
+                }
+                policies = expanded;
+            }
+
+            let m_key = bar
+                .op_marker_id
+                .clone()
+                .unwrap_or_else(|| format!("unmarked_{}", bar.flush_epoch_after));
+            let local_ord = *marker_ordinals
+                .entry(m_key)
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+
+            for (p_idx, policy) in policies.into_iter().enumerate() {
+                let is_torn = matches!(policy, CrashPolicy::TornWrite4K { .. });
+                let is_keep = matches!(policy, CrashPolicy::KeepAllUnflushed);
+                let seed = crate::verify_fix::shift_invariant_policy_seed(
+                    cfg.faults.base_seed,
+                    bar.op_marker_id.as_deref(),
+                    local_ord,
+                    p_idx,
+                );
+                let out = apply_crash(
+                    &bar.durable_before_flush,
+                    &bar.volatile_before_flush,
+                    &policy,
+                    seed,
+                );
+                total_volatile_ops_torn =
+                    total_volatile_ops_torn.saturating_add(out.volatile_ops_torn);
+                let disk_sha = out.snapshot.disk_sha256();
+                if seen_disks.insert((disk_sha, receipts_at_cut.len())) {
+                    let tag = if is_torn {
+                        format!("torn_{p_idx}")
+                    } else if is_keep {
+                        "keep".to_string()
+                    } else {
+                        format!("drop_{p_idx}")
+                    };
+                    candidates.push(ByoCrashCandidate {
+                        label: format!("barrier_flush_{}_{tag}", bar.flush_epoch_after),
+                        flush_num: bar.flush_epoch_after,
+                        is_torn_4k: is_torn,
+                        is_keep_all: is_keep,
+                        snapshot: out.snapshot,
+                        pre_amnesia_durable: bar.durable_before_flush.clone(),
+                        receipts_at_cut: receipts_at_cut.clone(),
+                        ambiguous_at_cut: ambiguous_at_cut.clone(),
+                        barrier_anchor: bar_anchor.clone(),
+                    });
+                }
+            }
+        }
+
+        // ALWAYS evaluate `post_workload_cut` (DropAllUnflushed after full workload) — even when
+        // 0 barriers were captured — so zero-fsync apps fail cleanly with exit 2 (`VerifyCmdFailed`)!
+        let final_out = apply_crash(
+            srv_store.durable_snapshot(),
+            srv_store.volatile_ops(),
+            &CrashPolicy::DropAllUnflushed,
+            cfg.faults.base_seed,
+        );
+        let final_sha = final_out.snapshot.disk_sha256();
+        if seen_disks.insert((final_sha, receipts.len())) {
+            candidates.push(ByoCrashCandidate {
+                label: "post_workload_cut".to_string(),
+                flush_num: srv_store.flush_epoch(),
+                is_torn_4k: false,
+                is_keep_all: false,
+                snapshot: final_out.snapshot,
+                pre_amnesia_durable: srv_store.durable_snapshot().clone(),
+                receipts_at_cut: receipts.clone(),
+                ambiguous_at_cut: ambiguous.clone(),
+                barrier_anchor: Some(BarrierAnchor {
+                    op_marker_id: Some("post_workload".to_string()),
+                    barrier_class: None,
+                    extent_hash: None,
+                }),
+            });
+        }
+    }
+
+    if let Some(rt) = replay_target {
+        if rt.expect_barrier_phase && !replay_target_found && candidates.is_empty() {
+            return Ok(finalize_byo_non_failure(
+                cfg,
+                byo,
+                "replay_missing_barrier",
+                live_attempted,
+                live_committed,
+                nbd_writes_delta,
+                post_setup_barriers.len(),
+                0,
+                0,
+                srv_store.barriers_dropped(),
+                srv_store.volatile_bytes_evicted(),
+                srv_store.trace_events_dropped(),
+                live_faults_expected,
+                live_faults_injected,
+                rt.require_torn_4k,
+                total_volatile_ops_torn,
+                Some(window_multipage_ops),
+                fua_writes_in_window,
+                anchored_window_captured,
+                anchored_window_evaluated,
+                canary_expected,
+                canary_passed,
+                receipt_read_verified,
+                Some(
+                    "expected failing barrier anchor was not captured during replay — refusing vacuous PASS"
+                        .to_string(),
+                ),
+                replay_target,
+                start,
+            ));
+        }
+    }
+
+    // Execute recovery candidates in parallel KVM pool (or sequential under TCG).
+    let jobs = if cfg.accel.is_tcg() {
+        1
+    } else {
+        cap_jobs_for_memory(cfg.jobs.max(1), cfg.service.memory_mb)
+    };
+    let sem = Arc::new(Semaphore::new(jobs));
+    let mut join_set: JoinSet<Result<(usize, ByoRecoveryOutcome)>> = JoinSet::new();
+    let cand_snapshots: Vec<DurableSnapshot> = candidates.iter().map(|c| c.snapshot.clone()).collect();
+    let cand_pre_durables: Vec<DurableSnapshot> = candidates
+        .iter()
+        .map(|c| c.pre_amnesia_durable.clone())
+        .collect();
+    struct ByoCandidateMeta {
+        label: String,
+        flush_num: u64,
+        is_torn_4k: bool,
+        is_keep_all: bool,
+        receipts_at_cut: Vec<ByoReceipt>,
+        ambiguous_at_cut: Vec<ByoReceipt>,
+        barrier_anchor: Option<BarrierAnchor>,
+    }
+    let cand_meta: Vec<ByoCandidateMeta> = candidates
+        .iter()
+        .map(|c| ByoCandidateMeta {
+            label: c.label.clone(),
+            flush_num: c.flush_num,
+            is_torn_4k: c.is_torn_4k,
+            is_keep_all: c.is_keep_all,
+            receipts_at_cut: c.receipts_at_cut.clone(),
+            ambiguous_at_cut: c.ambiguous_at_cut.clone(),
+            barrier_anchor: c.barrier_anchor.clone(),
+        })
+        .collect();
+
+    let resolved_arc = Arc::new(resolved_disks);
+    let allow_eio_mount = live_faults_expected || live_faults_injected > 0;
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let permit = Arc::clone(&sem).acquire_owned().await?;
+        let assets_c = assets.clone();
+        let svc_c = cfg.service.clone();
+        let byo_c = byo.clone();
+        let disks_c = Arc::clone(&resolved_arc);
+        let sq_c = cfg.sqlite_integrity_check.clone();
+        let accel_c = cfg.accel;
+        let fs_c = cfg.fs_type;
+        let seed_c = cfg.faults.base_seed;
+        let cdir = work_root.join(format!("rec_{idx}"));
+        std::fs::create_dir_all(&cdir)?;
+        join_set.spawn(async move {
+            let _permit = permit;
+            let res = evaluate_byo_recovery_candidate(
+                &assets_c,
+                &svc_c,
+                &byo_c,
+                &disks_c,
+                sq_c.as_deref(),
+                accel_c,
+                fs_c,
+                allow_eio_mount,
+                seed_c,
+                &cdir,
+                cand.snapshot,
+                &cand.receipts_at_cut,
+                &cand.ambiguous_at_cut,
+                &cand.label,
+            )
+            .await?;
+            Ok((idx, res))
+        });
+    }
+
+    let mut evaluated = 0usize;
+    let mut failed = 0usize;
+    let mut first_fail: Option<(usize, Vec<Violation>)> = None;
+
+    while let Some(joined) = join_set.join_next().await {
+        let (idx, outcome) = joined??;
+        evaluated += 1;
+        if !outcome.violations.is_empty() {
+            failed += 1;
+            if first_fail.is_none() || first_fail.as_ref().is_some_and(|(prev, _)| idx < *prev) {
+                first_fail = Some((idx, outcome.violations));
+            }
+        } else if !outcome.receipt_opened {
+            receipt_read_verified = false;
+        }
+    }
+
+    if let Some((idx, viols)) = first_fail {
+        let meta = &cand_meta[idx];
+        let label = &meta.label;
+        let flush_num = meta.flush_num;
+        let is_torn = meta.is_torn_4k;
+        let is_keep = meta.is_keep_all;
+        let cut_receipts = &meta.receipts_at_cut;
+        let cut_amb = &meta.ambiguous_at_cut;
+        let anchor = &meta.barrier_anchor;
+        let mount_failed = viols.iter().any(|v| v.kind == ViolationKind::MountFailure);
+        let fiemap_attr = if !mount_failed && cfg.fs_type == FsType::Ext4 && live_faults_injected > 0
+        {
+            run_forensic_fiemap_attribution(
+                assets,
+                cfg.accel,
+                cfg.fs_type,
+                &cand_snapshots[idx],
+                &cand_pre_durables[idx],
+                live_faults_injected,
+                first_fault_op_seq,
+                mount_end_op_seq,
+            )
+            .await
+        } else {
+            None
+        };
+        let cow_patch = if cand_snapshots[idx].dirty_sector_count() <= 150_000 {
+            CowDiskPatch::from_snapshot(&cand_snapshots[idx]).ok()
+        } else {
+            None
+        };
+        return finalize_byo_failure(
+            cfg,
+            byo,
+            base_disk,
+            cache_dir,
+            &tools_sha256,
+            viols,
+            label,
+            Some(flush_num),
+            anchor.clone(),
+            is_torn,
+            is_keep,
+            cow_patch,
+            cut_receipts,
+            cut_amb,
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            evaluated,
+            failed,
+            post_setup_barriers.len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            fiemap_attr,
+            replay_target,
+            start,
+        );
+    }
+
+    let require_torn = replay_target.is_some_and(|rt| rt.require_torn_4k);
+    Ok(finalize_byo_non_failure(
+        cfg,
+        byo,
+        "byo_sweep",
+        live_attempted,
+        live_committed,
+        nbd_writes_delta,
+        post_setup_barriers.len(),
+        selected_indices.len(),
+        evaluated,
+        srv_store.barriers_dropped(),
+        srv_store.volatile_bytes_evicted(),
+        srv_store.trace_events_dropped(),
+        live_faults_expected,
+        live_faults_injected,
+        require_torn,
+        total_volatile_ops_torn,
+        Some(window_multipage_ops),
+        fua_writes_in_window,
+        anchored_window_captured,
+        anchored_window_evaluated,
+        canary_expected,
+        canary_passed,
+        receipt_read_verified,
+        None,
+        replay_target,
+        start,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_byo_non_failure(
+    cfg: &HttpGateConfig,
+    byo: &ByoWorkloadSpec,
+    phase: &str,
+    live_attempted: usize,
+    live_committed: usize,
+    nbd_writes_delta: u64,
+    barriers_captured: usize,
+    barriers_evaluated: usize,
+    crash_states_evaluated: usize,
+    barriers_dropped: u64,
+    volatile_bytes_evicted: u64,
+    trace_events_dropped: u64,
+    faults_expected: bool,
+    faults_injected: u64,
+    require_torn_ops: bool,
+    volatile_ops_torn: usize,
+    window_multipage_ops: Option<usize>,
+    fua_writes_in_window: u64,
+    anchored_window_captured: usize,
+    anchored_window_evaluated: usize,
+    canary_expected: bool,
+    canary_passed: bool,
+    receipt_read_verified: bool,
+    explicit_inconclusive: Option<String>,
+    replay_target: Option<&HttpReplayTarget>,
+    start: Instant,
+) -> HttpGateReport {
+    let wall_ms = start.elapsed().as_millis() as u64;
+    let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+    let partial_note = match (
+        tcg_partial_coverage_note(cfg.accel, &cfg.faults),
+        replay_target.and_then(|rt| rt.partial_coverage_note_extra.clone()),
+    ) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let cov = CoverageProof {
+        ops_attempted: live_attempted as u64,
+        ops_committed: live_committed as u64,
+        nbd_writes_workload: nbd_writes_delta,
+        barriers_captured,
+        barriers_evaluated,
+        barriers_dropped,
+        volatile_bytes_evicted,
+        trace_events_dropped,
+        crash_states_evaluated,
+        crash_states_failed: 0,
+        faults_expected,
+        faults_injected,
+        freeze_expected: false,
+        frozen_by_barrier: false,
+        torn_required: require_torn_ops,
+        volatile_ops_torn,
+        oracle_budget_exceeded: false,
+        fiemap_quirk: false,
+        partial_coverage_note: partial_note,
+        anchored_window_captured,
+        anchored_window_evaluated,
+        window_multipage_ops,
+        fua_writes_in_window,
+        artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
+        canary_expected,
+        canary_passed,
+        receipt_read_verified,
+        ..Default::default()
+    };
+    let min_committed = (byo.min_receipts as u64)
+        .max(replay_target.and_then(|rt| rt.min_committed_ops).unwrap_or(1));
+    let reqs = CoverageRequirements {
+        min_committed_ops: min_committed,
+        require_nbd_writes: true,
+        min_nbd_writes: byo.min_nbd_writes,
+        min_barriers: byo.min_barriers,
+        require_crash_states_evaluated: cfg.faults.power_cut,
+        require_faults_fired: faults_expected,
+        require_freeze_hit: false,
+        require_torn_ops,
+        require_exhaustive_window: is_verify_fix,
+        require_artifact_changed: is_verify_fix
+            && replay_target.is_some_and(|rt| rt.artifact_changed.is_some()),
+        require_canary_passed: canary_expected,
+        require_receipt_read: canary_expected,
+        ..Default::default()
+    };
+    let (tv, _) = TrialVerdict::finalize(
+        cfg.service.name.clone(),
+        cfg.accel,
+        cfg.fs_type,
+        wall_ms,
+        Some(phase.to_string()),
+        Vec::new(),
+        explicit_inconclusive,
+        cov,
+        &reqs,
+        ArtifactPaths {
+            seed_sha256: replay_target.and_then(|rt| rt.seed_sha256.clone()),
+            config_sha256: replay_target
+                .and_then(|rt| rt.config_sha256.clone())
+                .or_else(|| cfg.config_sha256.clone()),
+            ..Default::default()
+        },
+        None,
+    );
+    if let Some(out_dir) = &cfg.out_dir {
+        let redactor = build_service_redactor(&cfg.service);
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);
+    }
+    let passed = tv.is_pass();
+    let inconclusive_reason = tv.inconclusive_reason.clone();
+    let budget_exceeded = tv.is_inconclusive();
+    HttpGateReport {
+        passed,
+        budget_exceeded,
+        inconclusive_reason,
+        service_name: cfg.service.name.clone(),
+        accel: cfg.accel,
+        live_transfers_attempted: live_attempted,
+        live_transfers_committed: live_committed,
+        crash_states_evaluated,
+        crash_states_failed: 0,
+        barriers_captured,
+        wall_ms,
+        violations: Vec::new(),
+        failure_signature: None,
+        saved_seed: None,
+        has_exact_disk_patch: false,
+        trial_verdict: Some(tv),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_byo_failure(
+    cfg: &HttpGateConfig,
+    byo: &ByoWorkloadSpec,
+    base_disk: &Arc<BaseDisk>,
+    cache_dir: Option<&Path>,
+    tools_sha256: &str,
+    violations: Vec<Violation>,
+    phase: &str,
+    failing_barrier_flush: Option<u64>,
+    barrier_anchor: Option<BarrierAnchor>,
+    failing_policy_torn_4k: bool,
+    failing_policy_keep_all: bool,
+    cow_patch: Option<CowDiskPatch>,
+    cut_receipts: &[ByoReceipt],
+    cut_ambiguous: &[ByoReceipt],
+    live_attempted: usize,
+    live_committed: usize,
+    nbd_writes_delta: u64,
+    evaluated: usize,
+    failed: usize,
+    barriers_captured: usize,
+    barriers_dropped: u64,
+    volatile_bytes_evicted: u64,
+    trace_events_dropped: u64,
+    faults_expected: bool,
+    faults_injected: u64,
+    canary_expected: bool,
+    canary_passed: bool,
+    receipt_read_verified: bool,
+    fiemap_attr: Option<FiemapAttribution>,
+    replay_target: Option<&HttpReplayTarget>,
+    start: Instant,
+) -> Result<HttpGateReport> {
+    let redactor = build_service_redactor(&cfg.service);
+    let scrubbed_violations: Vec<Violation> = violations
+        .into_iter()
+        .map(|v| Violation {
+            kind: v.kind,
+            message: redactor.scrub_untrusted_output(&v.message),
+        })
+        .collect();
+    let mut fiemap_quirk = false;
+    let mut partial_note = tcg_partial_coverage_note(cfg.accel, &cfg.faults);
+    if let Some(attr) = &fiemap_attr {
+        match attr {
+            FiemapAttribution::KernelFsQuirk { reason, .. } => {
+                fiemap_quirk = true;
+                let scrubbed = redactor.scrub_untrusted_output(reason);
+                partial_note = Some(match partial_note {
+                    Some(prev) => format!("{prev}; {scrubbed}"),
+                    None => scrubbed,
+                });
+            }
+            FiemapAttribution::DioreadNolockSuspect { note, .. } => {
+                partial_note = Some(match partial_note {
+                    Some(prev) => format!("{prev}; {note}"),
+                    None => note.clone(),
+                });
+            }
+            FiemapAttribution::ProvenAppBug { .. } => {}
+        }
+    }
+    let mut kinds: Vec<ViolationKind> = scrubbed_violations.iter().map(|v| v.kind).collect();
+    kinds.sort();
+    kinds.dedup();
+    let first_msg = scrubbed_violations
+        .first()
+        .map(|v| v.message.as_str())
+        .unwrap_or("");
+    let sig = HttpFailureSignature {
+        violation_kinds: kinds.clone(),
+        phase: phase.to_string(),
+        failing_barrier_flush,
+        failing_policy_torn_4k,
+        failing_policy_keep_all,
+        digest_sha256: compute_http_digest(&kinds, phase, first_msg),
+        barrier_anchor,
+    };
+
+    let mut saved_seed = None;
+    let mut has_exact_disk_patch = false;
+    let mut exact_patch_path_str = None;
+    let mut trace_jsonl_path_str = None;
+    if let Some(out_dir) = &cfg.out_dir {
+        std::fs::create_dir_all(out_dir)?;
+        let seed_path = out_dir.join("bug.seed");
+        let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
+        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
+        if !tools_sha256.is_empty() {
+            svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+        }
+        let redacted_byo = redact_byo_for_seed(byo, &redactor);
+        let sanitize_rcpt = |r: &ByoReceipt| ByoReceipt {
+            id: redactor.scrub_text(&r.id),
+            payload: redactor.scrub_text(&r.payload),
+            trace_before: r.trace_before,
+            trace_seq: r.trace_seq,
+            op_ordinal: r.op_ordinal,
+        };
+        let exact_disk_byo_receipts: Vec<ByoReceipt> = if patch_name.is_some() {
+            cut_receipts.iter().map(sanitize_rcpt).collect()
+        } else {
+            Vec::new()
+        };
+        let exact_disk_byo_ambiguous: Vec<ByoReceipt> = if patch_name.is_some() {
+            cut_ambiguous.iter().map(sanitize_rcpt).collect()
+        } else {
+            Vec::new()
+        };
+        let mut seed = HttpServiceSeed {
+            schema_version: SCHEMA_VERSION,
+            kind: "http_service_seed".to_string(),
+            nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
+            service: svc_spec,
+            workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
+            webhook: None,
+            byo: Some(redacted_byo),
+            byo_scripts_sha256: cfg.byo_scripts_sha256.clone(),
+            faults: cfg.faults.clone(),
+            sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
+            accel: cfg.accel,
+            base_disk_sha256: base_disk.sha256().to_string(),
+            expected_failure: sig.clone(),
+            post_crash_replay_key: None,
+            exact_disk_patch_file: patch_name.clone(),
+            exact_disk_attempts: Vec::new(),
+            exact_disk_webhook_attempts: Vec::new(),
+            exact_disk_byo_receipts,
+            exact_disk_byo_ambiguous,
+            exact_disk_mock_effects: Vec::new(),
+            needs_env,
+            fs_type: cfg.fs_type,
+            config_sha256: cfg.config_sha256.clone(),
+            workload_sha256: None,
+            live_committed_count: Some(live_committed as u64),
+        };
+        seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
+        let pretty = serde_json::to_string_pretty(&seed)?;
+        let mut encoded = if pretty.len() <= 4800 {
+            pretty
+        } else {
+            serde_json::to_string(&seed)?
+        };
+        if encoded.len() > 5120 {
+            seed.exact_disk_byo_receipts.clear();
+            seed.exact_disk_byo_ambiguous.clear();
+            seed.exact_disk_patch_file = None;
+            encoded = serde_json::to_string(&seed)?;
+        }
+        if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
+            let p_path = out_dir.join(name);
+            std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
+            has_exact_disk_patch = true;
+            exact_patch_path_str = Some(p_path.display().to_string());
+        }
+        std::fs::write(&seed_path, encoded)?;
+        saved_seed = Some(seed_path.display().to_string());
+
+        let trace_path = out_dir.join("trace.jsonl");
+        let mut trace_lines = String::new();
+        for r in cut_receipts {
+            let line = serde_json::json!({
+                "kind": "byo_receipt",
+                "id": redactor.scrub_text(&r.id),
+                "op_ordinal": r.op_ordinal,
+                "trace_seq": r.trace_seq,
+            });
+            trace_lines.push_str(&line.to_string());
+            trace_lines.push('\n');
+        }
+        for a in cut_ambiguous {
+            let line = serde_json::json!({
+                "kind": "byo_ambiguous",
+                "id": redactor.scrub_text(&a.id),
+                "op_ordinal": a.op_ordinal,
+                "trace_seq": a.trace_seq,
+            });
+            trace_lines.push_str(&line.to_string());
+            trace_lines.push('\n');
+        }
+        for v in &scrubbed_violations {
+            let line = serde_json::json!({
+                "kind": "violation",
+                "violation_kind": v.kind,
+                "phase": phase,
+                "message": &v.message,
+            });
+            trace_lines.push_str(&line.to_string());
+            trace_lines.push('\n');
+        }
+        let _ = std::fs::write(&trace_path, trace_lines);
+        trace_jsonl_path_str = Some(trace_path.display().to_string());
+    }
+
+    let saved_seed_sha = saved_seed
+        .as_deref()
+        .and_then(|p| compute_file_sha256(Path::new(p)).ok())
+        .or_else(|| replay_target.and_then(|rt| rt.seed_sha256.clone()));
+    let wall_ms = start.elapsed().as_millis() as u64;
+    let repro_cmd = saved_seed.as_ref().map(|p| {
+        if has_exact_disk_patch {
+            format!("nemesis replay {p} --exact-disk")
+        } else {
+            format!("nemesis replay {p}")
+        }
+    });
+    let verify_fix_cmd = saved_seed
+        .as_ref()
+        .map(|p| format!("nemesis verify-fix {p} --config nemesis.toml --binary <FIXED_BIN>"));
+    let (tv, _) = TrialVerdict::finalize(
+        cfg.service.name.clone(),
+        cfg.accel,
+        cfg.fs_type,
+        wall_ms,
+        Some(phase.to_string()),
+        scrubbed_violations.clone(),
+        None,
+        CoverageProof {
+            ops_attempted: live_attempted as u64,
+            ops_committed: live_committed as u64,
+            nbd_writes_workload: nbd_writes_delta,
+            barriers_captured,
+            barriers_evaluated: evaluated,
+            barriers_dropped,
+            volatile_bytes_evicted,
+            trace_events_dropped,
+            crash_states_evaluated: evaluated,
+            crash_states_failed: failed,
+            faults_expected,
+            faults_injected,
+            freeze_expected: false,
+            frozen_by_barrier: false,
+            torn_required: failing_policy_torn_4k,
+            volatile_ops_torn: 0,
+            oracle_budget_exceeded: false,
+            fiemap_quirk,
+            partial_coverage_note: partial_note,
+            anchored_window_captured: 0,
+            anchored_window_evaluated: 0,
+            window_multipage_ops: None,
+            fua_writes_in_window: 0,
+            artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            ..Default::default()
+        },
+        &CoverageRequirements::default(),
+        ArtifactPaths {
+            bug_seed: saved_seed.clone(),
+            exact_disk_patch: exact_patch_path_str,
+            trace_jsonl: trace_jsonl_path_str,
+            repro_cmd,
+            verify_fix_cmd,
+            seed_sha256: saved_seed_sha,
+            config_sha256: cfg.config_sha256.clone(),
+        },
+        None,
+    );
+    if let Some(out_dir) = &cfg.out_dir {
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);
+    }
+
+    Ok(HttpGateReport {
+        passed: false,
+        budget_exceeded: false,
+        inconclusive_reason: None,
+        service_name: cfg.service.name.clone(),
+        accel: cfg.accel,
+        live_transfers_attempted: live_attempted,
+        live_transfers_committed: live_committed,
+        crash_states_evaluated: evaluated,
+        crash_states_failed: failed,
+        barriers_captured,
+        wall_ms,
+        violations: scrubbed_violations,
+        failure_signature: Some(sig),
+        saved_seed,
+        has_exact_disk_patch,
+        trial_verdict: Some(tv),
+    })
+}

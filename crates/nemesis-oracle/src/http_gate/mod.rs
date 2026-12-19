@@ -45,7 +45,10 @@ use nemesis_nbd::{
     Tear4kPattern,
 };
 use nemesis_net::{NetSwitchConfig, NetSwitchHandle};
-use nemesis_protocol::{ContainerSpec, ContainerVolumeMount, MarkerFence};
+use nemesis_protocol::{
+    CmdStreamEventKind, CommandExecTarget, ContainerSpec, ContainerVolumeMount, GuestMarkerAction,
+    MarkerFence, MockEffectRecord, MockServerSpec,
+};
 use nemesis_search::{analyze_barrier, analyze_volatile_window};
 use nemesis_vm::{ClientOpOutcome, GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::{Deserialize, Serialize};
@@ -60,6 +63,7 @@ use tokio::task::JoinSet;
 mod spec;
 mod topology;
 mod ledger;
+mod byo;
 mod replay;
 mod webhook;
 #[cfg(test)]
@@ -69,4 +73,5 @@ pub use spec::*;
 pub use topology::*;
 pub use ledger::*;
 pub use replay::*;
+use byo::*;
 use webhook::*;

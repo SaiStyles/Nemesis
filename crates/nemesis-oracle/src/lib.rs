@@ -30,9 +30,9 @@ pub use engine::{
 };
 pub use http_gate::{
     cap_jobs_for_memory, replay_http_service_seed, replay_http_service_seed_with_sidecars,
-    run_http_service_gate, verify_fix_http_service_seed, HttpEndpointsSpec, HttpFailureSignature,
-    HttpFaultsSpec, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec, HttpReplayResult,
-    HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
+    run_http_service_gate, verify_fix_http_service_seed, ByoReceipt, ByoWorkloadSpec,
+    HttpEndpointsSpec, HttpFailureSignature, HttpFaultsSpec, HttpGateConfig, HttpGateReport,
+    HttpLedgerWorkloadSpec, HttpReplayResult, HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
 };
 pub use ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerOracleVerdict, LedgerSpec, TransferAttempt,

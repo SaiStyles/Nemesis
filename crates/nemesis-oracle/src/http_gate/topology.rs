@@ -447,6 +447,16 @@ pub(super) fn redact_ledger_workload_for_seed(
     copy
 }
 
+pub(super) fn redact_byo_for_seed(byo: &ByoWorkloadSpec, redactor: &Redactor) -> ByoWorkloadSpec {
+    let mut copy = byo.clone();
+    copy.workload_cmd = redact_args_vec(&copy.workload_cmd);
+    copy.verify_cmd = redact_args_vec(&copy.verify_cmd);
+    let mut dummy = BTreeSet::new();
+    copy.env = redact_env_map_with_keys(&copy.env, &mut dummy);
+    let _ = redactor;
+    copy
+}
+
 pub(super) fn redact_service_for_seed(
     svc: &HttpServiceSpec,
     cache_dir: Option<&Path>,
@@ -463,7 +473,9 @@ pub(super) fn redact_service_for_seed(
     let mut hdr_redacted = BTreeSet::new();
     copy.headers = redact_env_map_with_keys(&copy.headers, &mut hdr_redacted);
     copy.args = redact_args_vec(&copy.args);
-    copy.health = redact_query_string_secrets(&copy.health);
+    if let Some(h) = &copy.health {
+        copy.health = Some(redact_query_string_secrets(h));
+    }
     copy.program = redact_raw_text_secrets(&copy.program);
     if let Some(rc) = &copy.ready_cmd {
         copy.ready_cmd = Some(redact_args_vec(rc));
@@ -515,9 +527,15 @@ pub(super) fn has_redacted_request_fields(
     svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
     wh: Option<&HttpWebhookWorkloadSpec>,
+    byo: Option<&ByoWorkloadSpec>,
 ) -> bool {
     if svc.headers.values().any(|v| v.contains("<REDACTED>")) {
         return true;
+    }
+    if let Some(b) = byo {
+        return b.workload_cmd.iter().any(|a| a.contains("<REDACTED>"))
+            || b.verify_cmd.iter().any(|a| a.contains("<REDACTED>"))
+            || b.env.values().any(|v| v.contains("<REDACTED>"));
     }
     if let Some(w) = wh {
         w.mutate.contains("<REDACTED>")
@@ -543,6 +561,14 @@ pub(super) fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
     for sc in &svc.sidecars {
         if !sc.name.is_empty() && !hosts.contains(&sc.name) {
             hosts.push(sc.name.clone());
+        }
+    }
+    for mk in &svc.mocks {
+        for h in &mk.hosts {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !hosts.iter().any(|x| x == trimmed) {
+                hosts.push(trimmed.to_string());
+            }
         }
     }
     hosts
@@ -602,68 +628,137 @@ pub(super) async fn start_service_stack(
         }
     }
 
-    let (_, health_path) = parse_method_path(&svc.health)?;
     let probe_host = if probe_net_ip { "10.77.0.1" } else { "127.0.0.1" };
-    let ready_addr = format!("{probe_host}:{}", svc.port);
     let app_ready_ms = svc.ready_timeout_ms.unwrap_or(default_app_ms);
 
-    let res = if let Some(slot) = &disks.app_slot {
-        let mut argv = Vec::new();
-        if !svc.program.is_empty() {
-            argv.push(svc.program.clone());
+    if svc.oneshot {
+        // Oneshot CLI / embedded DB target:
+        // - For OCI containers, start PID-1 `idle_init` so overlayfs + `/mnt/data` bind mounts
+        //   remain live for `RunCommand` (`setns`) even on distroless/scratch images!
+        // - For binary/pack targets, skip background daemon launch (invoked directly via `RunCommand`).
+        if let Some(slot) = &disks.app_slot {
+            let spec = ContainerSpec {
+                name: svc.name.clone(),
+                disk_slot: slot.clone(),
+                argv: Vec::new(),
+                env: svc.env.clone(),
+                working_dir: svc.working_dir.clone(),
+                user: svc.user.clone(),
+                volume_mounts: build_container_volume_mounts(&svc.name, &svc.data_mounts),
+                pod_hosts,
+                upper_tmpfs_mb: upper_mb,
+                ready_tcp: None,
+                ready_http_path: None,
+                ready_cmd: None,
+                ready_timeout_ms: app_ready_ms,
+                idle_init: true,
+            };
+            vm.container_start(spec)
+                .await
+                .with_context(|| format!("failed starting oneshot OCI container {}", svc.name))?;
         }
-        argv.extend(svc.args.iter().cloned());
-        let spec = ContainerSpec {
-            name: svc.name.clone(),
-            disk_slot: slot.clone(),
-            argv,
-            env: svc.env.clone(),
-            working_dir: svc.working_dir.clone(),
-            user: svc.user.clone(),
-            volume_mounts: build_container_volume_mounts(&svc.name, &svc.data_mounts),
-            pod_hosts,
-            upper_tmpfs_mb: upper_mb,
-            ready_tcp: Some(ready_addr.clone()),
-            ready_http_path: Some(health_path),
-            ready_cmd: svc.ready_cmd.clone(),
-            ready_timeout_ms: app_ready_ms,
-            idle_init: false,
-        };
-        vm.container_start(spec).await
     } else {
-        vm.service_start(
-            &svc.program,
-            svc.args.clone(),
-            svc.env.clone(),
-            Some(ready_addr.clone()),
-            Some(health_path),
-            app_ready_ms,
-        )
-        .await
-    };
-    res.with_context(|| {
-        format!(
-            "failed to start HTTP service {} (ready_addr={ready_addr}; ensure your app binds 0.0.0.0:{})",
-            svc.name, svc.port
-        )
-    })?;
+        let ready_addr = svc.port.map(|p| format!("{probe_host}:{p}"));
+        let ready_http_path = if ready_addr.is_some() {
+            match svc.health.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(parse_method_path(h)?.1),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let res = if let Some(slot) = &disks.app_slot {
+            let mut argv = Vec::new();
+            if !svc.program.is_empty() {
+                argv.push(svc.program.clone());
+            }
+            argv.extend(svc.args.iter().cloned());
+            let spec = ContainerSpec {
+                name: svc.name.clone(),
+                disk_slot: slot.clone(),
+                argv,
+                env: svc.env.clone(),
+                working_dir: svc.working_dir.clone(),
+                user: svc.user.clone(),
+                volume_mounts: build_container_volume_mounts(&svc.name, &svc.data_mounts),
+                pod_hosts,
+                upper_tmpfs_mb: upper_mb,
+                ready_tcp: ready_addr.clone(),
+                ready_http_path,
+                ready_cmd: svc.ready_cmd.clone(),
+                ready_timeout_ms: app_ready_ms,
+                idle_init: false,
+            };
+            vm.container_start(spec).await
+        } else {
+            vm.service_start(
+                &svc.program,
+                svc.args.clone(),
+                svc.env.clone(),
+                ready_addr.clone(),
+                ready_http_path,
+                app_ready_ms,
+            )
+            .await
+        };
+        res.with_context(|| {
+            format!(
+                "failed to start service {} (ready_addr={ready_addr:?}; ensure your app binds 0.0.0.0:{:?})",
+                svc.name, svc.port
+            )
+        })?;
+    }
+
     if run_setup {
         if let Some(cmd) = svc.setup_cmd.as_ref().filter(|c| !c.is_empty()) {
-            anyhow::ensure!(
-                disks.app_slot.is_some(),
-                "service.setup_cmd requires an OCI container (`image` / `erofs_img`)"
-            );
             let setup_timeout = if accel.is_tcg() { 60_000 } else { 20_000 };
-            let (code, stdout, stderr) = vm
-                .container_exec(&svc.name, cmd.clone(), setup_timeout)
+            let setup_target = if disks.app_slot.is_some() {
+                CommandExecTarget::Container {
+                    name: svc.name.clone(),
+                }
+            } else {
+                CommandExecTarget::Guest
+            };
+            let mut setup_env = svc.env.clone();
+            if svc.oneshot {
+                setup_env.insert("NEMESIS_DATA".to_string(), "/mnt/data".to_string());
+            }
+            if disks.tools_disk.is_some() {
+                setup_env.insert(
+                    "NEMESIS_SCRIPTS".to_string(),
+                    "/mnt/tools/scripts".to_string(),
+                );
+            }
+            let out = vm
+                .run_command_streaming(
+                    setup_target,
+                    cmd.clone(),
+                    setup_env,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    Vec::new(),
+                    setup_timeout,
+                    |_, _| {},
+                )
                 .await
                 .with_context(|| format!("failed to run service.setup_cmd in {}", svc.name))?;
-            if code != 0 {
-                let redactor = build_service_redactor(svc);
-                let out_s = redactor.cap_outcome_reason(&stdout);
-                let err_s = redactor.cap_outcome_reason(&stderr);
+            if out.timed_out {
                 bail!(
-                    "service.setup_cmd exited with code {code} in {} (stdout={out_s:?}, stderr={err_s:?})",
+                    "service.setup_cmd timed out after {setup_timeout}ms in {}",
+                    svc.name
+                );
+            }
+            if out.exit_code != 0 {
+                let redactor = build_service_redactor(svc);
+                let out_s = redactor.cap_outcome_reason(&out.stdout);
+                let err_s = redactor.cap_outcome_reason(&out.stderr);
+                bail!(
+                    "service.setup_cmd exited with code {} in {} (stdout={out_s:?}, stderr={err_s:?})",
+                    out.exit_code,
                     svc.name
                 );
             }

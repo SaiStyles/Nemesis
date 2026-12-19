@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
 use nemesis_oracle::{
-    compute_file_sha256, resolve_confined_rel_path, FsType, HttpEndpointsSpec, HttpFaultsSpec,
-    HttpSidecarSpec, HttpWebhookWorkloadSpec,
+    compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, FsType, HttpEndpointsSpec,
+    HttpFaultsSpec, HttpSidecarSpec, HttpWebhookWorkloadSpec,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,9 +107,13 @@ pub struct TomlService {
     pub ready_cmd: Option<Vec<String>>,
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
-    pub port: u16,
-    #[serde(default = "default_health")]
-    pub health: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub health: Option<String>,
+    /// When true, target is a one-shot CLI / embedded DB (not a persistent network daemon).
+    #[serde(default)]
+    pub oneshot: bool,
     /// Guest RAM in MiB. If omitted: auto-defaults to 256 (binary/pack), 512 (single container), 1024 (with DB sidecar).
     #[serde(default)]
     pub memory_mb: Option<u32>,
@@ -126,10 +130,6 @@ pub struct TomlService {
 pub struct TomlOracle {
     #[serde(default)]
     pub sqlite_integrity_check: Option<String>,
-}
-
-fn default_health() -> String {
-    "GET /healthz".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +173,9 @@ pub struct TomlWorkload {
     /// Optional generic idempotent webhook / CRUD durability workload (`[workload.webhook]`).
     #[serde(default)]
     pub webhook: Option<HttpWebhookWorkloadSpec>,
+    /// Optional zero-hardcoded Bring-Your-Own workload & verifier (`[workload.byo]`).
+    #[serde(default)]
+    pub byo: Option<ByoWorkloadSpec>,
 }
 
 fn default_accounts() -> Vec<String> {
@@ -200,6 +203,7 @@ impl Default for TomlWorkload {
             min_balance: 0,
             http: HttpEndpointsSpec::default(),
             webhook: None,
+            byo: None,
         }
     }
 }
@@ -277,6 +281,7 @@ impl NemesisToml {
                 "name": &s.name,
                 "port": s.port,
                 "health": &s.health,
+                "oneshot": s.oneshot,
                 "args": &s.args,
                 "data_mounts": data_mounts,
                 "setup_cmd": &s.setup_cmd,
@@ -658,6 +663,29 @@ pub fn merge_oci_container_config(
     toml_user: Option<&str>,
     toml_data_mounts: &[String],
 ) -> Result<MergedContainerConfig> {
+    merge_oci_container_config_opts(
+        imported,
+        toml_program,
+        toml_args,
+        toml_env,
+        toml_working_dir,
+        toml_user,
+        toml_data_mounts,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn merge_oci_container_config_opts(
+    imported: &ImportedOciImage,
+    toml_program: Option<&str>,
+    toml_args: &[String],
+    toml_env: &BTreeMap<String, String>,
+    toml_working_dir: Option<&str>,
+    toml_user: Option<&str>,
+    toml_data_mounts: &[String],
+    allow_empty_cmd: bool,
+) -> Result<MergedContainerConfig> {
     // 1. Merge Env (OCI defaults first, explicit TOML overrides win).
     let mut env = BTreeMap::new();
     for kv in &imported.meta.env {
@@ -684,12 +712,17 @@ pub fn merge_oci_container_config(
         let mut full = imported.meta.entrypoint.clone();
         full.extend(imported.meta.cmd.iter().cloned());
         if full.is_empty() {
-            bail!(
-                "OCI image {} has no Entrypoint or Cmd; specify `program` or `args` in nemesis.toml",
-                imported.digest
-            );
+            if allow_empty_cmd {
+                (String::new(), Vec::new())
+            } else {
+                bail!(
+                    "OCI image {} has no Entrypoint or Cmd; specify `program` or `args` in nemesis.toml",
+                    imported.digest
+                );
+            }
+        } else {
+            (full[0].clone(), full[1..].to_vec())
         }
-        (full[0].clone(), full[1..].to_vec())
     };
 
     // 3. Working dir & User.
@@ -1015,6 +1048,115 @@ pub fn build_single_binary_pack(
     })?;
     fs::set_permissions(&dst, Permissions::from_mode(0o755))?;
     build_tools_pack(cache_dir, &stage, out_img, size_mb)
+}
+
+/// Compute a deterministic, cross-host content SHA-256 over a directory tree (sorted relative paths,
+/// executable bit, file bytes / symlink target; rejects symlinks escaping `root` and special files).
+/// Used to anti-cheat lock `[workload.byo].scripts_dir` into `byo_scripts_sha256`.
+pub fn compute_dir_content_sha256(root: &Path) -> Result<String> {
+    if !root.is_dir() {
+        bail!("scripts_dir does not exist or is not a directory: {}", root.display());
+    }
+    let mut hasher = Sha256::new();
+    hash_dir_recursive(root, "", 0, &mut hasher)?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn hash_dir_recursive(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    hasher: &mut Sha256,
+) -> Result<()> {
+    if depth > MAX_PACK_DEPTH {
+        bail!("scripts_dir nesting exceeded {MAX_PACK_DEPTH} at {}", dir.display());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        let ft = meta.file_type();
+        let name = entry.file_name();
+        let name_str = name.to_str().ok_or_else(|| {
+            anyhow::anyhow!("non-UTF-8 filename in scripts_dir: {}", p.display())
+        })?;
+        let rel = if rel_prefix.is_empty() {
+            format!("/{name_str}")
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if ft.is_dir() {
+            hasher.update(b"D:");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\n");
+            hash_dir_recursive(&p, &rel, depth + 1, hasher)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&p)?;
+            validate_pack_symlink(&rel, rel_prefix, &target)?;
+            hasher.update(b"L:");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"->");
+            hasher.update(target.as_os_str().as_bytes());
+            hasher.update(b"\n");
+        } else if ft.is_file() {
+            let is_exec = (meta.permissions().mode() & 0o100) != 0;
+            let bytes = fs::read(&p)?;
+            hasher.update(if is_exec { b"X:" } else { b"F:" });
+            hasher.update(rel.as_bytes());
+            hasher.update(b":");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+            hasher.update(b"\n");
+        } else {
+            bail!("unsupported special file in scripts_dir: {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// Stage optional `binary_path` (`bin/app`), optional `pack_dir`, and/or optional `[workload.byo].scripts_dir`
+/// (`scripts/`) into one deterministic read-only `tools.img`, returning `(out_img, tools_sha256, scripts_sha256, size_mb)`.
+pub fn build_service_and_scripts_pack(
+    cache_dir: &Path,
+    binary_path: Option<&Path>,
+    pack_dir: Option<&Path>,
+    scripts_dir: Option<&Path>,
+    out_img: &Path,
+    size_mb: Option<u64>,
+) -> Result<(PathBuf, String, Option<String>, u64)> {
+    let stage = create_private_temp_dir("svc-scripts-stage")?;
+    let _stage_guard = DirCleanupGuard(stage.clone());
+    let mut dummy = Vec::new();
+    if let Some(pdir) = pack_dir {
+        copy_dir_normalized(pdir, &stage, "", 0, &mut dummy)?;
+    }
+    if let Some(bpath) = binary_path {
+        if !bpath.is_file() {
+            bail!("service binary not found: {}", bpath.display());
+        }
+        let bin_dir = stage.join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        let dst = bin_dir.join("app");
+        fs::copy(bpath, &dst)?;
+        fs::set_permissions(&dst, Permissions::from_mode(0o755))?;
+    }
+    let scripts_sha = if let Some(sdir) = scripts_dir {
+        let sha = compute_dir_content_sha256(sdir)?;
+        let dst_scripts = stage.join("scripts");
+        copy_dir_normalized(sdir, &dst_scripts, "", 0, &mut dummy)?;
+        Some(sha)
+    } else {
+        None
+    };
+    let (img, tools_sha, mb) = build_tools_pack(cache_dir, &stage, out_img, size_mb)?;
+    Ok((img, tools_sha, scripts_sha, mb))
 }
 
 /// Expand `${VAR_NAME}` placeholders in header or config values using the host environment.

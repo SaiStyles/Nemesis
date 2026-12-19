@@ -1288,8 +1288,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 seed.schema_version
             );
             println!(
-                "Service:          {} (program={}, port={}, mem={}MiB)",
-                seed.service.name, seed.service.program, seed.service.port, seed.service.memory_mb
+                "Service:          {} (program={}, port={:?}, oneshot={}, mem={}MiB)",
+                seed.service.name,
+                seed.service.program,
+                seed.service.port,
+                seed.service.oneshot,
+                seed.service.memory_mb
             );
             if let Some(erofs) = &seed.service.erofs_img {
                 println!(
@@ -1308,7 +1312,15 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     .collect();
                 println!("Sidecars:         {:?}", sc_names);
             }
-            if let Some(wh) = &seed.webhook {
+            if let Some(byo) = &seed.byo {
+                println!(
+                    "BYO Workload:     exec_in={:?} workload_cmd={:?} verify_cmd={:?}",
+                    byo.exec_in, byo.workload_cmd, byo.verify_cmd
+                );
+                if let Some(ssha) = &seed.byo_scripts_sha256 {
+                    println!("BYO Scripts SHA:  {ssha}");
+                }
+            } else if let Some(wh) = &seed.webhook {
                 println!(
                     "Webhook Workload: ops={} mutate={:?} list={:?} match_field={:?}",
                     seed.workload.ops, wh.mutate, wh.list, wh.match_field
@@ -1349,12 +1361,14 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 println!("Post-Crash Retry: {rk}");
             }
             if let Some(cow) = &seed.exact_disk_patch_file {
-                let n_att = if !seed.exact_disk_webhook_attempts.is_empty() {
+                let n_att = if !seed.exact_disk_byo_receipts.is_empty() {
+                    seed.exact_disk_byo_receipts.len()
+                } else if !seed.exact_disk_webhook_attempts.is_empty() {
                     seed.exact_disk_webhook_attempts.len()
                 } else {
                     seed.exact_disk_attempts.len()
                 };
-                println!("Exact Disk Patch: {cow} ({n_att} attempts)");
+                println!("Exact Disk Patch: {cow} ({n_att} attempts/receipts)");
             }
             return Ok(());
         }
@@ -2624,7 +2638,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     } else {
                         Some(imported.meta.user.as_str())
                     };
-                    let merged = pack::merge_oci_container_config(
+                    let merged = pack::merge_oci_container_config_opts(
                         &imported,
                         Some(&program),
                         &args,
@@ -2632,6 +2646,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         wd_override,
                         user_override,
                         &svc.data_mounts,
+                        svc.oneshot,
                     )?;
                     svc.erofs_img = Some(merged.erofs_img);
                     svc.erofs_sha256 = Some(merged.erofs_sha256);
@@ -2947,34 +2962,68 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     None
                 }
             });
-            let expected_config_sha256 = if let Some(cfg_p) = &config_path_opt {
-                let raw_cfg = match fs::read_to_string(cfg_p) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return fail_harness(
-                            format!("failed reading --config {}: {e}", cfg_p.display()),
-                            &verify_redactor,
-                        );
-                    }
+            let (expected_config_sha256, byo_scripts_dir_opt, expected_byo_scripts_sha256) =
+                if let Some(cfg_p) = &config_path_opt {
+                    let raw_cfg = match fs::read_to_string(cfg_p) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return fail_harness(
+                                format!("failed reading --config {}: {e}", cfg_p.display()),
+                                &verify_redactor,
+                            );
+                        }
+                    };
+                    let parsed_cfg: pack::NemesisToml = match toml::from_str(&raw_cfg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return fail_harness(
+                                format!("invalid TOML in --config {}: {e}", cfg_p.display()),
+                                &verify_redactor,
+                            );
+                        }
+                    };
+                    let cfg_sha = match parsed_cfg.compute_canonical_config_sha256() {
+                        Ok(sha) => Some(sha),
+                        Err(e) => {
+                            return fail_harness(
+                                format!("config hash error: {e:#}"),
+                                &verify_redactor,
+                            )
+                        }
+                    };
+                    let cfg_parent = cfg_p.parent().unwrap_or_else(|| Path::new("."));
+                    let (sdir_opt, ssha_opt) = if let Some(rel_sdir) = parsed_cfg
+                        .workload
+                        .byo
+                        .as_ref()
+                        .and_then(|b| b.scripts_dir.as_deref())
+                    {
+                        let sdir = match resolve_confined_rel_path(cfg_parent, rel_sdir) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return fail_harness(
+                                    format!("invalid [workload.byo].scripts_dir: {e:#}"),
+                                    &verify_redactor,
+                                );
+                            }
+                        };
+                        let ssha = match pack::compute_dir_content_sha256(&sdir) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                return fail_harness(
+                                    format!("failed hashing [workload.byo].scripts_dir: {e:#}"),
+                                    &verify_redactor,
+                                );
+                            }
+                        };
+                        (Some(sdir), Some(ssha))
+                    } else {
+                        (None, None)
+                    };
+                    (cfg_sha, sdir_opt, ssha_opt)
+                } else {
+                    (None, None, None)
                 };
-                let parsed_cfg: pack::NemesisToml = match toml::from_str(&raw_cfg) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return fail_harness(
-                            format!("invalid TOML in --config {}: {e}", cfg_p.display()),
-                            &verify_redactor,
-                        );
-                    }
-                };
-                match parsed_cfg.compute_canonical_config_sha256() {
-                    Ok(sha) => Some(sha),
-                    Err(e) => {
-                        return fail_harness(format!("config hash error: {e:#}"), &verify_redactor)
-                    }
-                }
-            } else {
-                None
-            };
 
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
@@ -3021,8 +3070,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                     let tmp_dir = pack::create_private_temp_dir("verify-fix-bin")?;
                     let tools_out = tmp_dir.join("override.tools.img");
-                    let (tp, sha, _) =
-                        pack::build_single_binary_pack(&cache_dir, bin_path, &tools_out, None)?;
+                    let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                        &cache_dir,
+                        Some(bin_path),
+                        None,
+                        byo_scripts_dir_opt.as_deref(),
+                        &tools_out,
+                        None,
+                    )?;
                     tmp_override_dir = Some(tmp_dir);
                     let mut svc = parsed_seed.service.clone();
                     svc.tools_img = tp.to_string_lossy().into_owned();
@@ -3032,7 +3087,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 } else if let Some(pdir) = &pack_dir {
                     let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
                     let tools_out = tmp_dir.join("override.tools.img");
-                    let (_, sha, _) = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                    let (_, sha, _, _) = pack::build_service_and_scripts_pack(
+                        &cache_dir,
+                        None,
+                        Some(pdir),
+                        byo_scripts_dir_opt.as_deref(),
+                        &tools_out,
+                        None,
+                    )?;
                     tmp_override_dir = Some(tmp_dir);
                     let mut svc = parsed_seed.service.clone();
                     svc.tools_img = tools_out.to_string_lossy().into_owned();
@@ -3079,7 +3141,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     } else {
                         Some(imported.meta.user.as_str())
                     };
-                    let merged = pack::merge_oci_container_config(
+                    let merged = pack::merge_oci_container_config_opts(
                         &imported,
                         Some(&program),
                         &args,
@@ -3087,6 +3149,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         wd_override,
                         user_override,
                         &svc.data_mounts,
+                        svc.oneshot,
                     )?;
                     svc.erofs_img = Some(merged.erofs_img);
                     svc.erofs_sha256 = Some(merged.erofs_sha256);
@@ -3129,6 +3192,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     max_window_barriers,
                     expect_seed_sha256: expect_seed_sha256.clone(),
                     expected_config_sha256,
+                    expected_byo_scripts_sha256,
                     target_override: None,
                     allow_env_fix,
                     out_dir: out_dir.clone(),
@@ -3248,6 +3312,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     max_window_barriers,
                     expect_seed_sha256,
                     expected_config_sha256,
+                    expected_byo_scripts_sha256: None,
                     target_override,
                     allow_env_fix,
                     out_dir: out_dir.clone(),
@@ -3446,7 +3511,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         );
                     }
                 }
-                anyhow::ensure!(svc_toml.port > 0, "[service].port must be > 0");
+                anyhow::ensure!(
+                    svc_toml.port.is_none_or(|p| p > 0),
+                    "[service].port must be > 0"
+                );
                 anyhow::ensure!(cfg_toml.workload.ops > 0, "[workload].ops must be >= 1");
                 anyhow::ensure!(
                     cfg_toml.faults.branches_per_barrier > 0,
@@ -3510,6 +3578,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                 }
 
+                if cfg_toml.workload.webhook.is_some() && cfg_toml.workload.byo.is_some() {
+                    bail!("[workload.webhook] and [workload.byo] are mutually exclusive");
+                }
+                if cfg_toml.workload.byo.is_none() && svc_toml.port.is_none() {
+                    bail!(
+                        "[service].port is required for ledger/webhook workloads (only [workload.byo] allows omitting port)"
+                    );
+                }
+                if cfg_toml.workload.byo.is_none() && svc_toml.oneshot {
+                    bail!("[service].oneshot = true is only supported with [workload.byo]");
+                }
+                let byo_scripts_dir_host = if let Some(rel_sdir) = cfg_toml
+                    .workload
+                    .byo
+                    .as_ref()
+                    .and_then(|b| b.scripts_dir.as_deref())
+                {
+                    Some(resolve_confined_rel_path(cfg_dir, rel_sdir)?)
+                } else {
+                    None
+                };
+
                 let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)
                     .with_context(|| {
                         format!(
@@ -3518,13 +3608,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         )
                     })?;
                 let mut is_container_service = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
-                let service_spec = match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
+                let (service_spec, byo_scripts_sha256) = match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
                     (Some(bin_rel), None, None) => {
                         let bin_path = resolve_confined_rel_path(cfg_dir, bin_rel)?;
                         dx::assert_binary_microvm_compatible(&bin_path)?;
-                        let (tp, sha, _) = pack::build_single_binary_pack(
+                        let (tp, sha, scripts_sha, _) = pack::build_service_and_scripts_pack(
                             &cache_dir,
-                            &bin_path,
+                            Some(&bin_path),
+                            None,
+                            byo_scripts_dir_host.as_deref(),
                             &tools_out,
                             svc_toml.size_mb,
                         )?;
@@ -3535,7 +3627,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         } else {
                             256
                         });
-                        HttpServiceSpec {
+                        let spec = HttpServiceSpec {
                             name: svc_toml.name.clone(),
                             tools_img: tp.to_string_lossy().into_owned(),
                             tools_sha256: Some(sha),
@@ -3543,9 +3635,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             args: svc_toml.args,
                             env: svc_toml.env,
                             port: svc_toml.port,
-                            health: svc_toml.health,
+                            health: svc_toml.health.or_else(|| {
+                                if cfg_toml.workload.byo.is_none() {
+                                    Some("GET /healthz".to_string())
+                                } else {
+                                    None
+                                }
+                            }),
+                            oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
+                            mocks: Vec::new(),
                             erofs_img: None,
                             erofs_sha256: None,
                             working_dir: String::new(),
@@ -3555,7 +3655,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
-                        }
+                        };
+                        (spec, scripts_sha)
                     }
                     (None, Some(dir_rel), None) => {
                         let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
@@ -3575,9 +3676,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                 }
                             }
                         }
-                        let (tp, sha, _) = pack::build_tools_pack(
+                        let (tp, sha, scripts_sha, _) = pack::build_service_and_scripts_pack(
                             &cache_dir,
-                            &pack_src,
+                            None,
+                            Some(&pack_src),
+                            byo_scripts_dir_host.as_deref(),
                             &tools_out,
                             svc_toml.size_mb,
                         )?;
@@ -3588,7 +3691,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         } else {
                             256
                         });
-                        HttpServiceSpec {
+                        let spec = HttpServiceSpec {
                             name: svc_toml.name.clone(),
                             tools_img: tp.to_string_lossy().into_owned(),
                             tools_sha256: Some(sha),
@@ -3596,9 +3699,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             args: svc_toml.args,
                             env: svc_toml.env,
                             port: svc_toml.port,
-                            health: svc_toml.health,
+                            health: svc_toml.health.or_else(|| {
+                                if cfg_toml.workload.byo.is_none() {
+                                    Some("GET /healthz".to_string())
+                                } else {
+                                    None
+                                }
+                            }),
+                            oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
+                            mocks: Vec::new(),
                             erofs_img: None,
                             erofs_sha256: None,
                             working_dir: String::new(),
@@ -3608,7 +3719,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
-                        }
+                        };
+                        (spec, scripts_sha)
                     }
                     (None, None, Some(img_spec)) => {
                         is_container_service = true;
@@ -3616,7 +3728,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             .with_context(|| {
                                 format!("failed resolving OCI image for [service] {:?}", svc_toml.name)
                             })?;
-                        let merged = pack::merge_oci_container_config(
+                        let merged = pack::merge_oci_container_config_opts(
                             &imported,
                             svc_toml.program.as_deref(),
                             &svc_toml.args,
@@ -3624,26 +3736,49 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             svc_toml.working_dir.as_deref(),
                             svc_toml.user.as_deref(),
                             &svc_toml.data_mounts,
+                            svc_toml.oneshot,
                         )?;
                         if pack::is_db_container_merged(&svc_toml.name, Some(img_spec), &merged) {
                             needs_large_disk = true;
                         }
+                        let (tools_img_str, tools_sha_opt, scripts_sha) =
+                            if let Some(sdir) = byo_scripts_dir_host.as_deref() {
+                                let (tp, tsha, ssha, _) = pack::build_service_and_scripts_pack(
+                                    &cache_dir,
+                                    None,
+                                    None,
+                                    Some(sdir),
+                                    &tools_out,
+                                    svc_toml.size_mb,
+                                )?;
+                                (tp.to_string_lossy().into_owned(), Some(tsha), ssha)
+                            } else {
+                                (String::new(), None, None)
+                            };
                         let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
                             1024
                         } else {
                             512
                         });
-                        HttpServiceSpec {
+                        let spec = HttpServiceSpec {
                             name: svc_toml.name.clone(),
-                            tools_img: String::new(),
-                            tools_sha256: None,
+                            tools_img: tools_img_str,
+                            tools_sha256: tools_sha_opt,
                             program: merged.program,
                             args: merged.args,
                             env: merged.env,
                             port: svc_toml.port,
-                            health: svc_toml.health,
+                            health: svc_toml.health.or_else(|| {
+                                if cfg_toml.workload.byo.is_none() {
+                                    Some("GET /healthz".to_string())
+                                } else {
+                                    None
+                                }
+                            }),
+                            oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
                             sidecars: resolved_sidecars,
+                            mocks: Vec::new(),
                             erofs_img: Some(merged.erofs_img),
                             erofs_sha256: Some(merged.erofs_sha256),
                             working_dir: merged.working_dir,
@@ -3653,7 +3788,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
-                        }
+                        };
+                        (spec, scripts_sha)
                     }
                     _ => bail!("[service] must set exactly one of `binary`, `pack_dir`, or `image`"),
                 };
@@ -3781,6 +3917,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         http: cfg_toml.workload.http,
                     },
                     webhook: cfg_toml.workload.webhook,
+                    byo: cfg_toml.workload.byo,
+                    byo_scripts_sha256,
                     faults: cfg_toml.faults,
                     sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
                     accel: gate_accel,

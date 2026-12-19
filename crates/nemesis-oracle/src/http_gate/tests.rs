@@ -109,10 +109,12 @@ fn sqlite_path_translation_uses_longest_prefix_with_slash_boundary() {
         program: "python3".into(),
         args: Vec::new(),
         env: BTreeMap::new(),
-        port: 8080,
-        health: "GET /healthz".into(),
+        port: Some(8080),
+        health: Some("GET /healthz".into()),
+        oneshot: false,
         memory_mb: 512,
         sidecars: Vec::new(),
+        mocks: Vec::new(),
         erofs_img: Some("/tmp/app.erofs".into()),
         erofs_sha256: None,
         working_dir: "/app".into(),
@@ -157,4 +159,158 @@ fn http_failure_signature_persists_torn_4k_and_keep_all_with_backcompat() {
     let decoded: HttpFailureSignature = serde_json::from_str(&encoded).unwrap();
     assert!(decoded.failing_policy_torn_4k);
     assert!(!decoded.failing_policy_keep_all);
+}
+
+#[test]
+fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
+    // 1. CausalTarget::Byo parsing
+    assert_eq!(parse_op_marker_id("byo_op:3"), CausalTarget::Byo(3));
+    assert_eq!(
+        parse_op_marker_id("after_byo_op:3"),
+        CausalTarget::AfterByo(3)
+    );
+
+    // 2. Sealed TrialVerdict rejects TAUTOLOGICAL_VERIFY_CMD & RECEIPT_NOT_READ
+    let base_cov = CoverageProof {
+        ops_attempted: 4,
+        ops_committed: 4,
+        nbd_writes_workload: 12,
+        barriers_captured: 2,
+        barriers_evaluated: 2,
+        crash_states_evaluated: 3,
+        canary_expected: true,
+        canary_passed: false,
+        receipt_read_verified: true,
+        ..Default::default()
+    };
+    let reqs = CoverageRequirements {
+        min_committed_ops: 1,
+        require_nbd_writes: true,
+        min_nbd_writes: 1,
+        min_barriers: 1,
+        require_crash_states_evaluated: true,
+        require_canary_passed: true,
+        require_receipt_read: true,
+        ..Default::default()
+    };
+    let (v_taut, p1) = TrialVerdict::finalize(
+        "byo-svc",
+        VmAccel::Kvm,
+        FsType::Ext4,
+        500,
+        Some("blank_disk_canary".into()),
+        vec![],
+        None,
+        base_cov.clone(),
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    assert!(p1.is_none());
+    assert_eq!(v_taut.exit_code, 3);
+    assert!(v_taut
+        .inconclusive_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("TAUTOLOGICAL_VERIFY_CMD"));
+
+    let mut unread_cov = base_cov;
+    unread_cov.canary_passed = true;
+    unread_cov.receipt_read_verified = false;
+    let (v_unread, p2) = TrialVerdict::finalize(
+        "byo-svc",
+        VmAccel::Kvm,
+        FsType::Ext4,
+        500,
+        Some("byo_sweep".into()),
+        vec![],
+        None,
+        unread_cov,
+        &reqs,
+        ArtifactPaths::default(),
+        None,
+    );
+    assert!(p2.is_none());
+    assert_eq!(v_unread.exit_code, 3);
+    assert!(v_unread
+        .inconclusive_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("RECEIPT_NOT_READ"));
+
+    // 3. HttpServiceSeed::compute_workload_sha256 locks byo_scripts_sha256 & oneshot
+    let mut seed = HttpServiceSeed {
+        schema_version: SCHEMA_VERSION,
+        kind: "http_service_seed".into(),
+        nemesis_version: "0.4.0".into(),
+        service: HttpServiceSpec {
+            name: "cli-db".into(),
+            tools_img: "tools.img".into(),
+            tools_sha256: Some("a".repeat(64)),
+            program: String::new(),
+            args: vec![],
+            env: BTreeMap::new(),
+            port: None,
+            health: None,
+            oneshot: true,
+            memory_mb: 256,
+            sidecars: vec![],
+            mocks: vec![],
+            erofs_img: None,
+            erofs_sha256: None,
+            working_dir: String::new(),
+            user: String::new(),
+            data_mounts: vec![],
+            ready_cmd: None,
+            ready_timeout_ms: None,
+            headers: BTreeMap::new(),
+            setup_cmd: None,
+        },
+        workload: HttpLedgerWorkloadSpec::default(),
+        webhook: None,
+        byo: Some(ByoWorkloadSpec {
+            workload_cmd: vec!["/mnt/tools/scripts/workload.sh".into()],
+            verify_cmd: vec!["/mnt/tools/scripts/verify.sh".into()],
+            exec_in: "guest".into(),
+            scripts_dir: Some("./scripts".into()),
+            min_receipts: 1,
+            min_nbd_writes: 1,
+            min_barriers: 1,
+            pre_crash_verify: true,
+            workload_timeout_ms: 30_000,
+            verify_timeout_ms: 15_000,
+            env: BTreeMap::new(),
+        }),
+        byo_scripts_sha256: Some("1".repeat(64)),
+        faults: HttpFaultsSpec::default(),
+        sqlite_integrity_check: None,
+        accel: VmAccel::Kvm,
+        base_disk_sha256: "b".repeat(64),
+        expected_failure: HttpFailureSignature {
+            violation_kinds: vec![ViolationKind::VerifyCmdFailed],
+            phase: "post_workload_cut".into(),
+            failing_barrier_flush: None,
+            failing_policy_torn_4k: false,
+            failing_policy_keep_all: false,
+            digest_sha256: "c".repeat(64),
+            barrier_anchor: None,
+        },
+        post_crash_replay_key: None,
+        exact_disk_patch_file: None,
+        exact_disk_attempts: vec![],
+        exact_disk_webhook_attempts: vec![],
+        exact_disk_byo_receipts: vec![],
+        exact_disk_byo_ambiguous: vec![],
+        exact_disk_mock_effects: vec![],
+        needs_env: vec![],
+        fs_type: FsType::Ext4,
+        config_sha256: None,
+        workload_sha256: None,
+        live_committed_count: Some(3),
+    };
+    let h1 = seed.compute_workload_sha256().unwrap();
+    seed.workload_sha256 = Some(h1);
+    assert!(seed.validate_workload_hash().is_ok());
+    seed.byo_scripts_sha256 = Some("2".repeat(64));
+    assert!(seed.validate_workload_hash().is_err());
 }

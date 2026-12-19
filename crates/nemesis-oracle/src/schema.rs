@@ -39,6 +39,8 @@ pub enum CausalTarget {
     AfterTx(usize),
     Wh(usize),
     AfterWh(usize),
+    Byo(usize),
+    AfterByo(usize),
     PostWorkload,
     Other(String),
 }
@@ -98,6 +100,16 @@ pub fn parse_op_marker_id(id: &str) -> CausalTarget {
     if let Some(rest) = id.strip_prefix("after_wh:") {
         if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
             return CausalTarget::AfterWh(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("byo_op:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::Byo(n);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("after_byo_op:") {
+        if let Ok(n) = rest.split(':').next().unwrap_or("").parse::<usize>() {
+            return CausalTarget::AfterByo(n);
         }
     }
     CausalTarget::Other(id.to_string())

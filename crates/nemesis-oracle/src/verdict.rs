@@ -90,12 +90,34 @@ pub struct CoverageProof {
     /// Whether the candidate artifact SHA-256 differs from the failing seed (`Some(false)` = identical binary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_changed: Option<bool>,
+    /// Whether a BYO Anti-Tautology Blank-Disk / Phantom-Receipt Canary was required on this run.
+    #[serde(default)]
+    pub canary_expected: bool,
+    /// Whether the BYO Anti-Tautology Canary passed (blank disk + phantom receipt rejected).
+    #[serde(default)]
+    pub canary_passed: bool,
+    /// Whether `verify_cmd` actually opened `$NEMESIS_RECEIPT` (`inotify IN_OPEN`).
+    #[serde(default)]
+    pub receipt_read_verified: bool,
+    /// Total requests received by declarative `[[service.mocks]]` servers during workload.
+    #[serde(default)]
+    pub mock_requests_total: u64,
+    /// Total fault rules fired by declarative `[[service.mocks]]` servers during workload.
+    #[serde(default)]
+    pub mock_faults_fired: u64,
+    /// Number of mock effect records dropped past the 4096-entry log cap.
+    #[serde(default)]
+    pub mock_log_dropped: u64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CoverageRequirements {
     pub min_committed_ops: u64,
     pub require_nbd_writes: bool,
+    /// Optional higher floor on workload NBD writes (defaults to 1 when `require_nbd_writes` is true).
+    pub min_nbd_writes: u64,
+    /// Optional minimum NBD pre-flush barriers required for `Pass`.
+    pub min_barriers: usize,
     pub require_crash_states_evaluated: bool,
     pub require_faults_fired: bool,
     pub require_freeze_hit: bool,
@@ -104,6 +126,14 @@ pub struct CoverageRequirements {
     pub require_exhaustive_window: bool,
     /// Refuse flaky `Pass` when `artifact_changed == Some(false)` (identical binary SHA-256).
     pub require_artifact_changed: bool,
+    /// Require BYO Anti-Tautology Blank-Disk + Phantom-Receipt Canaries to pass.
+    pub require_canary_passed: bool,
+    /// Require `verify_cmd` to have opened `$NEMESIS_RECEIPT` (`inotify IN_OPEN`).
+    pub require_receipt_read: bool,
+    /// Require configured `[[service.mocks]]` servers to have received at least 1 request.
+    pub require_mock_exercised: bool,
+    /// Require configured `[[service.mocks]]` fault rules to have fired at least once.
+    pub require_mock_faults_fired: bool,
     /// Optional `(seed_accel, replay_accel, phase_label)` parity check refusing silent KVM↔TCG downgrades.
     pub accel_parity: Option<(VmAccel, VmAccel, String)>,
 }
@@ -454,11 +484,50 @@ fn check_preconditions(cov: &CoverageProof, reqs: &CoverageRequirements) -> Opti
             cov.ops_committed, reqs.min_committed_ops
         ));
     }
-    if reqs.require_nbd_writes && cov.nbd_writes_workload == 0 {
+    if reqs.require_nbd_writes {
+        let floor = reqs.min_nbd_writes.max(1);
+        if cov.nbd_writes_workload < floor {
+            return Some(format!(
+                "MisconfiguredDataMount: service committed {} ops but wrote only {}/{} required NBD writes to the data disk (ensure data lives under /mnt/data)",
+                cov.ops_committed, cov.nbd_writes_workload, floor
+            ));
+        }
+    }
+    if reqs.min_barriers > 0 && cov.barriers_captured < reqs.min_barriers {
         return Some(format!(
-            "MisconfiguredDataMount: service committed {} ops but wrote 0 sectors to the NBD data disk (ensure data lives under /mnt/data)",
-            cov.ops_committed
+            "only {}/{} minimum NBD pre-flush barriers captured during workload (target may never call fsync/fdatasync)",
+            cov.barriers_captured, reqs.min_barriers
         ));
+    }
+    if reqs.require_canary_passed && cov.canary_expected && !cov.canary_passed {
+        return Some(
+            "TAUTOLOGICAL_VERIFY_CMD: anti-tautology blank-disk or phantom-receipt canary did not pass"
+                .to_string(),
+        );
+    }
+    if reqs.require_receipt_read && !cov.receipt_read_verified {
+        return Some(
+            "RECEIPT_NOT_READ: verify_cmd never opened $NEMESIS_RECEIPT (inotify IN_OPEN=false)"
+                .to_string(),
+        );
+    }
+    if cov.mock_log_dropped > 0 {
+        return Some(format!(
+            "MOCK_LOG_OVERFLOW: {} mock effect records were dropped past the 4096-entry cap",
+            cov.mock_log_dropped
+        ));
+    }
+    if reqs.require_mock_exercised && cov.mock_requests_total == 0 {
+        return Some(
+            "MOCK_UNUSED: [[service.mocks]] configured but received 0 requests during workload"
+                .to_string(),
+        );
+    }
+    if reqs.require_mock_faults_fired && cov.mock_faults_fired == 0 {
+        return Some(
+            "MOCK_FAULT_NEVER_FIRED: [[service.mocks]] fault rule never fired during workload"
+                .to_string(),
+        );
     }
     if reqs.require_crash_states_evaluated
         && cov.crash_states_evaluated == 0
@@ -567,9 +636,7 @@ mod tests {
             require_faults_fired: true,
             require_freeze_hit: true,
             require_torn_ops: true,
-            require_exhaustive_window: false,
-            require_artifact_changed: false,
-            accel_parity: None,
+            ..Default::default()
         };
 
         // Clean run -> Pass + PassProof

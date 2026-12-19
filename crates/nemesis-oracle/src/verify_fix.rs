@@ -40,6 +40,8 @@ pub struct VerifyFixConfig {
     pub expect_seed_sha256: Option<String>,
     /// Canonical SHA-256 of the caller's `--config nemesis.toml` invariant fields (anti-cheat check).
     pub expected_config_sha256: Option<String>,
+    /// Canonical SHA-256 of `[workload.byo].scripts_dir` (anti-smuggling check for BYO `verify-fix`).
+    pub expected_byo_scripts_sha256: Option<String>,
     /// Optional target override for `BugSeed` (`GenericPack` with rebuilt `tools.img`).
     pub target_override: Option<TargetSpec>,
     /// Set when `--allow-env-fix` was explicitly passed on CLI.
@@ -55,6 +57,7 @@ impl Default for VerifyFixConfig {
             max_window_barriers: MAX_VERIFY_WINDOW_BARRIERS,
             expect_seed_sha256: None,
             expected_config_sha256: None,
+            expected_byo_scripts_sha256: None,
             target_override: None,
             allow_env_fix: false,
             out_dir: None,
@@ -248,7 +251,8 @@ fn marker_in_causal_window(target: &CausalTarget, candidate: &CausalTarget) -> b
         (CausalTarget::Init, CausalTarget::Init)
         | (CausalTarget::Init, CausalTarget::Op(1) | CausalTarget::AfterOp(1))
         | (CausalTarget::Init, CausalTarget::Tx(0) | CausalTarget::AfterTx(0))
-        | (CausalTarget::Init, CausalTarget::Wh(0) | CausalTarget::AfterWh(0)) => true,
+        | (CausalTarget::Init, CausalTarget::Wh(0) | CausalTarget::AfterWh(0))
+        | (CausalTarget::Init, CausalTarget::Byo(0) | CausalTarget::AfterByo(0)) => true,
 
         (CausalTarget::Op(k) | CausalTarget::AfterOp(k), CausalTarget::Op(c) | CausalTarget::AfterOp(c)) => {
             let lo = k.saturating_sub(1).max(1);
@@ -267,6 +271,12 @@ fn marker_in_causal_window(target: &CausalTarget, candidate: &CausalTarget) -> b
             let hi = k.saturating_add(1);
             *c >= lo && *c <= hi
         }
+        (CausalTarget::Byo(k) | CausalTarget::AfterByo(k), CausalTarget::Byo(c) | CausalTarget::AfterByo(c)) => {
+            let lo = k.saturating_sub(1);
+            let hi = k.saturating_add(1);
+            *c >= lo && *c <= hi
+        }
+        (CausalTarget::Byo(0) | CausalTarget::AfterByo(0), CausalTarget::Init) => true,
         (CausalTarget::PostWorkload, CausalTarget::PostWorkload) => true,
         (CausalTarget::PostWorkload, _) => true,
         (_, CausalTarget::PostWorkload) => true,
@@ -433,6 +443,7 @@ pub async fn verify_fix_bug_seed(
             require_exhaustive_window: false,
             require_artifact_changed: artifact_changed.is_some(),
             accel_parity,
+            ..Default::default()
         };
         let (tv, _) = TrialVerdict::finalize(
             effective_target.short_name(),
@@ -987,6 +998,7 @@ pub async fn verify_fix_bug_seed(
         window_multipage_ops: Some(window_multipage_ops),
         fua_writes_in_window,
         artifact_changed,
+        ..Default::default()
     };
 
     let reqs = CoverageRequirements {
@@ -999,6 +1011,7 @@ pub async fn verify_fix_bug_seed(
         require_exhaustive_window: true,
         require_artifact_changed: artifact_changed.is_some(),
         accel_parity,
+        ..Default::default()
     };
 
     let (tv, _) = TrialVerdict::finalize(
