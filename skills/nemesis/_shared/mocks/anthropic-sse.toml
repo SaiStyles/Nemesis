@@ -1,0 +1,23 @@
+# Declarative Mock Reference: Anthropic-compatible SSE Messages API
+# Copy into `nemesis.toml` and point ANTHROPIC_BASE_URL="$NEMESIS_MOCK_ANTHROPIC_URL".
+# Tests mid-stream SSE TCP RST after chunk #1 with `commit_before_fault = true`.
+
+[[service.mocks]]
+name = "anthropic"
+preset = "anthropic-sse"    # sets host api.anthropic.com, side_effect=true, dedup_by_effect_id=true, X-Idempotency-Key
+port = 0                    # auto-assigned -> $NEMESIS_MOCK_ANTHROPIC_URL
+
+# Custom chaos rule evaluated BEFORE preset fallback rules:
+[[service.mocks.rules]]
+id = "messages_midstream_drop"
+method = "POST"
+path = "/v1/messages*"
+on_call = "first"
+status = 200
+sse_chunks = [
+  '{"type":"message_start","message":{"id":"msg_{{seq}}","role":"assistant"}}',
+  '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}',
+  '{"type":"message_stop"}'
+]
+commit_before_fault = true
+fault = "sse_drop_after_chunk:1"

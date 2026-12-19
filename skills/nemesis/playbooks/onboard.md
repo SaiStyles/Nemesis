@@ -1,0 +1,90 @@
+# Playbook: Onboard Any Stateful Repo (`onboard.md`)
+
+**Goal:** Go from an unfamiliar stateful repo to a working, canary-verified `nemesis.toml` + `.nemesis/scripts/{workload,verify}.sh` in `<5 min`, with zero target-repo clutter.
+
+## Step 1 — Run the Static Scanner (Do NOT Grep the Whole Repo First)
+
+```bash
+nemesis doctor
+nemesis scan --dir . --json
+```
+
+Read the `<2 KB` JSON manifest:
+- `containers`: existing `Dockerfile*`, `expose` ports, `volumes`, `cmd`.
+- `compose_services`: backing DBs/queues (e.g., Postgres, Redis) that belong in `[[service.sidecars]]`.
+- `entrypoints` / `migrations` / `api_files` / `storage_signals` / `sync_sites`: open ONLY these files to understand how the repo writes state and exposes health/API/CLI.
+- `external_hints`: env var *names* (never values) indicating payment/LLM/webhook APIs that should be modeled with `[[service.mocks]]`.
+
+## Step 2 — Choose Execution Topology
+
+| Target Kind | `[service]` Config | Notes |
+|---|---|---|
+| Existing `Dockerfile` / dynamic runtime (Python, Node, JVM, Ruby, multi-file) | `image = ".nemesis-app.tar"` + `data_mounts = ["..."]` | Build with `docker build --platform linux/amd64 -t <tag>:nemesis . && docker save <tag>:nemesis -o .nemesis-app.tar` (or pipe into `nemesis oci-import - --name <tag>` and set `image = "oci:<tag>"`). |
+| Static Linux `x86_64` musl/CGO=0 binary | `binary = "./path/to/bin"` + `args = [...]` | Verify static ELF via `nemesis doctor --binary ./path/to/bin` (zero glibc `PT_INTERP`). |
+| Non-HTTP CLI, embedded DB, queue worker, batch job | Add `oneshot = true`, omit `port` and `health` | For OCI containers, Nemesis runs PID-1 `idle_init` so `workload_cmd` / `verify_cmd` exec into the live container namespace with `$NEMESIS_DATA=/mnt/data`. |
+| App needs Postgres/Redis/etc. | Add `[[service.sidecars]]` + `setup_cmd` (migrations) | Sidecars share localhost inside the microVM pod; `setup_cmd` runs once before the post-setup snapshot. |
+
+## Step 3 — Scaffold & Write `[workload.byo]` Scripts
+
+Start from `nemesis init --name <target>` (or `--container` / `--binary ./app`), then write `.nemesis/scripts/workload.sh` and `.nemesis/scripts/verify.sh` (chmod `+x`). Keep scripts POSIX `/bin/sh` or statically available inside the chosen `exec_in` (`"auto"`, `"guest"`, or `"<container>"`).
+
+### Workload Protocol (`workload_cmd` stdout)
+
+```sh
+#!/bin/sh
+set -eu
+# For HTTP targets: http://${NEMESIS_TARGET_HOST}:${NEMESIS_TARGET_PORT}
+# For oneshot targets: store state under "${NEMESIS_DATA}"
+# For mocks: use "${NEMESIS_MOCK_<NAME>_URL}"
+for i in 1 2 3 4; do
+  # Use NEMESIS_MARKER_SYNC for fast embedded/local DBs so host NBD stamps before the write.
+  printf 'NEMESIS_MARKER_SYNC op_%s\n' "$i"
+  read -r _ack  # host writes "OK\n" to stdin once NBD barrier marker is armed
+
+  # Perform one durable write / mutation that MUST survive a sudden power cut:
+  # ... e.g. curl -fsS -X POST ... OR /mnt/tools/bin/app put "$NEMESIS_DATA/db" "k$i" "v$i" ...
+
+  # Emit receipt ONLY AFTER the target acknowledges the write as committed:
+  printf 'NEMESIS_RECEIPT k%s v%s\n' "$i" "$i"
+done
+```
+
+- Emit `NEMESIS_AMBIGUOUS <id> <payload>` instead of `NEMESIS_RECEIPT` if a request timed out or returned a network drop where commit status is genuinely unknown.
+- Keep `workload_cmd` deterministic (fixed IDs/payloads, no wall-clock randomness) and write real state (at least `min_nbd_writes >= 1` and `min_receipts >= 3`).
+- For external APIs/LLMs, add `[[service.mocks]]` (see `_shared/mocks/{stripe,openai-sse,anthropic-sse}.toml` or `preset = "stripe" | "openai-sse" | "anthropic-sse"`) and emit committed DB-side effect IDs from `verify_cmd` into `$NEMESIS_EFFECTS_OUT` as `{"committed_effects":[{"mock":"<name>","effect_id":"<id>"}]}`.
+
+### Verifier Contract (`verify_cmd`)
+
+`verify_cmd` runs inside a **fresh recovery VM** after crash (and during anti-tautology canaries) with `$NEMESIS_RECEIPT` (`0o444` RAM tmpfs file) containing every `id payload` committed before the crash cut:
+
+```sh
+#!/bin/sh
+set -eu
+# MUST open and read $NEMESIS_RECEIPT (enforced via kernel inotify IN_OPEN).
+# MUST fail (exit 1..125) if ANY receipt ID is missing or its payload does not match.
+# NEVER hardcode "count > 0" — the Zero-Boot Phantom Canary appends a fake receipt ID!
+while IFS=' ' read -r rid expected; do
+  [ -z "$rid" ] && continue
+  actual="$(query_target "$rid")" || exit 1
+  if [ "$actual" != "$expected" ]; then
+    printf 'MISMATCH %s: expected=%s actual=%s\n' "$rid" "$expected" "$actual" >&2
+    exit 1
+  fi
+done < "$NEMESIS_RECEIPT"
+```
+
+## Step 4 — Clear the 4-Part Anti-Tautology Canary
+
+Create an ephemeral run directory and run the gate:
+
+```bash
+RUN_DIR=".nemesis-cache/runs/$(git rev-parse --short HEAD)-onboard"
+mkdir -p "$RUN_DIR"
+nemesis gate nemesis.toml --accel auto --out-dir "$RUN_DIR" --check-out "$RUN_DIR/check.md"
+```
+
+Interpret exit codes:
+- `exit 3` with `RECEIPT_NOT_READ`: `verify_cmd` never opened `$NEMESIS_RECEIPT`.
+- `exit 3` with `TAUTOLOGICAL_VERIFY_CMD`: `verify_cmd` exited `0` either on the **Blank-Disk Canary** (post-setup schema, zero workload writes) or on the **Phantom-Receipt Canary** (`real_receipts + nemesis-phantom-canary-deadbeef`). Tighten `verify_cmd` to check every exact receipt ID and payload.
+- `exit 3` with `MOCK_UNUSED` / `MOCK_FAULT_NEVER_FIRED`: app did not point to `$NEMESIS_MOCK_<NAME>_URL` or rule matcher never matched.
+- `exit 0` (`pass`) or `exit 2` (`fail: violation: ...` — congrats, you already found a real bug!): onboarding is complete! Proceed to `playbooks/hunt.md` or `playbooks/repair.md`.

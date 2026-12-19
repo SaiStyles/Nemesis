@@ -118,19 +118,18 @@ cat "$CACHE_DIR/dl/python-webhook-sync-off.oci.tar" | "$NEMESIS" --cache-dir "$C
 "$NEMESIS" --cache-dir "$CACHE_DIR" oci-import "$CACHE_DIR/dl/node-pg-buggy.oci.tar" --name node-pg-buggy
 "$NEMESIS" --cache-dir "$CACHE_DIR" oci-import "$CACHE_DIR/dl/postgres-18-alpine.oci.tar" --name postgres18
 
-# Smart `nemesis init` auto-detection + action.yml input schema cross-validation (Python, Node, Dockerfile, Rust)
-mkdir -p "$WORK/init-py" "$WORK/init-node" "$WORK/init-df" "$WORK/init-rust"
-touch "$WORK/init-py/requirements.txt" "$WORK/init-node/package.json" "$WORK/init-df/Dockerfile" "$WORK/init-rust/Cargo.toml"
-"$NEMESIS" init --dir "$WORK/init-py" --name py-app >/dev/null
-"$NEMESIS" init --dir "$WORK/init-node" --name node-app >/dev/null
+# Scan-powered 2-mode `nemesis init` + action.yml input schema cross-validation (Container & Binary)
+mkdir -p "$WORK/init-df" "$WORK/init-bin"
+printf 'FROM alpine:3.20\nEXPOSE 9090\nVOLUME ["/var/lib/app"]\nCMD ["/app"]\n' > "$WORK/init-df/Dockerfile"
 "$NEMESIS" init --dir "$WORK/init-df" --name df-app >/dev/null
-"$NEMESIS" init --dir "$WORK/init-rust" --name rs-app >/dev/null
-grep -q 'FROM python:3.12-slim' "$WORK/init-py/.nemesis/Dockerfile"
-grep -q 'FROM node:22-alpine' "$WORK/init-node/.nemesis/Dockerfile"
-grep -q ' -f .nemesis/Dockerfile' "$WORK/init-py/nemesis.toml"
-grep -q '\.nemesis-app\.tar' "$WORK/init-py/.dockerignore"
-test ! -f "$WORK/init-df/.nemesis/Dockerfile"
-grep -q '\[workload.webhook\]' "$WORK/init-rust/nemesis.toml"
+"$NEMESIS" init --dir "$WORK/init-bin" --name bin-app --binary ./bin-app >/dev/null
+grep -q 'port = 9090' "$WORK/init-df/nemesis.toml"
+grep -q '/var/lib/app' "$WORK/init-df/nemesis.toml"
+grep -q '\.nemesis-app\.tar' "$WORK/init-df/.dockerignore"
+grep -q '\[workload.byo\]' "$WORK/init-df/nemesis.toml"
+grep -q '\[workload.byo\]' "$WORK/init-bin/nemesis.toml"
+test -x "$WORK/init-df/.nemesis/scripts/workload.sh"
+test -x "$WORK/init-df/.nemesis/scripts/verify.sh"
 
 python3 - "$WORK" <<'PY'
 import sys, yaml
@@ -141,7 +140,7 @@ for path in [".github/workflows/ci.yml", ".github/workflows/release.yml", "nemes
     assert isinstance(doc, dict) and doc, f"invalid YAML: {path}"
 with open("nemesis-action/action.yml", "r", encoding="utf-8") as f:
     allowed = set((yaml.safe_load(f).get("inputs") or {}).keys())
-for sub in ("init-py", "init-node", "init-df", "init-rust"):
+for sub in ("init-df", "init-bin"):
     wf_path = f"{work}/{sub}/.github/workflows/nemesis-gate.yml"
     with open(wf_path, "r", encoding="utf-8") as f:
         wf = yaml.safe_load(f)
@@ -152,9 +151,9 @@ for sub in ("init-py", "init-node", "init-df", "init-rust"):
         assert s["uses"].startswith("SaiStyles/Nemesis/nemesis-action@"), f"unexpected uses: {s['uses']}"
         bad = set((s.get("with") or {}).keys()) - allowed
         assert not bad, f"invalid action inputs in {wf_path}: {bad} (allowed={allowed})"
-print("[OK] All 3 GitHub Actions YAML files + nemesis init <-> action.yml input schemas verified.")
+print("[OK] All 3 GitHub Actions YAML files + scan-powered nemesis init <-> action.yml schemas verified.")
 PY
-echo "[OK] Smart nemesis init auto-detection verified across Python/Node/Dockerfile/Rust."
+echo "[OK] Scan-powered nemesis init verified across Container and Binary modes."
 
 echo "=== Gate 3/5: Real Python 3.12 + SQLite WAL OCI Container Gate ==="
 ./examples/python-fastapi-gate/test-unit.sh

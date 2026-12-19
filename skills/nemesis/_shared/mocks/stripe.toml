@@ -1,0 +1,20 @@
+# Declarative Mock Reference: Payment / Charge API (Stripe-compatible shape)
+# Copy into `nemesis.toml` and point your app's Stripe base URL to `$NEMESIS_MOCK_STRIPE_URL`.
+# Zero hardcoded vendor runtime logic — expands into generic MockRuleSpec in `pack.rs`.
+
+[[service.mocks]]
+name = "stripe"
+preset = "stripe"           # sets host api.stripe.com, side_effect=true, dedup_by_effect_id=true, Idempotency-Key
+port = 0                    # auto-assigned from 18000..=18999 -> $NEMESIS_MOCK_STRIPE_URL
+
+# Custom chaos rule evaluated BEFORE preset fallback rules:
+# Commits the charge on call #1, then sends TCP RST after 12 bytes to test crash/retry reconciliation.
+[[service.mocks.rules]]
+id = "charge_commit_then_drop"
+method = "POST"
+path = "/v1/charges*"
+on_call = "first"
+status = 200
+body = '{"id":"ch_{{seq}}","object":"charge","paid":true,"status":"succeeded","effect_id":"{{effect_id}}"}'
+commit_before_fault = true
+fault = "drop_after_bytes:12"

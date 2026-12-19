@@ -833,6 +833,7 @@ impl TrialArtifacts {
             require_exhaustive_window: false,
             require_artifact_changed: false,
             accel_parity: None,
+            ..Default::default()
         };
         let (trial_verdict, _) = TrialVerdict::finalize(
             target.short_name(),

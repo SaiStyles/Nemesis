@@ -508,31 +508,7 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
     Ok(healthy)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DetectedStack {
-    ExistingDockerfile,
-    Python,
-    Node,
-    Rust,
-    Go,
-    GenericPack,
-}
-
-fn detect_project_stack(dir: &Path) -> DetectedStack {
-    if dir.join("Dockerfile").is_file() {
-        DetectedStack::ExistingDockerfile
-    } else if dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file() {
-        DetectedStack::Python
-    } else if dir.join("package.json").is_file() {
-        DetectedStack::Node
-    } else if dir.join("Cargo.toml").is_file() {
-        DetectedStack::Rust
-    } else if dir.join("go.mod").is_file() {
-        DetectedStack::Go
-    } else {
-        DetectedStack::GenericPack
-    }
-}
+const NEMESIS_ACTION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 fn sanitize_docker_tag(name: &str) -> String {
     let cleaned: String = name
@@ -590,65 +566,6 @@ fn ensure_dockerignore_entries(out_dir: &Path) -> Result<bool> {
     }
     fs::write(&path, updated)?;
     Ok(true)
-}
-
-const NEMESIS_ACTION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-
-fn is_safe_bin_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && !matches!(s, "." | "..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn detect_rust_binary_name(dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-    let doc: toml::Value = toml::from_str(&raw).ok()?;
-    if let Some(bins) = doc.get("bin").and_then(|v| v.as_array()) {
-        for b in bins {
-            if let Some(n) = b.get("name").and_then(|v| v.as_str()) {
-                if is_safe_bin_name(n) {
-                    return Some(n.to_string());
-                }
-            }
-        }
-    }
-    if let Some(n) = doc
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(|v| v.as_str())
-    {
-        if is_safe_bin_name(n) {
-            return Some(n.to_string());
-        }
-    }
-    None
-}
-
-fn detect_go_binary_name(dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(dir.join("go.mod")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("module ") {
-            let mod_path = rest.split_whitespace().next()?.trim_matches('"');
-            let mut segs = mod_path.split('/').filter(|s| !s.is_empty()).rev();
-            let last = segs.next()?;
-            // Skip semantic major-version suffix like `/v2`, `/v3` to get the real binary name.
-            let candidate = if last.starts_with('v')
-                && last.len() >= 2
-                && last[1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                segs.next().unwrap_or(last)
-            } else {
-                last
-            };
-            if is_safe_bin_name(candidate) {
-                return Some(candidate.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn normalize_init_binary_path(bin: &Path, out_dir: &Path) -> Result<String> {
@@ -714,229 +631,157 @@ pub fn run_init(
         None
     };
 
-    let detected = if container {
-        if out_dir.join("Dockerfile").is_file() {
-            DetectedStack::ExistingDockerfile
-        } else if out_dir.join("package.json").is_file() {
-            DetectedStack::Node
+    // Language-agnostic static scan (zero hardcoded framework lists or Dockerfile templates).
+    let scan = crate::scan::scan_repo(out_dir)?;
+    let first_ctr = scan.containers.first();
+    let use_container = container || (!http && binary.is_none() && first_ctr.is_some());
+
+    let effective_port = if port == 8080 {
+        first_ctr
+            .and_then(|c| c.expose.first().copied())
+            .unwrap_or(port)
+    } else {
+        port
+    };
+    let detected_mounts: Vec<String> = first_ctr
+        .map(|c| c.volumes.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["/app/data".to_string()]);
+    let mounts_lit = serde_json::to_string(&detected_mounts)?;
+    let name_lit = serde_json::to_string(name)?;
+    let docker_tag = sanitize_docker_tag(name);
+    let dockerfile_flag = first_ctr
+        .map(|c| c.path.as_str())
+        .filter(|p| *p != "Dockerfile")
+        .map(|p| format!(" -f {p}"))
+        .unwrap_or_default();
+
+    // Create universal BYO starter scripts under `.nemesis/scripts/` (locked by `byo_scripts_sha256`).
+    let scripts_dir = out_dir.join(".nemesis/scripts");
+    fs::create_dir_all(&scripts_dir)?;
+    let workload_script = scripts_dir.join("workload.sh");
+    let verify_script = scripts_dir.join("verify.sh");
+    if !workload_script.exists() || force {
+        let body = if use_container {
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
+                 for i in 1 2 3; do\n\
+                   echo \"NEMESIS_MARKER op_${{i}}\"\n\
+                   # Example: curl -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
+                   echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
+                 done\n"
+            )
         } else {
-            DetectedStack::Python
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
+                 # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true).\n\
+                 for i in 1 2 3; do\n\
+                   echo \"NEMESIS_MARKER op_${{i}}\"\n\
+                   echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
+                 done\n"
+            )
+        };
+        fs::write(&workload_script, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workload_script, fs::Permissions::from_mode(0o755))?;
         }
-    } else if !http && binary.is_none() {
-        detect_project_stack(out_dir)
-    } else {
-        DetectedStack::GenericPack
-    };
+    }
+    if !verify_script.exists() || force {
+        let body = "#!/bin/sh\n\
+             set -eu\n\
+             # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
+             # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
+             while IFS=' ' read -r rid payload; do\n\
+               [ -z \"$rid\" ] && continue\n\
+               echo \"TODO: verify receipt $rid ($payload) exists intact in target state\" >&2\n\
+               exit 1\n\
+             done < \"$NEMESIS_RECEIPT\"\n";
+        fs::write(&verify_script, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&verify_script, fs::Permissions::from_mode(0o755))?;
+        }
+    }
 
-    let inferred_bin_name = match detected {
-        DetectedStack::Rust => detect_rust_binary_name(out_dir),
-        DetectedStack::Go => detect_go_binary_name(out_dir),
-        _ => None,
-    };
-    let effective_name = if name == "my-backend" {
-        inferred_bin_name.as_deref().unwrap_or(name)
-    } else {
-        name
-    };
-    crate::pack::validate_target_name(effective_name)?;
-    let name_lit = serde_json::to_string(effective_name)?;
-    let docker_tag = sanitize_docker_tag(effective_name);
-
-    let use_container = container
-        || (!http
-            && binary.is_none()
-            && matches!(
-                detected,
-                DetectedStack::ExistingDockerfile | DetectedStack::Python | DetectedStack::Node
-            ));
-
-    let mut generated_dockerfile: Option<std::path::PathBuf> = None;
     let mut updated_dockerignore = false;
-    let df_arg = if detected == DetectedStack::ExistingDockerfile {
-        String::new()
-    } else {
-        " -f .nemesis/Dockerfile".to_string()
-    };
     let toml_content = if use_container {
-        if detected != DetectedStack::ExistingDockerfile {
-            let nem_dir = out_dir.join(".nemesis");
-            fs::create_dir_all(&nem_dir)?;
-            let df_path = nem_dir.join("Dockerfile");
-            if !df_path.exists() || force {
-                let df_body = match detected {
-                    DetectedStack::Node => format!(
-                        "FROM node:22-alpine\n\
-                         WORKDIR /app\n\
-                         COPY package*.json ./\n\
-                         RUN npm ci --omit=dev || npm install --omit=dev\n\
-                         COPY . .\n\
-                         VOLUME [\"/app/data\"]\n\
-                         EXPOSE {port}\n\
-                         CMD [\"node\", \"server.js\"]\n"
-                    ),
-                    _ => format!(
-                        "FROM python:3.12-slim\n\
-                         WORKDIR /app\n\
-                         COPY . .\n\
-                         RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi\n\
-                         VOLUME [\"/app/data\"]\n\
-                         EXPOSE {port}\n\
-                         CMD [\"python3\", \"app.py\"]\n"
-                    ),
-                };
-                fs::write(&df_path, df_body)?;
-                generated_dockerfile = Some(df_path);
-            }
-        }
         updated_dockerignore = ensure_dockerignore_entries(out_dir)?;
         format!(
-            r#"# Nemesis Rootless Container Crash-Consistency PR Merge Gate (<5 min setup, zero SDKs)
-# Build & test locally (zero sudo, zero Docker daemon needed inside Nemesis):
-#   docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
+            r#"# Nemesis Rootless Container Crash-Consistency Gate (scan-powered BYO starter)
+# Build & test locally (zero sudo, zero Docker daemon inside Nemesis):
+#   docker build --platform linux/amd64{dockerfile_flag} -t {docker_tag}:nemesis .
 #   docker save {docker_tag}:nemesis -o .nemesis-app.tar
 #   nemesis gate nemesis.toml --accel auto
-# Tip: Or stream without saving a .tar: `docker save {docker_tag}:nemesis | nemesis oci-import - --name {docker_tag}` and set `image = "oci:{docker_tag}"`.
 
 [service]
 name = {name_lit}
 image = ".nemesis-app.tar"
-port = {port}
+port = {effective_port}
 health = "GET /healthz"
-data_mounts = ["/app/data"]
-# memory_mb = 512  # Auto-sized when omitted: 512 MiB single container, 1024 MiB with DB sidecar
+data_mounts = {mounts_lit}
+# oneshot = true  # Uncomment for non-HTTP CLI / embedded DB containers (runs PID-1 idle_init)
 
-# Optional: uncomment to run a real Postgres 18 sidecar inside the same microVM pod:
-# [[service.sidecars]]
-# name = "postgres"
-# image = "oci:postgres18"
-# env = {{ POSTGRES_PASSWORD = "dev", POSTGRES_HOST_AUTH_METHOD = "trust" }}
-# args = ["postgres", "-c", "shared_buffers=32MB", "-c", "max_wal_size=32MB", "-c", "wal_init_zero=off", "-c", "wal_recycle=off", "-c", "dynamic_shared_memory_type=mmap"]
-# ready_cmd = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
-
-[workload]
-ops = 8
-
-[workload.webhook]
-mutate = "POST /v1/webhooks"
-idempotency_header = "Idempotency-Key"
-body = '{{"event_id":"{{{{event_id}}}}","seq":{{{{seq}}}}}}'
-list = "GET /v1/events"
-match_field = "event_id"
-check_fields = ["seq"]
+[workload.byo]
+scripts_dir = ".nemesis/scripts"
+workload_cmd = ["/mnt/tools/scripts/workload.sh"]
+verify_cmd = ["/mnt/tools/scripts/verify.sh"]
+exec_in = "auto"
+min_receipts = 1
+min_nbd_writes = 1
+min_barriers = 1
 
 [faults]
 power_cut = true
-network_chaos = true
 torn_4k = true
+disk_eio = false
 enospc = false
-branches_per_barrier = 2
-
-[oracle]
-# Optional: uncomment if your container writes SQLite under /app/data/
-# sqlite_integrity_check = "/app/data/events.db"
-"#
-        )
-    } else if http {
-        let bin_str = normalized_binary
-            .clone()
-            .unwrap_or_else(|| "./target/x86_64-unknown-linux-musl/release/app".to_string());
-        let bin_lit = serde_json::to_string(&bin_str)?;
-        format!(
-            r#"# Nemesis Zero-Adapter HTTP Backend PR Merge Gate (<5 min setup, zero SDKs)
-[service]
-name = {name_lit}
-binary = {bin_lit}
-args = ["--addr", "0.0.0.0:{port}", "--db", "/mnt/data/app.db"]
-port = {port}
-health = "GET /healthz"
-memory_mb = 256
-
-[workload]
-ops = 10
-accounts = ["acct_alice", "acct_bob", "acct_carol", "acct_dave"]
-initial_balance = 10000
-
-[workload.http]
-seed = "POST /v1/accounts"
-transfer = "POST /v1/transfers"
-transfer_body = '{{"from":"{{{{from}}}}","to":"{{{{to}}}}","amount":{{{{amount}}}}}}'
-idempotency_header = "Idempotency-Key"
-balances = "GET /v1/accounts"
-transfer_lookup = "GET /v1/transfers/{{{{idempotency_key}}}}"
-
-[faults]
-power_cut = true
-network_chaos = true
-torn_4k = true
-branches_per_barrier = 2
-
-[oracle]
-# Optional: uncomment if your HTTP backend stores state in SQLite under /mnt/data/
-# sqlite_integrity_check = "/mnt/data/app.db"
-"#
-        )
-    } else if matches!(detected, DetectedStack::Rust | DetectedStack::Go) {
-        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
-        let default_bin = if detected == DetectedStack::Go {
-            format!("./{bin_name}")
-        } else {
-            format!("./target/x86_64-unknown-linux-musl/release/{bin_name}")
-        };
-        let bin_lit = serde_json::to_string(&default_bin)?;
-        format!(
-            r#"# Nemesis Zero-Adapter Static Binary Crash-Consistency PR Gate ({detected:?} detected)
-[service]
-name = {name_lit}
-binary = {bin_lit}
-args = ["--addr", "0.0.0.0:{port}", "--data-dir", "/mnt/data"]
-port = {port}
-health = "GET /healthz"
-memory_mb = 256
-
-[workload]
-ops = 8
-
-[workload.webhook]
-mutate = "POST /v1/webhooks"
-idempotency_header = "Idempotency-Key"
-body = '{{"event_id":"{{{{event_id}}}}","seq":{{{{seq}}}}}}'
-list = "GET /v1/events"
-match_field = "event_id"
-check_fields = ["seq"]
-
-[faults]
-power_cut = true
-network_chaos = true
-torn_4k = true
 branches_per_barrier = 2
 "#
         )
     } else {
+        let bin_str = normalized_binary
+            .clone()
+            .unwrap_or_else(|| "./app".to_string());
+        let bin_lit = serde_json::to_string(&bin_str)?;
         format!(
-            r#"# Nemesis GenericPack Crash-Consistency PR Merge Gate
-[target]
+            r#"# Nemesis Rootless Binary Crash-Consistency Gate (scan-powered BYO starter)
+# Build a static Linux x86_64 binary, edit .nemesis/scripts/{{workload,verify}}.sh, then run:
+#   nemesis gate nemesis.toml --accel auto
+
+[service]
 name = {name_lit}
-pack_dir = "pack"
-adapter = "bin/nemesis-adapter"
-config_json = '{{}}'
-mix_deletes = false
+binary = {bin_lit}
+args = ["--addr", "0.0.0.0:{effective_port}", "--data-dir", "/mnt/data"]
+port = {effective_port}
+health = "GET /healthz"
+# oneshot = true  # Uncomment for non-HTTP CLI / embedded DB binaries (omit port/health)
 memory_mb = 256
 
-[workload]
-ops = 8
-value_bytes = 512
-workload_seed = 1
-trigger_writeback = true
+[workload.byo]
+scripts_dir = ".nemesis/scripts"
+workload_cmd = ["/mnt/tools/scripts/workload.sh"]
+verify_cmd = ["/mnt/tools/scripts/verify.sh"]
+exec_in = "guest"
+min_receipts = 1
+min_nbd_writes = 1
+min_barriers = 1
 
-[sweep]
-base_seed = 4000
-branches_per_barrier = 3
+[faults]
+power_cut = true
 torn_4k = true
-nested_crash = false
+disk_eio = false
+enospc = false
+branches_per_barrier = 2
 "#
         )
     };
-
     fs::write(&toml_path, toml_content)?;
 
     let wf_content = if use_container {
@@ -957,70 +802,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build container image (linux/amd64)
         run: |
-          docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .
+          docker build --platform linux/amd64{dockerfile_flag} -t {docker_tag}:nemesis .
           docker save {docker_tag}:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Deterministic Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
-        with:
-          config: nemesis.toml
-          accel: auto
-          version: "{NEMESIS_ACTION_TAG}"
-          comment: "true"
-"#
-        )
-    } else if detected == DetectedStack::Rust {
-        format!(
-            r#"name: Nemesis Crash-Consistency Gate
-on:
-  pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  pull-requests: write
-
-jobs:
-  nemesis-gate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build static musl binary (x86_64-unknown-linux-musl)
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --target x86_64-unknown-linux-musl
-      - name: Run Nemesis Deterministic Merge Gate
-        uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
-        with:
-          config: nemesis.toml
-          accel: auto
-          version: "{NEMESIS_ACTION_TAG}"
-          comment: "true"
-"#
-        )
-    } else if detected == DetectedStack::Go {
-        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
-        format!(
-            r#"name: Nemesis Crash-Consistency Gate
-on:
-  pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  pull-requests: write
-
-jobs:
-  nemesis-gate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Build static Go binary (linux/amd64)
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./{bin_name} .
-      - name: Run Nemesis Deterministic Merge Gate
         uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
         with:
           config: nemesis.toml
@@ -1046,7 +830,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Add your project's Linux x86_64 static/musl build step here before running Nemesis.
-      - name: Run Nemesis Deterministic Merge Gate
+      - name: Run Nemesis Deterministic Crash-Consistency Gate
         uses: SaiStyles/Nemesis/nemesis-action@{NEMESIS_ACTION_TAG}
         with:
           config: nemesis.toml
@@ -1061,34 +845,24 @@ jobs:
         fs::write(&wf_path, wf_content)?;
     }
 
-    println!("[INIT] Detected stack: {detected:?}");
+    let mode_label = if use_container { "container" } else { "binary" };
+    println!(
+        "[INIT] Mode: {mode_label} (scan: {} manifests, {} containers, {} storage signals)",
+        scan.manifests.len(),
+        scan.containers.len(),
+        scan.storage_signals.len()
+    );
     println!("[INIT] Created {}", toml_path.display());
-    if let Some(df) = generated_dockerfile {
-        println!("[INIT] Created {}", df.display());
-    }
+    println!("[INIT] Created {}", workload_script.display());
+    println!("[INIT] Created {}", verify_script.display());
     if updated_dockerignore {
         println!("[INIT] Updated {}", out_dir.join(".dockerignore").display());
     }
     println!("[INIT] Created {}", wf_path.display());
-    if use_container {
-        println!(
-            "Next:\n  docker build --platform linux/amd64{df_arg} -t {docker_tag}:nemesis .\n  docker save {docker_tag}:nemesis -o .nemesis-app.tar\n  # Or stream without a temp tar: docker save {docker_tag}:nemesis | nemesis oci-import - --name {docker_tag}\n  nemesis gate {} --accel auto",
-            toml_path.display()
-        );
-    } else if detected == DetectedStack::Rust {
-        println!(
-            "Next:\n  rustup target add x86_64-unknown-linux-musl\n  cargo build --release --target x86_64-unknown-linux-musl\n  nemesis gate {} --accel auto",
-            toml_path.display()
-        );
-    } else if detected == DetectedStack::Go {
-        let bin_name = inferred_bin_name.as_deref().unwrap_or(effective_name);
-        println!(
-            "Next:\n  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./{bin_name} .\n  nemesis gate {} --accel auto",
-            toml_path.display()
-        );
-    } else {
-        println!("Next: build your Linux x86_64 static/musl binary, then run `nemesis gate {} --accel auto`", toml_path.display());
-    }
+    println!(
+        "Next: customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at skills/nemesis/SKILL.md), then run `nemesis gate {} --accel auto`",
+        toml_path.display()
+    );
     Ok(())
 }
 
@@ -1351,5 +1125,56 @@ mod tests {
         assert!(!pack_md.contains("TopSecret99"));
         assert!(!pack_md.contains("sk_live_abc123"));
         assert!(pack_md.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn scan_powered_init_emits_universal_byo_for_container_and_binary() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nemesis-dx-init-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let ctr_dir = tmp.join("ctr");
+        fs::create_dir_all(&ctr_dir).unwrap();
+        fs::write(
+            ctr_dir.join("Dockerfile"),
+            "FROM scratch\nEXPOSE 9090\nVOLUME [\"/var/lib/app\"]\n",
+        )
+        .unwrap();
+        run_init(false, false, "demo-ctr", None, 8080, &ctr_dir, false).unwrap();
+        let ctr_toml = fs::read_to_string(ctr_dir.join("nemesis.toml")).unwrap();
+        assert!(ctr_toml.contains("[workload.byo]"), "must emit BYO starter");
+        assert!(ctr_toml.contains("port = 9090"), "must use Dockerfile EXPOSE");
+        assert!(
+            ctr_toml.contains("\"/var/lib/app\""),
+            "must use Dockerfile VOLUME"
+        );
+        assert!(ctr_dir.join(".nemesis/scripts/workload.sh").is_file());
+        assert!(ctr_dir.join(".nemesis/scripts/verify.sh").is_file());
+        assert!(ctr_dir.join(".github/workflows/nemesis-gate.yml").is_file());
+        assert!(
+            !ctr_dir.join(".nemesis/Dockerfile").exists(),
+            "must not emit hardcoded framework Dockerfiles"
+        );
+
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        run_init(
+            false,
+            false,
+            "demo-bin",
+            Some(Path::new("./app")),
+            7070,
+            &bin_dir,
+            false,
+        )
+        .unwrap();
+        let bin_toml = fs::read_to_string(bin_dir.join("nemesis.toml")).unwrap();
+        assert!(bin_toml.contains("[workload.byo]"));
+        assert!(bin_toml.contains("binary = \"./app\""));
+        assert!(bin_toml.contains("port = 7070"));
+        assert!(bin_dir.join(".nemesis/scripts/workload.sh").is_file());
+        assert!(bin_dir.join(".nemesis/scripts/verify.sh").is_file());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

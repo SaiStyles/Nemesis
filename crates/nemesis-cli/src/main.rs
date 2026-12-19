@@ -1,6 +1,7 @@
 mod dx;
 mod net_smoke;
 mod pack;
+mod scan;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -1068,13 +1069,24 @@ enum Commands {
         json: bool,
     },
 
-    /// Scaffold a minimal `nemesis.toml` and `.github/workflows/nemesis-gate.yml` in <5 minutes (auto-detects Dockerfile, Python, Node, Rust, Go)
+    /// Statically scan a repository's persistence surface (manifests, Dockerfiles, storage signals, sync sites, external env hints) in <200ms (`<= 2048 B` JSON)
+    Scan {
+        /// Target repository directory to scan
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Emit compact machine-readable JSON (`<= 2048 B`)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Scaffold a scan-powered starter `nemesis.toml` (`[workload.byo]`), `.nemesis/scripts/`, and `.github/workflows/nemesis-gate.yml`
     Init {
-        /// Generate Zero-Adapter HTTP static-binary ledger (`[service]`) config
+        /// Force static-binary starter (`--http` kept as back-compat alias for binary mode)
         #[arg(long)]
         http: bool,
 
-        /// Force OCI container (`[service]` + `[workload.webhook]`) config
+        /// Force OCI container starter (`[service].image` + `[workload.byo]`)
         #[arg(long)]
         container: bool,
 
@@ -4500,6 +4512,33 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 ExitCode::from(1)
             })
+        }
+        Commands::Scan { dir, json } => {
+            let manifest = scan::scan_repo(&dir)?;
+            if json {
+                println!("{}", serde_json::to_string(&manifest)?);
+            } else {
+                println!(
+                    "=== Nemesis Persistence Surface Scan ({}ms, truncated={}) ===",
+                    manifest.wall_ms, manifest.truncated
+                );
+                println!("Manifests:        {:?}", manifest.manifests);
+                println!("Containers:       {}", manifest.containers.len());
+                for c in &manifest.containers {
+                    println!(
+                        "  - {} (from={:?}, expose={:?}, volumes={:?})",
+                        c.path, c.from, c.expose, c.volumes
+                    );
+                }
+                println!("Compose Services: {:?}", manifest.compose_services);
+                println!("Entrypoints:      {:?}", manifest.entrypoints);
+                println!("Migrations:       {:?}", manifest.migrations);
+                println!("Storage Signals:  {:?}", manifest.storage_signals);
+                println!("Sync Sites ({}):  {:?}", manifest.sync_sites.len(), manifest.sync_sites);
+                println!("API Files:        {:?}", manifest.api_files);
+                println!("External Hints:   {:?}", manifest.external_hints);
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Init {
             http,

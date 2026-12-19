@@ -87,18 +87,17 @@ jobs:
           ./target/release/nemesis doctor --binary target/x86_64-unknown-linux-musl/release/nemesis
           ./examples/python-fastapi-gate/test-unit.sh
 
-      - name: Validate Action/Workflow YAML & `nemesis init` Schema Parity
+      - name: Validate Action/Workflow YAML, `nemesis scan`, & `nemesis init` Schema Parity
         run: |
           set -euo pipefail
+          SCAN_JSON="$(./target/release/nemesis scan --dir . --json)"
+          test "$(printf '%s' "$SCAN_JSON" | wc -c)" -le 2048
           WORK_INIT="$(mktemp -d /tmp/ci-init-XXXXXX)"
           trap 'rm -rf "$WORK_INIT"' EXIT
-          mkdir -p "$WORK_INIT/py" "$WORK_INIT/rust" "$WORK_INIT/go"
-          touch "$WORK_INIT/py/requirements.txt"
-          printf '[package]\nname = "demo-rs"\nversion = "0.1.0"\n' > "$WORK_INIT/rust/Cargo.toml"
-          printf 'module github.com/acme/demo-go\n\ngo 1.23\n' > "$WORK_INIT/go/go.mod"
-          ./target/release/nemesis init --dir "$WORK_INIT/py" --name py-app >/dev/null
-          ./target/release/nemesis init --dir "$WORK_INIT/rust" >/dev/null
-          ./target/release/nemesis init --dir "$WORK_INIT/go" >/dev/null
+          mkdir -p "$WORK_INIT/ctr" "$WORK_INIT/bin"
+          printf 'FROM alpine:3.20\nEXPOSE 9090\nVOLUME ["/var/lib/app"]\nCMD ["/app"]\n' > "$WORK_INIT/ctr/Dockerfile"
+          ./target/release/nemesis init --dir "$WORK_INIT/ctr" --name ctr-app >/dev/null
+          ./target/release/nemesis init --dir "$WORK_INIT/bin" --name bin-app --binary ./bin-app >/dev/null
           python3 - "$WORK_INIT" <<'PY'
           import sys, yaml
           work = sys.argv[1]
@@ -108,7 +107,7 @@ jobs:
               assert isinstance(doc, dict) and doc, f"invalid YAML: {path}"
           with open("nemesis-action/action.yml", "r", encoding="utf-8") as f:
               allowed_inputs = set((yaml.safe_load(f).get("inputs") or {}).keys())
-          for sub in ("py", "rust", "go"):
+          for sub in ("ctr", "bin"):
               wf_path = f"{work}/{sub}/.github/workflows/nemesis-gate.yml"
               with open(wf_path, "r", encoding="utf-8") as f:
                   wf = yaml.safe_load(f)
@@ -120,16 +119,14 @@ jobs:
                   assert uses.startswith("SaiStyles/Nemesis/nemesis-action@"), f"bad external uses: {uses}"
                   bad = set((s.get("with") or {}).keys()) - allowed_inputs
                   assert not bad, f"unknown action inputs in {wf_path}: {bad} (allowed={allowed_inputs})"
-              run_blob = "\n".join(str(s.get("run", "")) for s in steps)
-              if sub == "rust":
-                  assert "cargo build --release --target x86_64-unknown-linux-musl" in run_blob, f"missing Rust build step in {wf_path}"
-                  toml_txt = open(f"{work}/rust/nemesis.toml", encoding="utf-8").read()
-                  assert "./target/x86_64-unknown-linux-musl/release/demo-rs" in toml_txt, f"Rust binary name not inferred in {toml_txt}"
-              elif sub == "go":
-                  assert "go build -o ./demo-go ." in run_blob, f"missing Go build step in {wf_path}"
-                  toml_txt = open(f"{work}/go/nemesis.toml", encoding="utf-8").read()
-                  assert '"./demo-go"' in toml_txt, f"Go binary name not inferred in {toml_txt}"
-          print("[OK] Action YAML and nemesis init workflow/build schemas verified for Python, Rust, and Go.")
+              toml_txt = open(f"{work}/{sub}/nemesis.toml", encoding="utf-8").read()
+              assert "[workload.byo]" in toml_txt, f"missing [workload.byo] in {sub}/nemesis.toml"
+              if sub == "ctr":
+                  assert "port = 9090" in toml_txt, f"scan port 9090 not pre-filled: {toml_txt}"
+                  assert "/var/lib/app" in toml_txt, f"scan VOLUME not pre-filled: {toml_txt}"
+              else:
+                  assert '"./bin-app"' in toml_txt, f"binary path missing: {toml_txt}"
+          print("[OK] Action YAML, nemesis scan (<=2048B), and scan-powered nemesis init verified.")
           PY
           python3 - <<'PY'
           import re, subprocess, tempfile, yaml

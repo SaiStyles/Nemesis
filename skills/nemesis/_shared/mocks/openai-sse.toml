@@ -1,0 +1,23 @@
+# Declarative Mock Reference: OpenAI-compatible SSE Chat Completions API
+# Copy into `nemesis.toml` and point OPENAI_BASE_URL="$NEMESIS_MOCK_OPENAI_URL/v1".
+# Tests mid-stream SSE TCP RST after token/chunk #1 with `commit_before_fault = true`.
+
+[[service.mocks]]
+name = "openai"
+preset = "openai-sse"       # sets host api.openai.com, side_effect=true, dedup_by_effect_id=true, X-Idempotency-Key
+port = 0                    # auto-assigned -> $NEMESIS_MOCK_OPENAI_URL
+
+# Custom chaos rule evaluated BEFORE preset fallback rules:
+[[service.mocks.rules]]
+id = "sse_midstream_drop"
+method = "POST"
+path = "/v1/chat/completions*"
+on_call = "first"
+status = 200
+sse_chunks = [
+  '{"id":"chatcmpl-{{seq}}","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"partial "},"finish_reason":null}]}',
+  '{"id":"chatcmpl-{{seq}}","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}',
+  '[DONE]'
+]
+commit_before_fault = true
+fault = "sse_drop_after_chunk:1"
