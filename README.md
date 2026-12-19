@@ -227,8 +227,8 @@ cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-l
 
 ## Documentation
 
-- Architecture roadmap (Nemesis × ICM 4-Wave Blueprint): [docs/ROADMAP.md](docs/ROADMAP.md)
-- Agent Skill entry point (zero-API-key ICM): [skills/nemesis/SKILL.md](skills/nemesis/SKILL.md)
+- Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
+- Agent Skill entry point: [skills/nemesis/SKILL.md](skills/nemesis/SKILL.md)
 - Forensic write-ups and `debugfs` evidence: [DuckDB](docs/WEEK2_DUCKDB_HUNT.md), [Valkey / Tantivy / Turso MVCC](docs/WEEK3_HUNT.md), [Turso / Clusters / HTTP Ledger](docs/WEEK4_HUNT.md), [Qdrant / Prometheus / Meilisearch / Weaviate](docs/WEEK5_HUNT.md)
 - Posted upstream disclosures (including Inngest `#5492` & `#5335`): [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)
 - Workspace context map: [CONTEXT.md](CONTEXT.md)
