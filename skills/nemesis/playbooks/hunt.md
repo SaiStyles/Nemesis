@@ -61,4 +61,4 @@ Whenever `nemesis gate` exits `2` and saves `$RUN_DIR/*.seed`:
 
 ## Step 4 — Classify via Pattern Compass (or First Principles)
 
-Open `_shared/patterns/INDEX.md` and load **1–2** matching bug-class cards if a known class fits. These cards are a compass, not a closed list — if evidence points to a novel bug class (consensus, lockfiles, protocol framing, concurrency), diagnose directly from `nemesis inspect`, kernel/VFS semantics, and source code before moving to `playbooks/repair.md` (or filing a minimal upstream reproducer).
+Open `_shared/patterns/INDEX.md` and load only the matching bug-class cards if a known class fits. These cards are a compass, not a closed list — if evidence points to a novel bug class (consensus, lockfiles, protocol framing, concurrency), diagnose directly from `nemesis inspect`, kernel/VFS semantics, and source code before moving to `playbooks/repair.md` (or filing a minimal upstream reproducer).

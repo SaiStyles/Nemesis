@@ -15,7 +15,7 @@ nemesis inspect "$SEED_PATH"
 Read the failure signature:
 - `ViolationKind` (`VerifyCmdFailed`, `ExternalSideEffectDivergence`, `LostAcknowledgedWrite`, `CorruptedWriteValue`, `RecoveryHealthViolation`, etc.)
 - `crash.policy`, `barrier_idx`, `marker_id`, `io_fault`, and any FIEMAP attribution note.
-- Open `_shared/patterns/INDEX.md` as a compass (load **1–2** matching pattern cards if a known class fits; if the failure is outside the index, diagnose directly from source code, `nemesis inspect`, and first principles).
+- Open `_shared/patterns/INDEX.md` as a compass (load only the matching pattern cards if a known class fits; if the failure is outside the index, diagnose directly from source code, `nemesis inspect`, and first principles).
 
 ## Step 2 — Root-Cause Engineering Rules (Zero Band-Aids)
 

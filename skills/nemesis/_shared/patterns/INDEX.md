@@ -1,6 +1,6 @@
 # Crash-Consistency Bug-Class Pattern Index
 
-Use this table as a diagnostic compass (load **at most 2 cards** per step to keep context sharp). These 8 cards cover common Linux storage & side-effect classes, **not every possible bug** — if evidence points outside them (e.g., distributed consensus, lockfiles, protocol framing, concurrency), diagnose from first principles.
+Use this table as a diagnostic compass — load only the matching cards (keeping step context `<6.5k tok`). These 8 cards cover common Linux storage & side-effect classes, **not every possible bug** — if evidence points outside them (e.g., distributed consensus, lockfiles, protocol framing, concurrency), diagnose from first principles.
 
 | Pattern Card | Primary Symptom / Signature | Typical Fault Mode |
 |---|---|---|
