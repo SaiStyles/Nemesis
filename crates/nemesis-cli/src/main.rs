@@ -978,6 +978,10 @@ enum Commands {
         #[arg(long)]
         markdown: Option<PathBuf>,
 
+        /// Inject runtime environment variables (`KEY=VAL`) into `[service]` (secret-redacted; never commit secrets in `nemesis.toml`)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
+
         #[arg(long)]
         json: bool,
     },
@@ -3069,6 +3073,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
                 };
 
+                let mut effective_byo_scripts_sha = expected_byo_scripts_sha256;
                 let mut tmp_override_dir: Option<PathBuf> = None;
                 let mut service_override = if let Some(bin_path) = &binary {
                     if parsed_seed.service.erofs_img.is_some() {
@@ -3082,7 +3087,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                     let tmp_dir = pack::create_private_temp_dir("verify-fix-bin")?;
                     let tools_out = tmp_dir.join("override.tools.img");
-                    let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                    let (tp, sha, staged_scripts_sha, _) = pack::build_service_and_scripts_pack(
                         &cache_dir,
                         Some(bin_path),
                         None,
@@ -3090,6 +3095,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         &tools_out,
                         None,
                     )?;
+                    if staged_scripts_sha.is_some() {
+                        effective_byo_scripts_sha = staged_scripts_sha;
+                    }
                     tmp_override_dir = Some(tmp_dir);
                     let mut svc = parsed_seed.service.clone();
                     svc.tools_img = tp.to_string_lossy().into_owned();
@@ -3099,7 +3107,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 } else if let Some(pdir) = &pack_dir {
                     let tmp_dir = pack::create_private_temp_dir("verify-fix-pack")?;
                     let tools_out = tmp_dir.join("override.tools.img");
-                    let (_, sha, _, _) = pack::build_service_and_scripts_pack(
+                    let (_, sha, staged_scripts_sha, _) = pack::build_service_and_scripts_pack(
                         &cache_dir,
                         None,
                         Some(pdir),
@@ -3107,6 +3115,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         &tools_out,
                         None,
                     )?;
+                    if staged_scripts_sha.is_some() {
+                        effective_byo_scripts_sha = staged_scripts_sha;
+                    }
                     tmp_override_dir = Some(tmp_dir);
                     let mut svc = parsed_seed.service.clone();
                     svc.tools_img = tools_out.to_string_lossy().into_owned();
@@ -3204,7 +3215,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     max_window_barriers,
                     expect_seed_sha256: expect_seed_sha256.clone(),
                     expected_config_sha256,
-                    expected_byo_scripts_sha256,
+                    expected_byo_scripts_sha256: effective_byo_scripts_sha,
                     target_override: None,
                     allow_env_fix,
                     out_dir: out_dir.clone(),
@@ -3471,12 +3482,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             jobs,
             out_dir,
             markdown,
+            env_overrides,
             json,
         } => {
+            let parsed_gate_env = parse_env_overrides(&env_overrides)?;
             assets.validate()?;
             let raw = fs::read_to_string(&config_file)
                 .with_context(|| format!("failed reading {}", config_file.display()))?;
-            let cfg_toml: pack::NemesisToml = toml::from_str(&raw)
+            let mut cfg_toml: pack::NemesisToml = toml::from_str(&raw)
                 .with_context(|| format!("invalid TOML in {}", config_file.display()))?;
             let canonical_config_sha256 = cfg_toml.compute_canonical_config_sha256()?;
             let cfg_dir = config_file
@@ -3507,7 +3520,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             // Route A: Zero-Adapter HTTP Service Mode (`[service]`)
-            if let Some(svc_toml) = cfg_toml.service {
+            if let Some(mut svc_toml) = cfg_toml.service {
                 if cfg_toml.target.is_some() {
                     bail!("nemesis.toml cannot define both [service] and [target]");
                 }
@@ -3629,6 +3642,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             svc_toml.name
                         )
                     })?;
+                let mut svc_env_expanded = pack::expand_env_placeholders(&svc_toml.env)
+                    .with_context(|| {
+                        format!(
+                            "failed expanding `${{ENV}}` placeholders in [service].env for {:?}",
+                            svc_toml.name
+                        )
+                    })?;
+                for (k, v) in &parsed_gate_env {
+                    svc_env_expanded.insert(k.clone(), v.clone());
+                }
+                svc_toml.env = svc_env_expanded;
+                if let Some(ref mut byo_cfg) = cfg_toml.workload.byo {
+                    byo_cfg.env = pack::expand_env_placeholders(&byo_cfg.env).with_context(|| {
+                        format!(
+                            "failed expanding `${{ENV}}` placeholders in [workload.byo].env for {:?}",
+                            svc_toml.name
+                        )
+                    })?;
+                    for (k, v) in &parsed_gate_env {
+                        byo_cfg.env.insert(k.clone(), v.clone());
+                    }
+                }
                 let mut is_container_service = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
                 let (service_spec, byo_scripts_sha256) = match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
                     (Some(bin_rel), None, None) => {
@@ -4627,12 +4662,56 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            let _ = e.print();
+            if matches!(
+                e.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                return ExitCode::SUCCESS;
+            }
+            // Invalidate any `--check-out <path>` passed in raw args so bad CLI usage NEVER
+            // leaves a stale `pass` AND NEVER collides with exit `2` (real durability violation)!
+            let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let mut check_path: Option<PathBuf> = None;
+            let mut i = 1usize;
+            while i < raw_args.len() {
+                let s = raw_args[i].to_string_lossy();
+                if s == "--check-out" {
+                    if let Some(next) = raw_args.get(i + 1) {
+                        check_path = Some(PathBuf::from(next));
+                    }
+                    break;
+                } else if let Some(rest) = s.strip_prefix("--check-out=") {
+                    if !rest.is_empty() {
+                        check_path = Some(PathBuf::from(rest));
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(co) = check_path {
+                let tv = TrialVerdict::harness_error(
+                    "nemesis",
+                    AccelArg::Auto.into(),
+                    0,
+                    format!("CLI usage error: {}", e.kind()),
+                );
+                let _ = write_check_md_atomic(&co, &tv, &Redactor::default());
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let check_out_on_err = cli.check_out.clone();
     // Pre-populate top-level redactor from any `--env` flags so even unexpected errors never leak secrets.
     let mut top_redactor = Redactor::new();
     match &cli.command {
-        Commands::VerifyFix { env_overrides, .. } | Commands::Replay { env_overrides, .. } => {
+        Commands::VerifyFix { env_overrides, .. }
+        | Commands::Replay { env_overrides, .. }
+        | Commands::Gate { env_overrides, .. } => {
             top_redactor.ingest_raw_cli_env(env_overrides);
         }
         _ => {}

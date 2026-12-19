@@ -2,7 +2,7 @@
 
 ## Signature
 - `ViolationKind::ExternalSideEffectDivergence` (exit `2`) when `[[service.mocks]]` is enabled:
-  - **Duplicate:** `ext_count(effect_id) > 1` or anonymous calls exceed `ops_attempted` (e.g., app retried a payment/LLM call without a deterministic idempotency key after TCP drop or crash).
+  - **Duplicate:** `ext_count(mock, effect_id) > 1` for named effects, or anonymous (`effect_id == None`) calls exceeding `ops_attempted * max_effects_per_op` (default `1`).
   - **Orphan (`E_ext \ E_db`):** External mock committed the side effect (`commit_before_fault = true`), then dropped the response (`drop_after_bytes` / `sse_drop_after_chunk`) or the app crashed before committing local DB state.
   - **Phantom (`E_db \ E_ext`):** Local DB claims an effect completed that the external mock never committed.
 

@@ -50,8 +50,8 @@ done
 ```
 
 - Emit `NEMESIS_AMBIGUOUS <id> <payload>` instead of `NEMESIS_RECEIPT` if a request timed out or returned a network drop where commit status is genuinely unknown.
-- Keep `workload_cmd` deterministic (fixed IDs/payloads, no wall-clock randomness) and write real state (at least `min_nbd_writes >= 1` and `min_receipts >= 3`).
-- For external APIs/LLMs, add `[[service.mocks]]` (see `_shared/mocks/{stripe,openai-sse,anthropic-sse}.toml` or `preset = "stripe" | "openai-sse" | "anthropic-sse"`) and emit committed DB-side effect IDs from `verify_cmd` into `$NEMESIS_EFFECTS_OUT` as `{"committed_effects":[{"mock":"<name>","effect_id":"<id>"}]}`.
+- Keep `workload_cmd` deterministic (fixed IDs/payloads, no wall-clock randomness) and write real state (at least `min_nbd_writes >= 1`; `nemesis init` starts at `min_receipts = 1`, raise to `>= 3` once multi-op writes are wired).
+- For external APIs/LLMs, add `[[service.mocks]]` (see `_shared/mocks/{stripe,openai-sse,anthropic-sse}.toml` or `preset = "stripe" | "openai-sse" | "anthropic-sse"`) and emit committed DB-side effect IDs from `verify_cmd` into `$NEMESIS_EFFECTS_OUT` as `{"committed_effects":[{"mock":"<name>","effect_id":"<id>"}]}` (missing output fails closed as `EFFECTS_OUT_MISSING`).
 
 ### Verifier Contract (`verify_cmd`)
 
@@ -84,7 +84,8 @@ nemesis gate nemesis.toml --accel auto --out-dir "$RUN_DIR" --check-out "$RUN_DI
 ```
 
 Interpret exit codes:
+- `exit 3` with `PRE_CRASH_VERIFY_FAILED`: `verify_cmd` exited non-zero even on intact pre-crash state (note: the default `nemesis init` starter `verify.sh` exits `1` on purpose until you replace its `TODO`).
 - `exit 3` with `RECEIPT_NOT_READ`: `verify_cmd` never opened `$NEMESIS_RECEIPT`.
-- `exit 3` with `TAUTOLOGICAL_VERIFY_CMD`: `verify_cmd` exited `0` either on the **Blank-Disk Canary** (post-setup schema, zero workload writes) or on the **Phantom-Receipt Canary** (`real_receipts + nemesis-phantom-canary-deadbeef`). Tighten `verify_cmd` to check every exact receipt ID and payload.
-- `exit 3` with `MOCK_UNUSED` / `MOCK_FAULT_NEVER_FIRED`: app did not point to `$NEMESIS_MOCK_<NAME>_URL` or rule matcher never matched.
+- `exit 3` with `TAUTOLOGICAL_VERIFY_CMD`: `verify_cmd` exited `0` either on the **Blank-Disk Canary** (post-setup schema, zero workload writes) or on the **CSPRNG Phantom-Receipt Canary** (which replaces one real receipt at a random position with an unguessable phantom ID). Tighten `verify_cmd` to check every exact receipt ID and payload.
+- `exit 3` with `MOCK_UNUSED` / `MOCK_FAULT_NEVER_FIRED` / `EFFECTS_OUT_MISSING`: app did not point to `$NEMESIS_MOCK_<NAME>_URL`, rule matcher never matched, or `verify_cmd` did not write `$NEMESIS_EFFECTS_OUT`.
 - `exit 0` (`pass`) or `exit 2` (`fail: violation: ...` — congrats, you already found a real bug!): onboarding is complete! Proceed to `playbooks/hunt.md` or `playbooks/repair.md`.

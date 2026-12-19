@@ -856,27 +856,58 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     }
 
     let mut exec_env = payload.env.clone();
-    let tag = unsafe { libc::getpid() };
+    let mut shm_dir: Option<String> = None;
     let mut receipt_path: Option<String> = None;
     let mut ambiguous_path: Option<String> = None;
     let mut effects_path: Option<String> = None;
     let mut inotify_fd: libc::c_int = -1;
 
-    if payload.receipt_content.is_some()
+    let need_shm = payload.receipt_content.is_some()
         || payload.ambiguous_content.is_some()
-        || payload.capture_effects_out
-    {
+        || payload.capture_effects_out;
+
+    if need_shm {
         let _ = fs::create_dir_all("/dev/shm");
+        match create_private_shm_dir() {
+            Ok(d) => shm_dir = Some(d),
+            Err(e) => {
+                report_fd_err(&format!("create private /dev/shm dir failed: {e}"));
+                close_fds(status_fd, meta_fd, -1);
+                return 1;
+            }
+        }
     }
 
+    let cleanup_shm = |rcpt: &Option<String>,
+                       amb: &Option<String>,
+                       eff: &Option<String>,
+                       dir: &Option<String>,
+                       ifd: libc::c_int| {
+        if ifd >= 0 {
+            unsafe { libc::close(ifd) };
+        }
+        if let Some(ref p) = rcpt {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = amb {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref p) = eff {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(ref d) = dir {
+            let _ = fs::remove_dir(d);
+        }
+    };
+
     if let Some(rcpt) = payload.receipt_content.as_deref() {
-        let p = format!("/dev/shm/.nemesis-receipt-{tag}");
-        if let Err(e) = fs::write(&p, rcpt.as_bytes()) {
+        let p = format!("{}/receipt", shm_dir.as_deref().unwrap());
+        if let Err(e) = write_exclusive_nofollow_file(&p, rcpt.as_bytes(), 0, 0, 0o444) {
+            cleanup_shm(&receipt_path, &ambiguous_path, &effects_path, &shm_dir, inotify_fd);
             report_fd_err(&format!("write container receipt file failed: {e}"));
             close_fds(status_fd, meta_fd, -1);
             return 1;
         }
-        chown_chmod(Path::new(&p), 0, 0, 0o444);
         let cnt = rcpt.lines().filter(|l| !l.trim().is_empty()).count();
         exec_env.insert("NEMESIS_RECEIPT".to_string(), p.clone());
         exec_env.insert("NEMESIS_RECEIPT_COUNT".to_string(), cnt.to_string());
@@ -884,7 +915,13 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
             let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if ifd >= 0 {
                 if let Ok(cp) = CString::new(p.as_bytes()) {
-                    let wd = unsafe { libc::inotify_add_watch(ifd, cp.as_ptr(), libc::IN_OPEN) };
+                    let wd = unsafe {
+                        libc::inotify_add_watch(
+                            ifd,
+                            cp.as_ptr(),
+                            libc::IN_OPEN | libc::IN_DONT_FOLLOW,
+                        )
+                    };
                     if wd >= 0 {
                         inotify_fd = ifd;
                     } else {
@@ -899,19 +936,13 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     }
 
     if let Some(amb) = payload.ambiguous_content.as_deref() {
-        let p = format!("/dev/shm/.nemesis-ambiguous-{tag}");
-        if let Err(e) = fs::write(&p, amb.as_bytes()) {
-            if let Some(ref rp) = receipt_path {
-                let _ = fs::remove_file(rp);
-            }
-            if inotify_fd >= 0 {
-                unsafe { libc::close(inotify_fd) };
-            }
+        let p = format!("{}/ambiguous", shm_dir.as_deref().unwrap());
+        if let Err(e) = write_exclusive_nofollow_file(&p, amb.as_bytes(), 0, 0, 0o444) {
+            cleanup_shm(&receipt_path, &ambiguous_path, &effects_path, &shm_dir, inotify_fd);
             report_fd_err(&format!("write container ambiguous file failed: {e}"));
             close_fds(status_fd, meta_fd, -1);
             return 1;
         }
-        chown_chmod(Path::new(&p), 0, 0, 0o444);
         let cnt = amb.lines().filter(|l| !l.trim().is_empty()).count();
         exec_env.insert("NEMESIS_AMBIGUOUS".to_string(), p.clone());
         exec_env.insert("NEMESIS_AMBIGUOUS_COUNT".to_string(), cnt.to_string());
@@ -919,22 +950,15 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     }
 
     if payload.capture_effects_out {
-        let p = format!("/dev/shm/.nemesis-effects-{tag}.json");
-        if let Err(e) = fs::write(&p, b"") {
-            if let Some(ref rp) = receipt_path {
-                let _ = fs::remove_file(rp);
-            }
-            if let Some(ref ap) = ambiguous_path {
-                let _ = fs::remove_file(ap);
-            }
-            if inotify_fd >= 0 {
-                unsafe { libc::close(inotify_fd) };
-            }
+        let p = format!("{}/effects.json", shm_dir.as_deref().unwrap());
+        if let Err(e) =
+            write_exclusive_nofollow_file(&p, b"", payload.uid, payload.gid, 0o600)
+        {
+            cleanup_shm(&receipt_path, &ambiguous_path, &effects_path, &shm_dir, inotify_fd);
             report_fd_err(&format!("create container effects file failed: {e}"));
             close_fds(status_fd, meta_fd, -1);
             return 1;
         }
-        chown_chmod(Path::new(&p), payload.uid, payload.gid, 0o666);
         exec_env.insert("NEMESIS_EFFECTS_OUT".to_string(), p.clone());
         effects_path = Some(p);
     }
@@ -943,18 +967,7 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     let inner = unsafe { libc::fork() };
     if inner < 0 {
         let err = io::Error::last_os_error();
-        if let Some(ref rp) = receipt_path {
-            let _ = fs::remove_file(rp);
-        }
-        if let Some(ref ap) = ambiguous_path {
-            let _ = fs::remove_file(ap);
-        }
-        if let Some(ref ep) = effects_path {
-            let _ = fs::remove_file(ep);
-        }
-        if inotify_fd >= 0 {
-            unsafe { libc::close(inotify_fd) };
-        }
+        cleanup_shm(&receipt_path, &ambiguous_path, &effects_path, &shm_dir, inotify_fd);
         if err.raw_os_error() == Some(libc::ENOMEM) {
             report_fd_err("container PID namespace exited (fork ENOMEM)");
         } else {
@@ -965,6 +978,8 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     }
     if inner == 0 {
         unsafe {
+            // Put exec child in its own process group so parent can reap any background grandchildren.
+            libc::setpgid(0, 0);
             if status_fd >= 0 {
                 libc::close(status_fd);
             }
@@ -1004,9 +1019,17 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     }
 
     let exit_code = unsafe {
+        // Mirror setpgid in parent too to avoid any race before child runs setpgid.
+        libc::setpgid(inner, inner);
         if status_fd >= 0 {
             libc::close(status_fd);
         }
+        // Install a minimal SIGTERM handler that kills the inner process group on timeout/cancel.
+        INNER_EXEC_PGID.store(inner, std::sync::atomic::Ordering::Release);
+        libc::signal(
+            libc::SIGTERM,
+            handle_container_exec_sigterm as *const () as usize,
+        );
         let mut st: libc::c_int = 0;
         let mut waited_ok = true;
         while libc::waitpid(inner, &mut st, 0) < 0 {
@@ -1015,6 +1038,9 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
                 break;
             }
         }
+        // Ensure no background grandchild spawned by the container exec outlives RunCommand!
+        libc::kill(-inner, libc::SIGKILL);
+        INNER_EXEC_PGID.store(0, std::sync::atomic::Ordering::Release);
         if !waited_ok {
             1
         } else if libc::WIFEXITED(st) {
@@ -1029,28 +1055,21 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     let receipt_opened = if inotify_fd >= 0 {
         let opened = drain_inotify_opened(inotify_fd);
         unsafe { libc::close(inotify_fd) };
+        inotify_fd = -1;
         opened
     } else {
         false
     };
 
     let effects_json = effects_path.as_deref().and_then(|p| {
-        let f = File::open(p).ok()?;
+        let f = open_nofollow_readonly(p).ok()?;
         let mut buf = Vec::new();
         f.take(512 * 1024).read_to_end(&mut buf).ok()?;
         let s = String::from_utf8_lossy(&buf).trim().to_string();
         if s.is_empty() { None } else { Some(s) }
     });
 
-    if let Some(ref rp) = receipt_path {
-        let _ = fs::remove_file(rp);
-    }
-    if let Some(ref ap) = ambiguous_path {
-        let _ = fs::remove_file(ap);
-    }
-    if let Some(ref ep) = effects_path {
-        let _ = fs::remove_file(ep);
-    }
+    cleanup_shm(&receipt_path, &ambiguous_path, &effects_path, &shm_dir, inotify_fd);
 
     if meta_fd >= 0 {
         let meta = ExecMetaOutput {
@@ -1066,6 +1085,115 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
     exit_code
 }
 
+static INNER_EXEC_PGID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn handle_container_exec_sigterm(_sig: libc::c_int) {
+    let pgid = INNER_EXEC_PGID.load(std::sync::atomic::Ordering::Acquire);
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+fn fill_csprng_hex8() -> String {
+    let mut bytes = [0u8; 8];
+    let n = unsafe {
+        libc::getrandom(
+            bytes.as_mut_ptr() as *mut libc::c_void,
+            bytes.len(),
+            0,
+        )
+    };
+    if n != 8 {
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut bytes);
+        }
+    }
+    let mut s = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn create_private_shm_dir() -> Result<String, String> {
+    for _ in 0..16 {
+        let dir = format!("/dev/shm/.nemesis-{}", fill_csprng_hex8());
+        let c_dir = CString::new(dir.as_bytes()).map_err(|_| "invalid shm dir".to_string())?;
+        // 0o711: root owns and can create files; non-root uid can traverse by exact known path,
+        // cannot list or plant symlinks inside the directory.
+        let rc = unsafe { libc::mkdir(c_dir.as_ptr(), 0o711) };
+        if rc == 0 {
+            let _ = unsafe { libc::chmod(c_dir.as_ptr(), 0o711) };
+            return Ok(dir);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return Err(format!("mkdir({dir}) failed: {err}"));
+    }
+    Err("exhausted retries creating private /dev/shm dir".to_string())
+}
+
+fn write_exclusive_nofollow_file(
+    path: &str,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<(), String> {
+    use std::os::unix::io::FromRawFd;
+    let c_path = CString::new(path.as_bytes()).map_err(|_| "invalid path".to_string())?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "open(O_EXCL|O_NOFOLLOW, {path}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        if libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) != 0 {
+            let e = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(format!("fchown({path}) failed: {e}"));
+        }
+        if libc::fchmod(fd, mode as libc::mode_t) != 0 {
+            let e = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(format!("fchmod({path}) failed: {e}"));
+        }
+    }
+    let mut f = unsafe { File::from_raw_fd(fd) };
+    f.write_all(data)
+        .map_err(|e| format!("write({path}) failed: {e}"))?;
+    Ok(())
+}
+
+fn open_nofollow_readonly(path: &str) -> io::Result<File> {
+    use std::os::unix::io::FromRawFd;
+    let c_path = CString::new(path.as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid path"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 pub fn drain_inotify_opened(inotify_fd: libc::c_int) -> bool {
     let mut buf = [0u8; 4096];
     let min_ev = std::mem::size_of::<libc::inotify_event>();
@@ -1078,10 +1206,24 @@ pub fn drain_inotify_opened(inotify_fd: libc::c_int) -> bool {
                 buf.len(),
             )
         };
-        if n >= min_ev as isize {
-            opened = true;
-        } else {
+        if n < min_ev as isize {
             break;
+        }
+        let total = n as usize;
+        let mut off = 0usize;
+        while off + min_ev <= total {
+            let ev: libc::inotify_event = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off) as *const libc::inotify_event)
+            };
+            // Strictly require IN_OPEN (ignore IN_IGNORED from unlink/rm spoofing!).
+            if (ev.mask & libc::IN_OPEN) != 0 {
+                opened = true;
+            }
+            let step = min_ev.saturating_add(ev.len as usize);
+            if step == 0 {
+                break;
+            }
+            off = off.saturating_add(step);
         }
     }
     opened

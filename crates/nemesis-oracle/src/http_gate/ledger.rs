@@ -509,15 +509,17 @@ pub(super) async fn run_http_service_gate_inner(
         }
 
         if !cfg.service.mocks.is_empty() {
-            if let Ok((recs, _)) = srv_vm.mock_drain(false).await {
-                let mv = evaluate_side_effect_divergence(
-                    &cfg.service.mocks,
-                    &recs,
-                    None,
-                    attempts.len(),
-                    "live_network",
-                );
-                live_violations.extend(mv);
+            if let Ok((recs, dropped)) = srv_vm.mock_drain(false).await {
+                if dropped == 0 {
+                    let mv = evaluate_side_effect_divergence(
+                        &cfg.service.mocks,
+                        &recs,
+                        None,
+                        attempts.len(),
+                        "live_network",
+                    );
+                    live_violations.extend(mv);
+                }
             }
         }
         if !srv_nbd.is_sticky_write_fault_active() {

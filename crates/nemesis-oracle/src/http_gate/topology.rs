@@ -755,6 +755,7 @@ pub(super) async fn start_service_stack(
                     false,
                     false,
                     false,
+                    false,
                     Vec::new(),
                     setup_timeout,
                     |_, _| {},

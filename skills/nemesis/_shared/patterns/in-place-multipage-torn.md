@@ -1,7 +1,7 @@
 # Pattern: In-Place Multi-Page Torn Overwrite (`in-place-multipage-torn.md`)
 
 ## Signature
-- `ViolationKind::CorruptedValue`, `VerifyCmdFailed`, or engine boot panic (checksum mismatch, invalid header magic, corrupt B-tree/metadata page) under `TornWrite4K` / `torn_4k = true`.
+- `ViolationKind::CorruptedWriteValue`, `VerifyCmdFailed`, or engine boot panic (checksum mismatch, invalid header magic, corrupt B-tree/metadata page) under `TornWrite4K` / `torn_4k = true`.
 - `nemesis inspect` shows a single logical write >4 KiB (e.g., 8 KiB, 16 KiB, 64 KiB, 256 KiB) overwriting live bytes in-place at fixed file offset (commonly offset `0` / superblock / header block).
 
 ## Root Mechanism

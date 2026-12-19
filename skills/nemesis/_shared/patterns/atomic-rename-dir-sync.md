@@ -1,7 +1,7 @@
 # Pattern: Atomic Rename Without Parent Directory `fsync` (`atomic-rename-dir-sync.md`)
 
 ## Signature
-- `LostWrite` or `VerifyCmdFailed`: committed key/file vanishes completely or reverts to its previous version after power cut (`DropAllUnflushed` or `Reorder`), even though the app called `fsync()` on the file itself.
+- `LostAcknowledgedWrite` or `VerifyCmdFailed`: committed key/file vanishes completely or reverts to its previous version after power cut (`DropAllUnflushed` or `Reorder`), even though the app called `fsync()` on the file itself.
 - `nemesis scan` `sync_sites` shows `fsync`/`sync_all` on data files, followed by `rename`/`persist`, with zero `fsync` on the parent directory FD.
 
 ## Root Mechanism

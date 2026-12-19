@@ -28,7 +28,7 @@ This roadmap captures the 4-wave architecture fusing **Nemesis** (a 100% determi
 
 ---
 
-## Wave 3 (`v0.4`) — Zero-Hardcoded Generalization, Declarative Mocks & `skills/nemesis/` *(SHIPPED LOCALLY — PENDING AUDIT)*
+## Wave 3 (`v0.4`) — Zero-Hardcoded Generalization, Declarative Mocks & `skills/nemesis/` *(SHIPPED & AUDITED)*
 
 **Goal:** Enable any coding agent or human to onboard, hunt, and prove crash-consistency fixes on **any** stateful Linux repo (HTTP, gRPC, queues, worker daemons, multi-container OCI pods, or non-HTTP CLI/embedded DBs) in `<5 min`, with **zero hardcoded stacks/vendors/LLM code inside Rust**.
 

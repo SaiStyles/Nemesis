@@ -1,7 +1,7 @@
 # Pattern: Checkpoint / Snapshot Truncate Ordering (`checkpoint-truncate-order.md`)
 
 ## Signature
-- `LostWrite`, `VerifyCmdFailed`, or boot failure (`log not found`, missing snapshot, empty state) after a power cut during checkpointing, compaction, or Raft log compaction.
+- `LostAcknowledgedWrite`, `VerifyCmdFailed`, or boot failure (`log not found`, missing snapshot, empty state) after a power cut during checkpointing, compaction, or Raft log compaction.
 - `nemesis inspect` shows the failing crash cut falls right between checkpoint/snapshot creation and WAL truncation or segment deletion.
 
 ## Root Mechanism

@@ -32,7 +32,7 @@ struct SharedMockState {
 }
 
 impl SharedMockState {
-    fn new(seed_effects: &[MockEffectRecord]) -> Self {
+    fn new(specs: &[MockServerSpec], seed_effects: &[MockEffectRecord]) -> Self {
         let mut committed_ids = BTreeSet::new();
         let mut rule_match_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
         let mut max_seq = 0u64;
@@ -44,12 +44,41 @@ impl SharedMockState {
                 }
             }
             // The mock server is an independent failure domain: advance per-rule match
-            // counts from Boot-1 `seed_effects` so `on_call = "first"` does not re-fire
-            // on Boot-2 retries of already-handled calls.
+            // counts from Boot-1 `seed_effects` so `on_call` reflects the uncrashed server.
+            // Mirror live structural evaluation by incrementing earlier method+path-matching
+            // rules (with no header/json filter) up to and including the rule that fired.
             if rec.rule_id != "_default" {
-                *rule_match_counts
-                    .entry((rec.mock.clone(), rec.rule_id.clone()))
-                    .or_insert(0) += 1;
+                let mut matched_firing = false;
+                if let Some(spec) = specs.iter().find(|s| s.name == rec.mock) {
+                    for rule in &spec.rules {
+                        if rule.id == rec.rule_id {
+                            *rule_match_counts
+                                .entry((rec.mock.clone(), rule.id.clone()))
+                                .or_insert(0) += 1;
+                            matched_firing = true;
+                            break;
+                        }
+                        let m_ok = rule.method == "*"
+                            || rule.method.eq_ignore_ascii_case(&rec.method);
+                        let p_ok = if rule.path == "*" {
+                            true
+                        } else if let Some(pfx) = rule.path.strip_suffix('*') {
+                            rec.path.starts_with(pfx)
+                        } else {
+                            rec.path == rule.path
+                        };
+                        if rule.headers.is_empty() && rule.json_match.is_empty() && m_ok && p_ok {
+                            *rule_match_counts
+                                .entry((rec.mock.clone(), rule.id.clone()))
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+                if !matched_firing {
+                    *rule_match_counts
+                        .entry((rec.mock.clone(), rec.rule_id.clone()))
+                        .or_insert(0) += 1;
+                }
             }
         }
         Self {
@@ -65,7 +94,7 @@ impl SharedMockState {
 pub struct PendingMockSync {
     pub mock: String,
     pub effect_seq: u64,
-    pub done: Arc<(Mutex<bool>, Condvar)>,
+    pub done: Arc<(Mutex<Option<bool>>, Condvar)>,
 }
 
 pub struct MockEffectHook {
@@ -74,16 +103,31 @@ pub struct MockEffectHook {
     pub queue: Mutex<VecDeque<PendingMockSync>>,
 }
 
-impl MockEffectHook {
-    fn notify_and_wait(&self, mock: &str, effect_seq: u64) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
+impl Drop for MockEffectHook {
+    fn drop(&mut self) {
+        // Close `notify_w` ONLY once every Arc<MockEffectHook> (guard + worker threads) is gone,
+        // eliminating any close-while-write FD race!
+        if self.notify_w >= 0 {
+            unsafe {
+                libc::close(self.notify_w);
+            }
+            self.notify_w = -1;
         }
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
+    }
+}
+
+impl MockEffectHook {
+    /// Notify `handle_run_command` and wait until host NBD `trace_seq` is stamped or the hook/server closes.
+    /// Returns `true` ONLY when positively acknowledged by the host; `false` marks `hb_unsynced = true`.
+    fn notify_and_wait(&self, mock: &str, effect_seq: u64, shutdown: &AtomicBool) -> bool {
+        if self.closed.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let done = Arc::new((Mutex::new(None), Condvar::new()));
         {
             let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            if self.closed.load(Ordering::Acquire) {
-                return;
+            if self.closed.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                return false;
             }
             q.push_back(PendingMockSync {
                 mock: mock.to_string(),
@@ -96,8 +140,19 @@ impl MockEffectHook {
             let _ = libc::write(self.notify_w, b.as_ptr() as *const libc::c_void, 1);
         }
         let (lock, cvar) = &*done;
-        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready);
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(acked) = *guard {
+                return acked;
+            }
+            if self.closed.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+            let (g, _) = cvar
+                .wait_timeout(guard, Duration::from_millis(200))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
+        }
     }
 }
 
@@ -129,12 +184,16 @@ impl Drop for MockEffectHookGuard {
         for item in leftover {
             let (lock, cvar) = &*item.done;
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *g = true;
+            if g.is_none() {
+                *g = Some(false);
+            }
             cvar.notify_all();
         }
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.hook.notify_w);
+        if self.read_fd >= 0 {
+            unsafe {
+                libc::close(self.read_fd);
+            }
+            self.read_fd = -1;
         }
     }
 }
@@ -157,7 +216,7 @@ impl MockManager {
     pub fn new(current_marker: Arc<Mutex<Option<String>>>) -> Self {
         Self {
             servers: Vec::new(),
-            state: Arc::new(Mutex::new(SharedMockState::new(&[]))),
+            state: Arc::new(Mutex::new(SharedMockState::new(&[], &[]))),
             active_conns: Arc::new(AtomicUsize::new(0)),
             current_marker,
             effect_hook: Arc::new(Mutex::new(None)),
@@ -189,7 +248,7 @@ impl MockManager {
         seed_effects: Vec<MockEffectRecord>,
     ) -> Result<BTreeMap<String, String>, String> {
         let _ = self.stop();
-        let shared = Arc::new(Mutex::new(SharedMockState::new(&seed_effects)));
+        let shared = Arc::new(Mutex::new(SharedMockState::new(&specs, &seed_effects)));
         self.state = Arc::clone(&shared);
 
         let mut endpoints = BTreeMap::new();
@@ -648,6 +707,7 @@ fn handle_mock_connection(
                     status: spec.default_status,
                     fault_fired: false,
                     marker_id,
+                    hb_unsynced: false,
                 });
             } else {
                 g.dropped += 1;
@@ -669,11 +729,16 @@ fn handle_mock_connection(
         };
         let is_success_status = (200..300).contains(&status_out);
         let would_commit = spec.side_effect
-            && (if fault_fired {
-                rule.commit_before_fault
-            } else {
-                is_success_status
-            });
+            && match rule.fault {
+                MockFaultSpec::None | MockFaultSpec::DelayMs { .. } => is_success_status,
+                MockFaultSpec::Status { code } => {
+                    (200..300).contains(&code) || rule.commit_before_fault
+                }
+                MockFaultSpec::TimeoutHang
+                | MockFaultSpec::ResetBeforeHeaders
+                | MockFaultSpec::DropAfterBytes { .. }
+                | MockFaultSpec::SseDropAfterChunk { .. } => rule.commit_before_fault,
+            };
 
         let mut dedup_hit = false;
         let committed = if would_commit {
@@ -708,6 +773,7 @@ fn handle_mock_connection(
                 status: status_out,
                 fault_fired,
                 marker_id,
+                hb_unsynced: false,
             });
         } else {
             g.dropped += 1;
@@ -718,8 +784,16 @@ fn handle_mock_connection(
 
     // Stamp exact host NBD `trace_seq` happens-before BEFORE replying or injecting fault
     // so barriers before this external call never see this effect and barriers after always do.
-    if let Some(hook) = effect_hook.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        hook.notify_and_wait(&spec.name, seq);
+    let hb_synced = if let Some(hook) = effect_hook.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        hook.notify_and_wait(&spec.name, seq, shutdown)
+    } else {
+        false
+    };
+    if !hb_synced {
+        let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(rec) = g.records.iter_mut().rev().find(|r| r.seq == seq) {
+            rec.hb_unsynced = true;
+        }
     }
 
     let eff_str = effect_id
@@ -819,6 +893,7 @@ mod tests {
             effect_id_header: Some("Idempotency-Key".to_string()),
             effect_id_json: None,
             default_status: 404,
+            max_effects_per_op: None,
             rules: vec![
                 MockRuleSpec {
                     id: "sse-drop".to_string(),
@@ -865,6 +940,7 @@ mod tests {
             status: 200,
             fault_fired: false,
             marker_id: Some("op:0".to_string()),
+            hb_unsynced: false,
         }];
         let endpoints = mgr.start(vec![spec], seed).unwrap();
         let url = endpoints.get("ext").unwrap();
@@ -898,6 +974,50 @@ mod tests {
         assert!(recs[0].dedup_hit && !recs[0].committed);
         assert!(recs[1].committed && recs[1].fault_fired);
         assert_eq!(recs[1].marker_id.as_deref(), Some("op:1"));
+        assert_eq!(mgr.stop(), 1);
+
+        // 3. P0-5: `DelayMs` fault returns 200 OK AND commits + deduplicates cleanly!
+        let delay_spec = MockServerSpec {
+            name: "slow".to_string(),
+            port: 0,
+            hosts: vec![],
+            side_effect: true,
+            dedup_by_effect_id: true,
+            effect_id_header: Some("Idempotency-Key".to_string()),
+            effect_id_json: None,
+            default_status: 404,
+            max_effects_per_op: None,
+            rules: vec![MockRuleSpec {
+                id: "slow_ok".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/*".to_string(),
+                headers: BTreeMap::new(),
+                json_match: BTreeMap::new(),
+                on_call: MockCallMatcher::All,
+                status: 200,
+                response_headers: BTreeMap::new(),
+                body: r#"{"ok":true}"#.to_string(),
+                sse_chunks: vec![],
+                commit_before_fault: false, // default!
+                fault: MockFaultSpec::DelayMs { ms: 10 },
+            }],
+        };
+        let eps2 = mgr.start(vec![delay_spec], vec![]).unwrap();
+        let port2: u16 = eps2["slow"].rsplit(':').next().unwrap().parse().unwrap();
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+            s.write_all(
+                b"POST /v1/charge HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: k-delay\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.contains("200 OK"));
+        }
+        let (drecs, _) = mgr.drain(false);
+        assert_eq!(drecs.len(), 2);
+        assert!(drecs[0].committed && drecs[0].fault_fired && !drecs[0].dedup_hit);
+        assert!(!drecs[1].committed && drecs[1].dedup_hit);
         assert_eq!(mgr.stop(), 1);
     }
 }

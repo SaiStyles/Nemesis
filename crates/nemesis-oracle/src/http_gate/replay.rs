@@ -127,10 +127,12 @@ pub async fn replay_http_service_seed_with_sidecars(
                 &seed.exact_disk_byo_ambiguous,
                 &seed.exact_disk_mock_effects,
                 ops_att,
+                false,
                 &seed.expected_failure.phase,
             )
             .await?;
-            let inc = outcome.violations.is_empty() && !outcome.receipt_opened;
+            let inc = outcome.inconclusive_reason.is_some()
+                || (outcome.violations.is_empty() && !outcome.receipt_opened);
             (outcome.violations, inc)
         } else if let Some(wh) = &seed.webhook {
             let retry_evt = seed.post_crash_replay_key.as_deref().and_then(|rk| {
@@ -398,34 +400,54 @@ pub async fn verify_fix_http_service_seed(
     );
     seed.validate_workload_hash()?;
 
-    // Fail closed if seed pins a `config_sha256`!
-    if let Some(seed_cfg_sha) = &seed.config_sha256 {
-        let actual_cfg_sha = cfg.expected_config_sha256.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
+    // Fail closed if seed pins `config_sha256` OR if `--config` expects a hash that was stripped from the seed!
+    match (&seed.config_sha256, cfg.expected_config_sha256.as_deref()) {
+        (Some(seed_cfg_sha), Some(actual_cfg_sha)) => {
+            ensure!(
+                seed_cfg_sha == actual_cfg_sha,
+                "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing http_service_seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
+            );
+        }
+        (Some(seed_cfg_sha), None) => {
+            bail!(
                 "CONFIG_HASH_MISSING: http_service_seed pins config_sha256={seed_cfg_sha} — pass --config <nemesis.toml> to verify-fix"
-            )
-        })?;
-        ensure!(
-            seed_cfg_sha == actual_cfg_sha,
-            "CONFIG_HASH_MISMATCH: nemesis.toml invariant fields changed since failing http_service_seed was captured (seed={seed_cfg_sha}, current={actual_cfg_sha})"
-        );
+            );
+        }
+        (None, Some(actual_cfg_sha)) => {
+            bail!(
+                "CONFIG_HASH_MISSING: --config pins config_sha256={actual_cfg_sha}, but seed lacks config_sha256 (refusing stripped or unpinned seed)"
+            );
+        }
+        (None, None) => {}
     }
 
-    // Fail closed if BYO seed pins `byo_scripts_sha256` and scripts changed!
-    if let Some(seed_scripts_sha) = &seed.byo_scripts_sha256 {
-        if let Some(actual_scripts_sha) = cfg.expected_byo_scripts_sha256.as_deref() {
+    // Fail closed if BYO seed pins `byo_scripts_sha256` OR `--config` expects scripts lock stripped from seed!
+    match (
+        &seed.byo_scripts_sha256,
+        cfg.expected_byo_scripts_sha256.as_deref(),
+    ) {
+        (Some(seed_scripts_sha), Some(actual_scripts_sha)) => {
             ensure!(
                 seed_scripts_sha == actual_scripts_sha,
                 "BYO_SCRIPTS_HASH_MISMATCH: [workload.byo].scripts_dir changed since failing seed was captured (seed={seed_scripts_sha}, current={actual_scripts_sha})"
             );
-        } else if service_override
-            .as_ref()
-            .is_some_and(|s| s.tools_sha256 != seed.service.tools_sha256)
-        {
+        }
+        (Some(seed_scripts_sha), None) => {
+            if service_override
+                .as_ref()
+                .is_some_and(|s| s.tools_sha256 != seed.service.tools_sha256)
+            {
+                bail!(
+                    "BYO_SCRIPTS_HASH_MISSING: seed pins byo_scripts_sha256={seed_scripts_sha} — pass --config <nemesis.toml> when overriding a BYO binary/pack"
+                );
+            }
+        }
+        (None, Some(actual_scripts_sha)) => {
             bail!(
-                "BYO_SCRIPTS_HASH_MISSING: seed pins byo_scripts_sha256={seed_scripts_sha} — pass --config <nemesis.toml> when overriding a BYO binary/pack"
+                "BYO_SCRIPTS_HASH_MISSING: --config pins [workload.byo].scripts_dir ({actual_scripts_sha}), but seed lacks byo_scripts_sha256 (refusing stripped seed)"
             );
         }
+        (None, None) => {}
     }
 
     // Reject unknown `--sidecar NAME=...` overrides so bogus sidecar flags cannot fake `artifact_changed`!

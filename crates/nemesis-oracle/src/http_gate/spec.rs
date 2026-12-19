@@ -485,12 +485,22 @@ impl HttpServiceSeed {
             "expected_failure": &self.expected_failure,
         });
         // Preserve 100% hash compatibility with existing v2 ledger/webhook seeds while
-        // tamper-locking BYO, oneshot, scripts_sha256, and mocks whenever present!
+        // tamper-locking BYO, oneshot, scripts_sha256, mocks, and all executed service fields!
         if self.byo.is_some()
             || self.byo_scripts_sha256.is_some()
             || self.service.oneshot
             || !self.service.mocks.is_empty()
         {
+            let mut hashed_headers: BTreeMap<String, String> = BTreeMap::new();
+            for (k, v) in &self.service.headers {
+                let h = Sha256::digest(v.as_bytes());
+                let mut hx = String::with_capacity(16);
+                for b in &h[..8] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hx, "{b:02x}");
+                }
+                hashed_headers.insert(k.clone(), hx);
+            }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("byo".to_string(), serde_json::to_value(&self.byo)?);
                 obj.insert(
@@ -504,6 +514,23 @@ impl HttpServiceSeed {
                 obj.insert(
                     "mocks".to_string(),
                     serde_json::to_value(&self.service.mocks)?,
+                );
+                obj.insert(
+                    "setup_cmd".to_string(),
+                    serde_json::to_value(&self.service.setup_cmd)?,
+                );
+                obj.insert(
+                    "ready_cmd".to_string(),
+                    serde_json::to_value(&self.service.ready_cmd)?,
+                );
+                obj.insert("port".to_string(), serde_json::to_value(self.service.port)?);
+                obj.insert(
+                    "health".to_string(),
+                    serde_json::to_value(&self.service.health)?,
+                );
+                obj.insert(
+                    "header_hashes".to_string(),
+                    serde_json::to_value(&hashed_headers)?,
                 );
             }
         }

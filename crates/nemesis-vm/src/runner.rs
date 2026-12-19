@@ -1458,6 +1458,7 @@ impl RunningVm {
         watch_receipt_read: bool,
         capture_effects_out: bool,
         stream_markers: bool,
+        strip_tools_lib_path: bool,
         marker_fault_actions: Vec<GuestMarkerAction>,
         timeout_ms: u64,
         mut on_event: F,
@@ -1482,6 +1483,7 @@ impl RunningVm {
                 watch_receipt_read,
                 capture_effects_out,
                 stream_markers,
+                strip_tools_lib_path,
                 marker_fault_actions,
                 timeout_ms,
             },
@@ -1527,7 +1529,13 @@ impl RunningVm {
                 }
                 match rpc_resp.payload {
                     GuestResponse::CmdStreamEvent { seq, event } => {
-                        let need_ack = matches!(&event, CmdStreamEventKind::Marker { sync: true, .. });
+                        let need_ack = matches!(
+                            &event,
+                            CmdStreamEventKind::Marker { sync: true, .. }
+                                | CmdStreamEventKind::MockEffect { .. }
+                                | CmdStreamEventKind::Receipt { .. }
+                                | CmdStreamEventKind::Ambiguous { .. }
+                        );
                         on_event(seq, event);
                         if need_ack {
                             let ack = RpcRequest {

@@ -53,6 +53,109 @@ pub(super) fn format_byo_receipts(receipts: &[ByoReceipt]) -> String {
     out
 }
 
+/// Generate OS CSPRNG bytes for unguessable per-run phantom canary IDs and positions.
+fn csprng_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    nanos ^ (u64::from(std::process::id()).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+}
+
+/// Build an unguessable per-run phantom receipt file by **replacing** one real receipt at a CSPRNG
+/// index with a shape-matched phantom ID (keeping `NEMESIS_RECEIPT_COUNT` identical and never
+/// revealing a static canary token!).
+pub(super) fn build_phantom_receipt_content(receipts: &[ByoReceipt]) -> String {
+    if receipts.is_empty() {
+        return format!("r{:016x} p{:016x}\n", csprng_u64(), csprng_u64());
+    }
+    let replace_idx = (csprng_u64() as usize) % receipts.len();
+    let template = &receipts[replace_idx];
+    let existing_ids: BTreeSet<&str> = receipts.iter().map(|r| r.id.as_str()).collect();
+
+    let prefix = template
+        .id
+        .rfind(['_', '-', ':', '/'])
+        .map(|i| &template.id[..=i])
+        .unwrap_or("");
+    let phantom_id = loop {
+        let cand = format!("{prefix}{:012x}", csprng_u64() & 0xffff_ffff_ffff);
+        if !existing_ids.contains(cand.as_str()) {
+            break cand;
+        }
+    };
+    let phantom_payload = if template.payload.is_empty() {
+        String::new()
+    } else {
+        format!("{:012x}", csprng_u64() & 0xffff_ffff_ffff)
+    };
+
+    let mut out = String::new();
+    for (idx, r) in receipts.iter().enumerate() {
+        if idx == replace_idx {
+            out.push_str(&phantom_id);
+            if !phantom_payload.is_empty() {
+                out.push(' ');
+                out.push_str(&phantom_payload);
+            }
+        } else {
+            out.push_str(&r.id);
+            if !r.payload.is_empty() {
+                out.push(' ');
+                out.push_str(&r.payload);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Digest `(disk_sha, receipt IDs, ambiguous IDs, effects_at_cut)` so recovery candidate dedup
+/// NEVER collapses two cuts that differ in mock effects or ambiguous/receipt sets!
+pub(super) fn candidate_dedup_key(
+    disk_sha: &str,
+    receipts: &[ByoReceipt],
+    ambiguous: &[ByoReceipt],
+    effects: &[MockEffectRecord],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(disk_sha.as_bytes());
+    h.update(b"\0R:");
+    for r in receipts {
+        h.update(r.id.as_bytes());
+        h.update(b"=");
+        h.update(r.payload.as_bytes());
+        h.update(b"\n");
+    }
+    h.update(b"\0A:");
+    for a in ambiguous {
+        h.update(a.id.as_bytes());
+        h.update(b"=");
+        h.update(a.payload.as_bytes());
+        h.update(b"\n");
+    }
+    h.update(b"\0E:");
+    for e in effects {
+        h.update(e.mock.as_bytes());
+        h.update(b":");
+        h.update(e.seq.to_le_bytes());
+        h.update(b":");
+        h.update([u8::from(e.committed), u8::from(e.dedup_hit), u8::from(e.fault_fired)]);
+        if let Some(eid) = &e.effect_id {
+            h.update(eid.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    format!("{:x}", h.finalize())
+}
+
 pub(super) fn build_byo_env(
     svc: &HttpServiceSpec,
     byo: &ByoWorkloadSpec,
@@ -148,6 +251,8 @@ pub(super) struct ByoRecoveryOutcome {
     pub(super) receipt_opened: bool,
     pub(super) verify_exit_code: Option<i32>,
     pub(super) mock_dropped: u64,
+    pub(super) inconclusive_reason: Option<String>,
+    pub(super) phantom_canary_passed: Option<bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,6 +272,7 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     ambiguous: &[ByoReceipt],
     pre_crash_effects: &[MockEffectRecord],
     ops_attempted: usize,
+    run_phantom_canary: bool,
     phase: &str,
 ) -> Result<ByoRecoveryOutcome> {
     let target = resolve_byo_exec_target(&byo.exec_in, svc, disks)?;
@@ -201,6 +307,8 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     let mut receipt_opened = false;
     let mut verify_exit_code = None;
     let mut mock_dropped = 0u64;
+    let mut inconclusive_reason: Option<String> = None;
+    let mut phantom_canary_passed: Option<bool> = None;
 
     let body_res: Result<()> = async {
         let ready = vm.ready_info().clone();
@@ -283,14 +391,15 @@ pub(super) async fn evaluate_byo_recovery_candidate(
         };
         let out = vm
             .run_command_streaming(
-                target,
+                target.clone(),
                 byo.verify_cmd.clone(),
-                env,
+                env.clone(),
                 Some(rcpt_text),
-                Some(amb_text),
+                Some(amb_text.clone()),
                 true,
                 !svc.mocks.is_empty(),
                 false,
+                byo.scripts_dir.is_some(),
                 Vec::new(),
                 verify_timeout_ms,
                 |_, _| {},
@@ -339,21 +448,86 @@ pub(super) async fn evaluate_byo_recovery_candidate(
         if !svc.mocks.is_empty() && phase != "blank_disk_canary" {
             let (boot2_effects, b2_drop) = vm.mock_drain(false).await.unwrap_or_default();
             mock_dropped = mock_dropped.saturating_add(b2_drop);
-            let mut combined_ext = Vec::with_capacity(pre_crash_effects.len() + boot2_effects.len());
-            combined_ext.extend_from_slice(pre_crash_effects);
-            combined_ext.extend(boot2_effects);
-            let db_effects = match effects_json.as_deref() {
-                Some(raw) => Some(parse_db_effects_json(raw)?),
-                None => None,
-            };
-            let mock_viols = evaluate_side_effect_divergence(
-                &svc.mocks,
-                &combined_ext,
-                db_effects.as_deref(),
-                ops_attempted,
-                phase,
-            );
-            violations.extend(mock_viols);
+            if b2_drop > 0 {
+                inconclusive_reason = Some(format!(
+                    "MOCK_LOG_OVERFLOW: Boot-2 mock effect log dropped {b2_drop} record(s) at {phase}"
+                ));
+            } else {
+                let mut combined_ext =
+                    Vec::with_capacity(pre_crash_effects.len() + boot2_effects.len());
+                combined_ext.extend_from_slice(pre_crash_effects);
+                combined_ext.extend(boot2_effects);
+                let has_side_effect_mock = svc.mocks.iter().any(|m| m.side_effect);
+                let db_effects = match effects_json.as_deref() {
+                    Some(raw) => Some(parse_db_effects_json(raw)?),
+                    None => {
+                        if has_side_effect_mock && out.exit_code == 0 {
+                            inconclusive_reason = Some(format!(
+                                "EFFECTS_OUT_MISSING: side-effect [[service.mocks]] configured, but verify_cmd did not write JSON to $NEMESIS_EFFECTS_OUT at {phase}"
+                            ));
+                        }
+                        None
+                    }
+                };
+                if inconclusive_reason.is_none() {
+                    let mock_viols = evaluate_side_effect_divergence(
+                        &svc.mocks,
+                        &combined_ext,
+                        db_effects.as_deref(),
+                        ops_attempted,
+                        phase,
+                    );
+                    violations.extend(mock_viols);
+                }
+            }
+        }
+
+        // Recovery-side CSPRNG Phantom-Receipt Canary when Boot-1 faults skipped the live phantom check!
+        if run_phantom_canary && out.exit_code == 0 && !receipts.is_empty() {
+            let phantom_text = build_phantom_receipt_content(receipts);
+            let ph = vm
+                .run_command_streaming(
+                    target,
+                    byo.verify_cmd.clone(),
+                    env,
+                    Some(phantom_text),
+                    Some(amb_text),
+                    true,
+                    false,
+                    false,
+                    byo.scripts_dir.is_some(),
+                    Vec::new(),
+                    verify_timeout_ms,
+                    |_, _| {},
+                )
+                .await
+                .with_context(|| format!("BYO recovery phantom canary RPC failed at {phase}"))?;
+            if ph.timed_out {
+                bail!("BYO recovery phantom canary timed out after {verify_timeout_ms}ms at {phase}");
+            }
+            if let Some(pe) = ph.protocol_error {
+                bail!("BYO recovery phantom canary protocol error at {phase}: {pe}");
+            }
+            if matches!(ph.exit_code, 126 | 127) {
+                bail!(
+                    "BYO verify_cmd could not execute during recovery phantom canary (exit {}): {}",
+                    ph.exit_code,
+                    ph.stderr.trim()
+                );
+            }
+            if !ph.receipt_opened {
+                phantom_canary_passed = Some(false);
+                inconclusive_reason.get_or_insert_with(|| {
+                    "RECEIPT_NOT_READ: verify_cmd never opened $NEMESIS_RECEIPT during recovery phantom canary (inotify IN_OPEN=false)".to_string()
+                });
+            } else if ph.exit_code == 0 {
+                phantom_canary_passed = Some(false);
+                inconclusive_reason.get_or_insert_with(|| {
+                    "TAUTOLOGICAL_VERIFY_CMD: verify_cmd exited 0 when a real receipt was replaced with a random phantom receipt on recovery".to_string()
+                });
+            } else {
+                phantom_canary_passed = Some(true);
+            }
         }
 
         if let Ok(post_h) = vm.fs_health().await {
@@ -388,6 +562,8 @@ pub(super) async fn evaluate_byo_recovery_candidate(
         receipt_opened,
         verify_exit_code,
         mock_dropped,
+        inconclusive_reason,
+        phantom_canary_passed,
     })
 }
 
@@ -432,6 +608,18 @@ pub(super) async fn run_byo_gate(
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
     let tools_sha256 = resolved_disks.tools_sha256.clone();
     let exec_target = resolve_byo_exec_target(&byo.exec_in, &cfg.service, &resolved_disks)?;
+    if byo.scripts_dir.is_some()
+        && matches!(exec_target, CommandExecTarget::Guest)
+        && !byo
+            .verify_cmd
+            .first()
+            .is_some_and(|p| p.starts_with("/mnt/tools/scripts/"))
+    {
+        bail!(
+            "when [workload.byo].scripts_dir is set in guest mode, verify_cmd[0] ({:?}) must reside under /mnt/tools/scripts/ so verify-fix locks the verifier",
+            byo.verify_cmd.first()
+        );
+    }
     let effective_fault_schedule = build_byo_fault_schedule(&cfg.faults, byo.min_receipts)?;
     let live_faults_expected = effective_fault_schedule.is_some();
 
@@ -547,6 +735,7 @@ pub(super) async fn run_byo_gate(
         let mut marker_ordinal: usize = 0;
         let mut current_op_trace_before = post_setup_trace_seq;
         let mut current_op_ordinal: usize = 0;
+        let mut current_marker_id: Option<String> = None;
 
         let wl_out = srv_vm
             .run_command_streaming(
@@ -558,23 +747,20 @@ pub(super) async fn run_byo_gate(
                 false,
                 false,
                 true,
+                false,
                 marker_actions,
                 workload_timeout_ms,
                 |_seq, event| match event {
+                    CmdStreamEventKind::MockEffect { mock, seq } => {
+                        let tseq = srv_nbd.with_store(|st| st.trace_seq());
+                        effect_trace_seqs.entry((mock, seq)).or_insert(tseq);
+                    }
                     CmdStreamEventKind::Marker { marker_id, .. } => {
-                        if let Some(rest) = marker_id.strip_prefix("__nemesis_mock_effect:") {
-                            if let Some((mock_name, seq_s)) = rest.rsplit_once(':') {
-                                if let Ok(eff_seq) = seq_s.parse::<u64>() {
-                                    let tseq = srv_nbd.with_store(|st| st.trace_seq());
-                                    effect_trace_seqs.insert((mock_name.to_string(), eff_seq), tseq);
-                                }
-                            }
-                            return;
-                        }
                         let ord = marker_ordinal;
                         marker_ordinal += 1;
                         current_op_ordinal = ord;
                         current_op_trace_before = srv_nbd.with_store(|st| st.trace_seq());
+                        current_marker_id = Some(marker_id.clone());
                         marker_order.push(marker_id.clone());
                         srv_nbd.set_op_marker(Some(marker_id), Some(ord as u64), true);
                         srv_nbd.add_active_marker_alias(format!("byo_op:{ord}"));
@@ -596,6 +782,11 @@ pub(super) async fn run_byo_gate(
                         });
                         srv_nbd.set_op_marker(Some(after_m), Some(op_ord as u64), true);
                         srv_nbd.add_active_marker_alias(format!("after_byo_op:{op_ord}"));
+                        if let Some(ref cur_m) = current_marker_id {
+                            let after_cur = format!("after_{cur_m}");
+                            marker_order.push(after_cur.clone());
+                            srv_nbd.add_active_marker_alias(after_cur);
+                        }
                     }
                     CmdStreamEventKind::Ambiguous {
                         receipt_id,
@@ -614,6 +805,11 @@ pub(super) async fn run_byo_gate(
                         });
                         srv_nbd.set_op_marker(Some(after_m), Some(op_ord as u64), true);
                         srv_nbd.add_active_marker_alias(format!("after_byo_op:{op_ord}"));
+                        if let Some(ref cur_m) = current_marker_id {
+                            let after_cur = format!("after_{cur_m}");
+                            marker_order.push(after_cur.clone());
+                            srv_nbd.add_active_marker_alias(after_cur);
+                        }
                     }
                     CmdStreamEventKind::MarkerActionResult { ok, .. } => {
                         if ok {
@@ -650,6 +846,7 @@ pub(super) async fn run_byo_gate(
         let _ = srv_vm
             .op_marker("post_workload", MarkerFence::QuiesceInflight)
             .await;
+        marker_order.push("post_workload".to_string());
         writes_after_workload = srv_nbd.writes_seen();
 
         // Anti-Tautology Part 1 (Live Intact Check) & Part 3 (Zero-Boot Phantom-Receipt Canary).
@@ -674,6 +871,7 @@ pub(super) async fn run_byo_gate(
                         true,
                         false,
                         false,
+                        byo.scripts_dir.is_some(),
                         Vec::new(),
                         verify_timeout_ms,
                         |_, _| {},
@@ -711,10 +909,9 @@ pub(super) async fn run_byo_gate(
             }
 
             if early_inconclusive.is_none() {
-                // Zero-Boot Phantom-Receipt Canary: append synthetic phantom ID to real receipts
-                // on live intact Boot-1 — MUST exit 1..=125 (kills `count > 0` receipt-ignoring checks!).
-                let mut phantom_text = real_text;
-                phantom_text.push_str("nemesis-phantom-canary-deadbeef phantom\n");
+                // Zero-Boot CSPRNG Phantom-Receipt Canary: replace 1 real receipt at a random index
+                // with a shape-matched random ID (same count, never prints ID!) -> MUST exit 1..=125.
+                let phantom_text = build_phantom_receipt_content(&receipts);
                 let phantom = srv_vm
                     .run_command_streaming(
                         exec_target.clone(),
@@ -725,6 +922,7 @@ pub(super) async fn run_byo_gate(
                         true,
                         false,
                         false,
+                        byo.scripts_dir.is_some(),
                         Vec::new(),
                         verify_timeout_ms,
                         |_, _| {},
@@ -751,7 +949,7 @@ pub(super) async fn run_byo_gate(
                     );
                 } else if phantom.exit_code == 0 {
                     early_inconclusive = Some(
-                        "TAUTOLOGICAL_VERIFY_CMD: verify_cmd exited 0 when given synthetic phantom receipt 'nemesis-phantom-canary-deadbeef' (verify_cmd is ignoring $NEMESIS_RECEIPT IDs)"
+                        "TAUTOLOGICAL_VERIFY_CMD: verify_cmd exited 0 when a real receipt was replaced with a random phantom receipt (verify_cmd is ignoring $NEMESIS_RECEIPT IDs)"
                             .to_string(),
                     );
                 } else {
@@ -937,6 +1135,7 @@ pub(super) async fn run_byo_gate(
             &[],
             &[],
             0,
+            false,
             "blank_disk_canary",
         )
         .await?;
@@ -1012,13 +1211,50 @@ pub(super) async fn run_byo_gate(
         }
 
         // Blank-disk canary exited 1..=125 AND opened `$NEMESIS_RECEIPT`!
+        // When Boot-1 faults skipped the live phantom canary, defer final `canary_passed = true`
+        // until the recovery-side phantom canary passes on a recovery candidate!
         let live_ok = if live_faults_injected == 0 && !live_enospc_fired {
             live_phantom_passed
         } else {
-            true
+            false
         };
         canary_passed = live_ok;
         receipt_read_verified = true;
+    }
+
+    // Fail closed immediately on Boot-1 mock log overflow so incomplete logs NEVER produce a false FAIL!
+    if boot1_mock_dropped > 0 {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "mock_log_overflow",
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            0,
+            None,
+            0,
+            0,
+            0,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            mock_stats,
+            Some(format!(
+                "MOCK_LOG_OVERFLOW: Boot-1 mock effect log dropped {boot1_mock_dropped} record(s) (exceeded 4096-entry cap)"
+            )),
+            replay_target,
+            start,
+        ));
     }
 
     // Phase 2: Build deduplicated post-setup crash candidates from NBD barriers + `post_workload_cut`.
@@ -1036,7 +1272,8 @@ pub(super) async fn run_byo_gate(
     }
 
     let mut candidates: Vec<ByoCrashCandidate> = Vec::new();
-    let mut seen_disks: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut seen_disks: BTreeSet<String> = BTreeSet::new();
+    let mut mock_hb_unsynced = false;
 
     let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
     let mut replay_target_found = false;
@@ -1158,13 +1395,17 @@ pub(super) async fn run_byo_gate(
             let effects_at_cut = if boot1_mock_records.is_empty() {
                 Vec::new()
             } else {
-                slice_effects_at_cut(
+                let (sliced, unsynced) = slice_effects_at_cut(
                     &boot1_mock_records,
                     &effect_trace_seqs,
                     bar.trace_seq_before_flush,
                     bar.op_marker_id.as_deref(),
                     &marker_order,
-                )
+                );
+                if unsynced {
+                    mock_hb_unsynced = true;
+                }
+                sliced
             };
 
             let want_torn = cfg.faults.torn_4k && !cfg.accel.is_tcg()
@@ -1227,7 +1468,13 @@ pub(super) async fn run_byo_gate(
                 total_volatile_ops_torn =
                     total_volatile_ops_torn.saturating_add(out.volatile_ops_torn);
                 let disk_sha = out.snapshot.disk_sha256();
-                if seen_disks.insert((disk_sha, receipts_at_cut.len())) {
+                let dedup_key = candidate_dedup_key(
+                    &disk_sha,
+                    &receipts_at_cut,
+                    &ambiguous_at_cut,
+                    &effects_at_cut,
+                );
+                if seen_disks.insert(dedup_key) {
                     let tag = if is_torn {
                         format!("torn_{p_idx}")
                     } else if is_keep {
@@ -1260,7 +1507,13 @@ pub(super) async fn run_byo_gate(
             cfg.faults.base_seed,
         );
         let final_sha = final_out.snapshot.disk_sha256();
-        if seen_disks.insert((final_sha, receipts.len())) {
+        let final_dedup = candidate_dedup_key(
+            &final_sha,
+            &receipts,
+            &ambiguous,
+            &boot1_mock_records,
+        );
+        if seen_disks.insert(final_dedup) {
             candidates.push(ByoCrashCandidate {
                 label: "post_workload_cut".to_string(),
                 flush_num: srv_store.flush_epoch(),
@@ -1354,8 +1607,44 @@ pub(super) async fn run_byo_gate(
         })
         .collect();
 
+    if mock_hb_unsynced {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "mock_hb_unsynced",
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            0,
+            0,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            total_volatile_ops_torn,
+            Some(window_multipage_ops),
+            fua_writes_in_window,
+            anchored_window_captured,
+            anchored_window_evaluated,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            mock_stats,
+            Some(
+                "MOCK_HB_UNSYNCED: committed [[service.mocks]] side effect(s) lacked a host NBD trace_seq happens-before stamp — refusing false-positive or false-negative slice"
+                    .to_string(),
+            ),
+            replay_target,
+            start,
+        ));
+    }
+
     let resolved_arc = Arc::new(resolved_disks);
     let allow_eio_mount = live_faults_expected || live_faults_injected > 0;
+    let need_recovery_phantom = canary_expected && (live_faults_injected > 0 || live_enospc_fired);
     for (idx, cand) in candidates.into_iter().enumerate() {
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let assets_c = assets.clone();
@@ -1368,6 +1657,7 @@ pub(super) async fn run_byo_gate(
         let seed_c = cfg.faults.base_seed;
         let cdir = work_root.join(format!("rec_{idx}"));
         let ops_att = cand.receipts_at_cut.len() + cand.ambiguous_at_cut.len();
+        let run_ph = need_recovery_phantom && !cand.receipts_at_cut.is_empty();
         std::fs::create_dir_all(&cdir)?;
         join_set.spawn(async move {
             let _permit = permit;
@@ -1387,6 +1677,7 @@ pub(super) async fn run_byo_gate(
                 &cand.ambiguous_at_cut,
                 &cand.effects_at_cut,
                 ops_att,
+                run_ph,
                 &cand.label,
             )
             .await?;
@@ -1397,11 +1688,24 @@ pub(super) async fn run_byo_gate(
     let mut evaluated = 0usize;
     let mut failed = 0usize;
     let mut first_fail: Option<(usize, Vec<Violation>)> = None;
+    let mut recovery_inconclusive: Option<String> = None;
+    let mut any_rec_phantom_passed = false;
+    let mut any_rec_phantom_failed = false;
 
     while let Some(joined) = join_set.join_next().await {
         let (idx, outcome) = joined??;
         evaluated += 1;
         total_mock_dropped = total_mock_dropped.saturating_add(outcome.mock_dropped);
+        if outcome.phantom_canary_passed == Some(true) {
+            any_rec_phantom_passed = true;
+        } else if outcome.phantom_canary_passed == Some(false) {
+            any_rec_phantom_failed = true;
+        }
+        if let Some(inc) = outcome.inconclusive_reason {
+            if recovery_inconclusive.is_none() {
+                recovery_inconclusive = Some(inc);
+            }
+        }
         if !outcome.violations.is_empty() {
             failed += 1;
             if first_fail.is_none() || first_fail.as_ref().is_some_and(|(prev, _)| idx < *prev) {
@@ -1412,6 +1716,10 @@ pub(super) async fn run_byo_gate(
         }
     }
 
+    if need_recovery_phantom {
+        canary_passed = any_rec_phantom_passed && !any_rec_phantom_failed;
+    }
+
     let final_mock_stats = (
         mock_req_total,
         mock_faults_fired,
@@ -1419,6 +1727,42 @@ pub(super) async fn run_byo_gate(
         require_mock_ex,
         require_mock_ff,
     );
+
+    if total_mock_dropped > 0 {
+        return Ok(finalize_byo_non_failure(
+            cfg,
+            byo,
+            "mock_log_overflow",
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            post_setup_barriers.len(),
+            selected_indices.len(),
+            evaluated,
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            false,
+            total_volatile_ops_torn,
+            Some(window_multipage_ops),
+            fua_writes_in_window,
+            anchored_window_captured,
+            anchored_window_evaluated,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            final_mock_stats,
+            recovery_inconclusive.or_else(|| {
+                Some(format!(
+                    "MOCK_LOG_OVERFLOW: mock effect log dropped {total_mock_dropped} record(s)"
+                ))
+            }),
+            replay_target,
+            start,
+        ));
+    }
 
     if let Some((idx, viols)) = first_fail {
         let meta = &cand_meta[idx];
@@ -1489,6 +1833,9 @@ pub(super) async fn run_byo_gate(
         );
     }
 
+    let per_mock_gap =
+        find_mock_anti_vacuity_gap(&cfg.service.mocks, &boot1_mock_records, total_mock_dropped);
+    let non_fail_inc = recovery_inconclusive.or(per_mock_gap);
     let require_torn = replay_target.is_some_and(|rt| rt.require_torn_4k);
     Ok(finalize_byo_non_failure(
         cfg,
@@ -1515,7 +1862,7 @@ pub(super) async fn run_byo_gate(
         canary_passed,
         receipt_read_verified,
         final_mock_stats,
-        None,
+        non_fail_inc,
         replay_target,
         start,
     ))
@@ -1876,9 +2223,17 @@ fn finalize_byo_failure(
             format!("nemesis replay {p}")
         }
     });
-    let verify_fix_cmd = saved_seed
-        .as_ref()
-        .map(|p| format!("nemesis verify-fix {p} --config nemesis.toml --binary <FIXED_BIN>"));
+    let verify_fix_cmd = saved_seed.as_ref().map(|p| {
+        let sha_flag = saved_seed_sha
+            .as_deref()
+            .map(|s| format!(" --expect-seed-sha256 {s}"))
+            .unwrap_or_default();
+        if cfg.service.erofs_img.is_some() {
+            format!("nemesis verify-fix {p} --config nemesis.toml{sha_flag} --image <PATCHED_TAR>")
+        } else {
+            format!("nemesis verify-fix {p} --config nemesis.toml{sha_flag} --binary <FIXED_BIN>")
+        }
+    });
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
         cfg.accel,

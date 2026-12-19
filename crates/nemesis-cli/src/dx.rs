@@ -530,18 +530,123 @@ fn sanitize_docker_tag(name: &str) -> String {
     }
 }
 
+/// Verify no path component from `root` down through `rel` is a symlink (defeats dangling-symlink
+/// writes outside the target repository during `nemesis init`).
+fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "refusing to follow symlink inside target repo: {}",
+                            cur.display()
+                        );
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => bail!("unsafe path component in {}", rel.display()),
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_all_nosymlink(root: &Path, rel_dir: &Path) -> Result<std::path::PathBuf> {
+    ensure_no_symlink_components(root, rel_dir)?;
+    let mut cur = root.to_path_buf();
+    for comp in rel_dir.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    bail!("refusing to follow symlink directory: {}", cur.display());
+                }
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => bail!("expected directory, found file at {}", cur.display()),
+                Err(_) => fs::create_dir(&cur)?,
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Write a file strictly inside `root` without ever following symlinks (`O_NOFOLLOW` + `create_new`).
+/// Returns `Ok(true)` if written, `Ok(false)` if an existing regular file was preserved (`!force`).
+fn write_file_nofollow(
+    root: &Path,
+    rel: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    force: bool,
+) -> Result<bool> {
+    ensure_no_symlink_components(root, rel)?;
+    if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_all_nosymlink(root, parent)?;
+    }
+    let full = root.join(rel);
+    match fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("refusing to write through symlink: {}", full.display());
+        }
+        Ok(_) if !force => return Ok(false),
+        Ok(_) => {
+            fs::remove_file(&full)?;
+        }
+        Err(_) => {}
+    }
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(mode.unwrap_or(0o644))
+            .open(&full)?
+    };
+    #[cfg(not(unix))]
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full)?;
+    use std::io::Write as _;
+    f.write_all(content)?;
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(m))?;
+    }
+    Ok(true)
+}
+
+fn is_safe_dockerfile_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.starts_with('-')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
 fn ensure_dockerignore_entries(out_dir: &Path) -> Result<bool> {
-    let path = out_dir.join(".dockerignore");
+    let rel = Path::new(".dockerignore");
+    ensure_no_symlink_components(out_dir, rel)?;
+    let path = out_dir.join(rel);
     let entries = [
         ".nemesis-app.tar",
         ".nemesis-cache",
         "nemesis-gate-out",
         ".git",
     ];
-    let existing = if path.is_file() {
-        fs::read_to_string(&path)?
-    } else {
-        String::new()
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("refusing to follow symlink: {}", path.display());
+        }
+        Ok(m) if m.is_file() => fs::read_to_string(&path)?,
+        _ => String::new(),
     };
     let existing_lines: std::collections::BTreeSet<&str> =
         existing.lines().map(str::trim).collect();
@@ -564,7 +669,7 @@ fn ensure_dockerignore_entries(out_dir: &Path) -> Result<bool> {
         updated.push_str(e);
         updated.push('\n');
     }
-    fs::write(&path, updated)?;
+    write_file_nofollow(out_dir, rel, updated.as_bytes(), Some(0o644), true)?;
     Ok(true)
 }
 
@@ -611,11 +716,13 @@ pub fn run_init(
     }
     crate::pack::validate_target_name(name)?;
     fs::create_dir_all(out_dir)?;
-    let toml_path = out_dir.join("nemesis.toml");
-    let wf_dir = out_dir.join(".github/workflows");
-    let wf_path = wf_dir.join("nemesis-gate.yml");
+    let toml_rel = Path::new("nemesis.toml");
+    let toml_path = out_dir.join(toml_rel);
+    let wf_rel = Path::new(".github/workflows/nemesis-gate.yml");
+    let wf_path = out_dir.join(wf_rel);
 
-    if toml_path.exists() && !force {
+    ensure_no_symlink_components(out_dir, toml_rel)?;
+    if fs::symlink_metadata(&toml_path).is_ok() && !force {
         bail!(
             "{} already exists (pass --force to overwrite)",
             toml_path.display()
@@ -652,63 +759,51 @@ pub fn run_init(
     let docker_tag = sanitize_docker_tag(name);
     let dockerfile_flag = first_ctr
         .map(|c| c.path.as_str())
-        .filter(|p| *p != "Dockerfile")
-        .map(|p| format!(" -f {p}"))
+        .filter(|p| *p != "Dockerfile" && is_safe_dockerfile_rel_path(p))
+        .map(|p| format!(" -f '{p}'"))
         .unwrap_or_default();
 
     // Create universal BYO starter scripts under `.nemesis/scripts/` (locked by `byo_scripts_sha256`).
-    let scripts_dir = out_dir.join(".nemesis/scripts");
-    fs::create_dir_all(&scripts_dir)?;
-    let workload_script = scripts_dir.join("workload.sh");
-    let verify_script = scripts_dir.join("verify.sh");
-    if !workload_script.exists() || force {
-        let body = if use_container {
-            format!(
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
-                 for i in 1 2 3; do\n\
-                   echo \"NEMESIS_MARKER op_${{i}}\"\n\
-                   # Example: curl -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
-                   echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
-                 done\n"
-            )
-        } else {
-            format!(
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
-                 # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true).\n\
-                 for i in 1 2 3; do\n\
-                   echo \"NEMESIS_MARKER op_${{i}}\"\n\
-                   echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
-                 done\n"
-            )
-        };
-        fs::write(&workload_script, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&workload_script, fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    if !verify_script.exists() || force {
-        let body = "#!/bin/sh\n\
+    let workload_rel = Path::new(".nemesis/scripts/workload.sh");
+    let verify_rel = Path::new(".nemesis/scripts/verify.sh");
+    let workload_script = out_dir.join(workload_rel);
+    let verify_script = out_dir.join(verify_rel);
+    let workload_body = if use_container {
+        format!(
+            "#!/bin/sh\n\
              set -eu\n\
-             # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
-             # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
-             while IFS=' ' read -r rid payload; do\n\
-               [ -z \"$rid\" ] && continue\n\
-               echo \"TODO: verify receipt $rid ($payload) exists intact in target state\" >&2\n\
-               exit 1\n\
-             done < \"$NEMESIS_RECEIPT\"\n";
-        fs::write(&verify_script, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&verify_script, fs::Permissions::from_mode(0o755))?;
-        }
-    }
+             # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
+             for i in 1 2 3; do\n\
+               echo \"NEMESIS_MARKER op_${{i}}\"\n\
+               # Example: curl -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
+               echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
+             done\n"
+        )
+    } else {
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
+             # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true).\n\
+             for i in 1 2 3; do\n\
+               echo \"NEMESIS_MARKER op_${{i}}\"\n\
+               echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
+             done\n"
+        )
+    };
+    let wrote_workload =
+        write_file_nofollow(out_dir, workload_rel, workload_body.as_bytes(), Some(0o755), force)?;
+    let verify_body = "#!/bin/sh\n\
+         set -eu\n\
+         # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
+         # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
+         while IFS=' ' read -r rid payload; do\n\
+           [ -z \"$rid\" ] && continue\n\
+           echo \"TODO: verify receipt $rid ($payload) exists intact in target state\" >&2\n\
+           exit 1\n\
+         done < \"$NEMESIS_RECEIPT\"\n";
+    let wrote_verify =
+        write_file_nofollow(out_dir, verify_rel, verify_body.as_bytes(), Some(0o755), force)?;
 
     let mut updated_dockerignore = false;
     let toml_content = if use_container {
@@ -782,7 +877,7 @@ branches_per_barrier = 2
 "#
         )
     };
-    fs::write(&toml_path, toml_content)?;
+    write_file_nofollow(out_dir, toml_rel, toml_content.as_bytes(), Some(0o644), true)?;
 
     let wf_content = if use_container {
         format!(
@@ -840,10 +935,7 @@ jobs:
 "#
         )
     };
-    if !wf_path.exists() || force {
-        fs::create_dir_all(&wf_dir)?;
-        fs::write(&wf_path, wf_content)?;
-    }
+    let wrote_wf = write_file_nofollow(out_dir, wf_rel, wf_content.as_bytes(), Some(0o644), force)?;
 
     let mode_label = if use_container { "container" } else { "binary" };
     println!(
@@ -853,12 +945,24 @@ jobs:
         scan.storage_signals.len()
     );
     println!("[INIT] Created {}", toml_path.display());
-    println!("[INIT] Created {}", workload_script.display());
-    println!("[INIT] Created {}", verify_script.display());
+    println!(
+        "[INIT] {} {}",
+        if wrote_workload { "Created" } else { "Kept existing" },
+        workload_script.display()
+    );
+    println!(
+        "[INIT] {} {}",
+        if wrote_verify { "Created" } else { "Kept existing" },
+        verify_script.display()
+    );
     if updated_dockerignore {
         println!("[INIT] Updated {}", out_dir.join(".dockerignore").display());
     }
-    println!("[INIT] Created {}", wf_path.display());
+    println!(
+        "[INIT] {} {}",
+        if wrote_wf { "Created" } else { "Kept existing" },
+        wf_path.display()
+    );
     println!(
         "Next: customize .nemesis/scripts/{{workload,verify}}.sh (or point a coding agent at skills/nemesis/SKILL.md), then run `nemesis gate {} --accel auto`",
         toml_path.display()
@@ -1129,11 +1233,7 @@ mod tests {
 
     #[test]
     fn scan_powered_init_emits_universal_byo_for_container_and_binary() {
-        let tmp = std::env::temp_dir().join(format!(
-            "nemesis-dx-init-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp = crate::pack::create_private_temp_dir("dx-init-test").unwrap();
         let ctr_dir = tmp.join("ctr");
         fs::create_dir_all(&ctr_dir).unwrap();
         fs::write(
@@ -1175,6 +1275,21 @@ mod tests {
         assert!(bin_toml.contains("port = 7070"));
         assert!(bin_dir.join(".nemesis/scripts/workload.sh").is_file());
         assert!(bin_dir.join(".nemesis/scripts/verify.sh").is_file());
+
+        // P0-6: dangling symlink inside target repo MUST be rejected (never writes outside repo)!
+        #[cfg(unix)]
+        {
+            let sym_dir = tmp.join("sym");
+            let outside = tmp.join("outside_escape.sh");
+            fs::create_dir_all(sym_dir.join(".nemesis/scripts")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside,
+                sym_dir.join(".nemesis/scripts/workload.sh"),
+            )
+            .unwrap();
+            assert!(run_init(false, false, "demo-sym", None, 8080, &sym_dir, true).is_err());
+            assert!(!outside.exists(), "nemesis init must never write through symlinks");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

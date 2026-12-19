@@ -4112,6 +4112,7 @@ fn run_agent() -> i32 {
                 watch_receipt_read,
                 capture_effects_out,
                 stream_markers,
+                strip_tools_lib_path,
                 marker_fault_actions,
                 timeout_ms,
             } => handle_run_command(
@@ -4124,6 +4125,7 @@ fn run_agent() -> i32 {
                 watch_receipt_read,
                 capture_effects_out,
                 stream_markers,
+                strip_tools_lib_path,
                 marker_fault_actions,
                 timeout_ms,
                 mounted,
@@ -4369,6 +4371,7 @@ fn handle_run_command(
     watch_receipt_read: bool,
     capture_effects_out: bool,
     stream_markers: bool,
+    strip_tools_lib_path: bool,
     marker_fault_actions: Vec<GuestMarkerAction>,
     timeout_ms: u64,
     mounted: bool,
@@ -4418,8 +4421,16 @@ fn handle_run_command(
                 .entry("NEMESIS_TOOLS".to_string())
                 .or_insert_with(|| "/mnt/tools".to_string());
             cmd_env
-                .entry("LD_LIBRARY_PATH".to_string())
-                .or_insert_with(|| "/mnt/tools/lib:/usr/lib:/lib".to_string());
+                .entry("PYTHONUNBUFFERED".to_string())
+                .or_insert_with(|| "1".to_string());
+            if strip_tools_lib_path {
+                // Locked `verify_cmd`: never let candidate `/mnt/tools/lib` hijack guest binaries.
+                cmd_env.insert("LD_LIBRARY_PATH".to_string(), "/usr/lib:/lib".to_string());
+            } else {
+                cmd_env
+                    .entry("LD_LIBRARY_PATH".to_string())
+                    .or_insert_with(|| "/mnt/tools/lib:/usr/lib:/lib".to_string());
+            }
             if mounted {
                 cmd_env
                     .entry("NEMESIS_DATA".to_string())
@@ -4442,7 +4453,13 @@ fn handle_run_command(
                     let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
                     if ifd >= 0 {
                         if let Ok(cp) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) {
-                            let wd = unsafe { libc::inotify_add_watch(ifd, cp.as_ptr(), libc::IN_OPEN) };
+                            let wd = unsafe {
+                        libc::inotify_add_watch(
+                            ifd,
+                            cp.as_ptr(),
+                            libc::IN_OPEN | libc::IN_DONT_FOLLOW,
+                        )
+                    };
                             if wd >= 0 {
                                 tmp.inotify_fd = ifd;
                             } else {
@@ -4576,7 +4593,8 @@ fn handle_run_command(
     let mut stream_seq: u64 = 0;
     let mut marker_ordinal: usize = 0;
     let mut receipt_count: usize = 0;
-    let mut waiting_ack: Option<u64> = None;
+    // `(ack_seq, write_ok_to_stdin)`: `true` for `NEMESIS_MARKER_SYNC`, `false` for `NEMESIS_RECEIPT`/`AMBIGUOUS`.
+    let mut waiting_ack: Option<(u64, bool)> = None;
     let mock_hook_guard = if stream_markers {
         mock_manager.install_effect_hook().ok()
     } else {
@@ -4586,8 +4604,8 @@ fn handle_run_command(
         .as_ref()
         .map(|g| g.read_fd())
         .unwrap_or(-1);
-    let mut pending_mock_acks: BTreeMap<u64, Arc<(Mutex<bool>, std::sync::Condvar)>> =
-        BTreeMap::new();
+    type MockAckSlot = Arc<(Mutex<Option<bool>>, std::sync::Condvar)>;
+    let mut pending_mock_acks: BTreeMap<u64, MockAckSlot> = BTreeMap::new();
 
     let emit_event = |seq: u64, event: CmdStreamEventKind| -> Result<(), String> {
         let resp = RpcResponse {
@@ -4606,8 +4624,8 @@ fn handle_run_command(
                                  stream_seq: &mut u64,
                                  marker_ordinal: &mut usize,
                                  receipt_count: &mut usize,
-                                 waiting_ack: &mut Option<u64>|
-     -> Result<(), String> {
+                                 waiting_ack: &mut Option<(u64, bool)>|
+     -> Result<bool, String> {
         if raw_line.len() > MAX_CMD_LINE_BYTES {
             return Err(format!(
                 "RunCommand stdout line exceeded {MAX_CMD_LINE_BYTES}B cap ({} bytes)",
@@ -4623,6 +4641,11 @@ fn handle_run_command(
             let marker_id = rest.trim().to_string();
             if marker_id.is_empty() {
                 return Err("empty marker_id in NEMESIS_MARKER line".to_string());
+            }
+            if marker_id.starts_with("__nemesis_") {
+                return Err(format!(
+                    "reserved marker prefix `__nemesis_` forbidden in workload stdout: {marker_id:?}"
+                ));
             }
             let _ = quiesce_block_inflight(block_name);
             if data2_mounted {
@@ -4682,8 +4705,9 @@ fn handle_run_command(
             let seq_now = *stream_seq;
             emit_event(seq_now, CmdStreamEventKind::Marker { marker_id, sync })?;
             if sync {
-                *waiting_ack = Some(seq_now);
+                *waiting_ack = Some((seq_now, true));
             }
+            return Ok(true);
         } else if let Some(rest) = line.strip_prefix("NEMESIS_RECEIPT ") {
             let trimmed = rest.trim();
             let (rid, payload) = match trimmed.split_once(char::is_whitespace) {
@@ -4707,13 +4731,16 @@ fn handle_run_command(
             }
             *current_marker.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("after_{rid}"));
             *stream_seq += 1;
+            let seq_now = *stream_seq;
             emit_event(
-                *stream_seq,
+                seq_now,
                 CmdStreamEventKind::Receipt {
                     receipt_id: rid.to_string(),
                     payload: payload.to_string(),
                 },
             )?;
+            *waiting_ack = Some((seq_now, false));
+            return Ok(true);
         } else if let Some(rest) = line.strip_prefix("NEMESIS_AMBIGUOUS ") {
             let trimmed = rest.trim();
             let (rid, payload) = match trimmed.split_once(char::is_whitespace) {
@@ -4731,15 +4758,18 @@ fn handle_run_command(
             }
             let _ = quiesce_block_inflight(block_name);
             *stream_seq += 1;
+            let seq_now = *stream_seq;
             emit_event(
-                *stream_seq,
+                seq_now,
                 CmdStreamEventKind::Ambiguous {
                     receipt_id: rid.to_string(),
                     payload: payload.to_string(),
                 },
             )?;
+            *waiting_ack = Some((seq_now, false));
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     };
 
     let deadline = Instant::now() + timeout;
@@ -4762,13 +4792,19 @@ fn handle_run_command(
                 }) = serde_json::from_str::<RpcRequest>(t)
                 {
                     if r == req_id {
-                        if waiting_ack == Some(s) {
-                            waiting_ack = None;
-                            stdin_pending.extend_from_slice(b"OK\n");
-                        } else if let Some(done) = pending_mock_acks.remove(&s) {
+                        if let Some((expected, write_ok)) = waiting_ack {
+                            if s == expected {
+                                waiting_ack = None;
+                                if write_ok {
+                                    stdin_pending.extend_from_slice(b"OK\n");
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(done) = pending_mock_acks.remove(&s) {
                             let (lock, cvar) = &*done;
                             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-                            *g = true;
+                            *g = Some(true);
                             cvar.notify_all();
                         }
                     }
@@ -4784,15 +4820,27 @@ fn handle_run_command(
                 };
                 let raw: Vec<u8> = line_buf.drain(..=pos).collect();
                 let line_str = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
-                if let Err(e) = process_protocol_line(
+                match process_protocol_line(
                     &line_str,
                     &mut stream_seq,
                     &mut marker_ordinal,
                     &mut receipt_count,
                     &mut waiting_ack,
                 ) {
-                    protocol_error = Some(e);
-                    break;
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if out_buf.len().saturating_add(raw.len()) > MAX_CMD_STDOUT_BYTES {
+                            protocol_error = Some(format!(
+                                "RunCommand stdout exceeded {MAX_CMD_STDOUT_BYTES}B cap"
+                            ));
+                            break;
+                        }
+                        out_buf.extend_from_slice(&raw);
+                    }
+                    Err(e) => {
+                        protocol_error = Some(e);
+                        break;
+                    }
                 }
             }
             if protocol_error.is_some() {
@@ -4810,16 +4858,28 @@ fn handle_run_command(
         if out_eof && err_eof && waiting_ack.is_none() && pending_mock_acks.is_empty() {
             if stream_markers && !line_buf.is_empty() {
                 let tail = String::from_utf8_lossy(&line_buf).into_owned();
-                line_buf.clear();
-                if let Err(e) = process_protocol_line(
+                let raw_tail = std::mem::take(&mut line_buf);
+                match process_protocol_line(
                     &tail,
                     &mut stream_seq,
                     &mut marker_ordinal,
                     &mut receipt_count,
                     &mut waiting_ack,
                 ) {
-                    protocol_error = Some(e);
-                    break;
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if out_buf.len().saturating_add(raw_tail.len()) > MAX_CMD_STDOUT_BYTES {
+                            protocol_error = Some(format!(
+                                "RunCommand stdout exceeded {MAX_CMD_STDOUT_BYTES}B cap"
+                            ));
+                            break;
+                        }
+                        out_buf.extend_from_slice(&raw_tail);
+                    }
+                    Err(e) => {
+                        protocol_error = Some(e);
+                        break;
+                    }
                 }
                 // If the trailing line itself was a NEMESIS_MARKER_SYNC, continue loop to drain ack.
                 if waiting_ack.is_some() {
@@ -4918,12 +4978,9 @@ fn handle_run_command(
                         pending_mock_acks.insert(seq_now, item.done);
                         if let Err(e) = emit_event(
                             seq_now,
-                            CmdStreamEventKind::Marker {
-                                marker_id: format!(
-                                    "__nemesis_mock_effect:{}:{}",
-                                    item.mock, item.effect_seq
-                                ),
-                                sync: true,
+                            CmdStreamEventKind::MockEffect {
+                                mock: item.mock,
+                                seq: item.effect_seq,
                             },
                         ) {
                             protocol_error = Some(e);
@@ -4970,15 +5027,18 @@ fn handle_run_command(
             }
         }
 
+        // One bounded read per poll wakeup on stdout and stderr so a stderr/stdout flood
+        // can NEVER starve the deadline check, mock_hook_fd, or ctl_read acks!
         if fds[0].revents != 0 && !out_eof {
-            loop {
-                match stdout_pipe.read(&mut read_tmp) {
-                    Ok(0) => {
-                        out_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let slice = &read_tmp[..n];
+            match stdout_pipe.read(&mut read_tmp) {
+                Ok(0) => {
+                    out_eof = true;
+                }
+                Ok(n) => {
+                    let slice = &read_tmp[..n];
+                    if stream_markers {
+                        line_buf.extend_from_slice(slice);
+                    } else {
                         if out_buf.len().saturating_add(n) > MAX_CMD_STDOUT_BYTES {
                             protocol_error = Some(format!(
                                 "RunCommand stdout exceeded {MAX_CMD_STDOUT_BYTES}B cap"
@@ -4986,36 +5046,34 @@ fn handle_run_command(
                             break;
                         }
                         out_buf.extend_from_slice(slice);
-                        if stream_markers {
-                            line_buf.extend_from_slice(slice);
-                            if slice.contains(&b'\n') {
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        protocol_error = Some(format!("RunCommand stdout read failed: {e}"));
-                        break;
                     }
                 }
-            }
-            if protocol_error.is_some() {
-                break;
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    protocol_error = Some(format!("RunCommand stdout read failed: {e}"));
+                    break;
+                }
             }
         }
 
         if fds[1].revents != 0 && !err_eof {
-            match read_nonblocking_capped(
-                &mut stderr_pipe,
-                &mut err_buf,
-                MAX_CMD_STDERR_BYTES,
-                Some(&mut err_truncated),
-            ) {
-                Ok(true) => {}
-                Ok(false) => err_eof = true,
-                Err(_) => err_eof = true,
+            match stderr_pipe.read(&mut read_tmp) {
+                Ok(0) => {
+                    err_eof = true;
+                }
+                Ok(n) => {
+                    let rem = MAX_CMD_STDERR_BYTES.saturating_sub(err_buf.len());
+                    if rem > 0 {
+                        err_buf.extend_from_slice(&read_tmp[..n.min(rem)]);
+                    }
+                    if n > rem {
+                        err_truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    err_eof = true;
+                }
             }
         }
     }
@@ -5023,6 +5081,17 @@ fn handle_run_command(
     drop(stdin_pipe);
     drop(stdout_pipe);
     drop(stderr_pipe);
+
+    // Explicitly fail any still-pending mock acks so no mock thread blocks on exit.
+    for (_, done) in pending_mock_acks.into_iter() {
+        let (lock, cvar) = &*done;
+        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            *g = Some(false);
+        }
+        cvar.notify_all();
+    }
+    drop(mock_hook_guard);
 
     let (exit_code, receipt_opened, effects_json, harness_err) = match active {
         ActiveExec::Guest { mut child, tmp } => {
@@ -5036,9 +5105,23 @@ fn handle_run_command(
             (code, opened, eff, None)
         }
         ActiveExec::Container { mut exec, name } => {
+            let kill_container_exec = |child: &mut Child| {
+                // Send SIGTERM first so `--container-exec` handler runs `kill(-inner_pgid, SIGKILL)`.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let grace = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < grace {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            };
             let code = if timed_out || protocol_error.is_some() {
-                let _ = exec.child.kill();
-                let _ = exec.child.wait();
+                kill_container_exec(&mut exec.child);
                 if timed_out { 124 } else { 1 }
             } else {
                 let wait_deadline = Instant::now() + Duration::from_secs(2);
@@ -5047,8 +5130,7 @@ fn handle_run_command(
                         Ok(Some(st)) => break st.code().unwrap_or(1),
                         Ok(None) => {
                             if Instant::now() >= wait_deadline {
-                                let _ = exec.child.kill();
-                                let _ = exec.child.wait();
+                                kill_container_exec(&mut exec.child);
                                 break 1;
                             }
                             thread::sleep(Duration::from_millis(10));

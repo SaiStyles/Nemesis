@@ -212,6 +212,10 @@ pub fn scan_repo(root: &Path) -> Result<PersistenceSurfaceManifest> {
 
         let mut subdirs: Vec<(PathBuf, String, usize)> = Vec::new();
         for entry in entries {
+            if Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
@@ -313,7 +317,14 @@ pub fn scan_repo(root: &Path) -> Result<PersistenceSurfaceManifest> {
         }
     }
 
-    containers.sort_by(|a, b| a.path.cmp(&b.path));
+    // Prefer root `Dockerfile`, then shallowest path, then lexicographical order.
+    containers.sort_by(|a, b| {
+        (a.path != "Dockerfile", a.path.matches('/').count(), &a.path).cmp(&(
+            b.path != "Dockerfile",
+            b.path.matches('/').count(),
+            &b.path,
+        ))
+    });
     let mut manifest = PersistenceSurfaceManifest {
         schema: "nemesis_scan_v1".to_string(),
         manifests: manifests.into_iter().collect(),
@@ -433,13 +444,12 @@ fn parse_dockerfile(rel: &str, text: &str, redactor: &Redactor) -> ScannedContai
                 }
             }
             "CMD" | "ENTRYPOINT" => {
-                let scrubbed = redactor.scrub_text(rest);
-                let capped = if scrubbed.len() > 80 {
-                    format!("{}...", &scrubbed[..77])
-                } else {
-                    scrubbed
-                };
-                cmd = Some(capped);
+                // Emit ONLY the executable token (`argv[0]`) — NEVER CLI argument values
+                // (prevents leaking `--requirepass X`, `--password X`, `-pPW`, `-u user:pw`)!
+                if let Some(exec_tok) = extract_dockerfile_cmd_executable(rest) {
+                    let scrubbed = redactor.scrub_text(&exec_tok);
+                    cmd = Some(cap_utf8_bytes(&scrubbed, 80));
+                }
             }
             _ => {}
         }
@@ -452,6 +462,74 @@ fn parse_dockerfile(rel: &str, text: &str, redactor: &Redactor) -> ScannedContai
         volumes,
         cmd,
     }
+}
+
+fn cap_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let mut end = keep.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// Extract ONLY the executable token (`argv[0]`) from a Dockerfile `CMD` / `ENTRYPOINT` directive,
+/// stripping JSON array brackets and dropping all subsequent arguments so inline secrets never leak.
+fn extract_dockerfile_cmd_executable(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+            let first = arr.into_iter().next()?.trim().to_string();
+            return if first.is_empty() { None } else { Some(first) };
+        }
+        let inner = trimmed.trim_start_matches('[').trim_end_matches(']');
+        let first = inner
+            .split(',')
+            .next()?
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        return if first.is_empty() {
+            None
+        } else {
+            Some(first.to_string())
+        };
+    }
+    let first = trimmed
+        .split_whitespace()
+        .next()?
+        .trim_matches('"')
+        .trim_matches('\'');
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric();
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_word(hb[abs - 1]);
+        let right_idx = abs + wb.len();
+        let right_ok = right_idx == hb.len() || !is_word(hb[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 fn parse_compose_services(
@@ -551,7 +629,7 @@ fn scan_text_signals(
 ) {
     let lower_all = text.to_ascii_lowercase();
     for kw in STORAGE_KEYWORDS {
-        if lower_all.contains(kw) {
+        if contains_ascii_word(&lower_all, kw) {
             storage_signals.insert((*kw).to_string());
         }
     }
@@ -703,6 +781,35 @@ mod tests {
         assert!(m.compose_services.contains(&"postgres".to_string()));
         assert!(m.storage_signals.contains(&"sqlite".to_string()));
         assert!(m.external_hints.contains(&"STRIPE_API_KEY".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn scan_handles_non_ascii_cmd_strips_secret_args_prefers_root_dockerfile_and_word_bounds()
+    -> Result<()> {
+        let dir = create_private_temp_dir("scan-audit-test")?;
+        fs::create_dir_all(dir.join(".devcontainer"))?;
+        fs::write(
+            dir.join(".devcontainer/Dockerfile"),
+            "FROM alpine:3.20\nEXPOSE 1111\n",
+        )?;
+        fs::write(
+            dir.join("Dockerfile"),
+            "FROM redis:7\nEXPOSE 6379\nCMD [\"redis-server\", \"--requirepass\", \"TopSecretPass99\", \"🚀🔥\", \"--appendonly\", \"yes\"]\n",
+        )?;
+        fs::write(
+            dir.join("notes.rs"),
+            "// draft walking talking (neither consensus nor log engine)\n",
+        )?;
+
+        let m = scan_repo(&dir)?;
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(m.containers[0].path, "Dockerfile");
+        assert_eq!(m.containers[0].cmd.as_deref(), Some("redis-server"));
+        let json = serde_json::to_string(&m)?;
+        assert!(!json.contains("TopSecretPass99"));
+        assert!(!m.storage_signals.contains(&"raft".to_string()));
+        assert!(!m.storage_signals.contains(&"wal".to_string()));
         Ok(())
     }
 }

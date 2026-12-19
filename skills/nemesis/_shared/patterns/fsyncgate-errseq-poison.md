@@ -2,7 +2,7 @@
 
 ## Signature
 - First `fsync()` after `disk_eio` fails (or logs an error), application retries `fsync()` (or accepts a subsequent write + `fsync()` on the same open FD), the second `fsync()` returns `0` (`Ok`), and subsequent `?wait=true` / committed writes silently vanish after restart.
-- Caught by Nemesis under `disk_eio = true` with `continue_after_fault` (e.g., `op_1` hits `EIO`, `op_2` appears to commit cleanly, recovery loses both `op_1` and `op_2`).
+- Caught by Nemesis under `disk_eio = true` (or `nemesis run`/`search` with `--continue-after-fault`) when `op_1` hits `EIO`, `op_2` appears to commit cleanly, and recovery loses both `op_1` and `op_2`.
 
 ## Root Mechanism
 In Linux >=4.13, page-cache writeback errors are tracked per-inode via `errseq_t` and reported **at most once per open file description (`struct file`)**. When writeback fails with `EIO`:

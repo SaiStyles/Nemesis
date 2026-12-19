@@ -17,12 +17,12 @@ Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` powe
 
 ## Non-Negotiable Contracts
 
-1. **Zero target-repo ICM pollution:** Target repos commit ONLY `nemesis.toml`, `.nemesis/scripts/*`, and `.github/workflows/nemesis-gate.yml`. Put all scratch runs, `check.md`, seeds, and notes strictly inside gitignored `.nemesis-cache/runs/<git-sha>-<config-sha>/`.
+1. **Zero target-repo ICM pollution:** Target repos commit ONLY `nemesis.toml`, `.nemesis/scripts/*`, `.github/workflows/nemesis-gate.yml` (plus `.dockerignore` for container builds). Ensure `.nemesis-cache/` is in `.gitignore`, and put all scratch runs, `check.md`, seeds, and notes strictly inside `.nemesis-cache/runs/<git-sha>-<tag>/`.
 2. **Exit codes are law:**
    - `0` = `PASS` (sealed `CoverageProof` passed all checks + anti-tautology canaries)
    - `2` = `FAIL` (real durability / side-effect violation caught; `bug.seed` emitted)
    - `3` = `INCONCLUSIVE` (broken coverage, canary failed, unused mock, or budget hit — NEVER treat as pass)
-   - `1` = `HARNESS / ANTI-CHEAT ERROR` (bad config, hash mismatch, missing tools)
+   - `1` = `HARNESS / ANTI-CHEAT / CLI USAGE ERROR` (bad flags/config, hash mismatch, missing tools)
 3. **Never weaken invariants to pass:** `nemesis verify-fix` hash-locks `config_sha256`, `workload_sha256`, `byo_scripts_sha256`, and `--expect-seed-sha256`. Fix the target's root cause — never edit `nemesis.toml` or `verify_cmd` during repair.
-4. **Never leak secrets:** Never read `.env` values or echo credentials; pass runtime secrets via `--env KEY=VAL` only.
+4. **Never leak secrets:** Never read `.env` values or commit credentials in `nemesis.toml`; use `${ENV_VAR}` placeholders in `[service].env`/`headers` or pass `--env KEY=VAL` on `gate`/`verify-fix`/`replay`.
 5. **Context budget:** Load only 1 playbook plus at most 2 pattern cards from `_shared/patterns/INDEX.md` (`<6.5k tok/step` total).

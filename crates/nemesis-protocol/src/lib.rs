@@ -310,6 +310,9 @@ pub enum GuestRequest {
         capture_effects_out: bool,
         #[serde(default)]
         stream_markers: bool,
+        /// When true (locked `verify_cmd`), omit candidate `/mnt/tools/lib` from `LD_LIBRARY_PATH`.
+        #[serde(default)]
+        strip_tools_lib_path: bool,
         #[serde(default)]
         marker_fault_actions: Vec<GuestMarkerAction>,
         #[serde(default = "default_run_command_timeout_ms")]
@@ -444,6 +447,12 @@ pub enum CmdStreamEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Synchronous happens-before notification emitted exclusively by the guest loopback mock server
+    /// (never parseable from workload stdout).
+    MockEffect {
+        mock: String,
+        seq: u64,
+    },
 }
 
 /// 1-based match count predicate for declarative [`MockRuleSpec`] matching.
@@ -546,8 +555,15 @@ pub struct MockServerSpec {
     pub effect_id_json: Option<String>,
     #[serde(default = "default_mock_default_status")]
     pub default_status: u16,
+    /// Optional opt-in bound on committed anonymous (`effect_id == None`) effects per attempted op.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_effects_per_op: Option<usize>,
     #[serde(default)]
     pub rules: Vec<MockRuleSpec>,
+}
+
+fn is_false_flag(b: &bool) -> bool {
+    !*b
 }
 
 /// Metadata-only, secret-safe record of a single HTTP request observed by a guest mock server.
@@ -569,6 +585,10 @@ pub struct MockEffectRecord {
     pub fault_fired: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_id: Option<String>,
+    /// True when the guest mock server could not complete a synchronous happens-before stamp
+    /// with host NBD `trace_seq` (e.g. fired outside an active `RunCommand` streaming window).
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub hb_unsynced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

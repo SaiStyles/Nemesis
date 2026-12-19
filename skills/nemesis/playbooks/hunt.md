@@ -24,7 +24,7 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
    - Set `fs = "xfs"` under `[service]` (or pass `--fs xfs` on direct CLI sweeps).
    - XFS enforces strict delayed-allocation / zeroing semantics and surfaces bugs masked by `ext4` `data=ordered` metadata commits — AND resolves `ext4` uninit-extent kernel advisories cleanly.
 2. **Mid-operation block `EIO` (`disk_eio = true`):**
-   - Target checkpoint, compaction, WAL flush, or rename paths via `eio_at_marker = "<marker_id>"` (defaults to `byo_op:1`).
+   - Target checkpoint, compaction, WAL flush, or rename paths via `eio_at_marker = "<marker_id>"` (defaults to `byo_op:0` when `min_receipts <= 1`, else `byo_op:1`).
    - High-yield bug class: swallowed `fsync()`/`Close()` `EIO` returning `Ok(nil)` and deleting source WAL segments or promoting zero-filled files.
 3. **Disk full (`enospc = true`):**
    - Exposes partial temp files persisted over live state, uncleaned locks, or panic loops on restart when `/mnt/data` hits 0 free blocks.

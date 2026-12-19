@@ -152,6 +152,8 @@ pub struct TomlMockServer {
     #[serde(default = "default_mock_status_404")]
     pub default_status: u16,
     #[serde(default)]
+    pub max_effects_per_op: Option<usize>,
+    #[serde(default)]
     pub rules: Vec<TomlMockRule>,
 }
 
@@ -475,6 +477,7 @@ pub fn expand_toml_mock_server(raw: &TomlMockServer) -> Result<MockServerSpec> {
         effect_id_header,
         effect_id_json: raw.effect_id_json.clone(),
         default_status: raw.default_status,
+        max_effects_per_op: raw.max_effects_per_op,
         rules,
     })
 }
@@ -635,6 +638,7 @@ impl NemesisToml {
                 for m in &s.mocks {
                     expanded_mocks.push(expand_toml_mock_server(m)?);
                 }
+                expanded_mocks.sort_by(|a, b| a.name.cmp(&b.name));
                 let mut obj = serde_json::json!({
                     "name": &s.name,
                     "port": s.port,
@@ -1501,6 +1505,12 @@ pub fn build_service_and_scripts_pack(
     let _stage_guard = DirCleanupGuard(stage.clone());
     let mut dummy = Vec::new();
     if let Some(pdir) = pack_dir {
+        if scripts_dir.is_some() && fs::symlink_metadata(pdir.join("scripts")).is_ok() {
+            bail!(
+                "BYO_SCRIPTS_SMUGGLE: candidate --pack-dir {} must not contain a top-level `scripts/` directory when [workload.byo].scripts_dir is locked",
+                pdir.display()
+            );
+        }
         copy_dir_normalized(pdir, &stage, "", 0, &mut dummy)?;
     }
     if let Some(bpath) = binary_path {
@@ -1514,9 +1524,10 @@ pub fn build_service_and_scripts_pack(
         fs::set_permissions(&dst, Permissions::from_mode(0o755))?;
     }
     let scripts_sha = if let Some(sdir) = scripts_dir {
-        let sha = compute_dir_content_sha256(sdir)?;
         let dst_scripts = stage.join("scripts");
         copy_dir_normalized(sdir, &dst_scripts, "", 0, &mut dummy)?;
+        // Hash the FINAL staged `stage/scripts` tree so no smuggled extra file can survive unchecked!
+        let sha = compute_dir_content_sha256(&dst_scripts)?;
         Some(sha)
     } else {
         None

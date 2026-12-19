@@ -1,7 +1,7 @@
 # Pattern: Swallowed `fsync` / `Close` `EIO` During Compaction (`swallowed-fsync-eio-compact.md`)
 
 ## Signature
-- `LostWrite`, `VerifyCmdFailed`, or all-zero data/checkpoint files after transient `disk_eio = true` (`FlushAfterMarker` / `eio_at_marker`).
+- `LostAcknowledgedWrite`, `VerifyCmdFailed`, or all-zero data/checkpoint files after transient `disk_eio = true` (`FlushAfterMarker` / `eio_at_marker`).
 - Target returns HTTP `200` / `Ok` even though NBD returned `EIO` on `NBD_CMD_FLUSH` or `NBD_CMD_WRITE`, then deletes source WAL segments or promotes a zero-filled compaction artifact.
 
 ## Root Mechanism

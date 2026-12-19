@@ -327,6 +327,7 @@ fn mock_side_effect_oracle_catches_duplicate_orphan_phantom_and_anti_vacuity() {
         effect_id_header: Some("Idempotency-Key".into()),
         effect_id_json: None,
         default_status: 404,
+        max_effects_per_op: None,
         rules: vec![MockRuleSpec {
             id: "drop1".into(),
             method: "POST".into(),
@@ -355,6 +356,7 @@ fn mock_side_effect_oracle_catches_duplicate_orphan_phantom_and_anti_vacuity() {
             status: 200,
             fault_fired: seq == 1,
             marker_id: Some(marker.into()),
+            hb_unsynced: false,
         }
     };
 
@@ -429,15 +431,93 @@ fn mock_side_effect_oracle_catches_duplicate_orphan_phantom_and_anti_vacuity() {
         .any(|v| v.kind == ViolationKind::ExternalSideEffectDivergence
             && v.message.contains("phantom")));
 
-    // 5. Marker slicing keeps only effects at or before barrier marker
+    // 4b. Multi-call-per-op NAMED effects (e.g. create + confirm) MUST pass cleanly (`P0-4`)!
+    let ext_multi_named = vec![
+        rec(1, Some("k1_create"), true, false, "op0"),
+        rec(2, Some("k1_confirm"), true, false, "op0"),
+    ];
+    let db_multi_named = vec![
+        DbCommittedEffect {
+            mock: "billing".into(),
+            effect_id: "k1_create".into(),
+        },
+        DbCommittedEffect {
+            mock: "billing".into(),
+            effect_id: "k1_confirm".into(),
+        },
+    ];
+    assert!(evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_multi_named,
+        Some(&db_multi_named),
+        1,
+        "post_workload_cut",
+    )
+    .is_empty());
+
+    // 4c. Excess ANONYMOUS effects (`effect_id == None`) still fail (`P0-4`)!
+    let ext_anon_dup = vec![
+        rec(1, None, true, false, "op0"),
+        rec(2, None, true, false, "op0"),
+    ];
+    let v_anon = evaluate_side_effect_divergence(
+        std::slice::from_ref(&spec),
+        &ext_anon_dup,
+        None,
+        1,
+        "post_workload_cut",
+    );
+    assert!(v_anon
+        .iter()
+        .any(|v| v.kind == ViolationKind::ExternalSideEffectDivergence
+            && v.message.contains("anonymous")));
+
+    // 5. Marker slicing keeps only effects at or before barrier marker & flags unstamped (`P0-3`)
     let order = vec!["op0".into(), "op1".into()];
     let both = vec![
         rec(1, Some("k1"), true, false, "op0"),
         rec(2, Some("k2"), true, false, "op1"),
     ];
-    let sliced = slice_effects_at_marker(&both, Some("op0"), &order);
+    let (sliced, unsynced) = slice_effects_at_marker(&both, Some("op0"), &order);
+    assert!(!unsynced);
     assert_eq!(sliced.len(), 1);
     assert_eq!(sliced[0].effect_id.as_deref(), Some("k1"));
+
+    // Unstamped record in `slice_effects_at_cut` MUST flag `has_unsynced = true`, NOT silently include!
+    let mut seqs = BTreeMap::new();
+    seqs.insert(("billing".to_string(), 1u64), 10u64);
+    let (cut_s, cut_unsynced) = slice_effects_at_cut(&both, &seqs, 15, Some("op0"), &order);
+    assert!(cut_unsynced);
+    assert_eq!(cut_s.len(), 1);
+
+    // 5b. CSPRNG phantom canary (`P0-1`) replaces 1 receipt, preserves count, varies across runs
+    let rcpts = vec![
+        ByoReceipt {
+            id: "item_1".into(),
+            payload: "v1".into(),
+            trace_before: 1,
+            trace_seq: 2,
+            op_ordinal: 0,
+        },
+        ByoReceipt {
+            id: "item_2".into(),
+            payload: "v2".into(),
+            trace_before: 3,
+            trace_seq: 4,
+            op_ordinal: 1,
+        },
+    ];
+    let p_a = build_phantom_receipt_content(&rcpts);
+    let p_b = build_phantom_receipt_content(&rcpts);
+    assert_eq!(p_a.lines().count(), rcpts.len());
+    assert_ne!(p_a, format_byo_receipts(&rcpts));
+    assert!(!p_a.contains("nemesis-phantom-canary-deadbeef"));
+    assert_ne!(p_a, p_b);
+
+    // 5c. Candidate dedup key distinguishes mock effects & ambiguous IDs (`P1-9`)
+    let dk1 = candidate_dedup_key("same_disk", &rcpts, &[], &both[..1]);
+    let dk2 = candidate_dedup_key("same_disk", &rcpts, &[], &both);
+    assert_ne!(dk1, dk2);
 
     // 6. Anti-vacuity sealed verdict blocks MOCK_UNUSED, MOCK_FAULT_NEVER_FIRED, MOCK_LOG_OVERFLOW
     let base_cov = CoverageProof {

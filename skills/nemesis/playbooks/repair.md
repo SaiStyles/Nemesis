@@ -13,7 +13,7 @@ nemesis inspect "$SEED_PATH"
 ```
 
 Read the failure signature:
-- `ViolationKind` (`VerifyCmdFailed`, `ExternalSideEffectDivergence`, `LostWrite`, `CorruptedValue`, `RecoveryHealthViolation`, etc.)
+- `ViolationKind` (`VerifyCmdFailed`, `ExternalSideEffectDivergence`, `LostAcknowledgedWrite`, `CorruptedWriteValue`, `RecoveryHealthViolation`, etc.)
 - `crash.policy`, `barrier_idx`, `marker_id`, `io_fault`, and any FIEMAP attribution note.
 - Open `_shared/patterns/INDEX.md` and load **1–2** matching pattern cards for the exact root-cause fix contract.
 
@@ -57,5 +57,5 @@ nemesis verify-fix "$SEED_PATH" \
    - If `exit 2`: inspect the newly caught barrier/violation, refine the root fix, and re-run.
    - If `exit 3`: fix coverage/canary regression (never ignore `Inconclusive`).
    - If `exit 1`: fix hash/config/artifact mismatch without bypassing locks.
-2. Run a full fresh `nemesis gate nemesis.toml --accel auto --check-out "$RUN_DIR/gate-check.md"` (and `--fs xfs` if applicable) to confirm zero regressions on fresh barriers.
+2. Run a full fresh `nemesis gate nemesis.toml --accel auto --check-out "$RUN_DIR/gate-check.md"` (and test `[service] fs = "xfs"` in a temporary `$RUN_DIR/nemesis-xfs.toml` copy if applicable) to confirm zero regressions on fresh barriers.
 3. Only after `verify-fix` exits `0`, consult `_shared/learning-loop.md` to decide whether a generalizable pattern lesson belongs in `_shared/patterns/`.
