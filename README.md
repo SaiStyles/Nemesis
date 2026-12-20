@@ -6,7 +6,7 @@
 
 **Rootless Linux microVM crash-consistency and fault-injection testing for unmodified binaries, databases, and OCI containers.**
 
-Nemesis boots your real app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks without `sudo`, Docker, or code changes. It hits your service with OOMKills and sudden power cuts, 4 KiB torn writes, cloud disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network splits, and mid-stream external API / LLM SSE drops. Whenever a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis writes a `<5 KB` `bug.seed` (plus a `.cow.json` crashed-disk sidecar) that replays the crashed disk bit-identically in `<1 s` on any Linux machine or in GitHub Actions.
+Nemesis runs your unmodified app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks with no `sudo`, no Docker daemon, and no code changes. It tests your service against sudden power cuts, OOMKills, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network splits, and mid-stream external API or LLM SSE drops. When a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis saves a `<5 KB` `bug.seed` (and a `.cow.json` crashed-disk sidecar) that replays the exact crashed disk in under a second on any Linux machine or in GitHub Actions.
 
 ---
 
@@ -28,48 +28,52 @@ nemesis doctor
 
 ## Quickstart
 
-### Option 1: Let your coding agent onboard and test a repo
+### Option 1: Drive it from your coding agent
 
-Nemesis ships a zero-API-key Agent Skill (built on Interpretable Context Methodology) bundled right inside `install.sh`. Inspect it anytime with:
+Once `install.sh` finishes, open any stateful repo in Claude Code, Cursor, Codex, or Gemini and just ask. `nemesis --help` and `nemesis doctor` point the agent straight to the bundled skill (`~/.nemesis-cache/skills/nemesis/SKILL.md`), so you do not need to memorize flags:
+
+- Everyday prompt:
+  > "Test this repo with `nemesis` for any real crash or data-loss bugs. If you find one, fix it and prove the fix works."
+- Targeted prompt (specific filesystems and fault modes):
+  > "Use `nemesis` (`nemesis skill`) to run power-cut, `EIO`, and `ENOSPC` gates on both `ext4` and `XFS`, inspect `check.md` and `trace.jsonl`, fix any root cause, and prove it with hash-locked `nemesis verify-fix`."
+
+Nemesis requires no API keys and commits no skill files into your repo. If you prefer driving tests directly or wiring PR checks by hand, every command in Option 2 works standalone.
+
+In blind runs with no repo hints across `Nukesor/pueue`, `ajeetdsouza/zoxide`, and `sigoden/dufs`, coding agents onboarded each codebase cold from a plain prompt like the first one above, caught real cross-filesystem data-loss and full-disk bugs, fixed them, and passed hash-locked `nemesis verify-fix` plus fresh `ext4` and `XFS` gates.
+
+### Option 2: Run it yourself (CLI or GitHub CI)
+
+If you want to run Nemesis by hand without a coding agent, scaffold a config in your repo first:
 
 ```bash
-nemesis skill
-```
-
-Point Claude Code, Cursor, Codex, or Gemini at `nemesis skill` (or `~/.nemesis-cache/skills/nemesis/SKILL.md`) inside any stateful repository. The agent uses `nemesis scan . --json` (`<=2 KB`), `--check-out check.md` (`<=6 KB`, Line-1 `pass` / `fail: ...`), and anti-cheat `nemesis verify-fix` to onboard the repo, hunt durability bugs across `ext4`/`XFS`/`EIO`/`ENOSPC`, fix root causes, and prove the fix — with zero LLM code inside Rust and zero skill clutter committed to your repo.
-
-In blind end-to-end tests with zero hints across three different models and three non-database Rust repos (**`Nukesor/pueue`**, **`ajeetdsouza/zoxide`**, and **`sigoden/dufs`**), coding agents onboarded each repo cold, caught real cross-filesystem data loss and full-disk bugs, fixed the root causes, and passed hash-locked `nemesis verify-fix` plus fresh `ext4` and `XFS` gates.
-
-### Option 2: Run manually or add a GitHub PR gate
-
-```bash
-# 1. Map your repo's persistence surface in <200 ms (<=2 KB JSON)
+# Inspect what files, DBs, and containers the repo uses
 nemesis scan . --json
 
-# 2. Scaffold nemesis.toml, .nemesis/scripts/{workload,verify}.sh, and GitHub workflow
+# Generate nemesis.toml, starter workload/verify scripts, and a GitHub workflow
 nemesis init --container        # or: nemesis init --binary ./target/release/my-app
 ```
 
-Before running the gate:
-1. If using `--container`, export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t my-app:nemesis . && docker save my-app:nemesis -o .nemesis-app.tar`).
-2. Wire your real writes and assertions into `.nemesis/scripts/{workload,verify}.sh` (use the built-in guest `nemesis-http` client for HTTP targets, or run `nemesis skill` for playbooks).
+Then finish two quick steps:
+1. For `--container`, build and save your image to `.nemesis-app.tar`:
+   `docker build --platform linux/amd64 -t my-app:nemesis . && docker save my-app:nemesis -o .nemesis-app.tar`
+2. Put your real write commands in `.nemesis/scripts/workload.sh` and your post-crash checks in `.nemesis/scripts/verify.sh` (the guest VM includes `nemesis-http` for HTTP endpoints; run `nemesis skill` if you want examples).
 
-Run locally across filesystems and fault modes (without editing `nemesis.toml`):
+Run the gate locally across filesystems and fault modes:
 
 ```bash
-nemesis gate nemesis.toml --accel auto
-nemesis gate nemesis.toml --fs xfs --accel auto
-nemesis gate nemesis.toml --disk-eio --accel auto
-nemesis gate nemesis.toml --enospc --accel auto
+nemesis gate nemesis.toml --accel auto             # ext4 power cuts + torn writes
+nemesis gate nemesis.toml --fs xfs --accel auto    # same test on XFS
+nemesis gate nemesis.toml --disk-eio --accel auto  # disk I/O errors
+nemesis gate nemesis.toml --enospc --accel auto    # full-disk (-ENOSPC)
 ```
 
-When a gate catches a violation (`exit 2`), reproduce the exact crashed disk in `<1 s` and prove your fix against the locked causal barrier window:
+If a gate catches a bug (`exit 2`), replay the exact crashed disk in under a second, then verify your fix against the original seed:
 
 ```bash
-# 1. Reproduce the crashed disk bit-identically
+# Replay the exact crashed disk
 nemesis replay bug.seed --exact-disk
 
-# 2. Prove your fix (hash-locks nemesis.toml, scripts, and bug.seed; forbids --exact-disk)
+# Verify your fix (hash-locks config, scripts, and bug.seed so the test cannot be weakened)
 nemesis verify-fix bug.seed \
   --config nemesis.toml \
   --expect-seed-sha256 <SHA256> \
@@ -129,15 +133,15 @@ Host (100% rootless)                            Guest microVM (~350 ms KVM / TCG
     bug.seed (<5 KB) -> `nemesis replay` & hash-locked `nemesis verify-fix`
 ```
 
-Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device catches every sector write, `fsync` barrier, and FUA flag from the outside, with zero modifications to the program under test. *(Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism; `--exact-disk` replays the captured post-crash block image deterministically.)*
+Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device lets Nemesis observe every sector write, `fsync` barrier, and FUA flag from the outside without changing the target program. Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism; `--exact-disk` replays the captured post-crash disk image bit-identically.
 
 ## What Nemesis catches
 
-- **Any stateful Linux target (`[workload.byo]`):** HTTP APIs, gRPC or Unix-socket daemons, multi-container OCI pods (with Postgres/Redis sidecars), or `oneshot = true` CLIs and embedded DBs. A **4-part anti-tautology canary** (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops weak verify scripts from passing vacuously.
-- **Real `ext4` and `XFS` + FIEMAP forensics:** Test the same `nemesis.toml` across `ext4` and `--fs xfs` without copying configs. Read-only `FS_IOC_FIEMAP` attribution separates `ext4` unwritten-extent kernel quirks from real application bugs.
-- **External API & LLM stream chaos (`[[service.mocks]]`):** Declarative loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets) inject TCP/SSE drops *after* external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
-- **Anti-cheat fix verification (`nemesis verify-fix`):** Hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates 100% of the anchored causal barrier window on a live rebooted binary or container, and emits `verify-fix.trace.jsonl` on failure without overwriting `bug.seed`.
-- **Guided search & multi-node clusters:** Multi-modal UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`) with Porcupine linearizability checking.
+- Any stateful Linux target via `[workload.byo]`: HTTP APIs, gRPC or Unix-socket daemons, multi-container OCI pods with Postgres or Redis sidecars, or `oneshot = true` CLIs and embedded DBs. A 4-part anti-tautology canary (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops broken verify scripts from passing on empty or fake data.
+- Cross-filesystem bugs on real `ext4` and `XFS`: run the exact same `nemesis.toml` on `ext4` and `--fs xfs` without copying configs. Read-only `FS_IOC_FIEMAP` checks separate `ext4` unwritten-extent kernel quirks from real application bugs.
+- External API and LLM stream divergence via `[[service.mocks]]`: loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets) drop TCP or SSE streams after external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
+- Regression-proof fixes via `nemesis verify-fix`: hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates every barrier in the bug's window on a live rebooted binary or container, and writes `verify-fix.trace.jsonl` on failure without overwriting `bug.seed`.
+- Guided fault search and multi-node clusters: UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`) with Porcupine linearizability checks.
 
 ---
 
