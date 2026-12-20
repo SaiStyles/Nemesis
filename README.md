@@ -1,10 +1,28 @@
-# Nemesis
+<div align="center">
 
-[![CI](https://github.com/SaiStyles/Nemesis/actions/workflows/ci.yml/badge.svg)](https://github.com/SaiStyles/Nemesis/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/SaiStyles/Nemesis)](https://github.com/SaiStyles/Nemesis/releases)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+  <img alt="Nemesis: Rootless Linux microVM crash-consistency and fault injection" src="docs/assets/banner-dark.svg" width="100%">
+</picture>
 
-**Rootless Linux microVM crash-consistency and fault-injection testing for unmodified binaries, databases, and OCI containers.**
+<br/><br/>
+
+[![CI](https://img.shields.io/github/actions/workflow/status/SaiStyles/Nemesis/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/SaiStyles/Nemesis/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/SaiStyles/Nemesis?style=flat-square&color=f97316)](https://github.com/SaiStyles/Nemesis/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-3b82f6?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Linux_x86__64-KVM_%2F_TCG-6366f1?style=flat-square)](#install)
+[![Filesystems](https://img.shields.io/badge/filesystems-ext4_%2B_XFS-10b981?style=flat-square)](#what-nemesis-catches)
+
+<p>
+  <a href="#install"><b>Install</b></a> &middot;
+  <a href="#quickstart"><b>Quickstart</b></a> &middot;
+  <a href="#how-it-works"><b>How it works</b></a> &middot;
+  <a href="#real-bugs-found"><b>Real bugs found</b></a> &middot;
+  <a href="#architecture"><b>Architecture</b></a>
+</p>
+
+</div>
 
 Nemesis runs your unmodified app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks with no `sudo`, no Docker daemon, and no code changes. It tests your service against sudden power cuts, OOMKills, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network splits, and mid-stream external API or LLM SSE drops. When a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis saves a `<5 KB` `bug.seed` (and a `.cow.json` crashed-disk sidecar) that replays the exact crashed disk in under a second on any Linux machine or in GitHub Actions.
 
@@ -30,14 +48,15 @@ nemesis doctor
 
 ### Option 1: Drive it from your coding agent
 
-Once `install.sh` finishes, open any stateful repo in Claude Code, Cursor, Codex, or Gemini and just ask. `nemesis --help` and `nemesis doctor` point the agent straight to the bundled skill (`~/.nemesis-cache/skills/nemesis/SKILL.md`), so you do not need to memorize flags:
+Once `install.sh` finishes, open any stateful repo in Claude Code, Cursor, Codex, or Gemini and just ask:
 
 - Everyday prompt:
   > "Test this repo with `nemesis` for any real crash or data-loss bugs. If you find one, fix it and prove the fix works."
 - Targeted prompt (specific filesystems and fault modes):
-  > "Use `nemesis` (`nemesis skill`) to run power-cut, `EIO`, and `ENOSPC` gates on both `ext4` and `XFS`, inspect `check.md` and `trace.jsonl`, fix any root cause, and prove it with hash-locked `nemesis verify-fix`."
+  > "Use `nemesis` to run power-cut, `EIO`, and `ENOSPC` gates on both `ext4` and `XFS`, inspect `check.md` and `trace.jsonl`, fix any root cause, and prove it with hash-locked `nemesis verify-fix`."
 
-Nemesis requires no API keys and commits no skill files into your repo. If you prefer driving tests directly or wiring PR checks by hand, every command in Option 2 works standalone.
+> [!TIP]
+> You do not need to mention any skill path or flags in your prompt. `nemesis --help` and `nemesis doctor` point coding agents straight to the bundled skill (`~/.nemesis-cache/skills/nemesis/SKILL.md`), with no API keys inside Nemesis and no skill files committed to your repo.
 
 In blind runs with no repo hints across `Nukesor/pueue`, `ajeetdsouza/zoxide`, and `sigoden/dufs`, coding agents onboarded each codebase cold from a plain prompt like the first one above, caught real cross-filesystem data-loss and full-disk bugs, fixed them, and passed hash-locked `nemesis verify-fix` plus fresh `ext4` and `XFS` gates.
 
@@ -117,23 +136,40 @@ jobs:
 
 ## How it works
 
-```text
-Host (100% rootless)                            Guest microVM (~350 ms KVM / TCG)
-+------------------------------------+          +-----------------------------------+
-| nemesis-nbd (Unix socket NBD)      |  virtio  | Real Linux kernel (ext4 or XFS)   |
-|  - 512B CoW snapshots & barriers   |<========>|  - unmodified binary or OCI pod   |
-|  - 4 KiB torn writes, causal EIO   |   blk    |  - mmap(MAP_SHARED), fsync, WAL   |
-|  - FIEMAP kernel-quirk attribution |          |  - loopback mock chaos (HTTP/SSE) |
-+------------------------------------+          |  - optional multi-node clusters   |
-| nemesis-net (userspace L2 switch)  |<========>+-----------------------------------+
-|  - drops, reorders, partitions     |   eth0
-+------------------------------------+
-                  |
-                  v
-    bug.seed (<5 KB) -> `nemesis replay` & hash-locked `nemesis verify-fix`
+```mermaid
+flowchart LR
+    subgraph HOST["Host (100% rootless)"]
+        direction TB
+        NBD["nemesis-nbd (Unix NBD)<br/>512B CoW snapshots, barriers<br/>4 KiB torn writes, EIO, ENOSPC"]
+        NET["nemesis-net (L2 switch)<br/>drops, reorders, partitions"]
+    end
+
+    subgraph GUEST["Guest microVM (~350 ms KVM / TCG)"]
+        direction TB
+        KERN["Real Linux kernel (ext4 / XFS)<br/>mmap(MAP_SHARED), fsync, WAL"]
+        APP["Unmodified binary or OCI pod<br/>loopback mock chaos (HTTP / SSE)"]
+    end
+
+    SEED["bug.seed (&lt;5 KB) + .cow.json<br/>nemesis replay &amp; hash-locked verify-fix"]
+
+    NBD <-->|"virtio-blk"| KERN
+    NET <-->|"eth0"| APP
+    KERN --- APP
+    NBD --> SEED
+
+    style HOST fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#e0e7ff
+    style NBD fill:#312e81,stroke:#818cf8,color:#f8fafc
+    style NET fill:#312e81,stroke:#818cf8,color:#f8fafc
+    style GUEST fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#d1fae5
+    style KERN fill:#065f46,stroke:#34d399,color:#f8fafc
+    style APP fill:#065f46,stroke:#34d399,color:#f8fafc
+    style SEED fill:#7c2d12,stroke:#fb923c,stroke-width:2px,color:#ffedd5
 ```
 
-Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device lets Nemesis observe every sector write, `fsync` barrier, and FUA flag from the outside without changing the target program. Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism; `--exact-disk` replays the captured post-crash disk image bit-identically.
+Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` journal ordering, and kernel page-cache writeback errors. Running a real Linux kernel over a userspace NBD block device lets Nemesis observe every sector write, `fsync` barrier, and FUA flag from the outside without changing the target program.
+
+> [!NOTE]
+> Live runs execute on a real Linux kernel with real thread scheduling rather than simulated determinism. `--exact-disk` replays the captured post-crash disk image bit-identically.
 
 ## What Nemesis catches
 

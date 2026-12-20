@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 210" width="900" height="210" role="img" aria-label="Nemesis — Rootless Linux microVM crash-consistency and fault injection">
+  <defs>
+    <linearGradient id="bg-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="50%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="accent-diag" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="wordmark-dark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <radialGradient id="glow-red" cx="88%" cy="15%" r="42%">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-emerald" cx="72%" cy="95%" r="36%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots-dark" x="0" y="0" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.45"/>
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="898" height="208" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect x="0" y="0" width="900" height="210" fill="url(#bg-dark)"/>
+    <rect x="0" y="0" width="900" height="210" fill="url(#dots-dark)"/>
+    <rect x="0" y="0" width="900" height="210" fill="url(#glow-red)"/>
+    <rect x="0" y="0" width="900" height="210" fill="url(#glow-emerald)"/>
+    <!-- Top color accent bar -->
+    <rect x="0" y="0" width="900" height="4" fill="url(#accent)"/>
+
+    <!-- Decorative right-side disk barrier trace bars -->
+    <g opacity="0.22">
+      <rect x="760" y="34" width="96" height="8" rx="4" fill="#38bdf8"/>
+      <rect x="784" y="52" width="72" height="8" rx="4" fill="#38bdf8"/>
+      <rect x="742" y="70" width="114" height="8" rx="4" fill="#f43f5e"/>
+      <line x1="734" y1="88" x2="862" y2="88" stroke="#f97316" stroke-width="2" stroke-dasharray="6 4"/>
+      <rect x="772" y="98" width="84" height="8" rx="4" fill="#10b981"/>
+      <rect x="752" y="116" width="104" height="8" rx="4" fill="#10b981"/>
+    </g>
+
+    <!-- Left icon badge -->
+    <rect x="44" y="47" width="116" height="116" rx="22" fill="#161b22" stroke="url(#accent-diag)" stroke-width="2"/>
+    <!-- 3 stacked disk blocks -->
+    <rect x="66" y="70" width="72" height="16" rx="4" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6"/>
+    <rect x="66" y="97" width="72" height="16" rx="4" fill="#1e293b" stroke="#f97316" stroke-width="1.6"/>
+    <rect x="66" y="124" width="72" height="16" rx="4" fill="#1e293b" stroke="#10b981" stroke-width="1.6"/>
+    <!-- Fault-cut lightning bolt slicing through blocks -->
+    <path d="M111 59 L91 103 L105 103 L93 151 L121 98 L106 98 Z" fill="url(#accent-diag)" stroke="#0d1117" stroke-width="2" stroke-linejoin="round"/>
+    <!-- Verified recovery dot -->
+    <circle cx="144" cy="147" r="7" fill="#10b981" stroke="#0d1117" stroke-width="2.5"/>
+
+    <!-- Wordmark & tagline -->
+    <text x="188" y="95" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="5" fill="url(#wordmark-dark)">NEMESIS</text>
+    <rect x="190" y="106" width="84" height="4" rx="2" fill="url(#accent)"/>
+    <text x="190" y="133" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94a3b8">Rootless Linux microVM crash-consistency &amp; fault injection</text>
+
+    <!-- Bottom feature pills -->
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">
+      <rect x="190" y="152" width="262" height="26" rx="13" fill="#4c0519" stroke="#f43f5e" stroke-width="1.2"/>
+      <text x="321" y="169" text-anchor="middle" fill="#fda4af">Power Cuts · Torn 4K · EIO · ENOSPC</text>
+
+      <rect x="462" y="152" width="126" height="26" rx="13" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+      <text x="525" y="169" text-anchor="middle" fill="#6ee7b7">Real ext4 + XFS</text>
+
+      <rect x="598" y="152" width="134" height="26" rx="13" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1.2"/>
+      <text x="665" y="169" text-anchor="middle" fill="#7dd3fc">~350 ms microVMs</text>
+
+      <rect x="742" y="152" width="120" height="26" rx="13" fill="#451a03" stroke="#f59e0b" stroke-width="1.2"/>
+      <text x="802" y="169" text-anchor="middle" fill="#fcd34d">&lt;5 KB bug.seed</text>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="1" y="1" width="898" height="208" rx="16" fill="none" stroke="#30363d" stroke-width="1.5"/>
+</svg>
