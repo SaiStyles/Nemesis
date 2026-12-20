@@ -143,10 +143,11 @@ Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` jo
 
 ## Real bugs found
 
-Across more than 6,800 clean verification states on 16 databases and workflow engines (with 0 false positives), Nemesis caught 8 storage crash-consistency bugs with committed `<2.5 KB` reproducers, 2 clean-restart durability bugs in Inngest `v1.57.0`, and real missing-sync / full-disk bugs in `pueue`, `zoxide`, and `dufs`.
+Across databases, workflow engines, and local AI infrastructure (0 false positives across more than 6,800 clean verification states), Nemesis has caught real crash-consistency and durability bugs in Ollama `v0.40.25`, 8 storage engines with committed `<2.5 KB` reproducers, 2 clean-restart durability bugs in Inngest `v1.57.0`, and missing-sync / full-disk bugs in `pueue`, `zoxide`, and `dufs`.
 
 | Target | Upstream issue and root cause | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
+| **Ollama `v0.40.25`** | Reported ([`#20704`](https://github.com/ollama/ollama/issues/20704)): blob and manifest writers skip `Sync()` / dir `fsync` before `os.Rename`, leaving exact-size all-zero GGUF blobs and 0-byte manifests on Linux `ext4`/`XFS` power loss, breaking `ollama rm` (`500`), `/api/blobs`+`/api/create`, and shared-blob GC | `551 ms` / `1.97 s` (`ext4`), `5.26 s` (`XFS`) | [issue `#20704`](https://github.com/ollama/ollama/issues/20704) |
 | **Qdrant `v1.20.4`** | Reported ([`#12243`](https://github.com/qdrant/qdrant/issues/12243)): WAL `view.flush()` `EIO` is not treated as fatal for the active segment, silently losing 4/4 acknowledged `?wait=true` points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
 | **Prometheus TSDB `v3.17.0`** | Reported ([`#20932`](https://github.com/prometheus/prometheus/issues/20932)): `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
 | **Meilisearch `v1.60.2`** | Reported ([`#6813`](https://github.com/meilisearch/meilisearch/issues/6813)): index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
