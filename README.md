@@ -18,7 +18,7 @@
   <a href="#install"><b>Install</b></a> &middot;
   <a href="#quickstart"><b>Quickstart</b></a> &middot;
   <a href="#how-it-works"><b>How it works</b></a> &middot;
-  <a href="#real-bugs-found"><b>Real bugs found</b></a> &middot;
+  <a href="#real-bugs-found-and-reproduced"><b>Real bugs</b></a> &middot;
   <a href="#architecture"><b>Architecture</b></a>
 </p>
 
@@ -185,27 +185,34 @@ Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` jo
 
 ---
 
-## Real bugs found
+## Real bugs found and reproduced
 
-Across databases, workflow engines, and local AI infrastructure (0 false positives across more than 6,800 clean verification states), Nemesis has caught real crash-consistency and durability bugs in Ollama `v0.40.25`, 8 storage engines with committed `<2.5 KB` reproducers, 2 clean-restart durability bugs in Inngest `v1.57.0`, and missing-sync / full-disk bugs in `pueue`, `zoxide`, and `dufs`.
+Across databases, workflow engines, and local AI infrastructure (0 false positives across more than 6,800 clean verification states), Nemesis has found **6 new upstream bugs** (filed by us) and independently reproduced **5 known upstream bugs**, plus local blind coding-agent runs on `pueue`, `zoxide`, and `dufs`.
+
+### New bugs found and filed upstream
 
 | Target | Upstream issue and root cause | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
-| **Ollama `v0.40.25`** | Reported ([`#20704`](https://github.com/ollama/ollama/issues/20704), fix PRs [`#20706`](https://github.com/ollama/ollama/pull/20706)/[`#20708`](https://github.com/ollama/ollama/pull/20708) open): blob and manifest writers skip `Sync()` / dir `fsync` before `os.Rename`, leaving exact-size all-zero GGUF blobs and 0-byte manifests on Linux `ext4`/`XFS` power loss, breaking `ollama rm` (`500`), `/api/blobs`+`/api/create`, and shared-blob GC | `551 ms` / `1.97 s` (`ext4`), `5.26 s` (`XFS`) | [issue `#20704`](https://github.com/ollama/ollama/issues/20704) |
-| **Qdrant `v1.20.4`** | Accepted ([`#12243`](https://github.com/qdrant/qdrant/issues/12243), labeled `bug` + `accepted`): WAL `view.flush()` `EIO` is not treated as fatal for the active segment, silently losing 4/4 acknowledged `?wait=true` points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
-| **Prometheus TSDB `v3.17.0`** | Reported ([`#20932`](https://github.com/prometheus/prometheus/issues/20932), fix PRs [`#20934`](https://github.com/prometheus/prometheus/pull/20934)/[`#20935`](https://github.com/prometheus/prometheus/pull/20935) open): `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
-| **Meilisearch `v1.60.2`** | Reported ([`#6813`](https://github.com/meilisearch/meilisearch/issues/6813)): index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
-| **Weaviate `v1.41.3`** | Reported ([`#14378`](https://github.com/weaviate/weaviate/issues/14378), fix PR [`#14387`](https://github.com/weaviate/weaviate/pull/14387) open): `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
-| **DuckDB `v2.0.1`** | Broken in `v2.0.1` ([`#27837`](https://github.com/duckdb/duckdb/issues/27837), fixed on `main`): in-place Block-0 overwrite corruption under 4 KiB torn writes | `494 ms` / `1.07 s` | [seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
-| **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148#issuecomment-7849223894): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
-| **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276#issuecomment-7849263344): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
-| **Turso `v0.8.4` (MVCC)** | Broken in `v0.8.4` ([`#7480`](https://github.com/tursodatabase/turso/issues/7480), fixed on `main`): MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal` | `427 ms` / `846 ms` | [seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
+| **Ollama `v0.40.25`** | Filed ([`#20704`](https://github.com/ollama/ollama/issues/20704), fix PRs [`#20706`](https://github.com/ollama/ollama/pull/20706)/[`#20708`](https://github.com/ollama/ollama/pull/20708) open): blob and manifest writers skip `Sync()` / dir `fsync` before `os.Rename`, leaving exact-size all-zero GGUF blobs and 0-byte manifests on Linux `ext4`/`XFS` power loss, breaking `ollama rm` (`500`), `/api/blobs`+`/api/create`, and shared-blob GC | `551 ms` / `1.97 s` (`ext4`), `5.26 s` (`XFS`) | [issue `#20704`](https://github.com/ollama/ollama/issues/20704) |
+| **Qdrant `v1.20.4`** | Filed & accepted ([`#12243`](https://github.com/qdrant/qdrant/issues/12243), labeled `bug` + `accepted`): WAL `view.flush()` `EIO` is not treated as fatal for the active segment, silently losing 4/4 acknowledged `?wait=true` points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
+| **Prometheus TSDB `v3.17.0`** | Filed ([`#20932`](https://github.com/prometheus/prometheus/issues/20932), fix PRs [`#20934`](https://github.com/prometheus/prometheus/pull/20934)/[`#20935`](https://github.com/prometheus/prometheus/pull/20935) open): `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
+| **Meilisearch `v1.60.2`** | Filed ([`#6813`](https://github.com/meilisearch/meilisearch/issues/6813)): index compaction calls `file.persist()` before `file.sync_all()`, leaving `data.mdb` all-zeros after a 1-shot `EIO` (4/4 docs lost) | `490 ms` / `1.34 s` | [seed](docs/reproducers/meilisearch-1.60.2-compact-persist-before-fsync-eio.seed) |
+| **Weaviate `v1.41.3`** | Filed ([`#14378`](https://github.com/weaviate/weaviate/issues/14378), fix PR [`#14387`](https://github.com/weaviate/weaviate/pull/14387) open): `defer sink.Close()` discards `EIO` in `fsmSnapshot.Persist`, compacting Raft logs with an empty `snapshots/` dir (permanent boot panic) | `712 ms` / `5.74 s` | [seed](docs/reproducers/weaviate-1.41.3-raft-snapshot-defer-close-eio.seed) |
+| **Inngest `v1.57.0`** | Filed & triaged ([`#5492`](https://github.com/inngest/inngest/issues/5492), tracked as `EXE-2566`): self-hosted `inngest start` without `--redis-uri` never snapshots its in-memory Redis (`singleNodeServiceOpts` has been unassigned since PR `#2612` / `v1.8.2`), dropping 10 s `step.sleep` runs and idempotency keys across clean `SIGTERM` restarts | clean `SIGTERM` | [disclosures](docs/WEEK5_DISCLOSURES.md) |
+
+### Known upstream bugs independently reproduced
+
+These existing upstream issues were originally reported by others. We used Nemesis to independently confirm them on current releases or capture `<2.5 KB` regression seeds:
+
+| Target | Upstream issue (reported by others) and Nemesis reproduction | Replay (`--exact-disk` / live) | Reproducer |
+|---|---|---|---|
+| **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148#issuecomment-7849223894) (confirmed still reproduces on `9.2.2`): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
+| **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276#issuecomment-7849263344) (confirmed still reproduces on `v0.27.0`): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
+| **Inngest `v1.57.0`** | Open [`#5335`](https://github.com/inngest/inngest/issues/5335#issuecomment-7849360810) (added graceful `SIGTERM` data point on `v1.57.0`): `exit 0` drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (`10/10` settled control passes) | clean `SIGTERM` | [disclosures](docs/WEEK5_DISCLOSURES.md) |
+| **DuckDB `v2.0.1`** | Closed [`#27837`](https://github.com/duckdb/duckdb/issues/27837) (fixed on `main`; reproduced locally on `v2.0.1`): in-place Block-0 overwrite corruption under 4 KiB torn writes | `494 ms` / `1.07 s` | [seed](docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed) |
+| **Turso `v0.8.4` (MVCC)** | Closed [`#7480`](https://github.com/tursodatabase/turso/issues/7480) (fixed on `main`; reproduced locally on `v0.8.4`): MVCC `wal_checkpoint(TRUNCATE)` truncates `.db-log` before `.db-wal` | `427 ms` / `846 ms` | [seed](docs/reproducers/turso-0.8.4-mvcc-truncate-ckpt-7480.seed) |
 
 *\*Qdrant, Prometheus TSDB, and Valkey use background flush threads or forked rewrites whose block ordering can shift by 1 to 2 writes across live runs; `--exact-disk` replays the committed `.cow.json` crashed ext4 image deterministically. Build the pinned target packs once with `./scripts/build-packs.sh --all` to replay any pack seed locally.*
-
-Nemesis also reproduced two clean-restart durability bugs on the official **`inngest v1.57.0`** (`812aa64d1`, verified identical on `main`) release binary (full details in [docs/WEEK5_DISCLOSURES.md](docs/WEEK5_DISCLOSURES.md)):
-- Graceful `SIGTERM` (`exit 0`) silently drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (related data point on open [`inngest/inngest#5335`](https://github.com/inngest/inngest/issues/5335#issuecomment-7849360810); `10/10` settled control passes).
-- Triaged ([`inngest/inngest#5492`](https://github.com/inngest/inngest/issues/5492), tracked as `EXE-2566`): self-hosted `inngest start` without `--redis-uri` never snapshots its in-memory Redis (`singleNodeServiceOpts` has been unassigned since PR `#2612` / `v1.8.2`), dropping 10 s `step.sleep` runs and idempotency keys across clean `SIGTERM` restarts.
 
 ---
 
