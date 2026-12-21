@@ -187,12 +187,13 @@ Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` jo
 
 ## Real bugs found and reproduced
 
-Across databases, workflow engines, and local AI infrastructure (0 false positives across more than 6,800 clean verification states), Nemesis has found **6 new upstream bugs** (filed by us) and independently reproduced **5 known upstream bugs**, plus local blind coding-agent runs on `pueue`, `zoxide`, and `dufs`.
+Across databases, backup tools, workflow engines, and local AI infrastructure (0 false positives across more than 6,800 clean verification states), Nemesis has found **7 new upstream bugs** (filed by us) and independently reproduced or extended **6 known upstream bugs**, plus local blind coding-agent runs on `pueue`, `zoxide`, and `dufs`.
 
 ### New bugs found and filed upstream
 
 | Target | Upstream issue and root cause | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
+| **Restic `v0.20.0`** | Filed ([`#22294`](https://github.com/restic/restic/issues/22294)): local backend `removeFile()` omits `fsyncDir()`, so power cuts after `exit 0` resurrect revoked password keys (`key passwd`), removed locks (`unlock`/`backup`/`forget`/`prune`, blocking later runs with `exit 11`), forgotten snapshots, and pruned old indexes/packs on Linux `ext4` and `XFS` | `0.9 s`–`3.4 s` / `8.4 s`–`23.4 s` | [issue `#22294`](https://github.com/restic/restic/issues/22294) |
 | **Ollama `v0.40.25`** | Filed ([`#20704`](https://github.com/ollama/ollama/issues/20704), fix PRs [`#20706`](https://github.com/ollama/ollama/pull/20706)/[`#20708`](https://github.com/ollama/ollama/pull/20708) open): blob and manifest writers skip `Sync()` / dir `fsync` before `os.Rename`, leaving exact-size all-zero GGUF blobs and 0-byte manifests on Linux `ext4`/`XFS` power loss, breaking `ollama rm` (`500`), `/api/blobs`+`/api/create`, and shared-blob GC | `551 ms` / `1.97 s` (`ext4`), `5.26 s` (`XFS`) | [issue `#20704`](https://github.com/ollama/ollama/issues/20704) |
 | **Qdrant `v1.20.4`** | Filed & accepted ([`#12243`](https://github.com/qdrant/qdrant/issues/12243), labeled `bug` + `accepted`): WAL `view.flush()` `EIO` is not treated as fatal for the active segment, silently losing 4/4 acknowledged `?wait=true` points | `685 ms` (`--exact-disk`*) | [seed](docs/reproducers/qdrant-1.20.4-wal-flush-offset-eio.seed) |
 | **Prometheus TSDB `v3.17.0`** | Filed ([`#20932`](https://github.com/prometheus/prometheus/issues/20932), fix PRs [`#20934`](https://github.com/prometheus/prometheus/pull/20934)/[`#20935`](https://github.com/prometheus/prometheus/pull/20935) open): `WL.Close()` swallows `fsync` `EIO`, promoting an all-zero checkpoint and deleting source WAL segments (3/5 series silently lost) | `446 ms` (`--exact-disk`*) | [seed](docs/reproducers/prometheus-3.17.0-tsdb-checkpoint-fsync-eio.seed) |
@@ -202,10 +203,11 @@ Across databases, workflow engines, and local AI infrastructure (0 false positiv
 
 ### Known upstream bugs independently reproduced
 
-These existing upstream issues were originally reported by others. We used Nemesis to independently confirm them on current releases or capture `<2.5 KB` regression seeds:
+These existing upstream issues were originally reported by others. We used Nemesis to independently confirm or extend them on current releases or capture `<2.5 KB` regression seeds:
 
 | Target | Upstream issue (reported by others) and Nemesis reproduction | Replay (`--exact-disk` / live) | Reproducer |
 |---|---|---|---|
+| **Restic `v0.20.0`** | Open [`#21940`](https://github.com/restic/restic/issues/21940) / PR [`#21951`](https://github.com/restic/restic/pull/21951#issuecomment-7922756432) (extended with single-process power-loss repro on `ext4` and `XFS`): un-fsynced `cache.New()` leaves 0-byte `version` (bricking cached commands) and 0-byte `CACHEDIR.TAG` (breaking `--exclude-caches`); tested PR `#21951`'s `os.Link` path and confirmed it still goes 0-byte without `f.Sync()` | `473 ms` (`--exact-disk`) | [PR `#21951` note](https://github.com/restic/restic/pull/21951#issuecomment-7922756432) |
 | **Valkey `9.2.2`** | Open [`#1148`](https://github.com/valkey-io/valkey/issues/1148#issuecomment-7849223894) (confirmed still reproduces on `9.2.2`): `ext4` unwritten extent NUL-pads `incr.aof` after `BGREWRITEAOF` + power cut (`Bad file format`) | `411 ms` (`--exact-disk`*) | [seed](docs/reproducers/valkey-9.2.2-aof-zero-pad-1148.seed) |
 | **Tantivy `v0.27.0`** | Open [`#3276`](https://github.com/quickwit-oss/tantivy/issues/3276#issuecomment-7849263344) (confirmed still reproduces on `v0.27.0`): `save_metas()` omits `sync_directory()`, losing committed documents on power cut | `404 ms` / `801 ms` | [seed](docs/reproducers/tantivy-0.27.0-save-metas-lost-commit-3276.seed) |
 | **Inngest `v1.57.0`** | Open [`#5335`](https://github.com/inngest/inngest/issues/5335#issuecomment-7849360810) (added graceful `SIGTERM` data point on `v1.57.0`): `exit 0` drops `HTTP 200 OK` events queued in `mempubsub` before SQLite persistence (`10/10` settled control passes) | clean `SIGTERM` | [disclosures](docs/WEEK5_DISCLOSURES.md) |
