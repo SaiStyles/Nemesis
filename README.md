@@ -27,7 +27,7 @@
 Nemesis runs your unmodified app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks with no `sudo`, no Docker daemon, and no code changes. It tests your service against sudden power cuts, OOMKills, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network splits, and mid-stream external API or LLM SSE drops. When a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis saves a `<5 KB` `bug.seed` (and a `.cow.json` crashed-disk sidecar) that replays the exact crashed disk in under a second on any Linux machine or in GitHub Actions.
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Nemesis 15-second terminal demo: DuckDB v2.0.1 exact-disk replay and live KVM HTTP payment ledger PR gate" width="100%">
+  <img src="docs/assets/demo.gif" alt="Nemesis 17-second terminal demo: Qdrant #12243 accepted bug replay (770ms), Restic #22294 pure power-cut revoked-key resurrection, and live KVM HTTP payment ledger PR gate" width="100%">
 </p>
 
 ---
