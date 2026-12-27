@@ -1890,17 +1890,17 @@ pub(super) fn finalize_http_failure(
             if encoded.len() > 5120 && !seed.exact_disk_fuzz_history.is_empty() {
                 seed.exact_disk_fuzz_history.retain(|h| {
                     use crate::linearizability::{KvOp, KvOutput, OpOutcome};
-                    match (&h.op, &h.outcome) {
-                        (KvOp::Read { .. }, _) => false,
-                        (
-                            KvOp::Cas { .. },
-                            OpOutcome::Ok {
-                                output: KvOutput::CasResult { swapped: false },
-                            },
-                        ) => false,
-                        (_, OpOutcome::Err { .. }) => false,
-                        _ => true,
-                    }
+                    !matches!(
+                        (&h.op, &h.outcome),
+                        (KvOp::Read { .. }, _)
+                            | (
+                                KvOp::Cas { .. },
+                                OpOutcome::Ok {
+                                    output: KvOutput::CasResult { swapped: false },
+                                },
+                            )
+                            | (_, OpOutcome::Err { .. })
+                    )
                 });
                 encoded = serde_json::to_string(&seed)?;
             }

@@ -100,7 +100,7 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
         let path = spec.path_template.replace("{{key}}", &key);
 
         let roll = rng.gen_range(0..100u8);
-        if roll < 35 || (roll >= 65 && roll < 85 && !last_val_by_key.contains_key(&key)) {
+        if roll < 35 || ((65..85).contains(&roll) && !last_val_by_key.contains_key(&key)) {
             // PUT write with self-verifying payload digest (also used when CAS hits an uninitialized
             // key so we never send a headerless PUT modeled as `Cas(expected=None)`!).
             let val = make_verifiable_value(op_id, &key);
@@ -229,7 +229,7 @@ fn md5_hex(input: &[u8]) -> String {
         0x98badcfeu32,
         0x10325476u32,
     );
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes([

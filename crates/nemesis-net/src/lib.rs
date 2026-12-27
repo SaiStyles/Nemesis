@@ -852,7 +852,7 @@ fn parse_ipv4_l4(frame: &[u8]) -> Option<(usize, u8, usize, u16, u16)> {
 /// RFC 1624 incremental 16-bit one's-complement checksum update when replacing `old_val` with `new_val`.
 fn rfc1624_update_checksum(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
     let mut sum = (!old_csum as u32)
-        .wrapping_add((!old_val & 0xffff) as u32)
+        .wrapping_add((!old_val) as u32)
         .wrapping_add(new_val as u32);
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -932,6 +932,7 @@ fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ipv4_tcp_rst_frame(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],

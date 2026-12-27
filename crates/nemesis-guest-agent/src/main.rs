@@ -4359,9 +4359,10 @@ fn read_realtime_ns() -> Result<i64, String> {
     if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
         return Err(format!("clock_gettime(CLOCK_REALTIME) failed: {}", io::Error::last_os_error()));
     }
-    Ok((ts.tv_sec as i64)
+    Ok(ts
+        .tv_sec
         .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as i64))
+        .saturating_add(ts.tv_nsec))
 }
 
 fn handle_clock_set(unix_sec: i64, unix_nsec: u32) -> GuestResponse {

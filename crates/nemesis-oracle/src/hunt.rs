@@ -1249,7 +1249,7 @@ async fn run_single_service_hunt_branch(
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
-        return Ok(BranchRunOutput {
+        Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
             bitmap: bm,
@@ -1264,7 +1264,7 @@ async fn run_single_service_hunt_branch(
             nbd_delays,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
-        });
+        })
     } else if let Some(fuzz) = &sg.fuzz {
         let mut branch_fuzz = fuzz.clone();
         branch_fuzz.ops = branch_fuzz.ops.clamp(4, 10);
@@ -1405,7 +1405,7 @@ async fn run_single_service_hunt_branch(
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
-        return Ok(BranchRunOutput {
+        Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
             bitmap: bm,
@@ -1420,7 +1420,7 @@ async fn run_single_service_hunt_branch(
             nbd_delays,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
-        });
+        })
     } else if let Some(byo) = &sg.byo {
         let exec_target = resolve_byo_exec_target(&byo.exec_in, &sg.service, rd)?;
         let wl_env = build_byo_env(
@@ -1610,7 +1610,7 @@ async fn run_single_service_hunt_branch(
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
-        return Ok(BranchRunOutput {
+        Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
             bitmap: bm,
@@ -1625,7 +1625,7 @@ async fn run_single_service_hunt_branch(
             nbd_delays,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
-        });
+        })
     } else {
         // Default `[workload.http]` Payment Ledger mode!
         let mut branch_wl = sg.workload.clone();

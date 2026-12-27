@@ -71,11 +71,9 @@ pub fn handle_read_coverage(reset: bool) -> GuestResponse {
         }
     }
 
-    if reset {
-        if f.seek(SeekFrom::Start(0)).is_ok() {
-            let zeros = vec![0u8; COV_MAP_SIZE];
-            let _ = f.write_all(&zeros);
-        }
+    if reset && f.seek(SeekFrom::Start(0)).is_ok() {
+        let zeros = vec![0u8; COV_MAP_SIZE];
+        let _ = f.write_all(&zeros);
     }
 
     GuestResponse::CoverageSnapshot {
