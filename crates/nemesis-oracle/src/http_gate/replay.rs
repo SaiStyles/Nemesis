@@ -141,13 +141,30 @@ pub async fn replay_http_service_seed_with_sidecars(
             let inc = outcome.inconclusive_reason.is_some()
                 || (outcome.violations.is_empty() && !outcome.receipt_opened);
             (outcome.violations, inc)
+        } else if let Some(fuzz) = &seed.fuzz {
+            let (v, b, _) = evaluate_fuzz_recovery_candidate(
+                assets,
+                &service,
+                fuzz,
+                &resolved_disks,
+                seed.sqlite_integrity_check.as_deref(),
+                accel,
+                seed.fs_type,
+                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                tmp.path(),
+                snap,
+                seed.exact_disk_fuzz_history.clone(),
+                &seed.expected_failure.phase,
+            )
+            .await?;
+            (v, b)
         } else if let Some(wh) = &seed.webhook {
             let retry_evt = seed.post_crash_replay_key.as_deref().and_then(|rk| {
                 plan_webhook_events(seed.workload.ops, wh)
                     .into_iter()
                     .find(|e| e.event_id == rk)
             });
-            evaluate_webhook_recovery_candidate(
+            let (v, inc, _) = evaluate_webhook_recovery_candidate(
                 assets,
                 &service,
                 wh,
@@ -162,7 +179,8 @@ pub async fn replay_http_service_seed_with_sidecars(
                 retry_evt.as_ref(),
                 &seed.expected_failure.phase,
             )
-            .await?
+            .await?;
+            (v, inc)
         } else {
             let ledger_spec = LedgerSpec {
                 initial_balances: seed
@@ -179,7 +197,7 @@ pub async fn replay_http_service_seed_with_sidecars(
                     .into_iter()
                     .find(|t| t.key == rk)
             });
-            evaluate_http_recovery_candidate(
+            let (v, b, _) = evaluate_http_recovery_candidate(
                 assets,
                 &service,
                 &seed.workload,
@@ -195,7 +213,8 @@ pub async fn replay_http_service_seed_with_sidecars(
                 retry_tx.as_ref(),
                 &seed.expected_failure.phase,
             )
-            .await?
+            .await?;
+            (v, b)
         };
         let wall_ms = start.elapsed().as_millis() as u64;
         let reproduced = !viols.is_empty();
@@ -238,7 +257,13 @@ pub async fn replay_http_service_seed_with_sidecars(
     }
 
     // Refuse live replay if executable request payloads/URLs/headers still contain `<REDACTED>` placeholders (`RC-1 / O-3`).
-    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref(), seed.byo.as_ref()) {
+    if has_redacted_request_fields(
+        &service,
+        &seed.workload,
+        seed.webhook.as_ref(),
+        seed.byo.as_ref(),
+        seed.fuzz.as_ref(),
+    ) {
         let reason =
             "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify live replay cleanly"
                 .to_string();
@@ -271,9 +296,13 @@ pub async fn replay_http_service_seed_with_sidecars(
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
     let expect_live_net_chaos =
         seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
-    // Refuse cross-accelerator verify-fix on `barrier_flush_*` AND `live_network` (2-VM nemesis-net is disabled
-    // on TCG, so KVM->TCG verify-fix silently skips TCP blackholes/dup storms and can mint a false FIX VERIFIED!).
-    if (expect_barrier_phase || expect_live_net_chaos) && seed.accel.is_tcg() != accel.is_tcg() {
+    let require_accel_parity = expect_barrier_phase
+        || expect_live_net_chaos
+        || seed.faults.has_live_non_storage_chaos()
+        || seed.fuzz.is_some();
+    // Refuse cross-accelerator replay when KVM vs TCG changes topology, barrier sampling,
+    // concurrent multi-client fuzzing, or live chaos timing!
+    if require_accel_parity && seed.accel.is_tcg() != accel.is_tcg() {
         let reason = format!(
             "seed failed at {} under {:?} but replay is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator or use --exact-disk",
             seed.expected_failure.phase, seed.accel, accel
@@ -582,7 +611,13 @@ pub async fn verify_fix_http_service_seed(
         .or_else(|| seed.config_sha256.clone());
 
     // Refuse verify-fix if executable HTTP request fields still contain `<REDACTED>`.
-    if has_redacted_request_fields(&service, &seed.workload, seed.webhook.as_ref(), seed.byo.as_ref()) {
+    if has_redacted_request_fields(
+        &service,
+        &seed.workload,
+        seed.webhook.as_ref(),
+        seed.byo.as_ref(),
+        seed.fuzz.as_ref(),
+    ) {
         let reason =
             "seed contains <REDACTED> in executable HTTP request path/body/headers; cannot verify fix cleanly"
                 .to_string();
@@ -627,7 +662,11 @@ pub async fn verify_fix_http_service_seed(
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
     let expect_live_net_chaos =
         seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
-    if (expect_barrier_phase || expect_live_net_chaos) && seed.accel.is_tcg() != accel.is_tcg() {
+    let require_accel_parity = expect_barrier_phase
+        || expect_live_net_chaos
+        || seed.faults.has_live_non_storage_chaos()
+        || seed.fuzz.is_some();
+    if require_accel_parity && seed.accel.is_tcg() != accel.is_tcg() {
         let reason = format!(
             "seed failed at {} under {:?} but verify-fix is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator",
             seed.expected_failure.phase, seed.accel, accel
@@ -696,7 +735,7 @@ pub async fn verify_fix_http_service_seed(
         live_verify_attempts: 0,
         min_live_verify_attempts: 0,
     };
-    let min_live_verify_attempts = if seed.faults.has_live_non_storage_chaos() && !accel.is_tcg() {
+    let min_live_verify_attempts = if seed.faults.has_live_non_storage_chaos() {
         3usize
     } else {
         0usize

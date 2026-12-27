@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn resolve_byo_exec_target(
+pub(crate) fn resolve_byo_exec_target(
     exec_in: &str,
     svc: &HttpServiceSpec,
     disks: &ResolvedServiceDisks,
@@ -40,7 +40,7 @@ pub(super) fn resolve_byo_exec_target(
     )
 }
 
-pub(super) fn format_byo_receipts(receipts: &[ByoReceipt]) -> String {
+pub(crate) fn format_byo_receipts(receipts: &[ByoReceipt]) -> String {
     let mut out = String::new();
     for r in receipts {
         out.push_str(&r.id);
@@ -156,7 +156,7 @@ pub(super) fn candidate_dedup_key(
     format!("{:x}", h.finalize())
 }
 
-pub(super) fn build_byo_env(
+pub(crate) fn build_byo_env(
     svc: &HttpServiceSpec,
     byo: &ByoWorkloadSpec,
     disks: &ResolvedServiceDisks,
@@ -272,18 +272,19 @@ pub(super) fn build_byo_fault_schedule(
     Ok(None)
 }
 
-pub(super) struct ByoRecoveryOutcome {
-    pub(super) violations: Vec<Violation>,
-    pub(super) verify_stderr: Option<String>,
-    pub(super) receipt_opened: bool,
-    pub(super) verify_exit_code: Option<i32>,
-    pub(super) mock_dropped: u64,
-    pub(super) inconclusive_reason: Option<String>,
-    pub(super) phantom_canary_passed: Option<bool>,
+pub(crate) struct ByoRecoveryOutcome {
+    pub(crate) violations: Vec<Violation>,
+    pub(crate) verify_stderr: Option<String>,
+    pub(crate) receipt_opened: bool,
+    pub(crate) verify_exit_code: Option<i32>,
+    pub(crate) mock_dropped: u64,
+    pub(crate) inconclusive_reason: Option<String>,
+    pub(crate) phantom_canary_passed: Option<bool>,
+    pub(crate) properties: crate::properties::PropertyLedger,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn evaluate_byo_recovery_candidate(
+pub(crate) async fn evaluate_byo_recovery_candidate(
     assets: &GuestAssets,
     svc: &HttpServiceSpec,
     byo: &ByoWorkloadSpec,
@@ -316,7 +317,8 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     )
     .await?;
 
-    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel)
+        .enable_props_stream(work_dir);
     vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
     vm_cfg.tools_disk = disks.tools_disk.clone();
@@ -338,6 +340,8 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     let mut mock_dropped = 0u64;
     let mut inconclusive_reason: Option<String> = None;
     let mut phantom_canary_passed: Option<bool> = None;
+    let mut rec_props = crate::properties::PropertyLedger::default();
+    let rec_redactor = build_service_redactor(svc);
 
     let body_res: Result<()> = async {
         let ready = vm.ready_info().clone();
@@ -592,6 +596,12 @@ pub(super) async fn evaluate_byo_recovery_candidate(
     }
     .await;
 
+    if body_res.is_ok() && phase != "blank_disk_canary" {
+        drain_vm_properties(&mut vm, &mut rec_props, &rec_redactor).await;
+        let rec_pe = rec_props.evaluate(false, false);
+        violations.extend(rec_pe.violations);
+    }
+
     let _ = vm.shutdown_graceful().await;
     let _ = nbd.shutdown().await;
     body_res?;
@@ -604,6 +614,7 @@ pub(super) async fn evaluate_byo_recovery_candidate(
         mock_dropped,
         inconclusive_reason,
         phantom_canary_passed,
+        properties: rec_props,
     })
 }
 
@@ -717,6 +728,7 @@ pub(super) async fn run_byo_gate(
     let mut live_canary_receipt_read = false;
     let mut live_phantom_passed = false;
     let mut live_enospc_fired = false;
+    let mut live_violations: Vec<Violation> = Vec::new();
     let redactor = build_service_redactor(&cfg.service);
     let mut v05_ev = HttpV05Evidence::new(&cfg.properties);
 
@@ -889,8 +901,33 @@ pub(super) async fn run_byo_gate(
         if let Some(pe) = wl_out.protocol_error {
             bail!("BYO workload_cmd protocol/output error: {pe}");
         }
+        let oom_restart_res = clear_http_v05_live_chaos(
+            &mut srv_vm,
+            &cfg.service,
+            &resolved_disks,
+            cfg.accel,
+            false,
+            &cfg.faults,
+            &mock_endpoints,
+            &mut v05_ev,
+        )
+        .await;
+        drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
+        if let Err(e) = oom_restart_res {
+            live_violations.push(Violation {
+                kind: ViolationKind::RecoveryHealthViolation,
+                message: format!("{e:#}"),
+            });
+            writes_after_workload = srv_nbd.writes_seen();
+            return Ok(());
+        }
+
         let faults_now = srv_nbd.faults_injected();
-        if wl_out.exit_code != 0 && faults_now == 0 && !live_enospc_fired {
+        if wl_out.exit_code != 0
+            && faults_now == 0
+            && !live_enospc_fired
+            && v05_ev.memory_oom_kills == 0
+        {
             let redactor = build_service_redactor(&cfg.service);
             let err_tail = redactor.cap_outcome_reason(wl_out.stderr.trim());
             let out_tail = redactor.cap_outcome_reason(wl_out.stdout.trim());
@@ -899,9 +936,6 @@ pub(super) async fn run_byo_gate(
                 wl_out.exit_code
             );
         }
-
-        clear_http_v05_live_chaos(&mut srv_vm, &cfg.faults, !cfg.service.oneshot, &mut v05_ev).await;
-        drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
 
         if cfg.faults.enospc && cfg.faults.enospc_release_before_crash && live_enospc_fired {
             let _ = srv_vm.release_disk().await;
@@ -1047,9 +1081,9 @@ pub(super) async fn run_byo_gate(
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
 
-    let prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    let boot1_prop_eval = v05_ev.properties.evaluate(false, false);
     v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
-    let live_prop_violations = prop_eval.violations;
+    live_violations.extend(boot1_prop_eval.violations);
 
     let nbd_writes_delta = if let Some(pre_fill) = writes_before_enospc_fill {
         pre_fill.saturating_sub(writes_before_workload)
@@ -1075,17 +1109,25 @@ pub(super) async fn run_byo_gate(
         require_mock_ff,
     );
 
-    if !live_prop_violations.is_empty() {
+    if !live_violations.is_empty() {
+        let phase_tag = if live_violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::RecoveryHealthViolation)
+        {
+            "byo_oom_recovery"
+        } else {
+            "byo_properties"
+        };
         return finalize_byo_failure(
             cfg,
             byo,
             base_disk,
             cache_dir,
             &tools_sha256,
-            live_prop_violations,
+            live_violations,
             None,
             srv_store.trace(),
-            "byo_properties",
+            phase_tag,
             None,
             None,
             false,
@@ -1824,6 +1866,7 @@ pub(super) async fn run_byo_gate(
         let (idx, outcome) = joined??;
         evaluated += 1;
         total_mock_dropped = total_mock_dropped.saturating_add(outcome.mock_dropped);
+        v05_ev.properties.merge(&outcome.properties);
         if outcome.phantom_canary_passed == Some(true) {
             any_rec_phantom_passed = true;
         } else if outcome.phantom_canary_passed == Some(false) {
@@ -1847,6 +1890,7 @@ pub(super) async fn run_byo_gate(
     if need_recovery_phantom {
         canary_passed = any_rec_phantom_passed && !any_rec_phantom_failed;
     }
+    v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     let final_mock_stats = (
         mock_req_total,
@@ -1960,6 +2004,49 @@ pub(super) async fn run_byo_gate(
             receipt_read_verified,
             final_mock_stats,
             fiemap_attr,
+            &v05_ev,
+            replay_target,
+            start,
+        );
+    }
+
+    let agg_prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    if !agg_prop_eval.violations.is_empty() {
+        return finalize_byo_failure(
+            cfg,
+            byo,
+            base_disk,
+            cache_dir,
+            &tools_sha256,
+            agg_prop_eval.violations,
+            None,
+            srv_store.trace(),
+            "byo_aggregate_properties",
+            None,
+            None,
+            false,
+            false,
+            None,
+            &receipts,
+            &ambiguous,
+            &boot1_mock_records,
+            live_attempted,
+            live_committed,
+            nbd_writes_delta,
+            selected_indices.len(),
+            evaluated,
+            failed,
+            post_setup_barriers.len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            canary_expected,
+            canary_passed,
+            receipt_read_verified,
+            final_mock_stats,
+            None,
             &v05_ev,
             replay_target,
             start,
@@ -2291,6 +2378,7 @@ fn finalize_byo_failure(
                 exact_disk_patch_file: patch_name.clone(),
                 exact_disk_attempts: Vec::new(),
                 exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_fuzz_history: Vec::new(),
                 exact_disk_byo_receipts,
                 exact_disk_byo_ambiguous,
                 exact_disk_mock_effects: if patch_name.is_some() {

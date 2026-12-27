@@ -5,14 +5,14 @@ use super::*;
 // ============================================================================
 
 #[derive(Debug, Clone)]
-pub(super) struct PlannedWebhookEvent {
-    pub(super) event_id: String,
-    pub(super) seq: u64,
-    pub(super) body: String,
-    pub(super) expected_fields: BTreeMap<String, serde_json::Value>,
+pub(crate) struct PlannedWebhookEvent {
+    pub(crate) event_id: String,
+    pub(crate) seq: u64,
+    pub(crate) body: String,
+    pub(crate) expected_fields: BTreeMap<String, serde_json::Value>,
 }
 
-pub(super) fn plan_webhook_events(ops: usize, wh: &HttpWebhookWorkloadSpec) -> Vec<PlannedWebhookEvent> {
+pub(crate) fn plan_webhook_events(ops: usize, wh: &HttpWebhookWorkloadSpec) -> Vec<PlannedWebhookEvent> {
     let mut out = Vec::with_capacity(ops);
     for i in 0..ops {
         let seq = (i as u64) + 1;
@@ -46,7 +46,7 @@ pub(super) fn plan_webhook_events(ops: usize, wh: &HttpWebhookWorkloadSpec) -> V
     out
 }
 
-pub(super) async fn query_webhook_observation(
+pub(crate) async fn query_webhook_observation(
     caller_vm: &mut RunningVm,
     base_url: &str,
     wh: &HttpWebhookWorkloadSpec,
@@ -309,7 +309,7 @@ pub(super) async fn run_webhook_http_gate(
             MarkerFence::QuiesceInflight,
         )
         .await;
-        let _ = start_service_stack_with_mocks(
+        let boot1_mock_endpoints = start_service_stack_with_mocks(
             &mut srv_vm,
             &cfg.service,
             &resolved_disks,
@@ -564,7 +564,23 @@ pub(super) async fn run_webhook_http_gate(
             op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
 
-        clear_http_v05_live_chaos(&mut srv_vm, &cfg.faults, !cfg.service.oneshot, &mut v05_ev).await;
+        if let Err(e) = clear_http_v05_live_chaos(
+            &mut srv_vm,
+            &cfg.service,
+            &resolved_disks,
+            cfg.accel,
+            use_two_vm_net,
+            &cfg.faults,
+            &boot1_mock_endpoints,
+            &mut v05_ev,
+        )
+        .await
+        {
+            live_violations.push(Violation {
+                kind: ViolationKind::RecoveryHealthViolation,
+                message: format!("{e:#}"),
+            });
+        }
         drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         stamp_http_marker(
             &mut srv_vm,
@@ -636,8 +652,8 @@ pub(super) async fn run_webhook_http_gate(
     live_res?;
     let srv_store = srv_store_res?;
 
-    let prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
-    live_violations.extend(prop_eval.violations);
+    let boot1_prop_eval = v05_ev.properties.evaluate(false, false);
+    live_violations.extend(boot1_prop_eval.violations);
     v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     let live_committed = attempts
@@ -670,6 +686,7 @@ pub(super) async fn run_webhook_http_gate(
             None,
             &[],
             &attempts,
+            &[],
             attempts.len(),
             live_committed,
             nbd_writes_delta,
@@ -730,6 +747,41 @@ pub(super) async fn run_webhook_http_gate(
     }
 
     if !cfg.faults.power_cut || live_committed == 0 {
+        let agg_prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+        if !agg_prop_eval.violations.is_empty() {
+            return finalize_http_failure(
+                cfg,
+                base_disk,
+                cache_dir,
+                &tools_sha256,
+                agg_prop_eval.violations,
+                "live_properties",
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                &[],
+                &attempts,
+                &[],
+                attempts.len(),
+                live_committed,
+                nbd_writes_delta,
+                0,
+                0,
+                srv_store.barriers().len(),
+                srv_store.barriers_dropped(),
+                srv_store.volatile_bytes_evicted(),
+                srv_store.trace_events_dropped(),
+                live_faults_expected,
+                live_faults_injected,
+                None,
+                &v05_ev,
+                replay_target,
+                start,
+            );
+        }
         let explicit = if live_committed == 0 {
             Some(format!(
                 "0/{} live webhook events committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
@@ -1082,13 +1134,19 @@ pub(super) async fn run_webhook_http_gate(
         });
     }
 
-    type WhSlot = (WebhookCrashCandidate, Option<String>, Vec<Violation>, bool);
+    type WhSlot = (
+        WebhookCrashCandidate,
+        Option<String>,
+        Vec<Violation>,
+        bool,
+        crate::properties::PropertyLedger,
+    );
     let mut ordered: Vec<Option<WhSlot>> = (0..total_candidates).map(|_| None).collect();
     let mut worker_err = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok((idx, cand, retry_key, Ok((viols, inconc)))) => {
-                ordered[idx] = Some((cand, retry_key, viols, inconc));
+            Ok((idx, cand, retry_key, Ok((viols, inconc, rec_props)))) => {
+                ordered[idx] = Some((cand, retry_key, viols, inconc, rec_props));
             }
             Ok((_, _, _, Err(e))) => {
                 worker_err = Some(e);
@@ -1111,9 +1169,10 @@ pub(super) async fn run_webhook_http_gate(
     let mut any_inconc = live_inconclusive;
     let mut first_fail: Option<(WebhookCrashCandidate, Option<String>, Vec<Violation>)> = None;
 
-    for (cand, retry_key, viols, inconc) in ordered.into_iter().flatten() {
+    for (cand, retry_key, viols, inconc, rec_props) in ordered.into_iter().flatten() {
         evaluated += 1;
         any_inconc |= inconc;
+        v05_ev.properties.merge(&rec_props);
         if !viols.is_empty() {
             failed += 1;
             if first_fail.is_none() {
@@ -1121,6 +1180,7 @@ pub(super) async fn run_webhook_http_gate(
             }
         }
     }
+    v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     if let Some((cand, retry_key, viols)) = first_fail {
         let mount_failed = viols.iter().any(|v| v.kind == ViolationKind::MountFailure);
@@ -1160,6 +1220,7 @@ pub(super) async fn run_webhook_http_gate(
             retry_key,
             &[],
             &cand.attempts_at_cut,
+            &[],
             attempts.len(),
             live_committed,
             nbd_writes_delta,
@@ -1172,6 +1233,42 @@ pub(super) async fn run_webhook_http_gate(
             live_faults_expected,
             live_faults_injected,
             fiemap_attr,
+            &v05_ev,
+            replay_target,
+            start,
+        );
+    }
+
+    let agg_prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    if !agg_prop_eval.violations.is_empty() {
+        return finalize_http_failure(
+            cfg,
+            base_disk,
+            cache_dir,
+            &tools_sha256,
+            agg_prop_eval.violations,
+            "aggregate_properties",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &[],
+            &attempts,
+            &[],
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            evaluated,
+            failed,
+            srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            None,
             &v05_ev,
             replay_target,
             start,
@@ -1241,7 +1338,7 @@ pub(super) async fn run_webhook_http_gate(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn evaluate_webhook_recovery_candidate(
+pub(crate) async fn evaluate_webhook_recovery_candidate(
     assets: &GuestAssets,
     svc: &HttpServiceSpec,
     wh: &HttpWebhookWorkloadSpec,
@@ -1255,7 +1352,7 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
     mut cut_attempts: Vec<WebhookAttempt>,
     post_crash_retry_evt: Option<&PlannedWebhookEvent>,
     phase: &str,
-) -> Result<(Vec<Violation>, bool)> {
+) -> Result<(Vec<Violation>, bool, crate::properties::PropertyLedger)> {
     std::fs::create_dir_all(work_dir)?;
     let nbd_sock = work_dir.join("nbd.sock");
     let pre_mount_fs_errors = crashed_snapshot
@@ -1270,7 +1367,8 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
     let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot());
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
 
-    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel)
+        .enable_props_stream(work_dir);
     vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
     vm_cfg.tools_disk = disks.tools_disk.clone();
@@ -1288,6 +1386,8 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
 
     let mut violations = Vec::new();
     let mut inconclusive = false;
+    let mut rec_props = crate::properties::PropertyLedger::default();
+    let rec_redactor = build_service_redactor(svc);
 
     let body_res: Result<()> = async {
         let ready = vm.ready_info().clone();
@@ -1484,6 +1584,12 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
     }
     .await;
 
+    if body_res.is_ok() {
+        drain_vm_properties(&mut vm, &mut rec_props, &rec_redactor).await;
+        let rec_pe = rec_props.evaluate(false, false);
+        violations.extend(rec_pe.violations);
+    }
+
     if body_res.is_err() || !violations.is_empty() {
         let _ = vm.kill_hard().await;
     } else {
@@ -1491,7 +1597,7 @@ pub(super) async fn evaluate_webhook_recovery_candidate(
     }
     let _ = nbd.shutdown().await;
     body_res?;
-    Ok((violations, inconclusive))
+    Ok((violations, inconclusive, rec_props))
 }
 
 pub(super) fn select_evenly_spaced(len: usize, max_count: usize) -> Vec<usize> {

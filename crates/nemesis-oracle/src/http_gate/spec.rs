@@ -478,6 +478,8 @@ pub struct HttpServiceSeed {
     pub exact_disk_byo_ambiguous: Vec<ByoReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact_disk_mock_effects: Vec<MockEffectRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_disk_fuzz_history: Vec<crate::linearizability::HistoryOp>,
     /// Secret env keys redacted to `<REDACTED>` when this seed was saved; pass `--env KEY=VAL` on replay if required by the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_env: Vec<String>,

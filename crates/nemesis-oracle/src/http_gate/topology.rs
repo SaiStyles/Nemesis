@@ -31,7 +31,7 @@ pub fn cap_jobs_for_memory(requested: usize, memory_mb: u32) -> usize {
     requested.min(safe_max.max(1)).max(1)
 }
 
-pub(super) fn parse_method_path(spec: &str) -> Result<(String, String)> {
+pub(crate) fn parse_method_path(spec: &str) -> Result<(String, String)> {
     let trimmed = spec.trim();
     if let Some((m, p)) = trimmed.split_once(' ') {
         Ok((m.trim().to_ascii_uppercase(), p.trim().to_string()))
@@ -40,7 +40,7 @@ pub(super) fn parse_method_path(spec: &str) -> Result<(String, String)> {
     }
 }
 
-pub(super) fn render_template(tpl: &str, vars: &[(&str, String)]) -> String {
+pub(crate) fn render_template(tpl: &str, vars: &[(&str, String)]) -> String {
     let mut out = tpl.to_string();
     for (k, v) in vars {
         out = out.replace(&format!("{{{{{k}}}}}"), v);
@@ -49,23 +49,23 @@ pub(super) fn render_template(tpl: &str, vars: &[(&str, String)]) -> String {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct GuestHttpResp {
-    pub(super) status: Option<u16>,
+pub(crate) struct GuestHttpResp {
+    pub(crate) status: Option<u16>,
     #[serde(default)]
-    pub(super) body: String,
+    pub(crate) body: String,
     #[serde(default)]
-    pub(super) attempts: Vec<GuestHttpAttempt>,
+    pub(crate) attempts: Vec<GuestHttpAttempt>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct GuestHttpAttempt {
-    pub(super) status: Option<u16>,
+pub(crate) struct GuestHttpAttempt {
+    pub(crate) status: Option<u16>,
     #[serde(default)]
-    pub(super) body: String,
+    pub(crate) body: String,
     #[serde(default)]
-    pub(super) timed_out: bool,
+    pub(crate) timed_out: bool,
     #[serde(default)]
-    pub(super) error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 pub(super) fn parse_balances_json(body: &str) -> Result<BTreeMap<String, i64>> {
@@ -116,7 +116,7 @@ pub(super) fn extract_tx_id(body: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub(super) fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
+pub(crate) fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
     if att.timed_out || att.error.is_some() {
         return TransferOutcome::Indeterminate {
             reason: att
@@ -146,7 +146,7 @@ pub(super) fn classify_http_attempt(att: &GuestHttpAttempt) -> TransferOutcome {
     }
 }
 
-pub(super) fn classify_webhook_attempt(att: &GuestHttpAttempt) -> WebhookOutcome {
+pub(crate) fn classify_webhook_attempt(att: &GuestHttpAttempt) -> WebhookOutcome {
     if att.timed_out || att.error.is_some() {
         return WebhookOutcome::Indeterminate {
             reason: att
@@ -290,15 +290,15 @@ pub(super) fn translate_sqlite_path_for_guest(db_path: &str, svc: &HttpServiceSp
         .to_string()
 }
 
-pub(super) struct ResolvedServiceDisks {
-    pub(super) tools_disk: Option<PathBuf>,
-    pub(super) tools_sha256: String,
-    pub(super) container_disks: Vec<PathBuf>,
-    pub(super) sidecar_slots: Vec<Option<String>>,
-    pub(super) app_slot: Option<String>,
+pub(crate) struct ResolvedServiceDisks {
+    pub(crate) tools_disk: Option<PathBuf>,
+    pub(crate) tools_sha256: String,
+    pub(crate) container_disks: Vec<PathBuf>,
+    pub(crate) sidecar_slots: Vec<Option<String>>,
+    pub(crate) app_slot: Option<String>,
 }
 
-pub(super) fn resolve_and_verify_service_disks(
+pub(crate) fn resolve_and_verify_service_disks(
     svc: &HttpServiceSpec,
     resolver: &ArtifactResolver,
     verify_sha: bool,
@@ -365,10 +365,20 @@ pub(super) fn resolve_and_verify_service_disks(
     })
 }
 
-pub(super) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
+pub(crate) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
+    build_service_redactor_with_fuzz(svc, None)
+}
+
+pub(crate) fn build_service_redactor_with_fuzz(
+    svc: &HttpServiceSpec,
+    fuzz: Option<&crate::http_stateful::HttpStatefulFuzzSpec>,
+) -> Redactor {
     let mut r = Redactor::new();
     r.ingest_kv_map(&svc.env);
     r.ingest_kv_map(&svc.headers);
+    if let Some(f) = fuzz {
+        r.ingest_kv_map(&f.headers);
+    }
     r.ingest_args(&svc.args);
     if let Some(rc) = &svc.ready_cmd {
         r.ingest_args(rc);
@@ -384,6 +394,20 @@ pub(super) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
         }
     }
     r
+}
+
+pub(super) fn redact_fuzz_for_seed(
+    fuzz: &crate::http_stateful::HttpStatefulFuzzSpec,
+    redactor: &Redactor,
+) -> crate::http_stateful::HttpStatefulFuzzSpec {
+    let mut copy = fuzz.clone();
+    copy.path_template = redact_query_string_secrets(&redactor.apply_taint(&copy.path_template));
+    let mut dummy = BTreeSet::new();
+    copy.headers = redact_env_map_with_keys(&copy.headers, &mut dummy);
+    for val in copy.headers.values_mut() {
+        *val = redactor.scrub_text(val);
+    }
+    copy
 }
 
 pub(super) fn tcg_partial_coverage_note(accel: VmAccel, faults: &HttpFaultsSpec) -> Option<String> {
@@ -523,14 +547,37 @@ pub(super) fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: 
     c
 }
 
+pub(super) fn sanitize_history_op_for_seed(
+    op: &crate::linearizability::HistoryOp,
+    redactor: &Redactor,
+) -> crate::linearizability::HistoryOp {
+    let mut c = op.clone();
+    match &mut c.outcome {
+        crate::linearizability::OpOutcome::Err { reason }
+        | crate::linearizability::OpOutcome::Indeterminate { reason } => {
+            *reason = redactor.cap_outcome_reason(reason);
+        }
+        crate::linearizability::OpOutcome::Ok { .. } => {}
+    }
+    c
+}
+
 pub(super) fn has_redacted_request_fields(
     svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
     wh: Option<&HttpWebhookWorkloadSpec>,
     byo: Option<&ByoWorkloadSpec>,
+    fuzz: Option<&crate::http_stateful::HttpStatefulFuzzSpec>,
 ) -> bool {
     if svc.headers.values().any(|v| v.contains("<REDACTED>")) {
         return true;
+    }
+    if let Some(f) = fuzz {
+        if f.path_template.contains("<REDACTED>")
+            || f.headers.values().any(|v| v.contains("<REDACTED>"))
+        {
+            return true;
+        }
     }
     if let Some(b) = byo {
         return b.workload_cmd.iter().any(|a| a.contains("<REDACTED>"))
@@ -574,7 +621,7 @@ pub(super) fn build_pod_hosts(svc: &HttpServiceSpec) -> Vec<String> {
     hosts
 }
 
-pub(super) async fn start_service_stack_with_mocks(
+pub(crate) async fn start_service_stack_with_mocks(
     vm: &mut RunningVm,
     svc: &HttpServiceSpec,
     disks: &ResolvedServiceDisks,
@@ -787,7 +834,7 @@ pub(super) async fn start_service_stack(
     Ok(())
 }
 
-pub(super) async fn send_http_via_vm(
+pub(crate) async fn send_http_via_vm(
     vm: &mut RunningVm,
     method: &str,
     url: &str,
@@ -810,7 +857,7 @@ pub(super) async fn send_http_via_vm(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn query_ledger_snapshot(
+pub(crate) async fn query_ledger_snapshot(
     caller_vm: &mut RunningVm,
     base_url: &str,
     endpoints: &HttpEndpointsSpec,
@@ -913,14 +960,14 @@ pub(super) fn compute_http_digest(kinds: &[ViolationKind], phase: &str, msg: &st
     out
 }
 
-pub(super) struct PlannedTransfer {
-    pub(super) key: String,
-    pub(super) from: String,
-    pub(super) to: String,
-    pub(super) amount: i64,
+pub(crate) struct PlannedTransfer {
+    pub(crate) key: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) amount: i64,
 }
 
-pub(super) fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>> {
+pub(crate) fn plan_transfers(spec: &HttpLedgerWorkloadSpec) -> Result<Vec<PlannedTransfer>> {
     anyhow::ensure!(
         spec.accounts.len() >= 2,
         "HTTP ledger workload requires at least 2 accounts"
@@ -964,21 +1011,21 @@ pub(super) struct HttpReplayTarget {
 /// Exact live firing evidence collected during an HTTP gate run for sealed `TrialVerdict`
 /// enforcement (v0.5 non-`fsync` chaos + Antithesis-style `PropertyLedger`).
 #[derive(Debug, Clone, Default)]
-pub(super) struct HttpV05Evidence {
-    pub(super) clock_steps_applied: u64,
-    pub(super) cpu_freezes_verified: u64,
-    pub(super) cpu_throttles_applied: u64,
-    pub(super) memory_high_events: u64,
-    pub(super) memory_oom_kills: u64,
-    pub(super) nbd_delays_injected: u64,
-    pub(super) net_gray_frames_affected: u64,
-    pub(super) tcp_mss_clamped: u64,
-    pub(super) tcp_rsts_injected: u64,
-    pub(super) properties: crate::properties::PropertyLedger,
+pub(crate) struct HttpV05Evidence {
+    pub(crate) clock_steps_applied: u64,
+    pub(crate) cpu_freezes_verified: u64,
+    pub(crate) cpu_throttles_applied: u64,
+    pub(crate) memory_high_events: u64,
+    pub(crate) memory_oom_kills: u64,
+    pub(crate) nbd_delays_injected: u64,
+    pub(crate) net_gray_frames_affected: u64,
+    pub(crate) tcp_mss_clamped: u64,
+    pub(crate) tcp_rsts_injected: u64,
+    pub(crate) properties: crate::properties::PropertyLedger,
 }
 
 impl HttpV05Evidence {
-    pub(super) fn new(props_cfg: &crate::properties::PropertyConfig) -> Self {
+    pub(crate) fn new(props_cfg: &crate::properties::PropertyConfig) -> Self {
         Self {
             properties: crate::properties::PropertyLedger::from_config(props_cfg),
             ..Default::default()
@@ -1063,22 +1110,26 @@ pub(super) fn schedule_has_delay_faults(sched: &NbdFaultSchedule) -> bool {
         .any(|r| !matches!(r.action, nemesis_nbd::NbdFaultAction::Error))
 }
 
-/// Drain both streamed (`nemesis.props`) and file-buffered (`DrainProperties`) assertions from a VM
-/// before teardown or crash.
-pub(super) async fn drain_vm_properties(
+/// Drain both file-buffered (`DrainProperties`) and streamed (`nemesis.props`) assertions from a VM
+/// before teardown or crash. Synchronizes `DrainProperties` FIRST and gives the host `props_task`
+/// a brief window to flush any in-flight `nemesis.props` lines before `kill_hard()` aborts it!
+pub(crate) async fn drain_vm_properties(
     vm: &mut RunningVm,
     ledger: &mut crate::properties::PropertyLedger,
     redactor: &Redactor,
 ) {
-    let streamed = vm.take_streamed_properties();
-    ledger.ingest_lines(&streamed.lines, redactor);
-    ledger.record_dropped(streamed.dropped, false);
     if !vm.is_vcpu_paused() {
         if let Ok((lines, dropped, truncated)) = vm.drain_properties(false).await {
             ledger.ingest_lines(&lines, redactor);
             ledger.record_dropped(dropped, truncated);
         }
+        if vm.ready_info().props_port_ready {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
+    let streamed = vm.take_streamed_properties();
+    ledger.ingest_lines(&streamed.lines, redactor);
+    ledger.record_dropped(streamed.dropped, false);
 }
 
 pub(super) fn build_http_fault_schedule(
@@ -1213,13 +1264,23 @@ pub(super) async fn inject_http_v05_live_chaos(
 }
 
 /// Sample final cgroup memory pressure / OOM-kill counters BEFORE clearing all active v0.5
-/// cgroup throttles/freezes/memory limits prior to post-workload verification.
-pub(super) async fn clear_http_v05_live_chaos(
+/// cgroup throttles/freezes/memory limits. When the Linux kernel genuinely OOM-killed the target
+/// service (`ev.memory_oom_kills > 0` on a non-oneshot service), automatically restart the service
+/// stack on the existing persistent `/mnt/data` volume (`run_setup = false`, modeling Kubernetes /
+/// systemd restart) so crash-safe services get 0 false positives while broken post-OOM recovery is
+/// caught cleanly!
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn clear_http_v05_live_chaos(
     srv_vm: &mut RunningVm,
+    svc: &HttpServiceSpec,
+    disks: &ResolvedServiceDisks,
+    accel: VmAccel,
+    use_two_vm_net: bool,
     faults: &HttpFaultsSpec,
-    allow_cgroup_ops: bool,
+    mock_endpoints: &BTreeMap<String, String>,
     ev: &mut HttpV05Evidence,
-) {
+) -> Result<bool> {
+    let allow_cgroup_ops = !svc.oneshot;
     if allow_cgroup_ops && faults.has_live_non_storage_chaos() {
         if faults.memory_pressure_pct.is_some() || faults.oom_kill {
             if let Ok(ms) = srv_vm.memory_stats(None).await {
@@ -1232,7 +1293,19 @@ pub(super) async fn clear_http_v05_live_chaos(
         let _ = srv_vm
             .memory_limit(None, None, None, None, None, false, true)
             .await;
+
+        if ev.memory_oom_kills > 0 {
+            let _ = srv_vm.service_stop().await;
+            // Restart ONLY the service/sidecar stack while preserving live guest-agent MockManager
+            // servers & pre-OOM mock effect logs (which live in `/sys/fs/cgroup/agent`)!
+            let effective_svc = inject_mock_env_into_service(svc, mock_endpoints);
+            start_service_stack(srv_vm, &effective_svc, disks, accel, use_two_vm_net, false)
+                .await
+                .context("service failed to recover/restart after cgroup v2 OOMKill")?;
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 pub(super) async fn stamp_http_marker(

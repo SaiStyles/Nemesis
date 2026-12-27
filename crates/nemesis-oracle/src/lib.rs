@@ -43,7 +43,7 @@ pub use http_stateful::{
     classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
     make_verifiable_value, verify_value_integrity, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
 };
-pub use hunt::{default_hunt_arms, run_autonomous_hunt, HuntConfig, HuntFaultArm, HuntReport};
+pub use hunt::{run_autonomous_hunt, HuntArmFamily, HuntConfig, HuntFaultArm, HuntReport};
 pub use ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerOracleVerdict, LedgerSpec, TransferAttempt,
     TransferOutcome,

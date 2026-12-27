@@ -187,7 +187,7 @@ pub(super) async fn run_http_service_gate_inner(
         )
         .await;
         // Start optional declarative loopback mocks + unmodified HTTP service + optional sidecars on Server VM 1.
-        let _ = start_service_stack_with_mocks(
+        let boot1_mock_endpoints = start_service_stack_with_mocks(
             &mut srv_vm,
             &cfg.service,
             &resolved_disks,
@@ -482,7 +482,23 @@ pub(super) async fn run_http_service_gate_inner(
             op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
 
-        clear_http_v05_live_chaos(&mut srv_vm, &cfg.faults, !cfg.service.oneshot, &mut v05_ev).await;
+        if let Err(e) = clear_http_v05_live_chaos(
+            &mut srv_vm,
+            &cfg.service,
+            &resolved_disks,
+            cfg.accel,
+            use_two_vm_net,
+            &cfg.faults,
+            &boot1_mock_endpoints,
+            &mut v05_ev,
+        )
+        .await
+        {
+            live_violations.push(Violation {
+                kind: ViolationKind::RecoveryHealthViolation,
+                message: format!("{e:#}"),
+            });
+        }
         drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         stamp_http_marker(
             &mut srv_vm,
@@ -516,7 +532,7 @@ pub(super) async fn run_http_service_gate_inner(
                     live_budget_exceeded = true;
                 }
                 if !lv.violations.is_empty() {
-                    live_violations = lv.violations;
+                    live_violations.extend(lv.violations);
                 }
             }
             Err(e) => {
@@ -579,8 +595,11 @@ pub(super) async fn run_http_service_gate_inner(
     live_res?;
     let srv_store = srv_store_res?;
 
-    let prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
-    live_violations.extend(prop_eval.violations);
+    // Check immediate Boot-1 safety properties (`always(false)` / `unreachable`); aggregate
+    // `sometimes` / `reachable` evaluation runs after Phase 2 so Boot-2 crash recovery can also
+    // satisfy declared recovery properties!
+    let boot1_prop_eval = v05_ev.properties.evaluate(false, false);
+    live_violations.extend(boot1_prop_eval.violations);
     v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     let live_committed = attempts
@@ -612,6 +631,7 @@ pub(super) async fn run_http_service_gate_inner(
             None,
             None,
             &attempts,
+            &[],
             &[],
             attempts.len(),
             live_committed,
@@ -673,6 +693,41 @@ pub(super) async fn run_http_service_gate_inner(
     }
 
     if !cfg.faults.power_cut || live_committed == 0 {
+        let agg_prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+        if !agg_prop_eval.violations.is_empty() {
+            return finalize_http_failure(
+                cfg,
+                base_disk,
+                cache_dir,
+                &tools_sha256,
+                agg_prop_eval.violations,
+                "live_properties",
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                &attempts,
+                &[],
+                &[],
+                attempts.len(),
+                live_committed,
+                nbd_writes_delta,
+                0,
+                0,
+                srv_store.barriers().len(),
+                srv_store.barriers_dropped(),
+                srv_store.volatile_bytes_evicted(),
+                srv_store.trace_events_dropped(),
+                live_faults_expected,
+                live_faults_injected,
+                None,
+                &v05_ev,
+                replay_target,
+                start,
+            );
+        }
         let explicit = if live_committed == 0 {
             Some(format!(
                 "0/{} live transfers committed (check endpoint routes/auth or pass --env KEY=VAL) — refusing vacuous PASS",
@@ -1043,14 +1098,20 @@ pub(super) async fn run_http_service_gate_inner(
         });
     }
 
-    type RecoverySlot = (CrashCandidate, Option<String>, Vec<Violation>, bool);
+    type RecoverySlot = (
+        CrashCandidate,
+        Option<String>,
+        Vec<Violation>,
+        bool,
+        crate::properties::PropertyLedger,
+    );
     let mut ordered_results: Vec<Option<RecoverySlot>> =
         (0..total_candidates).map(|_| None).collect();
     let mut worker_err = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok((idx, cand, retry_key, Ok((viols, hit_budget)))) => {
-                ordered_results[idx] = Some((cand, retry_key, viols, hit_budget));
+            Ok((idx, cand, retry_key, Ok((viols, hit_budget, rec_props)))) => {
+                ordered_results[idx] = Some((cand, retry_key, viols, hit_budget, rec_props));
             }
             Ok((_, _, _, Err(e))) => {
                 worker_err = Some(e);
@@ -1073,9 +1134,10 @@ pub(super) async fn run_http_service_gate_inner(
     let mut any_budget_exceeded = live_budget_exceeded;
     let mut first_fail: Option<(CrashCandidate, Option<String>, Vec<Violation>)> = None;
 
-    for (cand, retry_key, viols, hit_budget) in ordered_results.into_iter().flatten() {
+    for (cand, retry_key, viols, hit_budget, rec_props) in ordered_results.into_iter().flatten() {
         evaluated += 1;
         any_budget_exceeded |= hit_budget;
+        v05_ev.properties.merge(&rec_props);
         if !viols.is_empty() {
             failed += 1;
             if first_fail.is_none() {
@@ -1083,6 +1145,7 @@ pub(super) async fn run_http_service_gate_inner(
             }
         }
     }
+    v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     if let Some((cand, retry_key, viols)) = first_fail {
         let mount_failed = viols.iter().any(|v| v.kind == ViolationKind::MountFailure);
@@ -1122,6 +1185,7 @@ pub(super) async fn run_http_service_gate_inner(
             retry_key,
             &cand.attempts_at_cut,
             &[],
+            &[],
             attempts.len(),
             live_committed,
             nbd_writes_delta,
@@ -1134,6 +1198,42 @@ pub(super) async fn run_http_service_gate_inner(
             live_faults_expected,
             live_faults_injected,
             fiemap_attr,
+            &v05_ev,
+            replay_target,
+            start,
+        );
+    }
+
+    let agg_prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    if !agg_prop_eval.violations.is_empty() {
+        return finalize_http_failure(
+            cfg,
+            base_disk,
+            cache_dir,
+            &tools_sha256,
+            agg_prop_eval.violations,
+            "aggregate_properties",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &attempts,
+            &[],
+            &[],
+            attempts.len(),
+            live_committed,
+            nbd_writes_delta,
+            evaluated,
+            failed,
+            srv_store.barriers().len(),
+            srv_store.barriers_dropped(),
+            srv_store.volatile_bytes_evicted(),
+            srv_store.trace_events_dropped(),
+            live_faults_expected,
+            live_faults_injected,
+            None,
             &v05_ev,
             replay_target,
             start,
@@ -1229,7 +1329,7 @@ pub(super) fn canonical_attempts_digest(cut_attempts: &[TransferAttempt]) -> Str
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn evaluate_http_recovery_candidate(
+pub(crate) async fn evaluate_http_recovery_candidate(
     assets: &GuestAssets,
     svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
@@ -1244,7 +1344,7 @@ pub(super) async fn evaluate_http_recovery_candidate(
     mut cut_attempts: Vec<TransferAttempt>,
     post_crash_retry_tx: Option<&PlannedTransfer>,
     phase: &str,
-) -> Result<(Vec<Violation>, bool)> {
+) -> Result<(Vec<Violation>, bool, crate::properties::PropertyLedger)> {
     std::fs::create_dir_all(work_dir)?;
     let nbd_sock = work_dir.join("nbd.sock");
     let pre_mount_fs_errors = crashed_snapshot
@@ -1259,7 +1359,8 @@ pub(super) async fn evaluate_http_recovery_candidate(
     let store = BlockStore::from_durable_snapshot(crashed_snapshot.normalize_for_reboot());
     let nbd = NbdServerHandle::start(nbd_sock.clone(), store, NbdServerOptions::default()).await?;
 
-    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel);
+    let mut vm_cfg = VmConfig::new(assets.clone(), nbd_sock, work_dir, accel)
+        .enable_props_stream(work_dir);
     vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
     vm_cfg.tools_disk = disks.tools_disk.clone();
@@ -1277,6 +1378,8 @@ pub(super) async fn evaluate_http_recovery_candidate(
 
     let mut violations = Vec::new();
     let mut budget_exceeded = false;
+    let mut rec_props = crate::properties::PropertyLedger::default();
+    let rec_redactor = build_service_redactor(svc);
 
     let body_res: Result<()> = async {
         let ready = vm.ready_info().clone();
@@ -1468,6 +1571,12 @@ pub(super) async fn evaluate_http_recovery_candidate(
     }
     .await;
 
+    if body_res.is_ok() {
+        drain_vm_properties(&mut vm, &mut rec_props, &rec_redactor).await;
+        let rec_pe = rec_props.evaluate(false, false);
+        violations.extend(rec_pe.violations);
+    }
+
     if body_res.is_err() || !violations.is_empty() {
         let _ = vm.kill_hard().await;
     } else {
@@ -1475,7 +1584,7 @@ pub(super) async fn evaluate_http_recovery_candidate(
     }
     let _ = nbd.shutdown().await;
     body_res?;
-    Ok((violations, budget_exceeded))
+    Ok((violations, budget_exceeded, rec_props))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1587,7 +1696,7 @@ pub(super) fn finalize_http_non_failure(
         None,
     );
     if let Some(out_dir) = &cfg.out_dir {
-        let redactor = build_service_redactor(&cfg.service);
+        let redactor = build_service_redactor_with_fuzz(&cfg.service, cfg.fuzz.as_ref());
         let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &tv, &redactor);
     }
     let passed = tv.is_pass();
@@ -1629,6 +1738,7 @@ pub(super) fn finalize_http_failure(
     post_crash_replay_key: Option<String>,
     cut_attempts: &[TransferAttempt],
     cut_webhook_attempts: &[WebhookAttempt],
+    cut_fuzz_history: &[crate::linearizability::HistoryOp],
     live_attempted: usize,
     live_committed: usize,
     nbd_writes_delta: u64,
@@ -1645,7 +1755,7 @@ pub(super) fn finalize_http_failure(
     replay_target: Option<&HttpReplayTarget>,
     start: Instant,
 ) -> Result<HttpGateReport> {
-    let redactor = build_service_redactor(&cfg.service);
+    let redactor = build_service_redactor_with_fuzz(&cfg.service, cfg.fuzz.as_ref());
     let scrubbed_violations: Vec<Violation> = violations
         .into_iter()
         .map(|v| Violation {
@@ -1699,85 +1809,125 @@ pub(super) fn finalize_http_failure(
     let mut trace_jsonl_path_str = None;
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
-        let seed_path = out_dir.join("bug.seed");
-        let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
-        let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
-        if !tools_sha256.is_empty() {
-            svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+        let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+        if !is_verify_fix {
+            let seed_path = out_dir.join("bug.seed");
+            let patch_name = cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
+            let (mut svc_spec, needs_env) = redact_service_for_seed(&cfg.service, cache_dir);
+            if !tools_sha256.is_empty() {
+                svc_spec.tools_sha256 = Some(tools_sha256.to_string());
+            }
+            let exact_disk_attempts: Vec<TransferAttempt> = if patch_name.is_some() {
+                cut_attempts
+                    .iter()
+                    .map(|a| sanitize_transfer_attempt_for_seed(a, &redactor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let exact_disk_webhook_attempts: Vec<WebhookAttempt> = if patch_name.is_some() {
+                cut_webhook_attempts
+                    .iter()
+                    .map(|a| sanitize_webhook_attempt_for_seed(a, &redactor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let exact_disk_fuzz_history: Vec<crate::linearizability::HistoryOp> =
+                if patch_name.is_some() {
+                    cut_fuzz_history
+                        .iter()
+                        .map(|h| sanitize_history_op_for_seed(h, &redactor))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let mut seed = HttpServiceSeed {
+                schema_version: SCHEMA_VERSION,
+                kind: "http_service_seed".to_string(),
+                nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
+                service: svc_spec,
+                workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
+                webhook: cfg
+                    .webhook
+                    .as_ref()
+                    .map(|w| redact_webhook_for_seed(w, &redactor)),
+                byo: None,
+                fuzz: cfg
+                    .fuzz
+                    .as_ref()
+                    .map(|f| redact_fuzz_for_seed(f, &redactor)),
+                byo_scripts_sha256: None,
+                faults: cfg.faults.clone(),
+                properties: (!cfg.properties.is_default()).then(|| cfg.properties.clone()),
+                sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
+                accel: cfg.accel,
+                base_disk_sha256: base_disk.sha256().to_string(),
+                expected_failure: sig.clone(),
+                post_crash_replay_key,
+                exact_disk_patch_file: patch_name.clone(),
+                exact_disk_attempts,
+                exact_disk_webhook_attempts,
+                exact_disk_fuzz_history,
+                exact_disk_byo_receipts: Vec::new(),
+                exact_disk_byo_ambiguous: Vec::new(),
+                exact_disk_mock_effects: Vec::new(),
+                needs_env,
+                fs_type: cfg.fs_type,
+                config_sha256: cfg.config_sha256.clone(),
+                workload_sha256: None,
+                live_committed_count: Some(live_committed as u64),
+            };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
+            let pretty = serde_json::to_string_pretty(&seed)?;
+            let mut encoded = if pretty.len() <= 4800 {
+                pretty
+            } else {
+                serde_json::to_string(&seed)?
+            };
+            // If fuzz history pushes `bug.seed` past 5120 B, soundly retain only mutating/ambiguous
+            // ops (dropping pure Read / Cas(swapped=false) only relaxes Porcupine constraints — 0 FP!).
+            if encoded.len() > 5120 && !seed.exact_disk_fuzz_history.is_empty() {
+                seed.exact_disk_fuzz_history.retain(|h| {
+                    use crate::linearizability::{KvOp, KvOutput, OpOutcome};
+                    match (&h.op, &h.outcome) {
+                        (KvOp::Read { .. }, _) => false,
+                        (
+                            KvOp::Cas { .. },
+                            OpOutcome::Ok {
+                                output: KvOutput::CasResult { swapped: false },
+                            },
+                        ) => false,
+                        (_, OpOutcome::Err { .. }) => false,
+                        _ => true,
+                    }
+                });
+                encoded = serde_json::to_string(&seed)?;
+            }
+            // Enforce `<5 KB` seed contract cleanly BEFORE writing `.cow.json` so zero orphan sidecars occur (`RC-A`).
+            if encoded.len() > 5120 {
+                seed.exact_disk_attempts.clear();
+                seed.exact_disk_webhook_attempts.clear();
+                seed.exact_disk_fuzz_history.clear();
+                seed.exact_disk_patch_file = None;
+                encoded = serde_json::to_string(&seed)?;
+            }
+            if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
+                let p_path = out_dir.join(name);
+                std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
+                has_exact_disk_patch = true;
+                exact_patch_path_str = Some(p_path.display().to_string());
+            }
+            std::fs::write(&seed_path, encoded)?;
+            saved_seed = Some(seed_path.display().to_string());
         }
-        let exact_disk_attempts: Vec<TransferAttempt> = if patch_name.is_some() {
-            cut_attempts
-                .iter()
-                .map(|a| sanitize_transfer_attempt_for_seed(a, &redactor))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let exact_disk_webhook_attempts: Vec<WebhookAttempt> = if patch_name.is_some() {
-            cut_webhook_attempts
-                .iter()
-                .map(|a| sanitize_webhook_attempt_for_seed(a, &redactor))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut seed = HttpServiceSeed {
-            schema_version: SCHEMA_VERSION,
-            kind: "http_service_seed".to_string(),
-            nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
-            service: svc_spec,
-            workload: redact_ledger_workload_for_seed(&cfg.workload, &redactor),
-            webhook: cfg
-                .webhook
-                .as_ref()
-                .map(|w| redact_webhook_for_seed(w, &redactor)),
-            byo: None,
-            fuzz: cfg.fuzz.clone(),
-            byo_scripts_sha256: None,
-            faults: cfg.faults.clone(),
-            properties: (!cfg.properties.is_default()).then(|| cfg.properties.clone()),
-            sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
-            accel: cfg.accel,
-            base_disk_sha256: base_disk.sha256().to_string(),
-            expected_failure: sig.clone(),
-            post_crash_replay_key,
-            exact_disk_patch_file: patch_name.clone(),
-            exact_disk_attempts,
-            exact_disk_webhook_attempts,
-            exact_disk_byo_receipts: Vec::new(),
-            exact_disk_byo_ambiguous: Vec::new(),
-            exact_disk_mock_effects: Vec::new(),
-            needs_env,
-            fs_type: cfg.fs_type,
-            config_sha256: cfg.config_sha256.clone(),
-            workload_sha256: None,
-            live_committed_count: Some(live_committed as u64),
-        };
-        seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
-        let pretty = serde_json::to_string_pretty(&seed)?;
-        let mut encoded = if pretty.len() <= 4800 {
-            pretty
-        } else {
-            serde_json::to_string(&seed)?
-        };
-        // Enforce `<5 KB` seed contract cleanly BEFORE writing `.cow.json` so zero orphan sidecars occur (`RC-A`).
-        if encoded.len() > 5120 {
-            seed.exact_disk_attempts.clear();
-            seed.exact_disk_webhook_attempts.clear();
-            seed.exact_disk_patch_file = None;
-            encoded = serde_json::to_string(&seed)?;
-        }
-        if let (Some(patch), Some(name)) = (cow_patch, seed.exact_disk_patch_file.as_ref()) {
-            let p_path = out_dir.join(name);
-            std::fs::write(&p_path, serde_json::to_string(&patch)?)?;
-            has_exact_disk_patch = true;
-            exact_patch_path_str = Some(p_path.display().to_string());
-        }
-        std::fs::write(&seed_path, encoded)?;
-        saved_seed = Some(seed_path.display().to_string());
 
         // Emit compact redacted `trace.jsonl` so CI artifacts & ICM repair stages have real attempt telemetry.
-        let trace_path = out_dir.join("trace.jsonl");
+        let trace_path = out_dir.join(if is_verify_fix {
+            "verify-fix.trace.jsonl"
+        } else {
+            "trace.jsonl"
+        });
         let mut trace_lines = Vec::new();
         trace_lines.push(serde_json::to_string(&serde_json::json!({
             "record": "http_gate_header",
@@ -1798,6 +1948,12 @@ pub(super) fn finalize_http_failure(
             trace_lines.push(serde_json::to_string(&serde_json::json!({
                 "record": "webhook_attempt",
                 "attempt": sanitize_webhook_attempt_for_seed(a, &redactor),
+            }))?);
+        }
+        for h in cut_fuzz_history {
+            trace_lines.push(serde_json::to_string(&serde_json::json!({
+                "record": "fuzz_op",
+                "op": sanitize_history_op_for_seed(h, &redactor),
             }))?);
         }
         trace_lines.push(serde_json::to_string(&serde_json::json!({

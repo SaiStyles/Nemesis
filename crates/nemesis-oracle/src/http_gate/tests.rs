@@ -84,6 +84,31 @@ fn secret_redaction_scrubs_urls_short_passwords_args_and_webhook_bodies() {
     assert!(wh_r.mutate.contains("api_key=<REDACTED>"));
     assert!(wh_r.mutate.contains("id={{event_id}}"));
 
+    // Fuzz headers & query-string secrets MUST be redacted in saved bug.seed (HIGH-2)
+    let mut fuzz_hdrs = BTreeMap::new();
+    fuzz_hdrs.insert("Authorization".into(), "Bearer sk_live_fuzz_secret_999".into());
+    fuzz_hdrs.insert("X-Custom-Header".into(), "ok-value".into());
+    let fuzz_spec = crate::http_stateful::HttpStatefulFuzzSpec {
+        path_template: "/kv/{{key}}?api_key=sk_live_query_fuzz".into(),
+        headers: fuzz_hdrs,
+        ..Default::default()
+    };
+    let fuzz_redactor = Redactor::default();
+    let fuzz_r = redact_fuzz_for_seed(&fuzz_spec, &fuzz_redactor);
+    assert_eq!(
+        fuzz_r.headers.get("Authorization").unwrap(),
+        "Bearer <REDACTED>"
+    );
+    assert!(!fuzz_r
+        .headers
+        .get("Authorization")
+        .unwrap()
+        .contains("sk_live_fuzz_secret_999"));
+    assert_eq!(fuzz_r.headers.get("X-Custom-Header").unwrap(), "ok-value");
+    assert!(!fuzz_r.path_template.contains("sk_live_query_fuzz"));
+    assert!(fuzz_r.path_template.contains("api_key=<REDACTED>"));
+    assert!(fuzz_r.path_template.contains("{{key}}"));
+
     // Generic JSON string redaction (used for cluster & generic packs)
     let cfg_redacted = redact_json_string_secrets(
         r#"{"dsn":"postgres://admin:topsecret@db/app","api_token":"tok_abc","url":"https://a:b@x,https://c:d@y"}"#,
@@ -301,6 +326,7 @@ fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
         exact_disk_patch_file: None,
         exact_disk_attempts: vec![],
         exact_disk_webhook_attempts: vec![],
+        exact_disk_fuzz_history: vec![],
         exact_disk_byo_receipts: vec![],
         exact_disk_byo_ambiguous: vec![],
         exact_disk_mock_effects: vec![],

@@ -75,6 +75,20 @@ pub use spec::*;
 pub use topology::*;
 pub use ledger::*;
 pub use replay::*;
+pub(crate) use byo::{
+    build_byo_env, evaluate_byo_recovery_candidate, format_byo_receipts, resolve_byo_exec_target,
+};
+pub(crate) use fuzz::evaluate_fuzz_recovery_candidate;
+pub(crate) use ledger::evaluate_http_recovery_candidate;
+pub(crate) use topology::{
+    build_service_redactor, build_service_redactor_with_fuzz, classify_http_attempt,
+    classify_webhook_attempt, clear_http_v05_live_chaos, drain_vm_properties, parse_method_path,
+    plan_transfers, query_ledger_snapshot, render_template, resolve_and_verify_service_disks,
+    send_http_via_vm, start_service_stack_with_mocks, HttpV05Evidence, ResolvedServiceDisks,
+};
+pub(crate) use webhook::{
+    evaluate_webhook_recovery_candidate, plan_webhook_events, query_webhook_observation,
+};
 use byo::*;
 use fuzz::*;
 use mocks::*;

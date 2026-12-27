@@ -86,6 +86,8 @@ pub struct MultiverseTreeSummary {
     pub failed_branches: usize,
     pub interesting_branches: usize,
     pub total_unique_edges: usize,
+    #[serde(default)]
+    pub scheduler_arm_pulls: std::collections::BTreeMap<String, u64>,
     pub branches: Vec<MultiverseBranchRecord>,
     pub aggregate_properties: PropertyLedger,
 }

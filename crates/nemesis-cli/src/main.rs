@@ -1122,13 +1122,13 @@ enum Commands {
         #[arg(long, default_value = "kv-full-fsync")]
         target: String,
 
-        /// Number of Depth-1 CoW multiverse chaos branches to fan out from the Golden Snapshot
-        #[arg(long, default_value_t = 9)]
-        branches: usize,
+        /// Number of Depth-1 CoW multiverse chaos branches to fan out from the Golden Snapshot (default: 9, or `[multiverse].max_branches`)
+        #[arg(long)]
+        branches: Option<usize>,
 
-        /// Maximum parallel CoW fork microVMs (`1..=8`)
-        #[arg(long, default_value_t = 4)]
-        jobs: usize,
+        /// Maximum parallel CoW fork microVMs (`1..=8`; default: 4, or `[multiverse].jobs`)
+        #[arg(long)]
+        jobs: Option<usize>,
 
         /// Deterministic base seed
         #[arg(long, default_value_t = 5050)]
@@ -1450,6 +1450,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 if let Some(ssha) = &seed.byo_scripts_sha256 {
                     println!("BYO Scripts SHA:  {ssha}");
                 }
+            } else if let Some(fuzz) = &seed.fuzz {
+                println!(
+                    "Fuzz Workload:    driver={:?} ops={} concurrency={} key_space={} path={:?} seed={}",
+                    fuzz.driver, fuzz.ops, fuzz.concurrency, fuzz.key_space, fuzz.path_template, fuzz.seed
+                );
             } else if let Some(wh) = &seed.webhook {
                 println!(
                     "Webhook Workload: ops={} mutate={:?} list={:?} match_field={:?}",
@@ -1493,6 +1498,8 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
             if let Some(cow) = &seed.exact_disk_patch_file {
                 let n_att = if !seed.exact_disk_byo_receipts.is_empty() {
                     seed.exact_disk_byo_receipts.len()
+                } else if !seed.exact_disk_fuzz_history.is_empty() {
+                    seed.exact_disk_fuzz_history.len()
                 } else if !seed.exact_disk_webhook_attempts.is_empty() {
                     seed.exact_disk_webhook_attempts.len()
                 } else {
@@ -3788,12 +3795,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     }
                 }
 
-                if cfg_toml.workload.webhook.is_some() && cfg_toml.workload.byo.is_some() {
-                    bail!("[workload.webhook] and [workload.byo] are mutually exclusive");
+                let workload_modes = usize::from(cfg_toml.workload.webhook.is_some())
+                    + usize::from(cfg_toml.workload.byo.is_some())
+                    + usize::from(cfg_toml.workload.fuzz.is_some());
+                if workload_modes > 1 {
+                    bail!(
+                        "[workload.webhook], [workload.byo], and [workload.fuzz] are mutually exclusive"
+                    );
                 }
                 if cfg_toml.workload.byo.is_none() && svc_toml.port.is_none() {
                     bail!(
-                        "[service].port is required for ledger/webhook workloads (only [workload.byo] allows omitting port)"
+                        "[service].port is required for ledger/webhook/fuzz workloads (only [workload.byo] allows omitting port)"
                     );
                 }
                 if cfg_toml.workload.byo.is_none() && svc_toml.oneshot {
@@ -3838,6 +3850,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     svc_env_expanded.insert(k.clone(), v.clone());
                 }
                 svc_toml.env = svc_env_expanded;
+                if let Some(ref mut fuzz_cfg) = cfg_toml.workload.fuzz {
+                    fuzz_cfg.headers =
+                        pack::expand_env_placeholders(&fuzz_cfg.headers).with_context(|| {
+                            format!(
+                                "failed expanding `${{ENV}}` placeholders in [workload.fuzz].headers for {:?}",
+                                svc_toml.name
+                            )
+                        })?;
+                }
                 if let Some(ref mut byo_cfg) = cfg_toml.workload.byo {
                     byo_cfg.env = pack::expand_env_placeholders(&byo_cfg.env).with_context(|| {
                         format!(
@@ -4738,30 +4759,389 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         } => {
             assets.validate()?;
             let mut props = nemesis_oracle::PropertyConfig::default();
-            let target_name = target.clone();
-            let fs_type: FsType = fs.into();
+            let mut target_name = target.clone();
+            let mut fs_type: FsType = fs.into();
             let mut ram_dir = None;
-            let mut eff_branches = branches;
-            let mut eff_jobs = jobs;
+            let mut eff_branches = branches.unwrap_or(9);
+            let mut eff_jobs = jobs.unwrap_or(4);
+            let mut service_gate_opt: Option<HttpGateConfig> = None;
+            let mut base_disk_override: Option<Arc<BaseDisk>> = None;
+            let mut eff_mem_mb = 256u32;
+            let mut hunt_redactor = default_redactor.clone();
+
             if let Some(cfg_path) = config.as_deref() {
                 let raw = fs::read_to_string(cfg_path)
                     .with_context(|| format!("failed reading {}", cfg_path.display()))?;
-                let parsed: pack::NemesisToml = toml::from_str(&raw)
+                let mut parsed: pack::NemesisToml = toml::from_str(&raw)
                     .with_context(|| format!("invalid TOML in {}", cfg_path.display()))?;
-                if parsed.service.is_some() || parsed.target.is_some() {
+                let canonical_sha = parsed.compute_canonical_config_sha256()?;
+                if strict_properties {
+                    parsed.properties.on_unmet_sometimes = nemesis_oracle::PropertySeverity::Fail;
+                }
+                props = parsed.properties.clone();
+                if parsed.multiverse.ram_dir.is_some() {
+                    ram_dir = parsed.multiverse.ram_dir.clone();
+                }
+                if parsed.multiverse.enabled {
+                    if branches.is_none() {
+                        eff_branches = parsed.multiverse.max_branches;
+                    }
+                    if jobs.is_none() {
+                        eff_jobs = parsed.multiverse.jobs;
+                    }
+                }
+
+                if let Some(mut svc_toml) = parsed.service {
+                    if parsed.target.is_some() {
+                        bail!("nemesis.toml cannot define both [service] and [target]");
+                    }
+                    let workload_modes = usize::from(parsed.workload.webhook.is_some())
+                        + usize::from(parsed.workload.byo.is_some())
+                        + usize::from(parsed.workload.fuzz.is_some());
+                    if workload_modes > 1 {
+                        bail!(
+                            "[workload.webhook], [workload.byo], and [workload.fuzz] are mutually exclusive"
+                        );
+                    }
+                    if parsed.workload.byo.is_none() && svc_toml.port.is_none() {
+                        bail!(
+                            "[service].port is required for ledger/webhook/fuzz workloads (only [workload.byo] allows omitting port)"
+                        );
+                    }
+                    if parsed.workload.byo.is_none() && svc_toml.oneshot {
+                        bail!("[service].oneshot = true is only supported with [workload.byo]");
+                    }
+                    pack::validate_target_name(&svc_toml.name)?;
+                    let cfg_dir = cfg_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    fs::create_dir_all(&out)?;
+                    let tools_out = out.join(format!("{}.tools.img", svc_toml.name));
+
+                    let mut resolved_sidecars = Vec::with_capacity(svc_toml.sidecars.len());
+                    let mut needs_large_disk = false;
+                    for sc in &svc_toml.sidecars {
+                        if let Some(sc_img_spec) = &sc.image {
+                            let imported =
+                                pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), sc_img_spec)
+                                    .with_context(|| {
+                                        format!("failed resolving OCI image for sidecar {:?}", sc.name)
+                                    })?;
+                            let merged = pack::merge_oci_container_config(
+                                &imported,
+                                if sc.program.is_empty() {
+                                    None
+                                } else {
+                                    Some(sc.program.as_str())
+                                },
+                                &sc.args,
+                                &sc.env,
+                                if sc.working_dir.is_empty() {
+                                    None
+                                } else {
+                                    Some(sc.working_dir.as_str())
+                                },
+                                if sc.user.is_empty() {
+                                    None
+                                } else {
+                                    Some(sc.user.as_str())
+                                },
+                                &sc.data_mounts,
+                            )?;
+                            if pack::is_db_container_merged(&sc.name, sc.image.as_deref(), &merged)
+                            {
+                                needs_large_disk = true;
+                            }
+                            resolved_sidecars.push(nemesis_oracle::HttpSidecarSpec {
+                                name: sc.name.clone(),
+                                program: merged.program,
+                                args: merged.args,
+                                env: merged.env,
+                                ready_tcp: sc.ready_tcp.clone(),
+                                image: sc.image.clone(),
+                                erofs_img: Some(merged.erofs_img),
+                                erofs_sha256: Some(merged.erofs_sha256),
+                                working_dir: merged.working_dir,
+                                user: merged.user,
+                                data_mounts: merged.data_mounts,
+                                ready_cmd: sc.ready_cmd.clone(),
+                                ready_timeout_ms: sc.ready_timeout_ms,
+                            });
+                        } else {
+                            if pack::is_db_sidecar(sc) {
+                                needs_large_disk = true;
+                            }
+                            resolved_sidecars.push(sc.clone());
+                        }
+                    }
+
+                    let byo_scripts_dir_host = if let Some(rel_sdir) = parsed
+                        .workload
+                        .byo
+                        .as_ref()
+                        .and_then(|b| b.scripts_dir.as_deref())
+                    {
+                        Some(resolve_confined_rel_path(cfg_dir, rel_sdir)?)
+                    } else {
+                        None
+                    };
+                    let mut resolved_mocks = Vec::with_capacity(svc_toml.mocks.len());
+                    for tm in &svc_toml.mocks {
+                        resolved_mocks.push(pack::expand_toml_mock_server(tm)?);
+                    }
+                    let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)?;
+                    svc_toml.env = pack::expand_env_placeholders(&svc_toml.env)?;
+                    if let Some(ref mut fuzz_cfg) = parsed.workload.fuzz {
+                        fuzz_cfg.headers = pack::expand_env_placeholders(&fuzz_cfg.headers)?;
+                    }
+                    if let Some(ref mut byo_cfg) = parsed.workload.byo {
+                        byo_cfg.env = pack::expand_env_placeholders(&byo_cfg.env)?;
+                    }
+                    let is_container_sc = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
+                    let (service_spec, byo_scripts_sha256) =
+                        match (&svc_toml.binary, &svc_toml.pack_dir, &svc_toml.image) {
+                            (Some(bin_rel), None, None) => {
+                                let bin_path = resolve_confined_rel_path(cfg_dir, bin_rel)?;
+                                dx::assert_binary_microvm_compatible(&bin_path)?;
+                                let (tp, sha, scripts_sha, _) =
+                                    pack::build_service_and_scripts_pack(
+                                        &cache_dir,
+                                        Some(&bin_path),
+                                        None,
+                                        byo_scripts_dir_host.as_deref(),
+                                        &tools_out,
+                                        svc_toml.size_mb,
+                                    )?;
+                                let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                                    1024
+                                } else if is_container_sc {
+                                    512
+                                } else {
+                                    256
+                                });
+                                (
+                                    HttpServiceSpec {
+                                        name: svc_toml.name.clone(),
+                                        tools_img: tp.to_string_lossy().into_owned(),
+                                        tools_sha256: Some(sha),
+                                        program: "bin/app".to_string(),
+                                        args: svc_toml.args,
+                                        env: svc_toml.env,
+                                        port: svc_toml.port,
+                                        health: svc_toml.health.or_else(|| {
+                                            parsed
+                                                .workload
+                                                .byo
+                                                .is_none()
+                                                .then(|| "GET /healthz".to_string())
+                                        }),
+                                        oneshot: svc_toml.oneshot,
+                                        memory_mb: mem_mb,
+                                        sidecars: resolved_sidecars,
+                                        mocks: resolved_mocks,
+                                        erofs_img: None,
+                                        erofs_sha256: None,
+                                        working_dir: String::new(),
+                                        user: String::new(),
+                                        data_mounts: Vec::new(),
+                                        ready_cmd: svc_toml.ready_cmd,
+                                        ready_timeout_ms: svc_toml.ready_timeout_ms,
+                                        headers: expanded_headers,
+                                        setup_cmd: svc_toml.setup_cmd,
+                                    },
+                                    scripts_sha,
+                                )
+                            }
+                            (None, Some(dir_rel), None) => {
+                                let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
+                                let prog_str = svc_toml
+                                    .program
+                                    .clone()
+                                    .unwrap_or_else(|| "bin/app".to_string());
+                                let (tp, sha, scripts_sha, _) =
+                                    pack::build_service_and_scripts_pack(
+                                        &cache_dir,
+                                        None,
+                                        Some(&pack_src),
+                                        byo_scripts_dir_host.as_deref(),
+                                        &tools_out,
+                                        svc_toml.size_mb,
+                                    )?;
+                                let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                                    1024
+                                } else if is_container_sc {
+                                    512
+                                } else {
+                                    256
+                                });
+                                (
+                                    HttpServiceSpec {
+                                        name: svc_toml.name.clone(),
+                                        tools_img: tp.to_string_lossy().into_owned(),
+                                        tools_sha256: Some(sha),
+                                        program: prog_str,
+                                        args: svc_toml.args,
+                                        env: svc_toml.env,
+                                        port: svc_toml.port,
+                                        health: svc_toml.health.or_else(|| {
+                                            parsed
+                                                .workload
+                                                .byo
+                                                .is_none()
+                                                .then(|| "GET /healthz".to_string())
+                                        }),
+                                        oneshot: svc_toml.oneshot,
+                                        memory_mb: mem_mb,
+                                        sidecars: resolved_sidecars,
+                                        mocks: resolved_mocks,
+                                        erofs_img: None,
+                                        erofs_sha256: None,
+                                        working_dir: String::new(),
+                                        user: String::new(),
+                                        data_mounts: Vec::new(),
+                                        ready_cmd: svc_toml.ready_cmd,
+                                        ready_timeout_ms: svc_toml.ready_timeout_ms,
+                                        headers: expanded_headers,
+                                        setup_cmd: svc_toml.setup_cmd,
+                                    },
+                                    scripts_sha,
+                                )
+                            }
+                            (None, None, Some(img_spec)) => {
+                                let imported =
+                                    pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), img_spec)
+                                        .with_context(|| {
+                                            format!(
+                                                "failed resolving OCI image for [service] {:?}",
+                                                svc_toml.name
+                                            )
+                                        })?;
+                                let merged = pack::merge_oci_container_config_opts(
+                                    &imported,
+                                    svc_toml.program.as_deref(),
+                                    &svc_toml.args,
+                                    &svc_toml.env,
+                                    svc_toml.working_dir.as_deref(),
+                                    svc_toml.user.as_deref(),
+                                    &svc_toml.data_mounts,
+                                    svc_toml.oneshot,
+                                )?;
+                                if pack::is_db_container_merged(
+                                    &svc_toml.name,
+                                    Some(img_spec),
+                                    &merged,
+                                ) {
+                                    needs_large_disk = true;
+                                }
+                                let (tools_img_str, tools_sha_opt, scripts_sha) =
+                                    if let Some(sdir) = byo_scripts_dir_host.as_deref() {
+                                        let (tp, tsha, ssha, _) =
+                                            pack::build_service_and_scripts_pack(
+                                                &cache_dir,
+                                                None,
+                                                None,
+                                                Some(sdir),
+                                                &tools_out,
+                                                svc_toml.size_mb,
+                                            )?;
+                                        (tp.to_string_lossy().into_owned(), Some(tsha), ssha)
+                                    } else {
+                                        (String::new(), None, None)
+                                    };
+                                let mem_mb = svc_toml.memory_mb.unwrap_or(if needs_large_disk {
+                                    1024
+                                } else {
+                                    512
+                                });
+                                (
+                                    HttpServiceSpec {
+                                        name: svc_toml.name.clone(),
+                                        tools_img: tools_img_str,
+                                        tools_sha256: tools_sha_opt,
+                                        program: merged.program,
+                                        args: merged.args,
+                                        env: merged.env,
+                                        port: svc_toml.port,
+                                        health: svc_toml.health.or_else(|| {
+                                            parsed
+                                                .workload
+                                                .byo
+                                                .is_none()
+                                                .then(|| "GET /healthz".to_string())
+                                        }),
+                                        oneshot: svc_toml.oneshot,
+                                        memory_mb: mem_mb,
+                                        sidecars: resolved_sidecars,
+                                        mocks: resolved_mocks,
+                                        erofs_img: Some(merged.erofs_img),
+                                        erofs_sha256: Some(merged.erofs_sha256),
+                                        working_dir: merged.working_dir,
+                                        user: merged.user,
+                                        data_mounts: merged.data_mounts,
+                                        ready_cmd: svc_toml.ready_cmd,
+                                        ready_timeout_ms: svc_toml.ready_timeout_ms,
+                                        headers: expanded_headers,
+                                        setup_cmd: svc_toml.setup_cmd,
+                                    },
+                                    scripts_sha,
+                                )
+                            }
+                            _ => bail!(
+                                "[service] must set exactly one of `binary`, `pack_dir`, or `image`"
+                            ),
+                        };
+
+                    target_name = service_spec.name.clone();
+                    fs_type = svc_toml.fs;
+                    eff_mem_mb = service_spec.memory_mb;
+                    hunt_redactor = build_http_service_redactor(&service_spec);
+
+                    let svc_bd = if fs_type == FsType::Xfs {
+                        Arc::new(load_base_disk_for_fs(&assets, FsType::Xfs)?)
+                    } else if needs_large_disk {
+                        let p256 = assets.base_ext4_256m().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "database sidecar requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
+                            )
+                        })?;
+                        Arc::new(BaseDisk::from_file(&p256)?)
+                    } else {
+                        Arc::new(BaseDisk::from_file(&assets.base_ext4)?)
+                    };
+                    base_disk_override = Some(svc_bd);
+
+                    let hunt_accel: VmAccel = accel.into();
+                    service_gate_opt = Some(HttpGateConfig {
+                        service: service_spec,
+                        workload: HttpLedgerWorkloadSpec {
+                            ops: parsed.workload.ops as usize,
+                            accounts: parsed.workload.accounts,
+                            initial_balance: parsed.workload.initial_balance,
+                            min_balance: parsed.workload.min_balance,
+                            workload_seed: parsed.workload.workload_seed,
+                            http: parsed.workload.http,
+                        },
+                        webhook: parsed.workload.webhook,
+                        byo: parsed.workload.byo,
+                        fuzz: parsed.workload.fuzz,
+                        byo_scripts_sha256,
+                        faults: parsed.faults,
+                        properties: parsed.properties,
+                        strict_properties,
+                        sqlite_integrity_check: parsed.oracle.sqlite_integrity_check,
+                        accel: hunt_accel,
+                        fs_type,
+                        jobs: eff_jobs,
+                        config_sha256: Some(canonical_sha),
+                        out_dir: Some(out.clone()),
+                    });
+                } else if parsed.target.is_some() {
                     bail!(
-                        "`nemesis hunt --config` currently runs Depth-1 multiverse hunting on built-in KV targets + [properties]/[multiverse] configs; for [service]/[target] configs in {}, use `nemesis gate {} --clock-step ... --cpu-freeze-ms ... --slow-disk-ms ... --report-out report.html`",
+                        "`nemesis hunt --config` supports [service] (binary/pack/OCI container) configs; for legacy GenericPack [target] configs in {}, use `nemesis gate {}` or `nemesis search`",
                         cfg_path.display(),
                         cfg_path.display()
                     );
-                }
-                props = parsed.properties;
-                if parsed.multiverse.ram_dir.is_some() {
-                    ram_dir = parsed.multiverse.ram_dir;
-                }
-                if parsed.multiverse.enabled && branches == 9 {
-                    eff_branches = parsed.multiverse.max_branches;
-                    eff_jobs = parsed.multiverse.jobs;
                 }
             }
             if fs_type == FsType::Xfs {
@@ -4777,9 +5157,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let hunt_cfg = nemesis_oracle::HuntConfig {
                 target_name,
                 kv_sync_mode,
+                service_gate: service_gate_opt,
+                base_disk_override,
                 accel: accel.into(),
                 fs_type,
-                memory_mb: 256,
+                memory_mb: eff_mem_mb,
                 branches: eff_branches,
                 jobs: eff_jobs,
                 base_seed: seed,
@@ -4789,10 +5171,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 out_dir: out,
                 report_out,
             };
-            let report = nemesis_oracle::run_autonomous_hunt(&assets, &hunt_cfg, &default_redactor).await?;
-            emit_check_md_if_requested(check_out.as_deref(), &report.verdict, &default_redactor)?;
+            let report = nemesis_oracle::run_autonomous_hunt(&assets, &hunt_cfg, &hunt_redactor).await?;
+            emit_check_md_if_requested(check_out.as_deref(), &report.verdict, &hunt_redactor)?;
             if json {
-                print_scrubbed_json(&report, &default_redactor)?;
+                print_scrubbed_json(&report, &hunt_redactor)?;
             } else {
                 println!(
                     "[HUNT {}] target={} snap={}ms ({}KiB) branches={} failed={} interesting={} edges={} wall={:.2}s",
@@ -5222,8 +5604,8 @@ mod tests {
         assert!(matches!(
             hunt_cmd.command,
             Commands::Hunt {
-                branches: 6,
-                jobs: 2,
+                branches: Some(6),
+                jobs: Some(2),
                 strict_properties: true,
                 ..
             }

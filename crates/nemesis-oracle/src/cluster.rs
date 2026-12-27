@@ -19,7 +19,9 @@ use crate::properties::{PropertyConfig, PropertyLedger};
 use crate::redact::Redactor;
 use crate::artifacts::ArtifactResolver;
 use crate::schema::{FsType, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
-use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
+use crate::verdict::{
+    write_verdict_json_atomic, ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict,
+};
 use anyhow::{bail, Context, Result};
 use nemesis_nbd::{
     apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashPolicy, DurableSnapshot,
@@ -408,10 +410,31 @@ struct ClusterV05Counters {
     clock_steps_applied: u64,
     cpu_freezes_verified: u64,
     cpu_throttles_applied: u64,
-    memory_high_events: u64,
-    memory_oom_kills: u64,
+    /// Per `(node_id, gen)` peak cumulative cgroup v2 `(high_events, oom_kill_events)` — prevents
+    /// double/triple-counting cumulative kernel counters across arm, clear, and convergence polls!
+    node_mem_events: BTreeMap<(u8, u32), (u64, u64)>,
     nbd_delays_injected: u64,
     properties: PropertyLedger,
+}
+
+impl ClusterV05Counters {
+    fn record_mem_events(&mut self, node_id: u8, gen: u32, high: u64, oom_kill: u64) {
+        let entry = self.node_mem_events.entry((node_id, gen)).or_insert((0, 0));
+        entry.0 = entry.0.max(high);
+        entry.1 = entry.1.max(oom_kill);
+    }
+
+    fn total_mem_high(&self) -> u64 {
+        self.node_mem_events
+            .values()
+            .fold(0u64, |acc, (h, _)| acc.saturating_add(*h))
+    }
+
+    fn total_oom_kills(&self) -> u64 {
+        self.node_mem_events
+            .values()
+            .fold(0u64, |acc, (_, o)| acc.saturating_add(*o))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,27 +757,51 @@ pub fn preset_cluster_schedule(preset: &str, seed: u64, total_ops: usize) -> Res
                 },
             ],
         }),
-        "tcp-rst-storm" => Ok(ClusterFaultSchedule {
-            net_seed: seed,
-            faults: vec![
-                ScheduledFault {
-                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
-                    action: ClusterFaultAction::SetLinkGrayFailure {
-                        src: 1,
-                        dst: 2,
-                        impairment: LinkImpairment {
-                            mss_clamp: Some(88),
-                            rst_after_payload_pct: 25,
-                            ..Default::default()
-                        },
+        "tcp-rst-storm" => {
+            let early = ((total_ops as u64) / 4).max(2);
+            let imp = LinkImpairment {
+                mss_clamp: Some(88),
+                rst_after_payload_pct: 25,
+                ..Default::default()
+            };
+            let mut faults = Vec::with_capacity(11);
+            for (idx, (src, dst)) in [
+                (1u8, 2u8),
+                (2, 1),
+                (1, 3),
+                (3, 1),
+                (2, 3),
+                (3, 2),
+                (10, 1),
+                (1, 10),
+                (10, 2),
+                (2, 10),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                faults.push(ScheduledFault {
+                    trigger: if idx == 0 {
+                        FaultTrigger::AfterOpsCompleted { ops: early }
+                    } else {
+                        FaultTrigger::AfterPrevMs { ms: 0 }
                     },
-                },
-                ScheduledFault {
-                    trigger: FaultTrigger::AfterPrevMs { ms: 2_000 },
-                    action: ClusterFaultAction::HealNetwork,
-                },
-            ],
-        }),
+                    action: ClusterFaultAction::SetLinkGrayFailure {
+                        src,
+                        dst,
+                        impairment: imp,
+                    },
+                });
+            }
+            faults.push(ScheduledFault {
+                trigger: FaultTrigger::AfterPrevMs { ms: 2_000 },
+                action: ClusterFaultAction::HealNetwork,
+            });
+            Ok(ClusterFaultSchedule {
+                net_seed: seed,
+                faults,
+            })
+        }
         other => bail!(
             "unknown cluster fault preset {other:?} (expected: none, split-brain, asym-partition, power-cut-leader, partition-and-cut, fsyncgate-eio, clock-skew, gc-pause-leader, vm-pause-leader, slow-disk-leader, gray-link-quorum, oom-node, tcp-rst-storm)"
         ),
@@ -1376,6 +1423,7 @@ pub async fn run_cluster_trial(
 
     let num_clients = cfg.workload.num_clients.clamp(1, 8);
     let active_clients = Arc::new(AtomicU64::new(num_clients as u64));
+    let ops_notify = Arc::new(tokio::sync::Notify::new());
     let cvm_shared = Arc::clone(guard.client_vm.as_ref().unwrap());
     let mut client_set: JoinSet<()> = JoinSet::new();
 
@@ -1384,17 +1432,19 @@ pub async fn run_cluster_trial(
         let hist = Arc::clone(&history);
         let done_cnt = Arc::clone(&ops_completed);
         let active_c = Arc::clone(&active_clients);
+        let notify_c = Arc::clone(&ops_notify);
         let cvm = Arc::clone(&cvm_shared);
         let adapter = cfg.target.client_adapter.clone();
         let timeout_ms = cfg.workload.op_timeout_ms;
         client_set.spawn(async move {
-            struct ActiveClientDrop(Arc<AtomicU64>);
+            struct ActiveClientDrop(Arc<AtomicU64>, Arc<tokio::sync::Notify>);
             impl Drop for ActiveClientDrop {
                 fn drop(&mut self) {
                     self.0.fetch_sub(1, Ordering::AcqRel);
+                    self.1.notify_waiters();
                 }
             }
-            let _active_guard = ActiveClientDrop(active_c);
+            let _active_guard = ActiveClientDrop(active_c, Arc::clone(&notify_c));
             loop {
                 let next_item = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
                 let Some((op_id, target_node, op)) = next_item else {
@@ -1420,6 +1470,7 @@ pub async fn run_cluster_trial(
                     outcome,
                 });
                 done_cnt.fetch_add(1, Ordering::Release);
+                notify_c.notify_waiters();
             }
         });
     }
@@ -1441,6 +1492,7 @@ pub async fn run_cluster_trial(
             &sf.trigger,
             &ops_completed,
             &active_clients,
+            &ops_notify,
             &guard.servers,
             fault_start,
             prev_fault_time,
@@ -1510,8 +1562,7 @@ pub async fn run_cluster_trial(
                 let _ = vm.qmp_cont().await;
             }
             if let Ok(ms) = vm.memory_stats(None).await {
-                v05.memory_high_events = v05.memory_high_events.saturating_add(ms.high_events);
-                v05.memory_oom_kills = v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+                v05.record_mem_events(srv.node_id, srv.gen, ms.high_events, ms.oom_kill_events);
             }
             let _ = vm.process_freeze(None, false, 5_000).await;
             let _ = vm.cpu_throttle(None, None, 100_000).await;
@@ -1848,8 +1899,8 @@ pub async fn run_cluster_trial(
         clock_steps_applied: v05.clock_steps_applied,
         cpu_freezes_verified: v05.cpu_freezes_verified,
         cpu_throttles_applied: v05.cpu_throttles_applied,
-        memory_high_events: v05.memory_high_events,
-        memory_oom_kills: v05.memory_oom_kills,
+        memory_high_events: v05.total_mem_high(),
+        memory_oom_kills: v05.total_oom_kills(),
         nbd_delays_injected: v05.nbd_delays_injected,
         net_gray_frames_affected: switch_stats.gray_frames_affected,
         tcp_mss_clamped: switch_stats.tcp_mss_clamped,
@@ -1964,6 +2015,9 @@ pub async fn run_cluster_trial(
 
     let mut cluster_verdict = cluster_verdict;
     cluster_verdict.artifacts.bug_seed = saved_seed.clone();
+    if let Some(out_dir) = &cfg.out_dir {
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &cluster_verdict, &redactor);
+    }
     Ok(ClusterTrialReport {
         passed,
         budget_exceeded,
@@ -1988,6 +2042,7 @@ async fn wait_for_fault_trigger(
     trigger: &FaultTrigger,
     ops_completed: &Arc<AtomicU64>,
     active_clients: &Arc<AtomicU64>,
+    ops_notify: &Arc<tokio::sync::Notify>,
     servers: &BTreeMap<u8, LiveServerNode>,
     fault_start: Instant,
     prev_fault_time: Instant,
@@ -1995,13 +2050,17 @@ async fn wait_for_fault_trigger(
     let all_clients_done = || active_clients.load(Ordering::Acquire) == 0;
     match *trigger {
         FaultTrigger::AfterOpsCompleted { ops } => {
-            while ops_completed.load(Ordering::Acquire) < ops {
+            loop {
+                // Register waiter BEFORE checking atomic state to prevent any lost wakeup!
+                let notified = ops_notify.notified();
+                if ops_completed.load(Ordering::Acquire) >= ops {
+                    return TriggerWait::Met;
+                }
                 if all_clients_done() {
                     return TriggerWait::WorkloadDone;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                notified.await;
             }
-            TriggerWait::Met
         }
         FaultTrigger::AfterNodeFlushes { node, flushes } => {
             let Some(srv) = servers.get(&node) else {
@@ -2290,10 +2349,12 @@ async fn execute_cluster_fault_action(
                 if let Some(vm) = srv.vm.as_mut() {
                     if *clear {
                         if let Ok(ms) = vm.memory_stats(None).await {
-                            v05.memory_high_events =
-                                v05.memory_high_events.saturating_add(ms.high_events);
-                            v05.memory_oom_kills =
-                                v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+                            v05.record_mem_events(
+                                srv.node_id,
+                                srv.gen,
+                                ms.high_events,
+                                ms.oom_kill_events,
+                            );
                         }
                     }
                     let headroom_bytes = headroom_mb.map(|mb| mb.saturating_mul(1024 * 1024));
@@ -2309,8 +2370,12 @@ async fn execute_cluster_fault_action(
                         )
                         .await
                         .with_context(|| format!("MemoryPressure failed on node {node}"))?;
-                    v05.memory_high_events = v05.memory_high_events.saturating_add(ms.high_events);
-                    v05.memory_oom_kills = v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+                    v05.record_mem_events(
+                        srv.node_id,
+                        srv.gen,
+                        ms.high_events,
+                        ms.oom_kill_events,
+                    );
                 }
             }
         }

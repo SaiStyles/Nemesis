@@ -361,6 +361,34 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
         reward
     }
 
+    /// Record an execution outcome with an explicit finite non-negative reward (e.g. combining
+    /// 64 KiB coverage novelty, Entropic rarity, `sometimes` guidance progress, and bug discovery).
+    pub fn observe_reward(
+        &mut self,
+        arm: &A,
+        novelty_hash: u64,
+        explicit_reward: f64,
+        bug_found: bool,
+    ) -> f64 {
+        if !self.stats.contains_key(arm) {
+            return 0.0;
+        }
+        let _ = self.seen_novelties.insert(novelty_hash);
+        let reward = sanitize_nonneg_finite(explicit_reward, 0.0);
+        if bug_found {
+            self.bugs_found += 1;
+        }
+        self.total_pulls += 1;
+        if let Some(st) = self.stats.get_mut(arm) {
+            st.pulls += 1;
+            st.total_reward += reward;
+            if bug_found {
+                st.bugs_found += 1;
+            }
+        }
+        reward
+    }
+
     /// Record a zero-reward pull when a candidate snapshot deduplicates against an already-tested state,
     /// preventing duplicate-producing arms from remaining stuck at `pulls == 0`.
     pub fn observe_dedup(&mut self, arm: &A) {

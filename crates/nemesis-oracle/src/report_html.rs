@@ -448,6 +448,7 @@ mod tests {
                 failed_branches: 0,
                 interesting_branches: 1,
                 total_unique_edges: 42,
+                scheduler_arm_pulls: std::collections::BTreeMap::new(),
                 branches: vec![MultiverseBranchRecord {
                     branch_id: 1,
                     parent_id: None,
