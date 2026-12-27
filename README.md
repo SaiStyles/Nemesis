@@ -90,7 +90,7 @@ nemesis gate nemesis.toml --disk-eio --accel auto                            # d
 nemesis gate nemesis.toml --enospc --accel auto                              # full-disk (-ENOSPC)
 nemesis gate nemesis.toml --clock-step 60000 --cpu-freeze-ms 250 \
   --cpu-throttle-pct 25 --slow-disk-ms 60 --report-out report.html           # live non-fsync chaos + HTML report
-nemesis hunt --target kv-naive --branches 6 --jobs 4 --out hunt-out          # Depth-1 CoW multiverse hunt
+nemesis hunt --config nemesis.toml --branches 9 --jobs 4 --out hunt-out      # adaptive Depth-1 CoW multiverse hunt (binaries & OCI pods)
 nemesis report hunt-out --out report.html                                    # offline interactive HTML DAG report
 ```
 
@@ -148,14 +148,14 @@ jobs:
 flowchart LR
     subgraph HOST["Host (100% rootless)"]
         direction TB
-        NBD["nemesis-nbd (Unix NBD)<br/>512B CoW snapshots, barriers<br/>4 KiB torn writes, EIO, ENOSPC"]
-        NET["nemesis-net (L2 switch)<br/>drops, reorders, partitions"]
+        NBD["nemesis-nbd (Unix NBD)<br/>512B CoW snapshots, barriers<br/>4 KiB torn writes, EIO, ENOSPC, slow-disk"]
+        NET["nemesis-net (L2 switch)<br/>partitions, jitter, burst loss, MSS clamp, TCP RST"]
     end
 
-    subgraph GUEST["Guest microVM (~350 ms KVM / TCG)"]
+    subgraph GUEST["Guest microVM (~350 ms boot, ~50 ms CoW forks)"]
         direction TB
-        KERN["Real Linux kernel (ext4 / XFS)<br/>mmap(MAP_SHARED), fsync, WAL"]
-        APP["Unmodified binary or OCI pod<br/>loopback mock chaos (HTTP / SSE)"]
+        KERN["Real Linux kernel (ext4 / XFS)<br/>mmap(MAP_SHARED), fsync, cgroup v2 freeze/OOM, clock jumps"]
+        APP["Unmodified binary or OCI pod<br/>loopback HTTP/SSE mocks &amp; property assertions"]
     end
 
     SEED["bug.seed (&lt;5 KB) + .cow.json<br/>nemesis replay &amp; hash-locked verify-fix"]
@@ -181,10 +181,10 @@ Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` jo
 
 ## What Nemesis catches
 
-- Any stateful Linux target via `[workload.byo]`, `[workload.webhook]`, `[workload.http]`, or `[workload.fuzz]`: HTTP APIs, S3/ETag CAS endpoints (`@http-stateful` concurrent linearizability fuzzer), gRPC or Unix-socket daemons, multi-container OCI pods with Postgres or Redis sidecars, or `oneshot = true` CLIs and embedded DBs. A 4-part anti-tautology canary (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops broken verify scripts from passing on empty or fake data.
+- Any stateful Linux target via `[workload.byo]`, `[workload.webhook]`, `[workload.http]`, or `[workload.fuzz]`: HTTP APIs, S3/MinIO quoted-MD5 ETag CAS endpoints (`@http-stateful` true multi-client concurrent `If-Match` linearizability fuzzer with `--exact-disk` replay), gRPC or Unix-socket daemons, multi-container OCI pods with Postgres or Redis sidecars, or `oneshot = true` CLIs and embedded DBs. A 4-part anti-tautology canary (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops broken verify scripts from passing on empty or fake data.
 - Cross-filesystem bugs on real `ext4` and `XFS`: run the exact same `nemesis.toml` on `ext4` and `--fs xfs` without copying configs. Read-only `FS_IOC_FIEMAP` checks separate `ext4` unwritten-extent kernel quirks from real application bugs.
-- Non-`fsync` and gray-failure chaos: wall-clock jumps (`--clock-step`), zero-signal cgroup v2 process freezes (`--cpu-freeze-ms`), QMP hypervisor vCPU pauses, CPU throttling (`--cpu-throttle-pct`), memory pressure and OOMKills (`--mem-pressure-pct`, `--oom-kill`), pre-commit slow-disk NBD stalls (`--slow-disk-ms`), and L2/L4 gray-link chaos (jitter, Gilbert-Elliott burst loss, token-bucket bandwidth caps, RFC-1624 MSS clamping, and RFC-5961 mid-flight `TCP RST`).
-- Depth-1 CoW multiverse hunting and Antithesis-style properties: snapshot a warm VM in ~10 ms (`x-ignore-shared`/`mapped-ram`), fan out parallel `MAP_PRIVATE` CoW forks in ~50 ms (`nemesis hunt`), guide exploration with 2-run anti-noise 64 KiB coverage calibration (zero-instrumentation Tier-C + optional atomic live SanCov via `sdk/cov/`), check 5-modality property assertions (`always`, `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`) with zero-dep single-file SDKs in `sdk/{rust,go,python,ts,c}/`, and inspect causal swimlanes and multiverse DAGs in zero-CDN interactive HTML reports (`nemesis report`).
+- Non-`fsync` and gray-failure chaos: wall-clock jumps (`--clock-step`), zero-signal cgroup v2 process freezes (`--cpu-freeze-ms`), QMP hypervisor vCPU pauses, CPU throttling (`--cpu-throttle-pct`), memory pressure and OOMKills (`--mem-pressure-pct`, `--oom-kill` with automatic service restart on persistent `/mnt/data` preserving pre-OOM mock logs), pre-commit slow-disk NBD stalls (`--slow-disk-ms`), and L2/L4 gray-link chaos (jitter, Gilbert-Elliott burst loss, token-bucket bandwidth caps, RFC-1624 MSS clamping, and RFC-5961 mid-flight `TCP RST`).
+- Depth-1 CoW multiverse hunting and Antithesis-style properties: snapshot a warm VM (including real `[service]` binaries and OCI container pods via `nemesis hunt --config nemesis.toml`) in ~10 ms (`x-ignore-shared`/`mapped-ram`), fan out parallel `MAP_PRIVATE` CoW forks in ~50 ms, steer waves adaptively via UCB1 driven by 2-run anti-noise 64 KiB coverage calibration (zero-instrumentation Tier-C + optional atomic live SanCov via `sdk/cov/`) and `sometimes`-guidance minimization, check 5-modality property assertions (`always`, `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`) across both Boot-1 and Boot-2 crash-recovery VMs with zero-dep single-file SDKs in `sdk/{rust,go,python,ts,c}/`, and inspect causal swimlanes and multiverse DAGs in zero-CDN interactive HTML reports (`nemesis report`).
 - External API and LLM stream divergence via `[[service.mocks]]`: loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets, plus `drip_bytes` and `half_close_after_bytes`) drop TCP or SSE streams after external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
 - Regression-proof fixes via `nemesis verify-fix`: hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates every barrier in the bug's window on a live rebooted binary or container (plus `>= 3` independent live attempts on non-storage live-chaos seeds), and writes `verify-fix.trace.jsonl` on failure without overwriting `bug.seed`.
 - Guided fault search and multi-node clusters: UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`, including `clock-skew`, `gc-pause-leader`, `vm-pause-leader`, `slow-disk-leader`, `gray-link-quorum`, `oom-node`, and `tcp-rst-storm` presets) with Porcupine linearizability checks.
@@ -243,6 +243,10 @@ cargo build --locked --release --bin nemesis
 ```bash
 # Run the full rootless OCI container suite (Python 3.12 + SQLite WAL, Node 22 + official Postgres 18)
 ./scripts/verify-week6.sh
+
+# Adaptive Depth-1 CoW multiverse hunt on a real OCI container pod (~9 ms snapshot, ~50 ms parallel forks)
+./target/release/nemesis hunt --config examples/python-fastapi-gate/nemesis-fixed.toml --branches 9 --jobs 4 --out /tmp/hunt-fastapi
+./target/release/nemesis hunt --config examples/python-fastapi-gate/nemesis-buggy-sync-off.toml --branches 9 --jobs 4 --out /tmp/hunt-buggy
 
 # Multi-modal UCB1 fault search (catches DuckDB #27837 in 1 boot / ~1.3 s under 4 KiB torn writes)
 ./target/release/nemesis search --target duckdb-wal-standard --ops 8 --checkpoint-every 2 --torn-4k --budget 20 --stop-on-fail

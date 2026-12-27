@@ -32,11 +32,18 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
 4. **External side-effect & stream chaos (`[[service.mocks]]`):**
    - Configure `commit_before_fault = true` with `fault = "drop_after_bytes:12"` (payments/webhooks) or `fault = "sse_drop_after_chunk:1"` (LLM streams), plus `dedup_by_effect_id = true`.
    - Catches `ExternalSideEffectDivergence`: **Orphan** (external committed, DB rolled back on crash), **Duplicate** (retry without idempotency key double-charged), **Phantom** (DB claims effect external never saw).
-5. **Adversarial, target-specific workloads (go beyond toy loops):**
-   - Once the smoke onboarding workload passes, design workloads that actually stress the repo's real state transitions: compaction/checkpoint/snapshot triggers, deletes & tombstones, schema migrations, cold bootstrap, concurrent retries, or multi-step transactions.
-6. **Guided search & multi-node distributed clusters (full engine access):**
+5. **Live non-`fsync` chaos, Depth-1 CoW multiverse hunt & properties (v0.5):**
+   - Probe clock/scheduler/OOM/slow-disk bugs directly via CLI overrides (keeping `config_sha256` locked):
+     `nemesis gate nemesis.toml --clock-step -30000 --cpu-freeze-ms 250 --cpu-throttle-pct 25 --mem-pressure-pct 80 --slow-disk-ms 60 --report-out "$RUN_DIR/report.html"`
+   - Add `--oom-kill` (with optional `--oom-headroom-mb 4`) to test Linux cgroup v2 OOMKill + automatic restart recovery on persistent `/mnt/data`.
+   - Run an adaptive coverage-guided Depth-1 CoW multiverse sweep directly against any `[service]` config:
+     `nemesis hunt --config nemesis.toml --branches 9 --jobs 4 --out "$RUN_DIR-hunt"` (emits `multiverse.json`, `properties.json`, `verdict.json`, `check.md`, and offline interactive `hunt.html`).
+   - Emit zero-dep property assertions (`always` / `always_or_unreachable` / `sometimes` / `reachable` / `unreachable`) to `$NEMESIS_ASSERTIONS_FILE` via `sdk/{rust,go,python,ts,c}/` — evaluated across both Boot-1 and Boot-2 crash-recovery VMs.
+6. **Adversarial, target-specific workloads (go beyond toy loops):**
+   - Once the smoke onboarding workload passes, design workloads that actually stress the repo's real state transitions: compaction/checkpoint/snapshot triggers, deletes & tombstones, schema migrations, cold bootstrap, concurrent retries, `[workload.fuzz]` concurrent ETag CAS, or multi-step transactions.
+7. **Guided search & multi-node distributed clusters (full engine access):**
    - For deep fault discovery on pack/DB targets, escalate to `nemesis search` (multi-modal Cost-Aware UCB1 combining FIEMAP-guided CoW amnesia, causal live `WriteEio`/`FlushEio`/`ReadEio`, and `ENOSPC`) or `nemesis sweep` (exhaustive parallel barrier sweep).
-   - For replicated/consensus systems (Raft, gossip, leader election, distributed queues), run `nemesis cluster --nodes 3 --preset partition-and-cut|split-brain|asym-partition|power-cut-leader|fsyncgate-eio` to hunt linearizability violations via Porcupine (`nemesis replay <cluster.seed> --check-history`).
+   - For replicated/consensus systems (Raft, gossip, leader election, distributed queues), run `nemesis cluster --nodes 3 --preset partition-and-cut|split-brain|asym-partition|power-cut-leader|fsyncgate-eio|clock-skew|gc-pause-leader|vm-pause-leader|slow-disk-leader|gray-link-quorum|oom-node|tcp-rst-storm` to hunt linearizability violations via Porcupine (`nemesis replay <cluster.seed> --check-history`).
 
 ## Step 3 — Verify Reproducibility & Kernel Attribution Before Claiming a Bug
 

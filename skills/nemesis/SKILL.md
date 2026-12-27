@@ -5,7 +5,7 @@ description: Deterministic rootless Linux microVM crash-consistency onboarding, 
 
 # Nemesis Skill Router (L0)
 
-Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` power-cut, 4 KiB torn writes, `EIO`, `ENOSPC`), declarative external API/LLM SSE chaos, UCB1 guided fault search (`nemesis search`), and multi-node distributed cluster linearizability (`nemesis cluster`) on any stateful repo — HTTP, gRPC, Unix-socket daemons, queues, multi-container OCI pods, or `oneshot = true` CLI/embedded DBs.
+Use **Nemesis** to test real Linux kernel crash consistency (`ext4` & `xfs` power-cut, 4 KiB torn writes, `EIO`, `ENOSPC`), live non-`fsync` & gray-failure chaos (wall-clock jumps, cgroup v2 process freezes, CPU throttling, memory pressure/OOMKill + restart, slow-disk stalls, L2/L4 jitter/burst/MSS/`TCP RST`), declarative external API/LLM SSE chaos, concurrent HTTP/S3 ETag CAS fuzzing (`[workload.fuzz]`), Depth-1 CoW multiverse hunting (`nemesis hunt --config`), Antithesis-style property assertions (`sdk/`), UCB1 guided fault search (`nemesis search`), and multi-node distributed cluster linearizability (`nemesis cluster`) on any stateful repo — HTTP, gRPC, Unix-socket daemons, queues, multi-container OCI pods, or `oneshot = true` CLI/embedded DBs.
 
 ## Route Selection (Load ONE Playbook Per Phase — Chain Phases Freely)
 
