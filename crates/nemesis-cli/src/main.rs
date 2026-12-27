@@ -985,6 +985,38 @@ enum Commands {
         #[arg(long)]
         enospc_release_before_crash: bool,
 
+        /// v0.5 Clock chaos: step guest `CLOCK_REALTIME` mid-workload by signed milliseconds (e.g. `--clock-step -30000`)
+        #[arg(long, allow_hyphen_values = true)]
+        clock_step: Option<i64>,
+
+        /// v0.5 CPU freeze: freeze target cgroup v2 (`cgroup.freeze`, zero signals) mid-workload for N ms
+        #[arg(long)]
+        cpu_freeze_ms: Option<u64>,
+
+        /// v0.5 CPU throttle: starve target cgroup v2 to `1..=100` percent CPU via `cpu.max`
+        #[arg(long)]
+        cpu_throttle_pct: Option<u8>,
+
+        /// v0.5 Memory pressure: set `memory.high` to N% of unreclaimable baseline RAM
+        #[arg(long)]
+        mem_pressure_pct: Option<u8>,
+
+        /// v0.5 OOMKill: trigger guest cgroup v2 OOMKill (`memory.max`) and verify post-OOM recovery
+        #[arg(long)]
+        oom_kill: bool,
+
+        /// v0.5 Gray failure: inject pre-commit slow-disk NBD latency (ms) during workload
+        #[arg(long)]
+        slow_disk_ms: Option<u64>,
+
+        /// Treat unmet `sometimes` / `reachable` property assertions as hard `Fail` (exit 2) instead of `Inconclusive` (exit 3)
+        #[arg(long)]
+        strict_properties: bool,
+
+        /// Write a self-contained offline interactive HTML timeline report (`report.html`)
+        #[arg(long)]
+        report_out: Option<PathBuf>,
+
         #[arg(long)]
         jobs: Option<usize>,
 
@@ -1052,7 +1084,7 @@ enum Commands {
         #[arg(long, default_value_t = 2000)]
         settle_ms: u64,
 
-        /// Built-in chaos preset (`none`, `split-brain`, `asym-partition`, `power-cut-leader`, `partition-and-cut`, `fsyncgate-eio`)
+        /// Built-in chaos preset (`none`, `split-brain`, `asym-partition`, `power-cut-leader`, `partition-and-cut`, `fsyncgate-eio`, `clock-skew`, `gc-pause-leader`, `vm-pause-leader`, `slow-disk-leader`, `gray-link-quorum`, `oom-node`, `tcp-rst-storm`)
         #[arg(long, default_value = "split-brain")]
         preset: String,
 
@@ -1080,7 +1112,61 @@ enum Commands {
         json: bool,
     },
 
-    /// Check host environment (QEMU, /dev/kvm vs TCG, pinned guest cache, and optional ELF static/musl binary pre-flight)
+    /// Autonomous Depth-1 Multiverse Chaos Hunt (Golden VM RAM Snapshot + 2-Run Calibration + Parallel Non-Fsync & Crash CoW Forks + Offline HTML DAG)
+    Hunt {
+        /// Optional `nemesis.toml` configuration (loads `[properties]`, `[multiverse]`, target name, and fs)
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Target label for built-in hunt mode (default `kv-full-fsync`, or `kv-naive`)
+        #[arg(long, default_value = "kv-full-fsync")]
+        target: String,
+
+        /// Number of Depth-1 CoW multiverse chaos branches to fan out from the Golden Snapshot
+        #[arg(long, default_value_t = 9)]
+        branches: usize,
+
+        /// Maximum parallel CoW fork microVMs (`1..=8`)
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+
+        /// Deterministic base seed
+        #[arg(long, default_value_t = 5050)]
+        seed: u64,
+
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
+
+        /// Treat unmet `sometimes` / `reachable` properties as hard `Fail` (exit 2)
+        #[arg(long)]
+        strict_properties: bool,
+
+        /// Output directory for `multiverse.json`, `properties.json`, `verdict.json`, `check.md`, and `hunt.html`
+        #[arg(long, default_value = "nemesis-hunt-out")]
+        out: PathBuf,
+
+        /// Explicit output path for the offline interactive HTML Multiverse DAG & Causal Swimlane report
+        #[arg(long)]
+        report_out: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Generate a zero-CDN offline interactive HTML Multiverse DAG & Causal Swimlane report from any Nemesis output directory
+    Report {
+        /// Nemesis output directory containing `verdict.json`, `trace.jsonl`, `multiverse.json`, or `properties.json`
+        out_dir: PathBuf,
+
+        /// Output HTML path (defaults to `<out_dir>/report.html`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Check host environment (QEMU, /dev/kvm vs TCG, pinned guest cache, VM snapshots, and optional ELF static/musl binary pre-flight)
     Doctor {
         /// Optional Linux binary to inspect for musl/static compatibility before microVM boot
         #[arg(long)]
@@ -1682,6 +1768,20 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     } => {
                         println!(
                             "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky} rule={rule_index:?} label={label:?} marker={marker_id:?}"
+                        );
+                    }
+                    NbdEventKind::FaultDelayed {
+                        cmd,
+                        offset,
+                        len,
+                        delay_ms,
+                        kind,
+                        rule_index,
+                        label,
+                        marker_id,
+                    } => {
+                        println!(
+                            "  [NBD DELAY] kind={kind} cmd={cmd} off=0x{offset:08x} len={len} delay_ms={delay_ms} rule={rule_index:?} label={label:?} marker={marker_id:?}"
                         );
                     }
                 },
@@ -3517,6 +3617,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             disk_eio,
             enospc,
             enospc_release_before_crash,
+            clock_step,
+            cpu_freeze_ms,
+            cpu_throttle_pct,
+            mem_pressure_pct,
+            oom_kill,
+            slow_disk_ms,
+            strict_properties,
+            report_out,
             jobs,
             out_dir,
             markdown,
@@ -3547,6 +3655,27 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             if enospc_release_before_crash {
                 cfg_toml.faults.enospc_release_before_crash = true;
+            }
+            if let Some(ms) = clock_step {
+                cfg_toml.faults.clock_step_ms = Some(ms);
+            }
+            if let Some(ms) = cpu_freeze_ms {
+                cfg_toml.faults.cpu_freeze_ms = Some(ms);
+            }
+            if let Some(pct) = cpu_throttle_pct {
+                cfg_toml.faults.cpu_throttle_pct = Some(pct);
+            }
+            if let Some(pct) = mem_pressure_pct {
+                cfg_toml.faults.memory_pressure_pct = Some(pct);
+            }
+            if oom_kill {
+                cfg_toml.faults.oom_kill = true;
+            }
+            if let Some(ms) = slow_disk_ms {
+                cfg_toml.faults.slow_disk_ms = Some(ms);
+            }
+            if strict_properties {
+                cfg_toml.properties.on_unmet_sometimes = nemesis_oracle::PropertySeverity::Fail;
             }
             let cfg_dir = config_file
                 .parent()
@@ -4021,6 +4150,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
                 let is_oneshot_svc = service_spec.oneshot;
                 let is_byo_svc = cfg_toml.workload.byo.is_some();
+                let is_fuzz_svc = cfg_toml.workload.fuzz.is_some();
                 if is_oneshot_svc {
                     cfg_toml.faults.network_chaos = false;
                 }
@@ -4036,19 +4166,26 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     },
                     webhook: cfg_toml.workload.webhook,
                     byo: cfg_toml.workload.byo,
+                    fuzz: cfg_toml.workload.fuzz,
                     byo_scripts_sha256,
                     faults: cfg_toml.faults,
+                    properties: cfg_toml.properties,
+                    strict_properties,
                     sqlite_integrity_check: cfg_toml.oracle.sqlite_integrity_check,
                     accel: gate_accel,
                     fs_type: svc_fs,
                     jobs: safe_jobs,
                     config_sha256: Some(canonical_config_sha256),
-                    out_dir: Some(work_out),
+                    out_dir: Some(work_out.clone()),
                 };
 
                 let report = run_http_service_gate(&assets, &svc_base_disk, &gate_cfg).await?;
                 if let Some(tv) = report.trial_verdict.as_ref() {
                     emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
+                }
+                if let Some(rp) = report_out.as_deref() {
+                    let input = nemesis_oracle::load_report_input_from_dir(&work_out, &svc_redactor)?;
+                    nemesis_oracle::write_html_report_atomic(rp, &input, &svc_redactor)?;
                 }
                 if let Some(md_path) = markdown {
                     let md = dx::render_http_gate_markdown(&report, &config_file, &svc_redactor);
@@ -4073,6 +4210,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         "CLI"
                     } else if is_byo_svc {
                         "BYO"
+                    } else if is_fuzz_svc {
+                        "FUZZ"
                     } else {
                         "HTTP"
                     };
@@ -4518,6 +4657,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 fault_schedule,
                 accel: VmAccel::from(accel),
                 fs_type,
+                properties: nemesis_oracle::PropertyConfig::default(),
+                strict_properties: false,
                 out_dir,
             };
             let report = run_cluster_trial(&assets, &base_disk, &cfg).await?;
@@ -4581,6 +4722,102 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             } else {
                 ExitCode::from(2)
             })
+        }
+        Commands::Hunt {
+            config,
+            target,
+            branches,
+            jobs,
+            seed,
+            accel,
+            fs,
+            strict_properties,
+            out,
+            report_out,
+            json,
+        } => {
+            assets.validate()?;
+            let mut props = nemesis_oracle::PropertyConfig::default();
+            let target_name = target.clone();
+            let fs_type: FsType = fs.into();
+            let mut ram_dir = None;
+            let mut eff_branches = branches;
+            let mut eff_jobs = jobs;
+            if let Some(cfg_path) = config.as_deref() {
+                let raw = fs::read_to_string(cfg_path)
+                    .with_context(|| format!("failed reading {}", cfg_path.display()))?;
+                let parsed: pack::NemesisToml = toml::from_str(&raw)
+                    .with_context(|| format!("invalid TOML in {}", cfg_path.display()))?;
+                if parsed.service.is_some() || parsed.target.is_some() {
+                    bail!(
+                        "`nemesis hunt --config` currently runs Depth-1 multiverse hunting on built-in KV targets + [properties]/[multiverse] configs; for [service]/[target] configs in {}, use `nemesis gate {} --clock-step ... --cpu-freeze-ms ... --slow-disk-ms ... --report-out report.html`",
+                        cfg_path.display(),
+                        cfg_path.display()
+                    );
+                }
+                props = parsed.properties;
+                if parsed.multiverse.ram_dir.is_some() {
+                    ram_dir = parsed.multiverse.ram_dir;
+                }
+                if parsed.multiverse.enabled && branches == 9 {
+                    eff_branches = parsed.multiverse.max_branches;
+                    eff_jobs = parsed.multiverse.jobs;
+                }
+            }
+            if fs_type == FsType::Xfs {
+                assets.validate_xfs()?;
+            }
+            let kv_sync_mode = if target_name.contains("naive") {
+                KvSyncMode::NaiveNoFsync
+            } else if target_name.contains("nodir") {
+                KvSyncMode::NoDirFsync
+            } else {
+                KvSyncMode::FullFsync
+            };
+            let hunt_cfg = nemesis_oracle::HuntConfig {
+                target_name,
+                kv_sync_mode,
+                accel: accel.into(),
+                fs_type,
+                memory_mb: 256,
+                branches: eff_branches,
+                jobs: eff_jobs,
+                base_seed: seed,
+                strict_properties,
+                properties: props,
+                ram_dir,
+                out_dir: out,
+                report_out,
+            };
+            let report = nemesis_oracle::run_autonomous_hunt(&assets, &hunt_cfg, &default_redactor).await?;
+            emit_check_md_if_requested(check_out.as_deref(), &report.verdict, &default_redactor)?;
+            if json {
+                print_scrubbed_json(&report, &default_redactor)?;
+            } else {
+                println!(
+                    "[HUNT {}] target={} snap={}ms ({}KiB) branches={} failed={} interesting={} edges={} wall={:.2}s",
+                    report.verdict.status.as_str().to_uppercase(),
+                    report.multiverse.target,
+                    report.multiverse.snapshot_save_ms,
+                    report.multiverse.vmstate_bytes / 1024,
+                    report.multiverse.total_branches,
+                    report.multiverse.failed_branches,
+                    report.multiverse.interesting_branches,
+                    report.multiverse.total_unique_edges,
+                    (report.verdict.wall_ms as f64) / 1000.0,
+                );
+                if let Some(hp) = &report.report_html_path {
+                    println!("  Interactive HTML report: {hp}");
+                }
+            }
+            Ok(ExitCode::from(report.verdict.exit_code))
+        }
+        Commands::Report { out_dir, out } => {
+            let input = nemesis_oracle::load_report_input_from_dir(&out_dir, &default_redactor)?;
+            let dest = out.unwrap_or_else(|| out_dir.join("report.html"));
+            nemesis_oracle::write_html_report_atomic(&dest, &input, &default_redactor)?;
+            println!("Interactive HTML report written to {}", dest.display());
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor { binary, json } => {
             let ok = dx::run_doctor(&cache_dir, binary.as_deref(), json)?;
@@ -4925,6 +5162,76 @@ mod tests {
         let skill_cmd = Cli::try_parse_from(["nemesis", "skill", "--path"])
             .expect("nemesis skill --path should parse");
         assert!(matches!(skill_cmd.command, Commands::Skill { path: true }));
+
+        let v05_gate = Cli::try_parse_from([
+            "nemesis",
+            "gate",
+            "nemesis.toml",
+            "--clock-step",
+            "-30000",
+            "--cpu-freeze-ms",
+            "1500",
+            "--cpu-throttle-pct",
+            "10",
+            "--mem-pressure-pct",
+            "80",
+            "--oom-kill",
+            "--slow-disk-ms",
+            "500",
+            "--strict-properties",
+            "--report-out",
+            "out.html",
+        ])
+        .expect("v0.5 gate chaos flags should parse");
+        match v05_gate.command {
+            Commands::Gate {
+                clock_step,
+                cpu_freeze_ms,
+                cpu_throttle_pct,
+                mem_pressure_pct,
+                oom_kill,
+                slow_disk_ms,
+                strict_properties,
+                report_out,
+                ..
+            } => {
+                assert_eq!(clock_step, Some(-30_000));
+                assert_eq!(cpu_freeze_ms, Some(1500));
+                assert_eq!(cpu_throttle_pct, Some(10));
+                assert_eq!(mem_pressure_pct, Some(80));
+                assert!(oom_kill);
+                assert_eq!(slow_disk_ms, Some(500));
+                assert!(strict_properties);
+                assert_eq!(report_out, Some(PathBuf::from("out.html")));
+            }
+            _ => panic!("expected Commands::Gate"),
+        }
+
+        let hunt_cmd = Cli::try_parse_from([
+            "nemesis",
+            "hunt",
+            "--target",
+            "kv-full-fsync",
+            "--branches",
+            "6",
+            "--jobs",
+            "2",
+            "--strict-properties",
+        ])
+        .expect("nemesis hunt should parse");
+        assert!(matches!(
+            hunt_cmd.command,
+            Commands::Hunt {
+                branches: 6,
+                jobs: 2,
+                strict_properties: true,
+                ..
+            }
+        ));
+
+        let rep_cmd = Cli::try_parse_from(["nemesis", "report", "out_dir", "--out", "tl.html"])
+            .expect("nemesis report should parse");
+        assert!(matches!(rep_cmd.command, Commands::Report { .. }));
     }
 }
 

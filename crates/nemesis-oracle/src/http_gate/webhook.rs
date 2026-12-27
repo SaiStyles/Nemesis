@@ -208,11 +208,13 @@ pub(super) async fn run_webhook_http_gate(
     )
     .await?;
 
-    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel)
+        .enable_props_stream(&srv_dir);
     srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
+    srv_vm_cfg.rtc_base = cfg.faults.rtc_base.clone();
     if let Some(s) = sw.as_ref() {
         srv_vm_cfg.net = Some(VmNetConfig {
             node_id: 1,
@@ -295,6 +297,8 @@ pub(super) async fn run_webhook_http_gate(
     let mut data_has_reg_files = true;
     let mut live_violations = Vec::new();
     let mut live_inconclusive = false;
+    let redactor = build_service_redactor(&cfg.service);
+    let mut v05_ev = HttpV05Evidence::new(&cfg.properties);
 
     let live_res: Result<()> = async {
         stamp_http_marker(
@@ -326,6 +330,7 @@ pub(super) async fn run_webhook_http_gate(
         let (mut_method, mut_path_tpl) = parse_method_path(&wh.mutate)?;
         let mut attempt_seq = 1u64;
 
+        let chaos_midpoint = events.len() / 2;
         for (idx, ev) in events.iter().enumerate() {
             let _ = eio_target_idx;
             stamp_http_marker(
@@ -336,6 +341,15 @@ pub(super) async fn run_webhook_http_gate(
                 MarkerFence::QuiesceInflight,
             )
             .await;
+            if idx == chaos_midpoint && cfg.faults.has_live_non_storage_chaos() {
+                inject_http_v05_live_chaos(
+                    &mut srv_vm,
+                    &cfg.faults,
+                    !cfg.service.oneshot,
+                    &mut v05_ev,
+                )
+                .await?;
+            }
 
             let mut_path = render_template(
                 &mut_path_tpl,
@@ -550,6 +564,8 @@ pub(super) async fn run_webhook_http_gate(
             op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
 
+        clear_http_v05_live_chaos(&mut srv_vm, &cfg.faults, !cfg.service.oneshot, &mut v05_ev).await;
+        drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         stamp_http_marker(
             &mut srv_vm,
             &srv_nbd,
@@ -600,6 +616,7 @@ pub(super) async fn run_webhook_http_gate(
     }
     .await;
 
+    v05_ev.nbd_delays_injected = srv_nbd.delays_injected();
     srv_nbd.freeze();
     if let Some(cv) = client_vm_opt.take() {
         let _ = cv.kill_hard().await;
@@ -610,10 +627,18 @@ pub(super) async fn run_webhook_http_gate(
     let _ = srv_vm.kill_hard().await;
     let srv_store_res = srv_nbd.shutdown().await;
     if let Some(sw_h) = sw {
+        let sw_stats = sw_h.stats();
+        v05_ev.net_gray_frames_affected = sw_stats.gray_frames_affected;
+        v05_ev.tcp_mss_clamped = sw_stats.tcp_mss_clamped;
+        v05_ev.tcp_rsts_injected = sw_stats.tcp_rsts_injected;
         sw_h.shutdown().await;
     }
     live_res?;
     let srv_store = srv_store_res?;
+
+    let prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    live_violations.extend(prop_eval.violations);
+    v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     let live_committed = attempts
         .iter()
@@ -624,7 +649,9 @@ pub(super) async fn run_webhook_http_gate(
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
     let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);
-    let live_faults_expected = effective_fault_schedule.is_some();
+    let live_faults_expected = effective_fault_schedule
+        .as_ref()
+        .is_some_and(schedule_has_error_faults);
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
     if !live_violations.is_empty() {
@@ -655,6 +682,7 @@ pub(super) async fn run_webhook_http_gate(
             live_faults_expected,
             live_faults_injected,
             None,
+            &v05_ev,
             replay_target,
             start,
         );
@@ -695,6 +723,7 @@ pub(super) async fn run_webhook_http_gate(
                 "MisconfiguredDataMount: service committed {live_committed} writes but wrote 0 sectors to the NBD {} data disk (ensure DB/state path is listed in `data_mounts`)",
                 cfg.fs_type.as_str()
             )),
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -731,6 +760,7 @@ pub(super) async fn run_webhook_http_gate(
             0,
             live_inconclusive,
             explicit,
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -821,6 +851,7 @@ pub(super) async fn run_webhook_http_gate(
             Some(format!(
                 "anchored causal window captured {anchored_window_captured} barriers (exceeds --max-window-barriers); refusing to subsample verify-fix"
             )),
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -1141,6 +1172,7 @@ pub(super) async fn run_webhook_http_gate(
             live_faults_expected,
             live_faults_injected,
             fiemap_attr,
+            &v05_ev,
             replay_target,
             start,
         );
@@ -1202,6 +1234,7 @@ pub(super) async fn run_webhook_http_gate(
         selected_indices.len(),
         any_inconc,
         explicit_inconclusive,
+        &v05_ev,
         replay_target,
         start,
     ))

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Linux `FS_IOC_FIEMAP` extent flags mirrored for cross-crate host/guest forensics.
 pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
@@ -231,6 +231,8 @@ pub enum GuestRequest {
     },
     /// Start a long-lived unmodified service binary (or sidecar) in its own process group.
     ServiceStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         program: String,
         #[serde(default)]
         args: Vec<String>,
@@ -337,7 +339,76 @@ pub enum GuestRequest {
     },
     /// Stop all running guest loopback mock servers cleanly.
     MockStop,
+    /// Set guest `CLOCK_REALTIME` to an explicit Unix timestamp (clamped to `[2000-01-01, 2100-01-01]`).
+    ClockSet {
+        unix_sec: i64,
+        #[serde(default)]
+        unix_nsec: u32,
+    },
+    /// Shift guest `CLOCK_REALTIME` forward or backward by `delta_ms` milliseconds.
+    ClockStep {
+        delta_ms: i64,
+    },
+    /// Freeze or thaw a target cgroup v2 subtree (`/sys/fs/cgroup/target/<name>`) atomically without signals.
+    ProcessFreeze {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        frozen: bool,
+        #[serde(default = "default_freeze_max_duration_ms")]
+        max_duration_ms: u64,
+    },
+    /// Throttle CPU bandwidth of a target cgroup v2 subtree via `cpu.max` (`None` restores `"max"`).
+    CpuThrottle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_pct: Option<u8>,
+        #[serde(default = "default_cpu_period_us")]
+        period_us: u32,
+    },
+    /// Apply or clear guest cgroup v2 memory pressure (`memory.high`) or OOM limits (`memory.max`, `memory.oom.group`).
+    /// Relative limits are computed from unreclaimable `memory.stat` (`anon + shmem + slab_unreclaimable + pagetables`),
+    /// NEVER raw `memory.current` (which includes reclaimable page cache).
+    MemoryLimit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        high_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relative_unreclaimable_pct: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headroom_bytes: Option<u64>,
+        #[serde(default)]
+        oom_group: bool,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// Read live guest cgroup v2 memory counters, unreclaimable footprint, OOM events, and PSI stall total.
+    MemoryStats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    /// Synchronously drain any buffered property JSONL lines from `/run/nemesis/props.jsonl`.
+    DrainProperties {
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Read live SanCov shared-memory bitmap (`/run/nemesis/cov.shm`) and optional tracefs errno transitions.
+    ReadCoverage {
+        #[serde(default)]
+        reset: bool,
+    },
     Shutdown,
+}
+
+fn default_freeze_max_duration_ms() -> u64 {
+    30_000
+}
+
+fn default_cpu_period_us() -> u32 {
+    100_000
 }
 
 fn default_run_command_timeout_ms() -> u64 {
@@ -491,6 +562,10 @@ pub enum MockFaultSpec {
     ResetBeforeHeaders,
     DropAfterBytes { bytes: usize },
     SseDropAfterChunk { chunk: usize },
+    /// Write response bytes in small `chunk_bytes` pieces with `delay_ms` between writes (`TCP_NODELAY`).
+    DripBytes { chunk_bytes: usize, delay_ms: u64 },
+    /// Write `bytes` of response and perform a TCP half-close (`shutdown(SHUT_WR)`) without `RST`.
+    HalfCloseAfterBytes { bytes: usize },
 }
 
 fn default_mock_method() -> String {
@@ -614,6 +689,12 @@ pub struct ReadyInfo {
     pub duckdb_version: Option<String>,
     #[serde(default)]
     pub container_disks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cgroup2_ready: bool,
+    #[serde(default)]
+    pub props_port_ready: bool,
+    #[serde(default)]
+    pub psi_enabled: bool,
     pub uptime_ms: u64,
 }
 
@@ -793,6 +874,47 @@ pub enum GuestResponse {
     MockStopped {
         ok: bool,
         stopped: usize,
+    },
+    ClockState {
+        ok: bool,
+        pre_unix_ns: i64,
+        post_unix_ns: i64,
+    },
+    CgroupControlResult {
+        ok: bool,
+        frozen_verified: bool,
+        cgroup_path: String,
+    },
+    MemoryState {
+        ok: bool,
+        cgroup_path: String,
+        current_bytes: u64,
+        unreclaimable_bytes: u64,
+        file_cache_bytes: u64,
+        peak_bytes: u64,
+        oom_events: u64,
+        oom_kill_events: u64,
+        high_events: u64,
+        psi_some_total_us: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        applied_high_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        applied_max_bytes: Option<u64>,
+    },
+    PropertiesBatch {
+        ok: bool,
+        lines: Vec<String>,
+        dropped: u64,
+        truncated: bool,
+    },
+    CoverageSnapshot {
+        ok: bool,
+        shm_present: bool,
+        /// Non-zero `(edge_idx, hit_count)` entries from `/run/nemesis/cov.shm`.
+        non_zero_edges: Vec<(u16, u8)>,
+        /// Optional `(syscall_nr, neg_errno)` pairs observed via guest `tracefs`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        syscall_errnos: Vec<(u32, i32)>,
     },
     Bye {
         ok: bool,

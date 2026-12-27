@@ -957,6 +957,128 @@ pub(super) struct HttpReplayTarget {
     pub(super) seed_sha256: Option<String>,
     pub(super) config_sha256: Option<String>,
     pub(super) partial_coverage_note_extra: Option<String>,
+    pub(super) live_verify_attempts: usize,
+    pub(super) min_live_verify_attempts: usize,
+}
+
+/// Exact live firing evidence collected during an HTTP gate run for sealed `TrialVerdict`
+/// enforcement (v0.5 non-`fsync` chaos + Antithesis-style `PropertyLedger`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct HttpV05Evidence {
+    pub(super) clock_steps_applied: u64,
+    pub(super) cpu_freezes_verified: u64,
+    pub(super) cpu_throttles_applied: u64,
+    pub(super) memory_high_events: u64,
+    pub(super) memory_oom_kills: u64,
+    pub(super) nbd_delays_injected: u64,
+    pub(super) net_gray_frames_affected: u64,
+    pub(super) tcp_mss_clamped: u64,
+    pub(super) tcp_rsts_injected: u64,
+    pub(super) properties: crate::properties::PropertyLedger,
+}
+
+impl HttpV05Evidence {
+    pub(super) fn new(props_cfg: &crate::properties::PropertyConfig) -> Self {
+        Self {
+            properties: crate::properties::PropertyLedger::from_config(props_cfg),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn apply_to_coverage(
+        &self,
+        faults: &HttpFaultsSpec,
+        strict_properties: bool,
+        replay_target: Option<&HttpReplayTarget>,
+        cov: &mut CoverageProof,
+        reqs: &mut CoverageRequirements,
+    ) {
+        cov.clock_steps_applied = cov.clock_steps_applied.saturating_add(self.clock_steps_applied);
+        cov.cpu_freezes_verified = cov.cpu_freezes_verified.saturating_add(self.cpu_freezes_verified);
+        cov.cpu_throttles_applied = cov.cpu_throttles_applied.saturating_add(self.cpu_throttles_applied);
+        cov.memory_high_events = cov.memory_high_events.saturating_add(self.memory_high_events);
+        cov.memory_oom_kills = cov.memory_oom_kills.saturating_add(self.memory_oom_kills);
+        cov.nbd_delays_injected = cov.nbd_delays_injected.saturating_add(self.nbd_delays_injected);
+        cov.net_gray_frames_affected = cov
+            .net_gray_frames_affected
+            .saturating_add(self.net_gray_frames_affected);
+        cov.tcp_mss_clamped = cov.tcp_mss_clamped.saturating_add(self.tcp_mss_clamped);
+        cov.tcp_rsts_injected = cov.tcp_rsts_injected.saturating_add(self.tcp_rsts_injected);
+
+        if faults.clock_step_ms.is_some() {
+            reqs.require_clock_chaos_fired = true;
+        }
+        if faults.cpu_freeze_ms.is_some_and(|m| m > 0) || faults.cpu_throttle_pct.is_some() {
+            reqs.require_cpu_chaos_fired = true;
+        }
+        if faults.memory_pressure_pct.is_some() {
+            reqs.require_memory_pressure_fired = true;
+        }
+        if faults.oom_kill {
+            reqs.require_memory_oom_fired = true;
+        }
+        if faults.slow_disk_ms.is_some_and(|m| m > 0)
+            || faults.nbd_fault_schedule.as_ref().is_some_and(schedule_has_delay_faults)
+        {
+            reqs.require_slow_disk_fired = true;
+        }
+
+        let prop_eval = self.properties.evaluate(true, strict_properties);
+        self.properties
+            .apply_to_coverage(&prop_eval, true, cov, reqs);
+
+        if let Some(rt) = replay_target {
+            if rt.min_live_verify_attempts > 0 {
+                cov.live_verify_attempts = rt.live_verify_attempts as u32;
+                reqs.min_live_verify_attempts = rt.min_live_verify_attempts as u32;
+            }
+        }
+    }
+
+    pub(super) fn persist_properties_if_any(&self, out_dir: Option<&Path>) {
+        if let Some(dir) = out_dir {
+            if !self.properties.records.is_empty() || self.properties.dropped_events > 0 {
+                if let Ok(json) = serde_json::to_string_pretty(&self.properties) {
+                    let _ = std::fs::write(dir.join("properties.json"), json);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn schedule_has_error_faults(sched: &NbdFaultSchedule) -> bool {
+    sched.fail_write_at.is_some()
+        || sched.fail_flush_at.is_some()
+        || sched.fail_read_at.is_some()
+        || sched
+            .rules
+            .iter()
+            .any(|r| matches!(r.action, nemesis_nbd::NbdFaultAction::Error))
+}
+
+pub(super) fn schedule_has_delay_faults(sched: &NbdFaultSchedule) -> bool {
+    sched
+        .rules
+        .iter()
+        .any(|r| !matches!(r.action, nemesis_nbd::NbdFaultAction::Error))
+}
+
+/// Drain both streamed (`nemesis.props`) and file-buffered (`DrainProperties`) assertions from a VM
+/// before teardown or crash.
+pub(super) async fn drain_vm_properties(
+    vm: &mut RunningVm,
+    ledger: &mut crate::properties::PropertyLedger,
+    redactor: &Redactor,
+) {
+    let streamed = vm.take_streamed_properties();
+    ledger.ingest_lines(&streamed.lines, redactor);
+    ledger.record_dropped(streamed.dropped, false);
+    if !vm.is_vcpu_paused() {
+        if let Ok((lines, dropped, truncated)) = vm.drain_properties(false).await {
+            ledger.ingest_lines(&lines, redactor);
+            ledger.record_dropped(dropped, truncated);
+        }
+    }
 }
 
 pub(super) fn build_http_fault_schedule(
@@ -968,6 +1090,8 @@ pub(super) fn build_http_fault_schedule(
         sched.validate()?;
         return Ok((Some(sched.clone()), faults.eio_at_op));
     }
+    let mut rules = Vec::new();
+    let mut target_idx_out = None;
     if faults.disk_eio && total_ops > 0 {
         let target_idx = faults
             .eio_at_op
@@ -975,31 +1099,140 @@ pub(super) fn build_http_fault_schedule(
             .min(total_ops.saturating_sub(1));
         let marker = format!("{prefix}:{target_idx}");
         let disarm = format!("after_{prefix}:{target_idx}");
+        rules.push(NbdFaultRule {
+            matcher: NbdFaultMatcher::WriteShape {
+                after_marker: Some(marker),
+                before_marker: Some(disarm),
+                min_len: Some(4096),
+                max_len: None,
+                inplace: None,
+                fua: None,
+                nth: 1,
+            },
+            action: Default::default(),
+            error: NbdErrKind::Eio,
+            count: 1,
+            sticky: false,
+            label: Some(format!("http_disk_eio:{prefix}:{target_idx}")),
+        });
+        target_idx_out = Some(target_idx);
+    }
+    if let Some(ms) = faults.slow_disk_ms.filter(|&m| m > 0) {
+        if total_ops > 0 {
+            let target_idx = (total_ops / 2).min(total_ops.saturating_sub(1));
+            let marker = format!("{prefix}:{target_idx}");
+            let disarm = format!("after_{prefix}:{target_idx}");
+            rules.push(NbdFaultRule {
+                matcher: NbdFaultMatcher::WriteShape {
+                    after_marker: Some(marker),
+                    before_marker: Some(disarm),
+                    min_len: Some(512),
+                    max_len: None,
+                    inplace: None,
+                    fua: None,
+                    nth: 1,
+                },
+                action: nemesis_nbd::NbdFaultAction::Delay {
+                    min_ms: (ms / 2).max(1),
+                    max_ms: ms,
+                },
+                error: NbdErrKind::Eio,
+                count: 8,
+                sticky: false,
+                label: Some(format!("http_slow_disk:{prefix}:{target_idx}:{ms}ms")),
+            });
+            if target_idx_out.is_none() {
+                target_idx_out = Some(target_idx);
+            }
+        }
+    }
+    if !rules.is_empty() {
         let sched = NbdFaultSchedule {
             fail_write_at: None,
             fail_flush_at: None,
             fail_read_at: None,
             error: NbdErrKind::Eio,
             sticky: false,
-            rules: vec![NbdFaultRule {
-                matcher: NbdFaultMatcher::WriteShape {
-                    after_marker: Some(marker),
-                    before_marker: Some(disarm),
-                    min_len: Some(4096),
-                    max_len: None,
-                    inplace: None,
-                    fua: None,
-                    nth: 1,
-                },
-                error: NbdErrKind::Eio,
-                count: 1,
-                sticky: false,
-                label: Some(format!("http_disk_eio:{prefix}:{target_idx}")),
-            }],
+            rules,
         };
-        return Ok((Some(sched), Some(target_idx)));
+        return Ok((Some(sched), target_idx_out));
     }
     Ok((None, None))
+}
+
+/// Apply armed v0.5 live non-storage chaos (`clock_step_ms`, `cpu_throttle_pct`, `cpu_freeze_ms`,
+/// `memory_pressure_pct`, `oom_kill`) inside a running service microVM and record exact proof counters.
+///
+/// Crucially, `cpu_freeze_ms` arms `cgroup.freeze=1` with `auto_thaw_ms = freeze_ms` and returns
+/// IMMEDIATELY without sleeping, so the caller's live HTTP request / workload immediately overlaps
+/// the frozen target cgroup instead of executing after thaw!
+pub(super) async fn inject_http_v05_live_chaos(
+    srv_vm: &mut RunningVm,
+    faults: &HttpFaultsSpec,
+    allow_cgroup_ops: bool,
+    ev: &mut HttpV05Evidence,
+) -> Result<()> {
+    if let Some(delta_ms) = faults.clock_step_ms {
+        let _ = srv_vm.clock_step(delta_ms).await?;
+        ev.clock_steps_applied = ev.clock_steps_applied.saturating_add(1);
+    }
+    if allow_cgroup_ops {
+        if let Some(pct) = faults.cpu_throttle_pct {
+            let _ = srv_vm.cpu_throttle(None, Some(pct), 100_000).await?;
+            ev.cpu_throttles_applied = ev.cpu_throttles_applied.saturating_add(1);
+        }
+        if faults.memory_pressure_pct.is_some() || faults.oom_kill {
+            let headroom_bytes = faults
+                .oom_kill
+                .then(|| faults.oom_headroom_mb.unwrap_or(4).saturating_mul(1024 * 1024));
+            let ms = srv_vm
+                .memory_limit(
+                    None,
+                    None,
+                    None,
+                    faults.memory_pressure_pct,
+                    headroom_bytes,
+                    faults.oom_group,
+                    false,
+                )
+                .await?;
+            ev.memory_high_events = ev.memory_high_events.max(ms.high_events);
+            ev.memory_oom_kills = ev.memory_oom_kills.max(ms.oom_kill_events);
+        }
+        if let Some(freeze_ms) = faults.cpu_freeze_ms.filter(|&m| m > 0) {
+            let dur = freeze_ms.min(15_000);
+            // Non-blocking freeze with guest auto-thaw watchdog = `dur` so the immediately following
+            // HTTP request / BYO workload genuinely hits the frozen target process!
+            let frz = srv_vm.process_freeze(None, true, dur).await?;
+            if frz.frozen_verified {
+                ev.cpu_freezes_verified = ev.cpu_freezes_verified.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sample final cgroup memory pressure / OOM-kill counters BEFORE clearing all active v0.5
+/// cgroup throttles/freezes/memory limits prior to post-workload verification.
+pub(super) async fn clear_http_v05_live_chaos(
+    srv_vm: &mut RunningVm,
+    faults: &HttpFaultsSpec,
+    allow_cgroup_ops: bool,
+    ev: &mut HttpV05Evidence,
+) {
+    if allow_cgroup_ops && faults.has_live_non_storage_chaos() {
+        if faults.memory_pressure_pct.is_some() || faults.oom_kill {
+            if let Ok(ms) = srv_vm.memory_stats(None).await {
+                ev.memory_high_events = ev.memory_high_events.max(ms.high_events);
+                ev.memory_oom_kills = ev.memory_oom_kills.max(ms.oom_kill_events);
+            }
+        }
+        let _ = srv_vm.process_freeze(None, false, 3_000).await;
+        let _ = srv_vm.cpu_throttle(None, None, 100_000).await;
+        let _ = srv_vm
+            .memory_limit(None, None, None, None, None, false, true)
+            .await;
+    }
 }
 
 pub(super) async fn stamp_http_marker(

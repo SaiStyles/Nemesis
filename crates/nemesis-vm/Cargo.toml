@@ -10,5 +10,9 @@ libc = "0.2"
 nemesis-protocol = { path = "../nemesis-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+nemesis-nbd = { path = "../nemesis-nbd" }

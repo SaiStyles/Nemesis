@@ -35,11 +35,49 @@ pub struct NetSwitchConfig {
 }
 
 /// Per-directed-link impairment overriding global `NetFaultMatrix` drop/dup/delay settings.
+/// Supports v0.5 gray-failure primitives: FIFO-clamped latency/jitter, Gilbert-Elliott burst loss,
+/// per-link token-bucket bandwidth throttling, IPv4 port filtering, TCP MSS clamping (`>= 88`),
+/// and RFC-5961 strict synthetic mid-flight TCP RST injection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkImpairment {
+    #[serde(default)]
     pub drop_pct: u8,
+    #[serde(default)]
     pub duplicate_pct: u8,
+    /// Legacy uniform random delay `[1..=delay_ms]`.
+    #[serde(default)]
     pub delay_ms: u64,
+    /// Deterministic base latency floor (ms).
+    #[serde(default)]
+    pub base_delay_ms: u64,
+    /// Uniform jitter added on top of `base_delay_ms` (`[0..=jitter_ms]`).
+    #[serde(default)]
+    pub jitter_ms: u64,
+    /// Probability (`0..=100`) that a frame is allowed to reorder ahead of the prior frame's due time.
+    /// When `0` (default), delivery timestamps are FIFO-clamped so TCP does not suffer bogus triple-dup-ACKs.
+    #[serde(default)]
+    pub reorder_pct: u8,
+    /// Gilbert-Elliott 2-state Markov correlated burst-loss entry probability (`0..=100`).
+    #[serde(default)]
+    pub burst_loss_pct: u8,
+    /// Number of consecutive frames dropped once a Gilbert-Elliott burst begins (default 4 when `burst_loss_pct > 0`).
+    #[serde(default)]
+    pub burst_len_frames: u16,
+    /// Optional per-link bandwidth cap in kilobits/sec (token bucket pacing).
+    #[serde(default)]
+    pub rate_kbps: u32,
+    /// Optional IPv4 TCP/UDP port filter (matches src OR dst port; skips ARP and non-zero fragments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_filter: Option<u16>,
+    /// Optional TCP MSS clamp (`>= 88`, RFC `TCP_MIN_MSS`) rewritten in IPv4 SYN/SYN-ACK frames with RFC 1624 checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mss_clamp: Option<u16>,
+    /// Probability (`0..=100`) of injecting strict RFC-5961 mid-flight TCP RST after a TCP payload segment.
+    #[serde(default)]
+    pub rst_after_payload_pct: u8,
+    /// Optional server source port filter for `rst_after_payload_pct` (triggers on server->client response so server commits first!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rst_on_response_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,6 +111,9 @@ pub enum NetAction {
     DropQueueFull,
     Duplicate,
     DelayForward,
+    DropBurst,
+    MssClamped,
+    TcpRstInjected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +139,12 @@ pub struct NetSwitchStats {
     pub frames_dropped_disconnected: u64,
     #[serde(default)]
     pub frames_dropped_queue_full: u64,
+    #[serde(default)]
+    pub gray_frames_affected: u64,
+    #[serde(default)]
+    pub tcp_mss_clamped: u64,
+    #[serde(default)]
+    pub tcp_rsts_injected: u64,
 }
 
 /// Outbound frame queued to a node's writer task (bounded by `OUTBOUND_QUEUE_CAP`).
@@ -173,6 +220,12 @@ struct SwitchState {
     faults: NetFaultMatrix,
     /// Independent per-link RNGs so multi-node scheduling jitter never alters link fault sequences.
     link_rngs: BTreeMap<(NodeId, NodeId), ChaCha8Rng>,
+    /// Per-link last delivery timestamp for FIFO clamping when `reorder_pct == 0`.
+    last_deliver_at: BTreeMap<(NodeId, NodeId), Instant>,
+    /// Per-link remaining Gilbert-Elliott correlated burst drop counter.
+    burst_drops_remaining: BTreeMap<(NodeId, NodeId), u16>,
+    /// Per-link next available serialization instant for `rate_kbps` token bucket.
+    rate_next_at: BTreeMap<(NodeId, NodeId), Instant>,
     stats: NetSwitchStats,
     trace: Vec<NetFaultEvent>,
     next_seq: u64,
@@ -190,6 +243,9 @@ impl SwitchState {
             senders: BTreeMap::new(),
             faults: NetFaultMatrix::default(),
             link_rngs: BTreeMap::new(),
+            last_deliver_at: BTreeMap::new(),
+            burst_drops_remaining: BTreeMap::new(),
+            rate_next_at: BTreeMap::new(),
             stats: NetSwitchStats::default(),
             trace: Vec::new(),
             next_seq: 1,
@@ -362,6 +418,11 @@ impl NetSwitchHandle {
         imp.drop_pct = imp.drop_pct.min(100);
         imp.duplicate_pct = imp.duplicate_pct.min(100);
         imp.delay_ms = imp.delay_ms.min(MAX_DELAY_MS);
+        imp.base_delay_ms = imp.base_delay_ms.min(MAX_DELAY_MS);
+        imp.jitter_ms = imp.jitter_ms.min(MAX_DELAY_MS);
+        imp.reorder_pct = imp.reorder_pct.min(100);
+        imp.burst_loss_pct = imp.burst_loss_pct.min(100);
+        imp.rst_after_payload_pct = imp.rst_after_payload_pct.min(100);
         let mut st = self.state.lock().unwrap();
         st.faults.link_overrides.insert((src, dst), imp);
     }
@@ -396,6 +457,9 @@ impl NetSwitchHandle {
         st.faults.delay_ms = 0;
         st.faults.link_overrides.clear();
         st.faults.tcp_payload_block_triggers.clear();
+        st.last_deliver_at.clear();
+        st.burst_drops_remaining.clear();
+        st.rate_next_at.clear();
     }
 
     pub fn set_drop_pct(&self, pct: u8) {
@@ -750,28 +814,233 @@ impl QemuFrameReader {
     }
 }
 
-/// Returns `true` if `frame` is an IPv4 TCP Ethernet frame carrying non-empty application payload
-/// (i.e., post-handshake data, NOT pure SYN/SYN-ACK/ACK/FIN control segments).
-fn is_ipv4_tcp_with_payload(frame: &[u8]) -> bool {
+/// Parse IPv4 header + transport ports, handling variable IHL (>= 20) and skipping ARP or non-zero IP fragments.
+/// Returns `Some((ip_hdr_len, proto, total_len, src_port, dst_port))` for unfragmented/first-fragment IPv4 TCP/UDP.
+fn parse_ipv4_l4(frame: &[u8]) -> Option<(usize, u8, usize, u16, u16)> {
     if frame.len() < 14 + 20 {
-        return false;
+        return None;
     }
     if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
-        return false;
+        return None;
     }
     let ip = &frame[14..];
     if (ip[0] >> 4) != 4 {
-        return false;
+        return None;
     }
     let ihl = ((ip[0] & 0x0f) as usize) * 4;
-    if ihl < 20 || ip.len() < ihl + 20 {
+    if ihl < 20 || ip.len() < ihl {
+        return None;
+    }
+    // Skip non-zero IPv4 fragment offsets (only first fragment carries L4 port header).
+    let frag_off = u16::from_be_bytes([ip[6], ip[7]]) & 0x1fff;
+    if frag_off != 0 {
+        return None;
+    }
+    let total_len = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+    if total_len < ihl + 4 {
+        return None;
+    }
+    let proto = ip[9];
+    if proto != 6 && proto != 17 {
+        return None;
+    }
+    let src_port = u16::from_be_bytes([ip[ihl], ip[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([ip[ihl + 2], ip[ihl + 3]]);
+    Some((ihl, proto, total_len, src_port, dst_port))
+}
+
+/// RFC 1624 incremental 16-bit one's-complement checksum update when replacing `old_val` with `new_val`.
+fn rfc1624_update_checksum(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
+    let mut sum = (!old_csum as u32)
+        .wrapping_add((!old_val & 0xffff) as u32)
+        .wrapping_add(new_val as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Clamp the TCP MSS option (kind=2, len=4) inside an IPv4 TCP SYN / SYN-ACK Ethernet frame to
+/// `clamp.max(88)` (RFC `TCP_MIN_MSS`), updating the TCP checksum incrementally (RFC 1624).
+/// Returns `true` iff the MSS option was actually lowered.
+fn maybe_clamp_tcp_mss(frame: &mut [u8], clamp_mss: u16) -> bool {
+    let target_mss = clamp_mss.max(88);
+    let Some((ihl, proto, total_len, _, _)) = parse_ipv4_l4(frame) else {
+        return false;
+    };
+    if proto != 6 || total_len < ihl + 20 {
         return false;
     }
-    if ip[9] != 6 {
+    let tcp_off = 14 + ihl;
+    let tcp_hdr_len = ((frame[tcp_off + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len <= 20 || tcp_off + tcp_hdr_len > 14 + total_len {
         return false;
     }
-    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    let tcp_hdr_len = ((ip[ihl + 12] >> 4) as usize) * 4;
+    let tcp_flags = frame[tcp_off + 13];
+    // Only clamp on SYN packets (SYN bit = 0x02).
+    if (tcp_flags & 0x02) == 0 {
+        return false;
+    }
+    let opts_start = tcp_off + 20;
+    let opts_end = tcp_off + tcp_hdr_len;
+    let mut pos = opts_start;
+    while pos < opts_end {
+        let kind = frame[pos];
+        if kind == 0 {
+            break; // End of options list
+        }
+        if kind == 1 {
+            pos += 1; // NOP
+            continue;
+        }
+        if pos + 1 >= opts_end {
+            break;
+        }
+        let len = frame[pos + 1] as usize;
+        if len < 2 || pos + len > opts_end {
+            break;
+        }
+        if kind == 2 && len == 4 {
+            let old_mss = u16::from_be_bytes([frame[pos + 2], frame[pos + 3]]);
+            if old_mss > target_mss {
+                frame[pos + 2..pos + 4].copy_from_slice(&target_mss.to_be_bytes());
+                let old_csum = u16::from_be_bytes([frame[tcp_off + 16], frame[tcp_off + 17]]);
+                let new_csum = rfc1624_update_checksum(old_csum, old_mss, target_mss);
+                frame[tcp_off + 16..tcp_off + 18].copy_from_slice(&new_csum.to_be_bytes());
+                return true;
+            }
+            return false;
+        }
+        pos += len;
+    }
+    false
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_ipv4_tcp_rst_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    tcp_flags: u8,
+) -> Vec<u8> {
+    let mut f = vec![0u8; 54];
+    // Ethernet header (14B)
+    f[0..6].copy_from_slice(&dst_mac);
+    f[6..12].copy_from_slice(&src_mac);
+    f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    // IPv4 header (20B)
+    f[14] = 0x45; // v4, IHL=5 (20B)
+    f[15] = 0x00;
+    f[16..18].copy_from_slice(&40u16.to_be_bytes()); // total_len = 20 + 20
+    f[18..20].copy_from_slice(&0x5254u16.to_be_bytes()); // ID
+    f[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    f[22] = 64; // TTL
+    f[23] = 6; // TCP
+    f[26..30].copy_from_slice(&src_ip);
+    f[30..34].copy_from_slice(&dst_ip);
+    let ip_csum = internet_checksum(&f[14..34]);
+    f[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+    // TCP header (20B)
+    f[34..36].copy_from_slice(&src_port.to_be_bytes());
+    f[36..38].copy_from_slice(&dst_port.to_be_bytes());
+    f[38..42].copy_from_slice(&seq.to_be_bytes());
+    f[42..46].copy_from_slice(&ack.to_be_bytes());
+    f[46] = 0x50; // data offset = 5 (20B)
+    f[47] = tcp_flags;
+    f[48..50].copy_from_slice(&0u16.to_be_bytes()); // window=0
+    // TCP pseudo-header + TCP header checksum
+    let mut pseudo = [0u8; 12 + 20];
+    pseudo[0..4].copy_from_slice(&src_ip);
+    pseudo[4..8].copy_from_slice(&dst_ip);
+    pseudo[8] = 0;
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&20u16.to_be_bytes());
+    pseudo[12..32].copy_from_slice(&f[34..54]);
+    let tcp_csum = internet_checksum(&pseudo);
+    f[50..52].copy_from_slice(&tcp_csum.to_be_bytes());
+    f
+}
+
+/// Synthesize strict RFC-5961 compliant 54B Ethernet+IPv4+TCP `RST` frames from a TCP payload frame:
+/// - `rst_to_sender`: swapped MAC/IP/port with `RST|ACK`, exact `seq = A`, `ack = S + L` (matches sender's `RCV.NXT`)
+/// - `rst_to_receiver`: same MAC/IP/port with `RST`:
+///   - if `payload_delivered == true`: `seq = S + L` (matches receiver's `RCV.NXT` AFTER payload `L`)
+///   - if `payload_delivered == false` (dropped response frame!): `seq = S` (matches receiver's current `RCV.NXT`!)
+fn synthesize_rfc5961_rst_pair(frame: &[u8], payload_delivered: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (ihl, proto, total_len, src_port, dst_port) = parse_ipv4_l4(frame)?;
+    if proto != 6 || total_len < ihl + 20 {
+        return None;
+    }
+    let tcp_off = 14 + ihl;
+    let tcp_hdr_len = ((frame[tcp_off + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len < 20 || total_len <= ihl + tcp_hdr_len {
+        return None;
+    }
+    let payload_len = (total_len - ihl - tcp_hdr_len) as u32;
+    let seq_s = u32::from_be_bytes([
+        frame[tcp_off + 4],
+        frame[tcp_off + 5],
+        frame[tcp_off + 6],
+        frame[tcp_off + 7],
+    ]);
+    let ack_a = u32::from_be_bytes([
+        frame[tcp_off + 8],
+        frame[tcp_off + 9],
+        frame[tcp_off + 10],
+        frame[tcp_off + 11],
+    ]);
+    let mut dst_mac = [0u8; 6];
+    dst_mac.copy_from_slice(&frame[0..6]);
+    let mut src_mac = [0u8; 6];
+    src_mac.copy_from_slice(&frame[6..12]);
+    let mut src_ip = [0u8; 4];
+    src_ip.copy_from_slice(&frame[14 + 12..14 + 16]);
+    let mut dst_ip = [0u8; 4];
+    dst_ip.copy_from_slice(&frame[14 + 16..14 + 20]);
+
+    let next_seq = seq_s.wrapping_add(payload_len);
+    let recv_rst_seq = if payload_delivered { next_seq } else { seq_s };
+    // Back to sender: src/dst swapped, RST|ACK (0x14), seq = A, ack = S + L
+    let rst_to_sender = build_ipv4_tcp_rst_frame(
+        src_mac, dst_mac, dst_ip, src_ip, dst_port, src_port, ack_a, next_seq, 0x14,
+    );
+    // To receiver: RST (0x04), seq = S + L (if payload forwarded) or S (if response dropped!), ack = 0
+    let rst_to_receiver = build_ipv4_tcp_rst_frame(
+        dst_mac, src_mac, src_ip, dst_ip, src_port, dst_port, recv_rst_seq, 0, 0x04,
+    );
+    Some((rst_to_sender, rst_to_receiver))
+}
+
+/// Returns `true` if `frame` is an IPv4 TCP Ethernet frame carrying non-empty application payload
+/// (i.e., post-handshake data, NOT pure SYN/SYN-ACK/ACK/FIN control segments).
+fn is_ipv4_tcp_with_payload(frame: &[u8]) -> bool {
+    let Some((ihl, proto, total_len, _, _)) = parse_ipv4_l4(frame) else {
+        return false;
+    };
+    if proto != 6 || total_len < ihl + 20 {
+        return false;
+    }
+    let tcp_hdr_len = ((frame[14 + ihl + 12] >> 4) as usize) * 4;
     tcp_hdr_len >= 20 && total_len > ihl.saturating_add(tcp_hdr_len)
 }
 
@@ -877,80 +1146,244 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
             st.stats.frames_dropped_disconnected += 1;
             continue;
         };
-        let (drop_pct, dup_pct, delay_ms) = match st.faults.link_overrides.get(&(src, dst)) {
-            Some(ov) => (
-                ov.drop_pct.min(100),
-                ov.duplicate_pct.min(100),
-                ov.delay_ms.min(MAX_DELAY_MS),
-            ),
-            None => (
-                global_drop_pct.min(100),
-                global_dup_pct.min(100),
-                global_delay_ms.min(MAX_DELAY_MS),
-            ),
+        let mut eff_imp = match st.faults.link_overrides.get(&(src, dst)).copied() {
+            Some(ov) => ov,
+            None => LinkImpairment {
+                drop_pct: global_drop_pct,
+                duplicate_pct: global_dup_pct,
+                delay_ms: global_delay_ms,
+                ..Default::default()
+            },
         };
+        // Optional IPv4 TCP/UDP port filter: skip link impairment if packet doesn't match target port
+        // (ARP and unrelated ports pass through unharmed!).
+        if let Some(want_port) = eff_imp.port_filter {
+            let port_matches = parse_ipv4_l4(&frame)
+                .is_some_and(|(_, _, _, sp, dp)| sp == want_port || dp == want_port);
+            if !port_matches {
+                eff_imp = LinkImpairment::default();
+            }
+        }
+
+        let drop_pct = eff_imp.drop_pct.min(100);
+        let dup_pct = eff_imp.duplicate_pct.min(100);
+        let legacy_delay_ms = eff_imp.delay_ms.min(MAX_DELAY_MS);
+        let base_delay_ms = eff_imp.base_delay_ms.min(MAX_DELAY_MS);
+        let jitter_ms = eff_imp.jitter_ms.min(MAX_DELAY_MS);
+        let burst_loss_pct = eff_imp.burst_loss_pct.min(100);
+        let reorder_pct = eff_imp.reorder_pct.min(100);
+        let rst_pct = eff_imp.rst_after_payload_pct.min(100);
+
+        // 1. Gilbert-Elliott 2-state Markov correlated burst loss.
+        let burst_active = st
+            .burst_drops_remaining
+            .get(&(src, dst))
+            .copied()
+            .unwrap_or(0);
+        if burst_active > 0 {
+            if burst_active == 1 {
+                st.burst_drops_remaining.remove(&(src, dst));
+            } else {
+                st.burst_drops_remaining.insert((src, dst), burst_active - 1);
+            }
+            st.stats.frames_dropped_random += 1;
+            st.stats.gray_frames_affected += 1;
+            st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropBurst);
+            continue;
+        } else if burst_loss_pct > 0 && st.link_rng(src, dst).gen_range(0..100) < burst_loss_pct {
+            let blen = if eff_imp.burst_len_frames == 0 {
+                4
+            } else {
+                eff_imp.burst_len_frames
+            };
+            if blen > 1 {
+                st.burst_drops_remaining.insert((src, dst), blen - 1);
+            }
+            st.stats.frames_dropped_random += 1;
+            st.stats.gray_frames_affected += 1;
+            st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropBurst);
+            continue;
+        }
+
+        // 2. Uniform random drop.
         if drop_pct > 0 && st.link_rng(src, dst).gen_range(0..100) < drop_pct {
             st.stats.frames_dropped_random += 1;
             st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropRandom);
             continue;
         }
 
-        let (dup, delay, dup_delay) = {
-            let rng = st.link_rng(src, dst);
-            let dup = dup_pct > 0 && rng.gen_range(0..100) < dup_pct;
-            let delay = if delay_ms > 0 {
-                rng.gen_range(1..=delay_ms)
-            } else {
-                0
-            };
-            // Route duplicates through the same bounded delay pipeline so delay invariants hold.
-            let dup_delay = if dup && delay_ms > 0 {
-                rng.gen_range(1..=delay_ms)
-            } else {
-                0
-            };
-            (dup, delay, dup_delay)
-        };
-
-        let out_seq = st.next_outbound_seq;
-        st.next_outbound_seq += 1;
-        let deliver_at = if delay > 0 {
-            Instant::now().checked_add(Duration::from_millis(delay))
-        } else {
-            None
-        };
-        match sender.try_send(OutboundFrame {
-            deliver_at,
-            seq: out_seq,
-            src,
-            data: frame.clone(),
-        }) {
-            Ok(()) => {
-                if delay > 0 {
-                    st.stats.frames_delayed += 1;
-                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::DelayForward);
-                } else if was_flood {
-                    st.stats.frames_broadcast += 1;
-                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::Broadcast);
-                } else {
-                    st.stats.frames_forwarded += 1;
-                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::Forward);
-                }
-            }
-            Err(TrySendError::Full(_)) => {
-                st.stats.frames_dropped_queue_full += 1;
-                st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropQueueFull);
-            }
-            Err(TrySendError::Closed(_)) => {
-                st.stats.frames_dropped_disconnected += 1;
+        // 3. Optional TCP MSS clamp on IPv4 SYN / SYN-ACK frames (with RFC 1624 incremental checksum).
+        let mut out_frame = frame.clone();
+        if let Some(mss) = eff_imp.mss_clamp {
+            if maybe_clamp_tcp_mss(&mut out_frame, mss) {
+                st.stats.tcp_mss_clamped += 1;
+                st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::MssClamped);
             }
         }
 
-        if dup {
+        let (dup, raw_delay_ms, dup_delay_ms, allow_reorder, inject_rst) = {
+            let rng = st.link_rng(src, dst);
+            let dup = dup_pct > 0 && rng.gen_range(0..100) < dup_pct;
+            let raw_delay = if base_delay_ms > 0 || jitter_ms > 0 {
+                let j = if jitter_ms > 0 {
+                    rng.gen_range(0..=jitter_ms)
+                } else {
+                    0
+                };
+                base_delay_ms.saturating_add(j).min(MAX_DELAY_MS)
+            } else if legacy_delay_ms > 0 {
+                rng.gen_range(1..=legacy_delay_ms)
+            } else {
+                0
+            };
+            let dup_delay = if dup && (base_delay_ms > 0 || jitter_ms > 0 || legacy_delay_ms > 0) {
+                let cap = base_delay_ms.saturating_add(jitter_ms).max(legacy_delay_ms).max(1);
+                rng.gen_range(1..=cap)
+            } else {
+                0
+            };
+            let allow_reorder = reorder_pct > 0 && rng.gen_range(0..100) < reorder_pct;
+            let rst_port_ok = match eff_imp.rst_on_response_port {
+                Some(resp_port) => parse_ipv4_l4(&out_frame)
+                    .is_some_and(|(_, proto, _, sp, _)| proto == 6 && sp == resp_port),
+                None => true,
+            };
+            let inject_rst = rst_pct > 0
+                && rst_port_ok
+                && is_ipv4_tcp_with_payload(&out_frame)
+                && rng.gen_range(0..100) < rst_pct;
+            (dup, raw_delay, dup_delay, allow_reorder, inject_rst)
+        };
+
+        // 4. Compute delivery timestamp combining base+jitter delay, optional token-bucket rate cap,
+        //    and FIFO clamping (`reorder_pct == 0` preserves packet order without spurious TCP dup-ACKs).
+        let now = Instant::now();
+        let mut deliver_at = if raw_delay_ms > 0 {
+            now.checked_add(Duration::from_millis(raw_delay_ms))
+        } else {
+            None
+        };
+        let mut gray_hit = base_delay_ms > 0 || jitter_ms > 0;
+
+        if eff_imp.rate_kbps > 0 {
+            let bits = (out_frame.len() as u64).saturating_mul(8);
+            let tx_us = bits.saturating_mul(1000).div_ceil(u64::from(eff_imp.rate_kbps));
+            let base_t = st
+                .rate_next_at
+                .get(&(src, dst))
+                .copied()
+                .map(|t| t.max(now))
+                .unwrap_or(now);
+            let done_t = base_t
+                .checked_add(Duration::from_micros(tx_us.min(MAX_DELAY_MS * 1000)))
+                .unwrap_or(now);
+            st.rate_next_at.insert((src, dst), done_t);
+            deliver_at = Some(match deliver_at {
+                Some(d) => d.max(done_t),
+                None => done_t,
+            });
+            gray_hit = true;
+        }
+
+        if let Some(mut due) = deliver_at {
+            if !allow_reorder {
+                if let Some(&prev_due) = st.last_deliver_at.get(&(src, dst)) {
+                    if due < prev_due {
+                        due = prev_due;
+                    }
+                }
+            }
+            st.last_deliver_at.insert((src, dst), due);
+            deliver_at = Some(due);
+        }
+
+        // When `rst_on_response_port` fires on a server->client response frame, DROP the response
+        // packet so the client sees ECONNRESET instead of HTTP 200 OK, and send RST with seq=S to client
+        // + RST|ACK with seq=A, ack=S+L to server.
+        let drop_for_response_rst = inject_rst && eff_imp.rst_on_response_port.is_some();
+        let mut forwarded_ok = false;
+
+        if !drop_for_response_rst {
+            let out_seq = st.next_outbound_seq;
+            st.next_outbound_seq += 1;
+            match sender.try_send(OutboundFrame {
+                deliver_at,
+                seq: out_seq,
+                src,
+                data: out_frame.clone(),
+            }) {
+                Ok(()) => {
+                    forwarded_ok = true;
+                    if gray_hit {
+                        st.stats.gray_frames_affected += 1;
+                    }
+                    if deliver_at.is_some() {
+                        st.stats.frames_delayed += 1;
+                        st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::DelayForward);
+                    } else if was_flood {
+                        st.stats.frames_broadcast += 1;
+                        st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::Broadcast);
+                    } else {
+                        st.stats.frames_forwarded += 1;
+                        st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::Forward);
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    st.stats.frames_dropped_queue_full += 1;
+                    st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::DropQueueFull);
+                }
+                Err(TrySendError::Closed(_)) => {
+                    st.stats.frames_dropped_disconnected += 1;
+                }
+            }
+        }
+
+        // 5. Optional strict RFC-5961 mid-flight TCP RST pair (seq=S if response dropped, seq=S+L if delivered).
+        if inject_rst {
+            if let Some((rst_to_sender, rst_to_receiver)) =
+                synthesize_rfc5961_rst_pair(&out_frame, forwarded_ok)
+            {
+                let mut sent_any = false;
+                let rst_seq_r = st.next_outbound_seq;
+                st.next_outbound_seq += 1;
+                if sender
+                    .try_send(OutboundFrame {
+                        deliver_at,
+                        seq: rst_seq_r,
+                        src,
+                        data: rst_to_receiver,
+                    })
+                    .is_ok()
+                {
+                    sent_any = true;
+                }
+                if let Some(back_sender) = st.senders.get(&src).cloned() {
+                    let rst_seq_s = st.next_outbound_seq;
+                    st.next_outbound_seq += 1;
+                    if back_sender
+                        .try_send(OutboundFrame {
+                            deliver_at: None,
+                            seq: rst_seq_s,
+                            src: dst,
+                            data: rst_to_sender,
+                        })
+                        .is_ok()
+                    {
+                        sent_any = true;
+                    }
+                }
+                if sent_any {
+                    st.stats.tcp_rsts_injected += 1;
+                    st.record(src, Some(dst), ethertype, 54, NetAction::TcpRstInjected);
+                }
+            }
+        }
+
+        if dup && !drop_for_response_rst {
             let dup_seq = st.next_outbound_seq;
             st.next_outbound_seq += 1;
-            let dup_at = if dup_delay > 0 {
-                Instant::now().checked_add(Duration::from_millis(dup_delay))
+            let dup_at = if dup_delay_ms > 0 {
+                Instant::now().checked_add(Duration::from_millis(dup_delay_ms))
             } else {
                 None
             };
@@ -958,15 +1391,15 @@ fn route_frame(src: NodeId, frame: Vec<u8>, state: &Arc<Mutex<SwitchState>>) {
                 deliver_at: dup_at,
                 seq: dup_seq,
                 src,
-                data: frame.clone(),
+                data: out_frame.clone(),
             }) {
                 Ok(()) => {
                     st.stats.frames_duplicated += 1;
-                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::Duplicate);
+                    st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::Duplicate);
                 }
                 Err(TrySendError::Full(_)) => {
                     st.stats.frames_dropped_queue_full += 1;
-                    st.record(src, Some(dst), ethertype, frame.len(), NetAction::DropQueueFull);
+                    st.record(src, Some(dst), ethertype, out_frame.len(), NetAction::DropQueueFull);
                 }
                 Err(TrySendError::Closed(_)) => {
                     st.stats.frames_dropped_disconnected += 1;
@@ -1204,6 +1637,159 @@ mod tests {
         assert_eq!(stats.frames_dropped_random, 0);
         assert!(stats.frames_dropped_disconnected >= 1);
 
+        sw.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_mss_clamp_preserves_rfc1624_checksum_and_rfc5961_rst_seq_numbers_match_exact() {
+        // Build an IPv4 (IHL=24 w/ 4B IP options!) + TCP SYN (24B w/ MSS=1460) Ethernet frame.
+        let mut syn = vec![0u8; 14 + 24 + 24];
+        syn[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x77, 0x00, 0x02]);
+        syn[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x77, 0x00, 0x01]);
+        syn[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        syn[14] = 0x46; // IPv4, IHL = 6 (24B!)
+        syn[16..18].copy_from_slice(&(48u16).to_be_bytes()); // total_len = 24 + 24
+        syn[23] = 6; // TCP
+        syn[26..30].copy_from_slice(&[10, 77, 0, 1]);
+        syn[30..34].copy_from_slice(&[10, 77, 0, 2]);
+        // TCP at offset 14 + 24 = 38
+        let t = 38;
+        syn[t..t + 2].copy_from_slice(&45000u16.to_be_bytes());
+        syn[t + 2..t + 4].copy_from_slice(&2380u16.to_be_bytes());
+        syn[t + 12] = 0x60; // data offset = 6 (24B)
+        syn[t + 13] = 0x02; // SYN
+        // MSS option: kind=2, len=4, val=1460
+        syn[t + 20] = 2;
+        syn[t + 21] = 4;
+        syn[t + 22..t + 24].copy_from_slice(&1460u16.to_be_bytes());
+        // Compute initial TCP checksum
+        let mut pseudo = vec![0u8; 12 + 24];
+        pseudo[0..4].copy_from_slice(&[10, 77, 0, 1]);
+        pseudo[4..8].copy_from_slice(&[10, 77, 0, 2]);
+        pseudo[9] = 6;
+        pseudo[10..12].copy_from_slice(&24u16.to_be_bytes());
+        pseudo[12..36].copy_from_slice(&syn[t..t + 24]);
+        let orig_csum = internet_checksum(&pseudo);
+        syn[t + 16..t + 18].copy_from_slice(&orig_csum.to_be_bytes());
+
+        // Clamp to 64 -> must clamp at TCP_MIN_MSS (88)!
+        assert!(maybe_clamp_tcp_mss(&mut syn, 64));
+        assert_eq!(u16::from_be_bytes([syn[t + 22], syn[t + 23]]), 88);
+
+        // Verify RFC 1624 updated checksum matches full recomputation from scratch!
+        let updated_csum = u16::from_be_bytes([syn[t + 16], syn[t + 17]]);
+        let mut verify_tcp = syn[t..t + 24].to_vec();
+        verify_tcp[16] = 0;
+        verify_tcp[17] = 0;
+        pseudo[12..36].copy_from_slice(&verify_tcp);
+        assert_eq!(updated_csum, internet_checksum(&pseudo));
+
+        // Verify variable-IHL port_filter parsing!
+        let parsed = parse_ipv4_l4(&syn).unwrap();
+        assert_eq!(parsed, (24, 6, 48, 45000, 2380));
+
+        // Build a TCP payload frame (S=1000, A=5000, payload L=12) and check RFC 5961 RST pair!
+        let mut data_f = vec![0u8; 14 + 20 + 20 + 12];
+        data_f[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x77, 0x00, 0x02]);
+        data_f[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x77, 0x00, 0x01]);
+        data_f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        data_f[14] = 0x45;
+        data_f[16..18].copy_from_slice(&(52u16).to_be_bytes());
+        data_f[23] = 6;
+        data_f[26..30].copy_from_slice(&[10, 77, 0, 1]);
+        data_f[30..34].copy_from_slice(&[10, 77, 0, 2]);
+        data_f[34..36].copy_from_slice(&8080u16.to_be_bytes());
+        data_f[36..38].copy_from_slice(&50000u16.to_be_bytes());
+        data_f[38..42].copy_from_slice(&1000u32.to_be_bytes()); // S
+        data_f[42..46].copy_from_slice(&5000u32.to_be_bytes()); // A
+        data_f[46] = 0x50;
+        data_f[47] = 0x18; // PSH|ACK
+        let (rst_s, rst_r) = synthesize_rfc5961_rst_pair(&data_f, true).unwrap();
+        assert_eq!(rst_s.len(), 54);
+        assert_eq!(rst_r.len(), 54);
+        // Back to sender: seq == A (5000), ack == S + L (1012), flags == RST|ACK (0x14)
+        assert_eq!(u32::from_be_bytes(rst_s[38..42].try_into().unwrap()), 5000);
+        assert_eq!(u32::from_be_bytes(rst_s[42..46].try_into().unwrap()), 1012);
+        assert_eq!(rst_s[47], 0x14);
+        // To receiver (after payload delivery): seq == S + L (1012), flags == RST (0x04)
+        assert_eq!(u32::from_be_bytes(rst_r[38..42].try_into().unwrap()), 1012);
+        assert_eq!(rst_r[47], 0x04);
+
+        // When response frame is DROPPED (`rst_on_response_port`), receiver RST must use seq == S (1000)!
+        let (rst_s2, rst_r2) = synthesize_rfc5961_rst_pair(&data_f, false).unwrap();
+        assert_eq!(u32::from_be_bytes(rst_s2[38..42].try_into().unwrap()), 5000);
+        assert_eq!(u32::from_be_bytes(rst_s2[42..46].try_into().unwrap()), 1012);
+        assert_eq!(u32::from_be_bytes(rst_r2[38..42].try_into().unwrap()), 1000);
+        assert_eq!(rst_r2[47], 0x04);
+    }
+
+    #[tokio::test]
+    async fn rst_on_response_port_drops_response_and_injects_exact_rst_pair() -> Result<()> {
+        let tmp = unique_tmp_dir("rst-resp");
+        let sw = NetSwitchHandle::start(NetSwitchConfig {
+            nodes: vec![1, 2],
+            socket_dir: tmp.clone(),
+            seed: 7,
+        })
+        .await?;
+        let mut s1 = UnixStream::connect(sw.socket_path(1).unwrap()).await?;
+        let mut s2 = UnixStream::connect(sw.socket_path(2).unwrap()).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let m1 = NetSwitchHandle::mac_for_node(1);
+        let m2 = NetSwitchHandle::mac_for_node(2);
+        // Learn MACs first with a tiny non-TCP frame.
+        write_qemu_frame(&mut s2, &make_eth_frame(m1, m2, 0x0806, b"arp")).await?;
+        let _ = timeout(Duration::from_secs(2), read_qemu_frame(&mut s1)).await??;
+
+        // Arm rst_on_response_port=8080 (100%) on link 1 -> 2.
+        sw.set_link_impairment(
+            1,
+            2,
+            LinkImpairment {
+                rst_after_payload_pct: 100,
+                rst_on_response_port: Some(8080),
+                ..Default::default()
+            },
+        );
+
+        let mut resp = vec![0u8; 14 + 20 + 20 + 12];
+        resp[0..6].copy_from_slice(&m2);
+        resp[6..12].copy_from_slice(&m1);
+        resp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        resp[14] = 0x45;
+        resp[16..18].copy_from_slice(&(52u16).to_be_bytes());
+        resp[23] = 6;
+        resp[26..30].copy_from_slice(&[10, 77, 0, 1]);
+        resp[30..34].copy_from_slice(&[10, 77, 0, 2]);
+        resp[34..36].copy_from_slice(&8080u16.to_be_bytes());
+        resp[36..38].copy_from_slice(&50000u16.to_be_bytes());
+        resp[38..42].copy_from_slice(&2000u32.to_be_bytes()); // S
+        resp[42..46].copy_from_slice(&7000u32.to_be_bytes()); // A
+        resp[46] = 0x50;
+        resp[47] = 0x18;
+        write_qemu_frame(&mut s1, &resp).await?;
+
+        // Receiver (node 2) MUST receive ONLY the 54B RST (seq=2000), NOT the 66B HTTP 200 payload!
+        let got_r = timeout(Duration::from_secs(2), read_qemu_frame(&mut s2))
+            .await??
+            .unwrap();
+        assert_eq!(got_r.len(), 54);
+        assert_eq!(got_r[47], 0x04);
+        assert_eq!(u32::from_be_bytes(got_r[38..42].try_into().unwrap()), 2000);
+
+        // Sender (node 1) receives RST|ACK (seq=7000, ack=2012).
+        let got_s = timeout(Duration::from_secs(2), read_qemu_frame(&mut s1))
+            .await??
+            .unwrap();
+        assert_eq!(got_s.len(), 54);
+        assert_eq!(got_s[47], 0x14);
+        assert_eq!(u32::from_be_bytes(got_s[38..42].try_into().unwrap()), 7000);
+        assert_eq!(u32::from_be_bytes(got_s[42..46].try_into().unwrap()), 2012);
+
+        assert_eq!(sw.stats().tcp_rsts_injected, 1);
         sw.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())

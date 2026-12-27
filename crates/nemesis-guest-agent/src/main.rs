@@ -1,7 +1,10 @@
+mod cgroup;
 mod client_ops;
 mod container;
+mod coverage;
 mod http_client;
 mod mock_server;
+mod props;
 
 use nemesis_protocol::{
     CmdStreamEventKind, CommandExecTarget, CorruptFileEntry, DuckdbVerifyResult, FileExtent,
@@ -36,13 +39,27 @@ const MAX_CMD_EFFECTS_BYTES: usize = 512 * 1024;
 static RUN_CMD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn spawn_in_new_pgroup(cmd: &mut Command) -> io::Result<Child> {
-    // SAFETY: setpgid(0, 0) is async-signal-safe and isolates child + any grandchild daemons
-    // into their own process group so teardown kills the entire tree cleanly.
+    spawn_in_new_pgroup_in_cgroup(cmd, None)
+}
+
+fn spawn_in_new_pgroup_in_cgroup(cmd: &mut Command, cgroup_dir: Option<&Path>) -> io::Result<Child> {
+    let procs_cstr: Option<Vec<u8>> = cgroup_dir.map(|d| {
+        let mut b = d.join("cgroup.procs").to_string_lossy().into_owned().into_bytes();
+        b.push(0);
+        b
+    });
+    // SAFETY: setpgid(0, 0) and raw open/write/close on cgroup.procs and /proc/self/oom_score_adj
+    // are async-signal-safe. Enters target cgroup BEFORE execve() so 100% of target pages are
+    // charged to target memcg, and resets `oom_score_adj` from guest-agent's `-1000` back to `0`.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
+            if let Some(ref p) = procs_cstr {
+                cgroup::enter_self_cgroup_raw(p);
+            }
+            cgroup::set_self_oom_score_adj_raw(b"0\n");
             Ok(())
         });
     }
@@ -2571,6 +2588,7 @@ struct PersistentPackAdapter {
     stderr: ChildStderr,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
+    cgroup_dir: Option<PathBuf>,
     timeout: Duration,
     exited: bool,
 }
@@ -2591,6 +2609,8 @@ impl PersistentPackAdapter {
             .args(["--config", config_json])
             .env("NEMESIS_DATA", data_dir)
             .env("NEMESIS_TOOLS", "/mnt/tools")
+            .env("NEMESIS_ASSERTIONS_FILE", props::PROPS_FILE_PATH)
+            .env("NEMESIS_COV_SHM", coverage::COV_SHM_PATH)
             .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2601,8 +2621,16 @@ impl PersistentPackAdapter {
             cmd.env_remove("NEMESIS_DATA2");
         }
         client_ops::apply_node_env(&mut cmd, node_id);
-        let mut child = spawn_in_new_pgroup(&mut cmd)
-            .map_err(|e| format!("failed to spawn adapter {}: {e}", bin.display()))?;
+        let cgroup_dir = cgroup::ensure_target_cgroup("pack").ok();
+        let mut child = match spawn_in_new_pgroup_in_cgroup(&mut cmd, cgroup_dir.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(cg) = &cgroup_dir {
+                    cgroup::remove_target_cgroup(cg);
+                }
+                return Err(format!("failed to spawn adapter {}: {e}", bin.display()));
+            }
+        };
 
         let stdin = child.stdin.take().ok_or("missing adapter stdin")?;
         let stdout = child.stdout.take().ok_or("missing adapter stdout")?;
@@ -2612,6 +2640,9 @@ impl PersistentPackAdapter {
             .and_then(|()| set_nonblocking(stderr.as_raw_fd()))
         {
             let _ = kill_pgroup_and_reap(&mut child);
+            if let Some(cg) = &cgroup_dir {
+                cgroup::remove_target_cgroup(cg);
+            }
             return Err(e);
         }
 
@@ -2622,6 +2653,7 @@ impl PersistentPackAdapter {
             stderr,
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
+            cgroup_dir,
             timeout,
             exited: false,
         };
@@ -2828,6 +2860,9 @@ impl PersistentPackAdapter {
             }
         }
         let _ = reap_with_deadline(&mut self.child, Duration::from_millis(500));
+        if let Some(cg) = self.cgroup_dir.take() {
+            cgroup::remove_target_cgroup(&cg);
+        }
         self.exited = true;
     }
 }
@@ -3012,6 +3047,7 @@ fn handle_pack_verify(
 
 struct AgentArgs {
     ctl: PathBuf,
+    props: Option<PathBuf>,
     data: PathBuf,
     block_name: String,
     block_name2: Option<String>,
@@ -3029,6 +3065,7 @@ struct AgentArgs {
 fn parse_args() -> AgentArgs {
     let mut out = AgentArgs {
         ctl: PathBuf::from("/dev/vport0p1"),
+        props: None,
         data: PathBuf::from("/mnt/data"),
         block_name: "vda".to_string(),
         block_name2: None,
@@ -3049,6 +3086,10 @@ fn parse_args() -> AgentArgs {
         match args[i].as_str() {
             "--ctl" if i + 1 < args.len() => {
                 out.ctl = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--props" if i + 1 < args.len() => {
+                out.props = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--data" if i + 1 < args.len() => {
@@ -3156,6 +3197,7 @@ fn run_agent() -> i32 {
     let start = Instant::now();
     let cfg = parse_args();
     let ctl_path = cfg.ctl;
+    let props_path = cfg.props;
     let data_dir = cfg.data;
     let block_name = cfg.block_name;
     let block_name2 = cfg.block_name2;
@@ -3168,6 +3210,11 @@ fn run_agent() -> i32 {
     let mount_err = cfg.mount_err;
     let child_timeout = Duration::from_millis(cfg.rpc_timeout_ms);
     let container_disks = cfg.container_disks;
+
+    let mut props_fwd = props::PropsForwarder::start(props_path);
+    coverage::ensure_cov_shm_file();
+    let cgroup2_ready = cgroup::cgroup2_ready();
+    let psi_enabled = cgroup::psi_enabled();
 
     let ctl_read = match OpenOptions::new().read(true).write(true).open(&ctl_path) {
         Ok(f) => f,
@@ -3217,6 +3264,9 @@ fn run_agent() -> i32 {
             sqlite_version: read_cmd_version(SQLITE_BIN),
             duckdb_version: read_cmd_version(DUCKDB_BIN),
             container_disks: container_disks.clone(),
+            cgroup2_ready,
+            props_port_ready: props_fwd.is_port_ready(),
+            psi_enabled,
             uptime_ms: start.elapsed().as_millis() as u64,
         }),
     };
@@ -3894,6 +3944,7 @@ fn run_agent() -> i32 {
                 }
             }
             GuestRequest::ServiceStart {
+                name,
                 program,
                 args,
                 env,
@@ -3910,6 +3961,7 @@ fn run_agent() -> i32 {
                     cleanup_enospc_filler_if_present(&data_dir);
                     let ready_to = Duration::from_millis(ready_timeout_ms.clamp(500, 60_000));
                     match client_ops::ManagedService::start(
+                        name.as_deref(),
                         &program,
                         &args,
                         &env,
@@ -3977,6 +4029,7 @@ fn run_agent() -> i32 {
                 }
             }
             GuestRequest::ServiceStop => {
+                cgroup::reset_all_targets();
                 let stopped = services.len() + containers.len();
                 for mut svc in services.drain(..).rev() {
                     svc.stop_graceful();
@@ -4201,7 +4254,44 @@ fn run_agent() -> i32 {
                 let stopped = mock_mgr.stop();
                 GuestResponse::MockStopped { ok: true, stopped }
             }
+            GuestRequest::ClockSet {
+                unix_sec,
+                unix_nsec,
+            } => handle_clock_set(unix_sec, unix_nsec),
+            GuestRequest::ClockStep { delta_ms } => handle_clock_step(delta_ms),
+            GuestRequest::ProcessFreeze {
+                target,
+                frozen,
+                max_duration_ms,
+            } => cgroup::handle_process_freeze(target.as_deref(), frozen, max_duration_ms),
+            GuestRequest::CpuThrottle {
+                target,
+                quota_pct,
+                period_us,
+            } => cgroup::handle_cpu_throttle(target.as_deref(), quota_pct, period_us),
+            GuestRequest::MemoryLimit {
+                target,
+                high_bytes,
+                max_bytes,
+                relative_unreclaimable_pct,
+                headroom_bytes,
+                oom_group,
+                clear,
+            } => cgroup::handle_memory_limit(
+                target.as_deref(),
+                high_bytes,
+                max_bytes,
+                relative_unreclaimable_pct,
+                headroom_bytes,
+                oom_group,
+                clear,
+            ),
+            GuestRequest::MemoryStats { target } => cgroup::handle_memory_stats(target.as_deref()),
+            GuestRequest::DrainProperties { reset } => props_fwd.drain(reset),
+            GuestRequest::ReadCoverage { reset } => coverage::handle_read_coverage(reset),
             GuestRequest::Shutdown => {
+                cgroup::reset_all_targets();
+                props_fwd.stop();
                 let _ = mock_mgr.stop();
                 if let Some(mut old) = sqlite_sess.take() {
                     old.close_graceful(true);
@@ -4251,9 +4341,92 @@ fn run_agent() -> i32 {
     }
 
     // Ensure all child sessions, services, mock servers, and client pool workers tear down cleanly even on EOF/error.
+    cgroup::reset_all_targets();
+    props_fwd.stop();
     let _ = mock_mgr.stop();
     client_pool.shutdown_all(true);
     if clean_shutdown { 0 } else { 1 }
+}
+
+const MIN_CLOCK_UNIX_SEC: i64 = 946_684_800; // 2000-01-01T00:00:00Z
+const MAX_CLOCK_UNIX_SEC: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+
+fn read_realtime_ns() -> Result<i64, String> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
+        return Err(format!("clock_gettime(CLOCK_REALTIME) failed: {}", io::Error::last_os_error()));
+    }
+    Ok((ts.tv_sec as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as i64))
+}
+
+fn handle_clock_set(unix_sec: i64, unix_nsec: u32) -> GuestResponse {
+    let pre_unix_ns = match read_realtime_ns() {
+        Ok(v) => v,
+        Err(error) => return GuestResponse::Error { ok: false, error },
+    };
+    let clamped_sec = unix_sec.clamp(MIN_CLOCK_UNIX_SEC, MAX_CLOCK_UNIX_SEC);
+    let clamped_nsec = unix_nsec.min(999_999_999);
+    let target = libc::timespec {
+        tv_sec: clamped_sec as _,
+        tv_nsec: clamped_nsec as libc::c_long,
+    };
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &target) } != 0 {
+        return GuestResponse::Error {
+            ok: false,
+            error: format!(
+                "clock_settime(CLOCK_REALTIME) failed: {}",
+                io::Error::last_os_error()
+            ),
+        };
+    }
+    let post_unix_ns = read_realtime_ns().unwrap_or(
+        clamped_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(clamped_nsec as i64),
+    );
+    GuestResponse::ClockState {
+        ok: true,
+        pre_unix_ns,
+        post_unix_ns,
+    }
+}
+
+fn handle_clock_step(delta_ms: i64) -> GuestResponse {
+    let pre_unix_ns = match read_realtime_ns() {
+        Ok(v) => v,
+        Err(error) => return GuestResponse::Error { ok: false, error },
+    };
+    let delta_ns = (delta_ms as i128).saturating_mul(1_000_000);
+    let target_ns = (pre_unix_ns as i128).saturating_add(delta_ns);
+    let min_ns = (MIN_CLOCK_UNIX_SEC as i128) * 1_000_000_000;
+    let max_ns = (MAX_CLOCK_UNIX_SEC as i128) * 1_000_000_000;
+    let clamped_ns = target_ns.clamp(min_ns, max_ns);
+    let sec = (clamped_ns / 1_000_000_000) as i64;
+    let nsec = (clamped_ns % 1_000_000_000) as u32;
+    let target = libc::timespec {
+        tv_sec: sec as _,
+        tv_nsec: nsec as libc::c_long,
+    };
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &target) } != 0 {
+        return GuestResponse::Error {
+            ok: false,
+            error: format!(
+                "clock_settime(CLOCK_REALTIME) step failed: {}",
+                io::Error::last_os_error()
+            ),
+        };
+    }
+    let post_unix_ns = read_realtime_ns().unwrap_or(clamped_ns as i64);
+    GuestResponse::ClockState {
+        ok: true,
+        pre_unix_ns,
+        post_unix_ns,
+    }
 }
 
 struct CtlLineReader {
@@ -4515,6 +4688,8 @@ fn handle_run_command(
 
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..])
+                .env("NEMESIS_ASSERTIONS_FILE", props::PROPS_FILE_PATH)
+                .env("NEMESIS_COV_SHM", coverage::COV_SHM_PATH)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if stream_markers {

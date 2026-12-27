@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
 use nemesis_oracle::{
     compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, FsType, HttpEndpointsSpec,
-    HttpFaultsSpec, HttpSidecarSpec, HttpWebhookWorkloadSpec,
+    HttpFaultsSpec, HttpSidecarSpec, HttpStatefulFuzzSpec, HttpWebhookWorkloadSpec,
+    MultiverseConfig, PropertyConfig,
 };
 use nemesis_vm::{MockCallMatcher, MockFaultSpec, MockRuleSpec, MockServerSpec};
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,12 @@ pub struct NemesisToml {
     pub faults: HttpFaultsSpec,
     #[serde(default)]
     pub oracle: TomlOracle,
+    /// Antithesis-style `always` / `sometimes` / `reachable` property expectations (`[properties]`).
+    #[serde(default)]
+    pub properties: PropertyConfig,
+    /// Depth-1 Golden VM RAM Snapshot & CoW Multiverse exploration settings (`[multiverse]`).
+    #[serde(default)]
+    pub multiverse: MultiverseConfig,
     #[serde(default)]
     pub regressions: Vec<String>,
 }
@@ -290,8 +297,36 @@ pub fn parse_mock_fault_spec(raw: &str) -> Result<MockFaultSpec> {
         }
         return Ok(MockFaultSpec::SseDropAfterChunk { chunk });
     }
+    if let Some(rest) = s.strip_prefix("drip_bytes:") {
+        let (chunk_s, delay_s) = rest
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid drip_bytes fault {raw:?} (expected drip_bytes:CHUNK:DELAY_MS)"))?;
+        let chunk_bytes: usize = chunk_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid drip_bytes chunk_bytes in {raw:?}"))?;
+        let delay_ms: u64 = delay_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid drip_bytes delay_ms in {raw:?}"))?;
+        if chunk_bytes == 0 {
+            bail!("drip_bytes chunk_bytes must be >= 1 (got {raw:?})");
+        }
+        return Ok(MockFaultSpec::DripBytes {
+            chunk_bytes,
+            delay_ms,
+        });
+    }
+    if let Some(rest) = s.strip_prefix("half_close_after_bytes:") {
+        let bytes: usize = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid mock fault {raw:?}"))?;
+        return Ok(MockFaultSpec::HalfCloseAfterBytes { bytes });
+    }
     bail!(
-        "unsupported mock rule fault {raw:?} (expected none|status:C|delay_ms:M|timeout_hang|reset_before_headers|drop_after_bytes:N|sse_drop_after_chunk:N)"
+        "unsupported mock rule fault {raw:?} (expected none|status:C|delay_ms:M|timeout_hang|reset_before_headers|drop_after_bytes:N|sse_drop_after_chunk:N|drip_bytes:CHUNK:DELAY_MS|half_close_after_bytes:N)"
     )
 }
 
@@ -532,6 +567,9 @@ pub struct TomlWorkload {
     /// Optional zero-hardcoded Bring-Your-Own workload & verifier (`[workload.byo]`).
     #[serde(default)]
     pub byo: Option<ByoWorkloadSpec>,
+    /// Optional built-in concurrent `@http-stateful` / S3 ETag CAS fuzzer (`[workload.fuzz]`).
+    #[serde(default)]
+    pub fuzz: Option<HttpStatefulFuzzSpec>,
 }
 
 fn default_accounts() -> Vec<String> {
@@ -560,6 +598,7 @@ impl Default for TomlWorkload {
             http: HttpEndpointsSpec::default(),
             webhook: None,
             byo: None,
+            fuzz: None,
         }
     }
 }
@@ -670,7 +709,7 @@ impl NemesisToml {
                 "fs": t.fs,
             })
         });
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "service": svc_inv,
             "target": target_inv,
             "workload": &self.workload,
@@ -678,6 +717,13 @@ impl NemesisToml {
             "faults": &self.faults,
             "oracle": &self.oracle,
         });
+        if !self.properties.expect.is_empty()
+            || self.properties.on_unmet_sometimes != nemesis_oracle::PropertySeverity::Inconclusive
+        {
+            if let Some(map) = canonical.as_object_mut() {
+                map.insert("properties".to_string(), serde_json::to_value(&self.properties)?);
+            }
+        }
         let bytes = serde_json::to_vec(&canonical)?;
         let digest = Sha256::digest(&bytes);
         let mut hex = String::with_capacity(64);

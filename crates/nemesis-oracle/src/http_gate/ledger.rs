@@ -20,6 +20,9 @@ pub(super) async fn run_http_service_gate_inner(
     if let Some(byo) = &cfg.byo {
         return run_byo_gate(assets, base_disk, cfg, byo, replay_target).await;
     }
+    if let Some(fuzz) = &cfg.fuzz {
+        return run_http_fuzz_gate(assets, base_disk, cfg, fuzz, replay_target).await;
+    }
     if let Some(wh) = &cfg.webhook {
         return run_webhook_http_gate(assets, base_disk, cfg, wh, replay_target).await;
     }
@@ -80,11 +83,13 @@ pub(super) async fn run_http_service_gate_inner(
     )
     .await?;
 
-    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel);
+    let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel)
+        .enable_props_stream(&srv_dir);
     srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
+    srv_vm_cfg.rtc_base = cfg.faults.rtc_base.clone();
     if let Some(s) = sw.as_ref() {
         srv_vm_cfg.net = Some(VmNetConfig {
             node_id: 1,
@@ -169,6 +174,8 @@ pub(super) async fn run_http_service_gate_inner(
     let mut data_has_reg_files = true;
     let mut live_violations = Vec::new();
     let mut live_budget_exceeded = false;
+    let redactor = build_service_redactor(&cfg.service);
+    let mut v05_ev = HttpV05Evidence::new(&cfg.properties);
 
     let live_res: Result<()> = async {
         stamp_http_marker(
@@ -225,6 +232,7 @@ pub(super) async fn run_http_service_gate_inner(
         let tx_url = format!("{base_url}{tx_path}");
         let mut attempt_seq = 1u64;
 
+        let chaos_midpoint = transfers.len() / 2;
         for (idx, pt) in transfers.iter().enumerate() {
             let _ = eio_target_idx;
             stamp_http_marker(
@@ -235,6 +243,15 @@ pub(super) async fn run_http_service_gate_inner(
                 MarkerFence::QuiesceInflight,
             )
             .await;
+            if idx == chaos_midpoint && cfg.faults.has_live_non_storage_chaos() {
+                inject_http_v05_live_chaos(
+                    &mut srv_vm,
+                    &cfg.faults,
+                    !cfg.service.oneshot,
+                    &mut v05_ev,
+                )
+                .await?;
+            }
 
             let body = render_template(
                 &cfg.workload.http.transfer_body,
@@ -465,6 +482,8 @@ pub(super) async fn run_http_service_gate_inner(
             op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
 
+        clear_http_v05_live_chaos(&mut srv_vm, &cfg.faults, !cfg.service.oneshot, &mut v05_ev).await;
+        drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         stamp_http_marker(
             &mut srv_vm,
             &srv_nbd,
@@ -540,6 +559,7 @@ pub(super) async fn run_http_service_gate_inner(
     .await;
 
     // ALWAYS freeze NBD, SIGKILL VMs, and shut down switch cleanly (even on live_res Err!).
+    v05_ev.nbd_delays_injected = srv_nbd.delays_injected();
     srv_nbd.freeze();
     if let Some(cv) = client_vm_opt.take() {
         let _ = cv.kill_hard().await;
@@ -550,10 +570,18 @@ pub(super) async fn run_http_service_gate_inner(
     let _ = srv_vm.kill_hard().await;
     let srv_store_res = srv_nbd.shutdown().await;
     if let Some(sw_h) = sw {
+        let sw_stats = sw_h.stats();
+        v05_ev.net_gray_frames_affected = sw_stats.gray_frames_affected;
+        v05_ev.tcp_mss_clamped = sw_stats.tcp_mss_clamped;
+        v05_ev.tcp_rsts_injected = sw_stats.tcp_rsts_injected;
         sw_h.shutdown().await;
     }
     live_res?;
     let srv_store = srv_store_res?;
+
+    let prop_eval = v05_ev.properties.evaluate(true, cfg.strict_properties);
+    live_violations.extend(prop_eval.violations);
+    v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
     let live_committed = attempts
         .iter()
@@ -564,7 +592,9 @@ pub(super) async fn run_http_service_gate_inner(
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
     let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);
-    let live_faults_expected = effective_fault_schedule.is_some();
+    let live_faults_expected = effective_fault_schedule
+        .as_ref()
+        .is_some_and(schedule_has_error_faults);
     let live_faults_injected = srv_store.metrics().faults_injected;
     let first_fault_op_seq = srv_store.first_fault_op_seq();
     if !live_violations.is_empty() {
@@ -595,6 +625,7 @@ pub(super) async fn run_http_service_gate_inner(
             live_faults_expected,
             live_faults_injected,
             None,
+            &v05_ev,
             replay_target,
             start,
         );
@@ -635,6 +666,7 @@ pub(super) async fn run_http_service_gate_inner(
                 "MisconfiguredDataMount: service committed {live_committed} transfers but wrote 0 sectors to the NBD {} data disk (ensure DB/state path is listed in `data_mounts`)",
                 cfg.fs_type.as_str()
             )),
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -671,6 +703,7 @@ pub(super) async fn run_http_service_gate_inner(
             0,
             live_budget_exceeded,
             explicit,
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -763,6 +796,7 @@ pub(super) async fn run_http_service_gate_inner(
             Some(format!(
                 "anchored causal window captured {anchored_window_captured} barriers (exceeds --max-window-barriers); refusing to subsample verify-fix"
             )),
+            &v05_ev,
             replay_target,
             start,
         ));
@@ -1100,6 +1134,7 @@ pub(super) async fn run_http_service_gate_inner(
             live_faults_expected,
             live_faults_injected,
             fiemap_attr,
+            &v05_ev,
             replay_target,
             start,
         );
@@ -1161,6 +1196,7 @@ pub(super) async fn run_http_service_gate_inner(
         selected_indices.len(),
         any_budget_exceeded,
         explicit_inconclusive,
+        &v05_ev,
         replay_target,
         start,
     ))
@@ -1465,6 +1501,7 @@ pub(super) fn finalize_http_non_failure(
     anchored_window_evaluated: usize,
     oracle_budget_exceeded: bool,
     explicit_inconclusive: Option<String>,
+    v05_ev: &HttpV05Evidence,
     replay_target: Option<&HttpReplayTarget>,
     start: Instant,
 ) -> HttpGateReport {
@@ -1479,7 +1516,7 @@ pub(super) fn finalize_http_non_failure(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    let cov = CoverageProof {
+    let mut cov = CoverageProof {
         ops_attempted: live_attempted as u64,
         ops_committed: live_committed as u64,
         nbd_writes_workload: nbd_writes_delta,
@@ -1510,7 +1547,7 @@ pub(super) fn finalize_http_non_failure(
         .and_then(|rt| rt.min_committed_ops)
         .unwrap_or(1)
         .max(1);
-    let reqs = CoverageRequirements {
+    let mut reqs = CoverageRequirements {
         min_committed_ops: min_committed,
         require_nbd_writes: live_committed > 0,
         require_crash_states_evaluated: cfg.faults.power_cut && live_committed > 0,
@@ -1523,6 +1560,13 @@ pub(super) fn finalize_http_non_failure(
         accel_parity: None,
         ..Default::default()
     };
+    v05_ev.apply_to_coverage(
+        &cfg.faults,
+        cfg.strict_properties,
+        replay_target,
+        &mut cov,
+        &mut reqs,
+    );
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
         cfg.accel,
@@ -1597,6 +1641,7 @@ pub(super) fn finalize_http_failure(
     faults_expected: bool,
     faults_injected: u64,
     fiemap_attr: Option<FiemapAttribution>,
+    v05_ev: &HttpV05Evidence,
     replay_target: Option<&HttpReplayTarget>,
     start: Instant,
 ) -> Result<HttpGateReport> {
@@ -1687,8 +1732,10 @@ pub(super) fn finalize_http_failure(
                 .as_ref()
                 .map(|w| redact_webhook_for_seed(w, &redactor)),
             byo: None,
+            fuzz: cfg.fuzz.clone(),
             byo_scripts_sha256: None,
             faults: cfg.faults.clone(),
+            properties: (!cfg.properties.is_default()).then(|| cfg.properties.clone()),
             sqlite_integrity_check: cfg.sqlite_integrity_check.clone(),
             accel: cfg.accel,
             base_disk_sha256: base_disk.sha256().to_string(),
@@ -1787,6 +1834,32 @@ pub(super) fn finalize_http_failure(
             .and_then(|rt| rt.config_sha256.clone())
             .or_else(|| cfg.config_sha256.clone()),
     };
+    let mut cov_fail = CoverageProof {
+        ops_attempted: live_attempted as u64,
+        ops_committed: live_committed as u64,
+        nbd_writes_workload: nbd_writes_delta,
+        barriers_captured,
+        barriers_evaluated: evaluated,
+        barriers_dropped,
+        volatile_bytes_evicted,
+        trace_events_dropped,
+        crash_states_evaluated: evaluated,
+        crash_states_failed: failed.max(1),
+        faults_expected,
+        faults_injected,
+        fiemap_quirk,
+        partial_coverage_note: partial_note,
+        artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
+        ..Default::default()
+    };
+    let mut dummy_reqs = CoverageRequirements::default();
+    v05_ev.apply_to_coverage(
+        &cfg.faults,
+        cfg.strict_properties,
+        replay_target,
+        &mut cov_fail,
+        &mut dummy_reqs,
+    );
     let (tv, _) = TrialVerdict::finalize(
         cfg.service.name.clone(),
         cfg.accel,
@@ -1795,24 +1868,7 @@ pub(super) fn finalize_http_failure(
         Some(phase.to_string()),
         scrubbed_violations.clone(),
         None,
-        CoverageProof {
-            ops_attempted: live_attempted as u64,
-            ops_committed: live_committed as u64,
-            nbd_writes_workload: nbd_writes_delta,
-            barriers_captured,
-            barriers_evaluated: evaluated,
-            barriers_dropped,
-            volatile_bytes_evicted,
-            trace_events_dropped,
-            crash_states_evaluated: evaluated,
-            crash_states_failed: failed.max(1),
-            faults_expected,
-            faults_injected,
-            fiemap_quirk,
-            partial_coverage_note: partial_note,
-            artifact_changed: replay_target.and_then(|rt| rt.artifact_changed),
-            ..Default::default()
-        },
+        cov_fail,
         &CoverageRequirements::default(),
         artifacts,
         None,

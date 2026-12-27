@@ -3,8 +3,8 @@
 
 use crate::{
     kill_pgroup_and_reap, read_nonblocking_capped, reap_with_deadline, set_nonblocking,
-    spawn_in_new_pgroup, take_line, validate_adapter_rel_path, MAX_ONESHOT_OUTPUT_BYTES,
-    MAX_STDERR_BYTES,
+    spawn_in_new_pgroup, spawn_in_new_pgroup_in_cgroup, take_line, validate_adapter_rel_path,
+    MAX_ONESHOT_OUTPUT_BYTES, MAX_STDERR_BYTES,
 };
 use nemesis_protocol::GuestResponse;
 use serde::{Deserialize, Serialize};
@@ -46,16 +46,18 @@ fn resolve_service_program(program: &str) -> Result<PathBuf, String> {
     validate_adapter_rel_path(program)
 }
 
-/// Long-lived managed service binary running in its own process group.
+/// Long-lived managed service binary running in its own process group and isolated target cgroup.
 pub struct ManagedService {
     child: Child,
     stderr_log: PathBuf,
+    cgroup_dir: Option<PathBuf>,
     stopped: bool,
 }
 
 impl ManagedService {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
+        name: Option<&str>,
         program: &str,
         args: &[String],
         env_map: &BTreeMap<String, String>,
@@ -80,6 +82,8 @@ impl ManagedService {
         cmd.args(args)
             .env("NEMESIS_DATA", data_dir)
             .env("NEMESIS_TOOLS", "/mnt/tools")
+            .env("NEMESIS_ASSERTIONS_FILE", crate::props::PROPS_FILE_PATH)
+            .env("NEMESIS_COV_SHM", crate::coverage::COV_SHM_PATH)
             .env("LD_LIBRARY_PATH", "/mnt/tools/lib:/usr/lib:/lib")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file_out))
@@ -94,9 +98,19 @@ impl ManagedService {
             cmd.env(k, v);
         }
 
-        let mut child = match spawn_in_new_pgroup(&mut cmd) {
+        let cg_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("svc-{seq}"));
+        let cgroup_dir = crate::cgroup::ensure_target_cgroup(&cg_name).ok();
+
+        let mut child = match spawn_in_new_pgroup_in_cgroup(&mut cmd, cgroup_dir.as_deref()) {
             Ok(c) => c,
             Err(e) => {
+                if let Some(cg) = &cgroup_dir {
+                    crate::cgroup::remove_target_cgroup(cg);
+                }
                 let _ = std::fs::remove_file(&stderr_log);
                 return Err(format!("failed to spawn service {}: {e}", bin.display()));
             }
@@ -108,6 +122,9 @@ impl ManagedService {
             loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     let _ = kill_pgroup_and_reap(&mut child);
+                    if let Some(cg) = &cgroup_dir {
+                        crate::cgroup::remove_target_cgroup(cg);
+                    }
                     let tail = read_log_tail(&stderr_log);
                     let _ = std::fs::remove_file(&stderr_log);
                     return Err(format!(
@@ -175,6 +192,7 @@ impl ManagedService {
             Self {
                 child,
                 stderr_log,
+                cgroup_dir,
                 stopped: false,
             },
             pid,
@@ -186,6 +204,9 @@ impl ManagedService {
         if self.stopped {
             return;
         }
+        if let Some(cg) = &self.cgroup_dir {
+            crate::cgroup::reset_cgroup(cg);
+        }
         let pid = self.child.id() as libc::pid_t;
         if pid > 0 {
             unsafe {
@@ -193,6 +214,9 @@ impl ManagedService {
             }
         }
         let _ = reap_with_deadline(&mut self.child, Duration::from_millis(800));
+        if let Some(cg) = self.cgroup_dir.take() {
+            crate::cgroup::remove_target_cgroup(&cg);
+        }
         let _ = std::fs::remove_file(&self.stderr_log);
         self.stopped = true;
     }

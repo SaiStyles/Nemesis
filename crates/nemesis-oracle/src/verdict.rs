@@ -108,6 +108,61 @@ pub struct CoverageProof {
     /// Number of mock effect records dropped past the 4096-entry log cap.
     #[serde(default)]
     pub mock_log_dropped: u64,
+    // --- v0.5 (Schema v3) Property Assertions & Live Chaos Coverage ---
+    /// Total declared properties (`[[properties.expect]]` + runtime `catalog` declarations).
+    #[serde(default)]
+    pub properties_declared: usize,
+    /// Number of `always` / `always_or_unreachable` properties that failed at least once.
+    #[serde(default)]
+    pub properties_always_failed: usize,
+    /// Number of declared `always` properties evaluated 0 times across the entire campaign.
+    #[serde(default)]
+    pub properties_always_unevaluated: usize,
+    /// Number of `sometimes` / `reachable` properties satisfied at least once.
+    #[serde(default)]
+    pub properties_sometimes_met: usize,
+    /// Number of `sometimes` properties never satisfied across the aggregate campaign.
+    #[serde(default)]
+    pub properties_sometimes_unmet: usize,
+    /// Number of declared `reachable` properties never reached across the aggregate campaign.
+    #[serde(default)]
+    pub properties_reachable_missed: usize,
+    /// Number of property events dropped due to cap overflow, malformed JSONL, or file truncation.
+    #[serde(default)]
+    pub properties_dropped: u64,
+    /// Identifiers of unmet `sometimes` / `reachable` or unevaluated `always` properties.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_property_ids: Vec<String>,
+    /// Number of wall-clock steps/skews applied inside guests.
+    #[serde(default)]
+    pub clock_steps_applied: u64,
+    /// Number of verified cgroup freezes (`frozen 1`) or QMP vCPU pauses executed.
+    #[serde(default)]
+    pub cpu_freezes_verified: u64,
+    /// Number of cgroup v2 `cpu.max` CPU throttles applied.
+    #[serde(default)]
+    pub cpu_throttles_applied: u64,
+    /// Number of kernel `memory.events` `high` throttle events observed.
+    #[serde(default)]
+    pub memory_high_events: u64,
+    /// Number of kernel `memory.events` `oom_kill` events observed.
+    #[serde(default)]
+    pub memory_oom_kills: u64,
+    /// Number of NBD operations delayed/hung/throttled by slow-disk gray chaos.
+    #[serde(default)]
+    pub nbd_delays_injected: u64,
+    /// Number of Ethernet frames delayed/burst-dropped/rate-limited by `nemesis-net` gray links.
+    #[serde(default)]
+    pub net_gray_frames_affected: u64,
+    /// Number of TCP SYN/SYN-ACK frames rewritten by `mss_clamp`.
+    #[serde(default)]
+    pub tcp_mss_clamped: u64,
+    /// Number of synthetic RFC-5961 mid-flight TCP RSTs injected.
+    #[serde(default)]
+    pub tcp_rsts_injected: u64,
+    /// Number of independent live-chaos verification attempts executed (`verify-fix` anti-flake).
+    #[serde(default)]
+    pub live_verify_attempts: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,6 +191,27 @@ pub struct CoverageRequirements {
     pub require_mock_faults_fired: bool,
     /// Optional `(seed_accel, replay_accel, phase_label)` parity check refusing silent KVM↔TCG downgrades.
     pub accel_parity: Option<(VmAccel, VmAccel, String)>,
+    // --- v0.5 (Schema v3) Property & Live Chaos Soundness Gates ---
+    /// Aggregate-campaign gate: refuse `Pass` if any declared `always` property was evaluated 0 times.
+    pub require_all_always_evaluated: bool,
+    /// Aggregate-campaign gate: refuse `Pass` if any `sometimes` or `reachable` property was never met.
+    pub require_all_sometimes_met: bool,
+    /// Refuse `Pass` if clock chaos was armed but applied 0 times.
+    pub require_clock_chaos_fired: bool,
+    /// Refuse `Pass` if CPU freeze/throttle chaos was armed but verified 0 times.
+    pub require_cpu_chaos_fired: bool,
+    /// Refuse `Pass` if memory soft-pressure was armed but kernel recorded 0 `high` events.
+    pub require_memory_pressure_fired: bool,
+    /// Refuse `Pass` if OOMKill chaos was armed but kernel recorded 0 `oom_kill` events.
+    pub require_memory_oom_fired: bool,
+    /// Refuse `Pass` if slow-disk NBD chaos was armed but delayed 0 ops.
+    pub require_slow_disk_fired: bool,
+    /// Refuse `Pass` if `nemesis-net` gray-link chaos was armed but affected 0 frames.
+    pub require_net_gray_fired: bool,
+    /// Refuse `Pass` if L4 TCP `mss_clamp` / `midflight_rst` was armed but fired 0 times.
+    pub require_tcp_chaos_fired: bool,
+    /// Live-chaos `verify-fix` anti-flake gate: minimum independent live attempts required (`0` = disabled).
+    pub min_live_verify_attempts: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -567,6 +643,74 @@ fn check_preconditions(cov: &CoverageProof, reqs: &CoverageRequirements) -> Opti
         return Some(
             "candidate artifact SHA-256 matches failing seed — refusing flaky PASS".to_string(),
         );
+    }
+    if cov.properties_dropped > 0 {
+        return Some(format!(
+            "PROPERTIES_DROPPED: {} property events were dropped, malformed, or truncated past cap",
+            cov.properties_dropped
+        ));
+    }
+    if reqs.require_all_always_evaluated && cov.properties_always_unevaluated > 0 {
+        return Some(format!(
+            "PROPERTY_NEVER_EVALUATED: {} declared `always` properties were evaluated 0 times ({:?})",
+            cov.properties_always_unevaluated, cov.unmet_property_ids
+        ));
+    }
+    if reqs.require_all_sometimes_met
+        && (cov.properties_sometimes_unmet > 0 || cov.properties_reachable_missed > 0)
+    {
+        return Some(format!(
+            "PROPERTY_SOMETIMES_UNMET: {} `sometimes` and {} `reachable` properties never triggered ({:?})",
+            cov.properties_sometimes_unmet, cov.properties_reachable_missed, cov.unmet_property_ids
+        ));
+    }
+    if reqs.require_clock_chaos_fired && cov.clock_steps_applied == 0 {
+        return Some("CLOCK_CHAOS_UNFIRED: armed clock chaos applied 0 steps".to_string());
+    }
+    if reqs.require_cpu_chaos_fired
+        && cov.cpu_freezes_verified == 0
+        && cov.cpu_throttles_applied == 0
+    {
+        return Some(
+            "CPU_CHAOS_UNFIRED: armed CPU freeze/throttle chaos verified 0 events".to_string(),
+        );
+    }
+    if reqs.require_memory_pressure_fired
+        && cov.memory_high_events == 0
+        && cov.memory_oom_kills == 0
+    {
+        return Some(
+            "MEMORY_PRESSURE_UNFIRED: armed memory pressure recorded 0 kernel high/oom events"
+                .to_string(),
+        );
+    }
+    if reqs.require_memory_oom_fired && cov.memory_oom_kills == 0 {
+        return Some(
+            "MEMORY_OOM_UNFIRED: armed OOMKill chaos recorded 0 kernel oom_kill events".to_string(),
+        );
+    }
+    if reqs.require_slow_disk_fired && cov.nbd_delays_injected == 0 {
+        return Some(
+            "SLOW_DISK_UNFIRED: armed NBD slow-disk/hang/throttle chaos delayed 0 ops".to_string(),
+        );
+    }
+    if reqs.require_net_gray_fired && cov.net_gray_frames_affected == 0 {
+        return Some(
+            "NET_GRAY_UNFIRED: armed nemesis-net gray-link chaos affected 0 frames".to_string(),
+        );
+    }
+    if reqs.require_tcp_chaos_fired && cov.tcp_mss_clamped == 0 && cov.tcp_rsts_injected == 0 {
+        return Some(
+            "TCP_CHAOS_UNFIRED: armed L4 TCP mss_clamp/midflight_rst affected 0 packets (single-VM loopback does not traverse nemesis-net)"
+                .to_string(),
+        );
+    }
+    if reqs.min_live_verify_attempts > 1 && cov.live_verify_attempts < reqs.min_live_verify_attempts
+    {
+        return Some(format!(
+            "LIVE_VERIFY_ATTEMPTS_INSUFFICIENT: live non-storage verify-fix ran {}/{} required independent attempts",
+            cov.live_verify_attempts, reqs.min_live_verify_attempts
+        ));
     }
     None
 }

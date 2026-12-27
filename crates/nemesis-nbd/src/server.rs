@@ -1,15 +1,34 @@
 use crate::protocol::*;
-use crate::store::{BlockStore, SECTOR_SIZE};
+use crate::store::{BlockStore, LiveBlockState, SECTOR_SIZE};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+
+/// Action performed when a [`NbdFaultRule`] matches an incoming NBD command.
+/// Delays/hangs/throttles ALWAYS execute BEFORE mutating/flushing `BlockStore` so a sudden
+/// mid-stall power-cut can never leak durability.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NbdFaultAction {
+    /// Return the rule's `error` code immediately without mutating `BlockStore` (v1/v2 default).
+    #[default]
+    Error,
+    /// Delay operation pre-commit by a deterministic seeded duration in `[min_ms, max_ms]`.
+    Delay { min_ms: u64, max_ms: u64 },
+    /// Hold operation pre-commit until `release_hangs()`, `freeze()`, `shutdown()`, or `max_hang_ms`.
+    Hang { max_hang_ms: u64 },
+    /// Pace operations via deterministic throughput cap (`bytes_per_sec`, modeling degraded EBS burst).
+    Throttle { bytes_per_sec: u64 },
+}
 
 /// NBD wire error code injected by `NbdFaultSchedule`.
 ///
@@ -140,6 +159,8 @@ pub enum NbdFaultMatcher {
 pub struct NbdFaultRule {
     pub matcher: NbdFaultMatcher,
     #[serde(default)]
+    pub action: NbdFaultAction,
+    #[serde(default)]
     pub error: NbdErrKind,
     /// Exact burst count of consecutive matches to fail (`>= 1`).
     #[serde(default = "default_one")]
@@ -213,6 +234,33 @@ impl NbdFaultSchedule {
         for (i, rule) in self.rules.iter().enumerate() {
             if rule.count == 0 {
                 bail!("fault_schedule.rules[{i}].count must be >= 1");
+            }
+            match &rule.action {
+                NbdFaultAction::Error => {}
+                NbdFaultAction::Delay { min_ms, max_ms } => {
+                    if min_ms > max_ms {
+                        bail!(
+                            "fault_schedule.rules[{i}].action Delay min_ms ({min_ms}) > max_ms ({max_ms})"
+                        );
+                    }
+                    if *max_ms > 60_000 {
+                        bail!(
+                            "fault_schedule.rules[{i}].action Delay max_ms ({max_ms}) exceeds 60000ms cap"
+                        );
+                    }
+                }
+                NbdFaultAction::Hang { max_hang_ms } => {
+                    if *max_hang_ms == 0 || *max_hang_ms > 120_000 {
+                        bail!(
+                            "fault_schedule.rules[{i}].action Hang max_hang_ms ({max_hang_ms}) must be in 1..=120000"
+                        );
+                    }
+                }
+                NbdFaultAction::Throttle { bytes_per_sec } => {
+                    if *bytes_per_sec == 0 {
+                        bail!("fault_schedule.rules[{i}].action Throttle bytes_per_sec must be > 0");
+                    }
+                }
             }
             match &rule.matcher {
                 NbdFaultMatcher::NthCmd { nth, .. } => {
@@ -311,6 +359,7 @@ impl NbdFaultSchedule {
                 matches_seen: 0,
                 fires_count: 0,
                 magic_bytes,
+                rng_state: splitmix64((states.len() as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)),
             });
         }
         Ok(states)
@@ -329,11 +378,20 @@ impl NbdFaultSchedule {
     }
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[derive(Debug, Clone)]
 struct RuleRuntime {
     matches_seen: u64,
     fires_count: u64,
     magic_bytes: Option<Vec<u8>>,
+    rng_state: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +424,7 @@ struct NbdSharedState {
     flushes_seen: u64,
     reads_seen: u64,
     faults_injected: u64,
+    delays_injected: u64,
     sticky_write_err: Option<u32>,
     sticky_read_err: Option<u32>,
     one_shot_write_fired: bool,
@@ -380,6 +439,8 @@ pub struct NbdServerHandle {
     socket_path: PathBuf,
     socket_cleaned: bool,
     state: Option<Arc<Mutex<NbdSharedState>>>,
+    active_hangs: Arc<AtomicUsize>,
+    unhang_tx: watch::Sender<u64>,
     frozen_tx: watch::Sender<bool>,
     frozen_rx: watch::Receiver<bool>,
     flushes_rx: watch::Receiver<u64>,
@@ -421,6 +482,7 @@ impl NbdServerHandle {
             flushes_seen: 0,
             reads_seen: 0,
             faults_injected: 0,
+            delays_injected: 0,
             sticky_write_err: None,
             sticky_read_err: None,
             one_shot_write_fired: false,
@@ -430,11 +492,14 @@ impl NbdServerHandle {
             fault_schedule: opts.fault_schedule.clone(),
             rule_states,
         }));
+        let active_hangs = Arc::new(AtomicUsize::new(0));
+        let (unhang_tx, unhang_rx) = watch::channel(0u64);
         let (frozen_tx, frozen_rx) = watch::channel(false);
         let (flushes_tx, flushes_rx) = watch::channel(0u64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let state_bg = Arc::clone(&state);
+        let active_hangs_bg = Arc::clone(&active_hangs);
         let frozen_tx_bg = frozen_tx.clone();
         let mut frozen_rx_bg = frozen_rx.clone();
         let flushes_tx_bg = flushes_tx.clone();
@@ -462,6 +527,8 @@ impl NbdServerHandle {
                         let res = handle_connection(
                             stream,
                             Arc::clone(&state_bg),
+                            Arc::clone(&active_hangs_bg),
+                            unhang_rx.clone(),
                             frozen_tx_bg.clone(),
                             frozen_rx_bg.clone(),
                             flushes_tx_bg.clone(),
@@ -485,6 +552,8 @@ impl NbdServerHandle {
             socket_path,
             socket_cleaned: false,
             state: Some(state),
+            active_hangs,
+            unhang_tx,
             frozen_tx,
             frozen_rx,
             flushes_rx,
@@ -525,6 +594,36 @@ impl NbdServerHandle {
             .unwrap_or(0)
     }
 
+    /// Capture a coherent `LiveBlockState` clone (durable + live + volatile) for Depth-1 VM RAM snapshot forking.
+    /// Call only after QMP `stop` has drained inflight guest I/O.
+    pub fn snapshot_live_state(&self) -> Result<LiveBlockState> {
+        let arc = self
+            .state
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("NBD server already shut down"))?;
+        let guard = arc.lock().unwrap();
+        Ok(guard.store.snapshot_live_state())
+    }
+
+    /// Number of currently active hung NBD operations (used as a deadlock guard before QMP `stop`).
+    pub fn active_hangs(&self) -> usize {
+        self.active_hangs.load(Ordering::Acquire)
+    }
+
+    /// Release all currently hung NBD operations immediately (used before QMP `stop` or recovery).
+    pub fn release_hangs(&self) {
+        let next = self.unhang_tx.borrow().wrapping_add(1);
+        let _ = self.unhang_tx.send(next);
+    }
+
+    /// Total NBD operations delayed, hung, or throttled by slow-disk gray-failure rules.
+    pub fn delays_injected(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map(|s| s.lock().unwrap().delays_injected)
+            .unwrap_or(0)
+    }
+
     pub fn is_sticky_write_fault_active(&self) -> bool {
         self.state
             .as_ref()
@@ -535,13 +634,15 @@ impl NbdServerHandle {
     /// Atomically stamp a causal operation marker under `NbdSharedState` so every subsequent
     /// write, flush, multi-page FUA barrier, and `NbdFaultMatcher { after_marker }` sees it
     /// with strict happens-before ordering (zero TOCTOU race).
+    ///
+    /// Always registers `marker_id` in `active_markers` even when `quiesced == false` (e.g. during
+    /// active slow-disk stalls >250ms where `QuiesceInflight` times out) so downstream `after_marker`
+    /// and `before_marker` disarm rules never silently break.
     pub fn set_op_marker(&self, marker_id: Option<String>, op_index: Option<u64>, quiesced: bool) {
         if let Some(arc) = &self.state {
             let mut guard = arc.lock().unwrap();
-            if quiesced {
-                if let Some(id) = &marker_id {
-                    guard.active_markers.insert(id.clone());
-                }
+            if let Some(id) = &marker_id {
+                guard.active_markers.insert(id.clone());
             }
             guard.store.set_op_marker(marker_id, op_index, quiesced);
         }
@@ -889,6 +990,14 @@ fn buffer_matches_magic(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultDecision {
+    None,
+    Error(u32),
+    DelayMs(u64),
+    HangMs(u64),
+}
+
 fn maybe_inject_fault(
     guard: &mut NbdSharedState,
     cmd_class: FaultCmdClass,
@@ -897,8 +1006,10 @@ fn maybe_inject_fault(
     length: u32,
     fua: bool,
     payload: Option<&[u8]>,
-) -> Option<u32> {
-    let fs = guard.fault_schedule.as_ref()?.clone();
+) -> FaultDecision {
+    let Some(fs) = guard.fault_schedule.as_ref().cloned() else {
+        return FaultDecision::None;
+    };
 
     // 1. Sticky fault isolation: sticky write errors never fail reads; sticky read errors never fail writes.
     let sticky_code = match cmd_class {
@@ -913,7 +1024,7 @@ fn maybe_inject_fault(
         guard
             .store
             .record_fault_injected_detailed(cmd_name, offset, length, code, true, None, None);
-        return Some(code);
+        return FaultDecision::Error(code);
     }
 
     // 2. Legacy 1-based `fail_write_at` / `fail_flush_at` / `fail_read_at` triggers (100% v1/v2 back-compat).
@@ -951,7 +1062,7 @@ fn maybe_inject_fault(
         guard
             .store
             .record_fault_injected_detailed(cmd_name, offset, length, code, fs.sticky, None, None);
-        return Some(code);
+        return FaultDecision::Error(code);
     }
 
     // 3. Multi-rule causal/structural matcher evaluation (priority order; first triggering rule wins).
@@ -1090,33 +1201,143 @@ fn maybe_inject_fault(
         rt_mut.matches_seen += 1;
         if rt_mut.matches_seen >= nth_target && (rule.sticky || rt_mut.fires_count < rule.count) {
             rt_mut.fires_count += 1;
-            let code = rule.error.wire_code();
-            guard.faults_injected += 1;
-            if rule.sticky {
-                if cmd_class == FaultCmdClass::Read {
-                    guard.sticky_read_err = Some(code);
-                } else {
-                    guard.sticky_write_err = Some(code);
+            match rule.action {
+                NbdFaultAction::Error => {
+                    let code = rule.error.wire_code();
+                    guard.faults_injected += 1;
+                    if rule.sticky {
+                        if cmd_class == FaultCmdClass::Read {
+                            guard.sticky_read_err = Some(code);
+                        } else {
+                            guard.sticky_write_err = Some(code);
+                        }
+                    }
+                    guard.store.record_fault_injected_detailed(
+                        cmd_name,
+                        offset,
+                        length,
+                        code,
+                        rule.sticky,
+                        Some(idx),
+                        rule.label.clone(),
+                    );
+                    return FaultDecision::Error(code);
+                }
+                NbdFaultAction::Delay { min_ms, max_ms } => {
+                    rt_mut.rng_state = splitmix64(rt_mut.rng_state);
+                    let span = max_ms.saturating_sub(min_ms);
+                    let delay_ms = if span == 0 {
+                        min_ms
+                    } else {
+                        min_ms.saturating_add(rt_mut.rng_state % (span + 1))
+                    };
+                    guard.delays_injected += 1;
+                    guard.store.record_fault_delayed(
+                        cmd_name,
+                        offset,
+                        length,
+                        delay_ms,
+                        "delay",
+                        Some(idx),
+                        rule.label.clone(),
+                    );
+                    return FaultDecision::DelayMs(delay_ms);
+                }
+                NbdFaultAction::Hang { max_hang_ms } => {
+                    guard.delays_injected += 1;
+                    guard.store.record_fault_delayed(
+                        cmd_name,
+                        offset,
+                        length,
+                        max_hang_ms,
+                        "hang",
+                        Some(idx),
+                        rule.label.clone(),
+                    );
+                    return FaultDecision::HangMs(max_hang_ms);
+                }
+                NbdFaultAction::Throttle { bytes_per_sec } => {
+                    let eff_bytes = (length as u64).max(4096);
+                    let delay_ms = eff_bytes
+                        .saturating_mul(1000)
+                        .div_ceil(bytes_per_sec.max(1))
+                        .clamp(1, 30_000);
+                    guard.delays_injected += 1;
+                    guard.store.record_fault_delayed(
+                        cmd_name,
+                        offset,
+                        length,
+                        delay_ms,
+                        "throttle",
+                        Some(idx),
+                        rule.label.clone(),
+                    );
+                    return FaultDecision::DelayMs(delay_ms);
                 }
             }
-            guard.store.record_fault_injected_detailed(
-                cmd_name,
-                offset,
-                length,
-                code,
-                rule.sticky,
-                Some(idx),
-                rule.label.clone(),
-            );
-            return Some(code);
         }
     }
-    None
+    FaultDecision::None
 }
 
+struct ActiveHangGuard(Arc<AtomicUsize>);
+
+impl ActiveHangGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveHangGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait out a pre-commit delay or hang OUTSIDE `Mutex<NbdSharedState>`, cancelling in <1ms on
+/// `frozen_rx` or `shutdown_rx`. Returns `false` if cancelled by freeze/shutdown.
+async fn await_pre_commit_stall(
+    decision: FaultDecision,
+    active_hangs: &Arc<AtomicUsize>,
+    unhang_rx: &mut watch::Receiver<u64>,
+    frozen_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    match decision {
+        FaultDecision::None | FaultDecision::Error(_) => true,
+        FaultDecision::DelayMs(ms) => {
+            if ms == 0 {
+                return !*frozen_rx.borrow() && !*shutdown_rx.borrow();
+            }
+            tokio::select! {
+                biased;
+                _ = frozen_rx.wait_for(|&f| f) => false,
+                _ = shutdown_rx.wait_for(|&s| s) => false,
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => true,
+            }
+        }
+        FaultDecision::HangMs(max_ms) => {
+            let _hang_guard = ActiveHangGuard::enter(active_hangs);
+            let _ = unhang_rx.borrow_and_update();
+            let resumed = tokio::select! {
+                biased;
+                _ = frozen_rx.wait_for(|&f| f) => false,
+                _ = shutdown_rx.wait_for(|&s| s) => false,
+                _ = unhang_rx.changed() => true,
+                _ = tokio::time::sleep(Duration::from_millis(max_ms)) => true,
+            };
+            resumed && !*frozen_rx.borrow() && !*shutdown_rx.borrow()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<Mutex<NbdSharedState>>,
+    active_hangs: Arc<AtomicUsize>,
+    mut unhang_rx: watch::Receiver<u64>,
     frozen_tx: watch::Sender<bool>,
     mut frozen_rx: watch::Receiver<bool>,
     flushes_tx: watch::Sender<u64>,
@@ -1126,6 +1347,8 @@ async fn handle_connection(
     let res = handle_connection_inner(
         &mut stream,
         state,
+        active_hangs,
+        &mut unhang_rx,
         frozen_tx,
         &mut frozen_rx,
         flushes_tx,
@@ -1141,9 +1364,12 @@ async fn handle_connection(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection_inner(
     stream: &mut UnixStream,
     state: Arc<Mutex<NbdSharedState>>,
+    active_hangs: Arc<AtomicUsize>,
+    unhang_rx: &mut watch::Receiver<u64>,
     frozen_tx: watch::Sender<bool>,
     frozen_rx: &mut watch::Receiver<bool>,
     flushes_tx: watch::Sender<u64>,
@@ -1516,67 +1742,89 @@ async fn handle_connection_inner(
 
         match cmd {
             NBD_CMD_READ => {
-                enum ReadReply {
+                enum ReadStep {
                     Data(Vec<u8>),
                     ErrCode(u32),
+                    Stall(FaultDecision),
                 }
-                let reply = {
+                let step = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
                     // Validate range BEFORE advancing `reads_seen` or checking fault rules (RFC discipline).
                     if guard.store.validate_write_range(offset, length).is_err() {
-                        ReadReply::ErrCode(NBD_EINVAL)
+                        ReadStep::ErrCode(NBD_EINVAL)
                     } else {
                         guard.reads_seen += 1;
                         let need_buf = guard
                             .fault_schedule
                             .as_ref()
                             .is_some_and(|fs| fs.has_read_content_magic_rule());
-                        if need_buf {
+                        let decision = if need_buf {
                             match guard.store.peek_bytes(offset, length) {
-                                Ok(peeked) => {
-                                    if let Some(err_code) = maybe_inject_fault(
-                                        &mut guard,
-                                        FaultCmdClass::Read,
-                                        "read",
-                                        offset,
-                                        length,
-                                        false,
-                                        Some(&peeked),
-                                    ) {
-                                        ReadReply::ErrCode(err_code)
-                                    } else {
-                                        match guard.store.read(offset, length) {
-                                            Ok(data) => ReadReply::Data(data),
-                                            Err(_) => ReadReply::ErrCode(NBD_EINVAL),
-                                        }
-                                    }
-                                }
-                                Err(_) => ReadReply::ErrCode(NBD_EINVAL),
+                                Ok(peeked) => maybe_inject_fault(
+                                    &mut guard,
+                                    FaultCmdClass::Read,
+                                    "read",
+                                    offset,
+                                    length,
+                                    false,
+                                    Some(&peeked),
+                                ),
+                                Err(_) => FaultDecision::Error(NBD_EINVAL),
                             }
-                        } else if let Some(err_code) = maybe_inject_fault(
-                            &mut guard,
-                            FaultCmdClass::Read,
-                            "read",
-                            offset,
-                            length,
-                            false,
-                            None,
-                        ) {
-                            ReadReply::ErrCode(err_code)
                         } else {
-                            match guard.store.read(offset, length) {
-                                Ok(data) => ReadReply::Data(data),
-                                Err(_) => ReadReply::ErrCode(NBD_EINVAL),
+                            maybe_inject_fault(
+                                &mut guard,
+                                FaultCmdClass::Read,
+                                "read",
+                                offset,
+                                length,
+                                false,
+                                None,
+                            )
+                        };
+                        match decision {
+                            FaultDecision::Error(code) => ReadStep::ErrCode(code),
+                            FaultDecision::DelayMs(_) | FaultDecision::HangMs(_) => {
+                                ReadStep::Stall(decision)
                             }
+                            FaultDecision::None => match guard.store.read(offset, length) {
+                                Ok(data) => ReadStep::Data(data),
+                                Err(_) => ReadStep::ErrCode(NBD_EINVAL),
+                            },
+                        }
+                    }
+                };
+                let reply = match step {
+                    ReadStep::Data(d) => Ok(d),
+                    ReadStep::ErrCode(c) => Err(c),
+                    ReadStep::Stall(dec) => {
+                        if !await_pre_commit_stall(
+                            dec,
+                            &active_hangs,
+                            unhang_rx,
+                            frozen_rx,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        if guard.frozen {
+                            return Ok(());
+                        }
+                        match guard.store.read(offset, length) {
+                            Ok(d) => Ok(d),
+                            Err(_) => Err(NBD_EINVAL),
                         }
                     }
                 };
                 // Per NBD RFC: non-zero error reply on NBD_CMD_READ MUST carry ZERO payload bytes (`data = None`).
                 let ok = match reply {
-                    ReadReply::Data(data) => {
+                    Ok(data) => {
                         write_simple_reply(
                             stream,
                             NBD_OK,
@@ -1588,7 +1836,7 @@ async fn handle_connection_inner(
                         )
                         .await?
                     }
-                    ReadReply::ErrCode(err_code) => {
+                    Err(err_code) => {
                         write_simple_reply(
                             stream,
                             err_code,
@@ -1607,7 +1855,11 @@ async fn handle_connection_inner(
             }
             NBD_CMD_WRITE => {
                 let data = write_buf.take().unwrap_or_default();
-                let code = {
+                enum WriteStep {
+                    Done(u32),
+                    Stall(FaultDecision),
+                }
+                let step = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
@@ -1615,10 +1867,10 @@ async fn handle_connection_inner(
                     // Validate BEFORE counting writes_seen or injecting faults (RFC-consistent with FLUSH).
                     let len_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
                     if guard.store.validate_write_range(offset, len_u32).is_err() {
-                        NBD_EINVAL
+                        WriteStep::Done(NBD_EINVAL)
                     } else {
                         guard.writes_seen += 1;
-                        if let Some(err_code) = maybe_inject_fault(
+                        match maybe_inject_fault(
                             &mut guard,
                             FaultCmdClass::DataWrite,
                             "write",
@@ -1627,8 +1879,39 @@ async fn handle_connection_inner(
                             fua,
                             Some(&data),
                         ) {
-                            err_code
-                        } else if guard.store.write(offset, &data, fua).is_ok() {
+                            FaultDecision::Error(err_code) => WriteStep::Done(err_code),
+                            dec @ (FaultDecision::DelayMs(_) | FaultDecision::HangMs(_)) => {
+                                WriteStep::Stall(dec)
+                            }
+                            FaultDecision::None => {
+                                if guard.store.write(offset, &data, fua).is_ok() {
+                                    WriteStep::Done(NBD_OK)
+                                } else {
+                                    WriteStep::Done(NBD_EINVAL)
+                                }
+                            }
+                        }
+                    }
+                };
+                let code = match step {
+                    WriteStep::Done(c) => c,
+                    WriteStep::Stall(dec) => {
+                        if !await_pre_commit_stall(
+                            dec,
+                            &active_hangs,
+                            unhang_rx,
+                            frozen_rx,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        if guard.frozen {
+                            return Ok(());
+                        }
+                        if guard.store.write(offset, &data, fua).is_ok() {
                             NBD_OK
                         } else {
                             NBD_EINVAL
@@ -1667,7 +1950,12 @@ async fn handle_connection_inner(
                     }
                     continue;
                 }
-                let (flush_action, committed_flushes) = {
+                enum FlushStep {
+                    Frozen,
+                    Done(u32, Option<u64>),
+                    Stall(FaultDecision),
+                }
+                let step = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
@@ -1677,28 +1965,54 @@ async fn handle_connection_inner(
                     if guard.freeze_before_flush == Some(fc) {
                         guard.frozen = true;
                         guard.frozen_by_barrier = true;
-                        (Err(()), None)
-                    } else if let Some(err_code) = maybe_inject_fault(
-                        &mut guard,
-                        FaultCmdClass::Flush,
-                        "flush",
-                        0,
-                        0,
-                        false,
-                        None,
-                    ) {
-                        (Ok(err_code), None)
+                        FlushStep::Frozen
                     } else {
-                        guard.store.flush();
-                        (Ok(NBD_OK), Some(guard.store.metrics().flushes))
+                        match maybe_inject_fault(
+                            &mut guard,
+                            FaultCmdClass::Flush,
+                            "flush",
+                            0,
+                            0,
+                            false,
+                            None,
+                        ) {
+                            FaultDecision::Error(err_code) => FlushStep::Done(err_code, None),
+                            dec @ (FaultDecision::DelayMs(_) | FaultDecision::HangMs(_)) => {
+                                FlushStep::Stall(dec)
+                            }
+                            FaultDecision::None => {
+                                guard.store.flush();
+                                FlushStep::Done(NBD_OK, Some(guard.store.metrics().flushes))
+                            }
+                        }
                     }
                 };
-                let reply_code = match flush_action {
-                    Err(()) => {
+                let (reply_code, committed_flushes) = match step {
+                    FlushStep::Frozen => {
                         let _ = frozen_tx.send(true);
                         return Ok(());
                     }
-                    Ok(code) => code,
+                    FlushStep::Done(code, cf) => (code, cf),
+                    FlushStep::Stall(dec) => {
+                        // ALWAYS delay/hang BEFORE `store.flush()` so a mid-stall power-cut never leaks durability!
+                        if !await_pre_commit_stall(
+                            dec,
+                            &active_hangs,
+                            unhang_rx,
+                            frozen_rx,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        if guard.frozen {
+                            return Ok(());
+                        }
+                        guard.store.flush();
+                        (NBD_OK, Some(guard.store.metrics().flushes))
+                    }
                 };
                 if !write_simple_reply(
                     stream,
@@ -1719,15 +2033,19 @@ async fn handle_connection_inner(
                 }
             }
             NBD_CMD_WRITE_ZEROES => {
-                let code = {
+                enum ZeroStep {
+                    Done(u32),
+                    Stall(FaultDecision),
+                }
+                let step = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
                     if guard.store.validate_zero_range(offset, length).is_err() {
-                        NBD_EINVAL
+                        ZeroStep::Done(NBD_EINVAL)
                     } else {
-                        if let Some(err_code) = maybe_inject_fault(
+                        match maybe_inject_fault(
                             &mut guard,
                             FaultCmdClass::WriteZeroes,
                             "write_zeroes",
@@ -1736,8 +2054,39 @@ async fn handle_connection_inner(
                             fua,
                             None,
                         ) {
-                            err_code
-                        } else if guard.store.write_zeroes(offset, length, fua).is_ok() {
+                            FaultDecision::Error(err_code) => ZeroStep::Done(err_code),
+                            dec @ (FaultDecision::DelayMs(_) | FaultDecision::HangMs(_)) => {
+                                ZeroStep::Stall(dec)
+                            }
+                            FaultDecision::None => {
+                                if guard.store.write_zeroes(offset, length, fua).is_ok() {
+                                    ZeroStep::Done(NBD_OK)
+                                } else {
+                                    ZeroStep::Done(NBD_EINVAL)
+                                }
+                            }
+                        }
+                    }
+                };
+                let code = match step {
+                    ZeroStep::Done(c) => c,
+                    ZeroStep::Stall(dec) => {
+                        if !await_pre_commit_stall(
+                            dec,
+                            &active_hangs,
+                            unhang_rx,
+                            frozen_rx,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        if guard.frozen {
+                            return Ok(());
+                        }
+                        if guard.store.write_zeroes(offset, length, fua).is_ok() {
                             NBD_OK
                         } else {
                             NBD_EINVAL
@@ -1759,15 +2108,19 @@ async fn handle_connection_inner(
                 }
             }
             NBD_CMD_TRIM => {
-                let code = {
+                enum TrimStep {
+                    Done(u32),
+                    Stall(FaultDecision),
+                }
+                let step = {
                     let mut guard = state.lock().unwrap();
                     if guard.frozen {
                         return Ok(());
                     }
                     if guard.store.validate_zero_range(offset, length).is_err() {
-                        NBD_EINVAL
+                        TrimStep::Done(NBD_EINVAL)
                     } else {
-                        if let Some(err_code) = maybe_inject_fault(
+                        match maybe_inject_fault(
                             &mut guard,
                             FaultCmdClass::Trim,
                             "trim",
@@ -1776,8 +2129,39 @@ async fn handle_connection_inner(
                             fua,
                             None,
                         ) {
-                            err_code
-                        } else if guard.store.trim(offset, length, fua).is_ok() {
+                            FaultDecision::Error(err_code) => TrimStep::Done(err_code),
+                            dec @ (FaultDecision::DelayMs(_) | FaultDecision::HangMs(_)) => {
+                                TrimStep::Stall(dec)
+                            }
+                            FaultDecision::None => {
+                                if guard.store.trim(offset, length, fua).is_ok() {
+                                    TrimStep::Done(NBD_OK)
+                                } else {
+                                    TrimStep::Done(NBD_EINVAL)
+                                }
+                            }
+                        }
+                    }
+                };
+                let code = match step {
+                    TrimStep::Done(c) => c,
+                    TrimStep::Stall(dec) => {
+                        if !await_pre_commit_stall(
+                            dec,
+                            &active_hangs,
+                            unhang_rx,
+                            frozen_rx,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        if guard.frozen {
+                            return Ok(());
+                        }
+                        if guard.store.trim(offset, length, fua).is_ok() {
                             NBD_OK
                         } else {
                             NBD_EINVAL
@@ -2561,6 +2945,7 @@ mod tests {
                         fua: Some(false),
                         nth: 1,
                     },
+                    action: NbdFaultAction::Error,
                     error: NbdErrKind::Eio,
                     count: 1,
                     sticky: false,
@@ -2577,6 +2962,7 @@ mod tests {
                         page_aligned: true,
                         nth: 1,
                     },
+                    action: NbdFaultAction::Error,
                     error: NbdErrKind::Eio,
                     count: 1,
                     sticky: false,
@@ -2592,6 +2978,7 @@ mod tests {
                         end_byte: 8192,
                         nth: 1,
                     },
+                    action: NbdFaultAction::Error,
                     error: NbdErrKind::Eio,
                     count: 1,
                     sticky: false,
@@ -2604,6 +2991,7 @@ mod tests {
                         before_marker: None,
                         nth: 1,
                     },
+                    action: NbdFaultAction::Error,
                     error: NbdErrKind::Eio,
                     count: 1,
                     sticky: true,
@@ -2686,6 +3074,100 @@ mod tests {
         assert_eq!(final_store.barriers()[0].op_marker_id.as_deref(), Some("m1"));
         assert!(final_store.first_fault_op_seq().is_some());
         assert_eq!(final_store.metrics().faults_injected, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_disk_delay_hang_release_freeze_cancel_and_unquiesced_op_marker() -> Result<()> {
+        let sock = std::env::temp_dir().join(format!(
+            "nemesis-nbd-gray-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base = BaseDisk::zeroed(128 * 1024)?;
+        let schedule = NbdFaultSchedule {
+            rules: vec![
+                // Rule 0: Pre-commit 60ms delay on Flush after marker "m1"
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::FlushAfterMarker {
+                        after_marker: "m1".into(),
+                        before_marker: Some("m2".into()),
+                        nth: 1,
+                    },
+                    action: NbdFaultAction::Delay {
+                        min_ms: 60,
+                        max_ms: 60,
+                    },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: false,
+                    label: Some("slow-flush".into()),
+                },
+                // Rule 1: Hang on Flush after marker "m2" until release_hangs()
+                NbdFaultRule {
+                    matcher: NbdFaultMatcher::FlushAfterMarker {
+                        after_marker: "m2".into(),
+                        before_marker: None,
+                        nth: 1,
+                    },
+                    action: NbdFaultAction::Hang { max_hang_ms: 10_000 },
+                    error: NbdErrKind::Eio,
+                    count: 1,
+                    sticky: false,
+                    label: Some("hang-flush".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        schedule.validate()?;
+        let srv = NbdServerHandle::start(
+            sock.clone(),
+            BlockStore::new(base),
+            NbdServerOptions {
+                export_name: "main".into(),
+                freeze_before_flush: None,
+                fault_schedule: Some(schedule),
+            },
+        )
+        .await?;
+        let mut client = connect_and_go(&sock, "main").await?;
+
+        // Even with quiesced=false (e.g. slow-disk timeout on QuiesceInflight), marker MUST activate!
+        srv.set_op_marker(Some("m1".into()), Some(1), false);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 1, 0, 4096, Some(&[0x55; 4096])).await?;
+        assert_eq!(err, NBD_OK);
+        let t0 = std::time::Instant::now();
+        let (err, _) = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 2, 0, 0, None).await?;
+        assert_eq!(err, NBD_OK);
+        assert!(t0.elapsed() >= Duration::from_millis(50), "expected >=50ms delay");
+        assert_eq!(srv.delays_injected(), 1);
+
+        // Stamp m2 with quiesced=false: triggers Rule 1 Hang!
+        srv.set_op_marker(Some("m2".into()), Some(2), false);
+        let (err, _) = send_cmd(&mut client, NBD_CMD_WRITE, 0, 3, 4096, 4096, Some(&[0x66; 4096])).await?;
+        assert_eq!(err, NBD_OK);
+
+        // Send FLUSH in background task, wait until active_hangs == 1, then release_hangs()!
+        let flush_task = tokio::spawn(async move {
+            let res = send_cmd(&mut client, NBD_CMD_FLUSH, 0, 4, 0, 0, None).await;
+            (client, res)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while srv.active_hangs() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(srv.active_hangs(), 1, "expected 1 active hung op");
+        srv.release_hangs();
+        let (mut _client, res) = flush_task.await.unwrap();
+        assert_eq!(res?.0, NBD_OK);
+        assert_eq!(srv.active_hangs(), 0);
+        assert_eq!(srv.delays_injected(), 2);
+
+        let final_store = srv.shutdown().await?;
+        assert_eq!(final_store.metrics().delays_injected, 2);
         Ok(())
     }
 }

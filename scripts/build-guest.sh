@@ -199,6 +199,19 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
+# Rootless guest cgroup v2 isolation (0 host sudo, 0 virtio slots, 0 new .ko modules):
+# - Move PID-1 & nemesis-guest-agent into /sys/fs/cgroup/agent with oom_score_adj=-1000
+# - Enable +cpu +memory +pids on BOTH root and /sys/fs/cgroup/target (never place PIDs in target/ directly!)
+mkdir -p /sys/fs/cgroup /run/nemesis
+chmod 1777 /run/nemesis 2>/dev/null || true
+if mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
+  mkdir -p /sys/fs/cgroup/agent /sys/fs/cgroup/target
+  echo $$ > /sys/fs/cgroup/agent/cgroup.procs 2>/dev/null || true
+  echo -1000 > /proc/$$/oom_score_adj 2>/dev/null || true
+  echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  echo "+cpu +memory +pids" > /sys/fs/cgroup/target/cgroup.subtree_control 2>/dev/null || true
+fi
+
 for m in virtio_blk crc16 mbcache jbd2 ext4 rng-core virtio-rng erofs overlay; do
   if ! insmod "/lib/modules/nemesis/$m.ko"; then
     echo "NEMESIS_INIT_FATAL: insmod $m.ko failed"
@@ -214,6 +227,7 @@ done
 CMDLINE=" $(cat /proc/cmdline 2>/dev/null || true) "
 EXPECT_TOOLS=0
 EXPECT_DATA2=0
+EXPECT_PROPS=0
 EXPECT_CONTAINERS=0
 NODE_ID=""
 RPC_TIMEOUT_MS=""
@@ -223,6 +237,9 @@ case "$CMDLINE" in
 esac
 case "$CMDLINE" in
   *" nemesis.expect_data2=1 "*) EXPECT_DATA2=1 ;;
+esac
+case "$CMDLINE" in
+  *" nemesis.expect_props=1 "*) EXPECT_PROPS=1 ;;
 esac
 for tok in $CMDLINE; do
   case "$tok" in
@@ -382,8 +399,34 @@ if [ -z "$CTL_DEV" ]; then
   exit 1
 fi
 
+# Discover optional 2nd virtio-serial port named "nemesis.props" (0 extra virtio-mmio slots)
+PROPS_DEV=""
+pi=0
+props_max=1
+if [ "$EXPECT_PROPS" -eq 1 ]; then
+  props_max=200
+fi
+while [ -z "$PROPS_DEV" ] && [ "$pi" -lt "$props_max" ]; do
+  for p in /sys/class/virtio-ports/vport*; do
+    if [ -r "$p/name" ] && [ "$(cat "$p/name")" = "nemesis.props" ]; then
+      cand="/dev/$(basename "$p")"
+      if [ -c "$cand" ]; then
+        PROPS_DEV="$cand"
+        break
+      fi
+    fi
+  done
+  if [ -z "$PROPS_DEV" ] && [ "$EXPECT_PROPS" -eq 1 ]; then
+    usleep 5000 2>/dev/null || sleep 1
+  fi
+  pi=$((pi + 1))
+done
+
 # Build properly-quoted argv via POSIX positional parameters (no word-splitting on mount errors!)
 set -- --ctl "$CTL_DEV" --data /mnt/data --block-name "$DATA_NAME" --fs-type "$FS_TYPE"
+if [ -n "$PROPS_DEV" ]; then
+  set -- "$@" --props "$PROPS_DEV"
+fi
 if [ -n "$TOOLS_DEV" ]; then
   set -- "$@" --tools-mounted
 fi

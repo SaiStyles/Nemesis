@@ -131,6 +131,7 @@ pub struct ManagedContainer {
     pub name: String,
     sup_child: Child,
     init_pid: libc::pid_t,
+    cgroup_dir: Option<PathBuf>,
     run_dir: PathBuf,
     working_dir: String,
     uid: u32,
@@ -224,6 +225,10 @@ impl ManagedContainer {
                     .unwrap_or_default();
                 let _ = fs::remove_file(&stderr_log);
                 let _ = fs::remove_dir_all(&run_dir);
+                crate::cgroup::remove_target_cgroup(&PathBuf::from(format!(
+                    "/sys/fs/cgroup/target/ctr-{}",
+                    spec.name
+                )));
                 return Err(format!(
                     "container {:?} startup handshake failed: {e}{}",
                     spec.name,
@@ -241,6 +246,10 @@ impl ManagedContainer {
                 let _ = child.wait();
                 let _ = fs::remove_file(&stderr_log);
                 let _ = fs::remove_dir_all(&run_dir);
+                crate::cgroup::remove_target_cgroup(&PathBuf::from(format!(
+                    "/sys/fs/cgroup/target/ctr-{}",
+                    spec.name
+                )));
                 format!("corrupt container handshake JSON: {e} (raw={trimmed:?})")
             })?
         } else {
@@ -256,6 +265,10 @@ impl ManagedContainer {
             let tail = read_log_tail(&stderr_log);
             let _ = fs::remove_file(&stderr_log);
             let _ = fs::remove_dir_all(&run_dir);
+            crate::cgroup::remove_target_cgroup(&PathBuf::from(format!(
+                "/sys/fs/cgroup/target/ctr-{}",
+                spec.name
+            )));
             let detail = trimmed.strip_prefix("ERR:").unwrap_or(trimmed);
             return Err(format!(
                 "container {:?} startup failed: {detail} (status={status:?}{}{})",
@@ -282,10 +295,17 @@ impl ManagedContainer {
         }
 
         let init_pid = hs.init_pid as libc::pid_t;
+        // Move ONLY `mini_init` + its descendants into `/sys/fs/cgroup/target/ctr-<name>` so
+        // `--container-supervisor` remains protected in `/sys/fs/cgroup/agent/` (never frozen/OOM-killed).
+        let cgroup_dir = crate::cgroup::ensure_target_cgroup(&format!("ctr-{}", spec.name)).ok();
+        if let Some(cg) = &cgroup_dir {
+            let _ = crate::cgroup::move_pid_to_cgroup(cg, init_pid as u32);
+        }
         let mut ctr = Self {
             name: spec.name.clone(),
             sup_child: child,
             init_pid,
+            cgroup_dir,
             run_dir,
             working_dir: workdir,
             uid: hs.uid,
@@ -641,7 +661,13 @@ impl ManagedContainer {
     }
 
     pub fn stop_graceful(&mut self) {
+        if let Some(cg) = &self.cgroup_dir {
+            crate::cgroup::reset_cgroup(cg);
+        }
         if self.try_wait_exited().is_some() {
+            if let Some(cg) = self.cgroup_dir.take() {
+                crate::cgroup::remove_target_cgroup(&cg);
+            }
             let _ = fs::remove_file(&self.stderr_log);
             let _ = fs::remove_dir_all(&self.run_dir);
             return;
@@ -683,6 +709,9 @@ impl ManagedContainer {
                 let _ = self.sup_child.wait();
                 self.stopped = true;
             }
+        }
+        if let Some(cg) = self.cgroup_dir.take() {
+            crate::cgroup::remove_target_cgroup(&cg);
         }
         let _ = fs::remove_file(&self.stderr_log);
         let _ = fs::remove_dir_all(&self.run_dir);
@@ -1434,6 +1463,32 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
             }
         }
 
+        // Bind-mount `/run/nemesis` (0o1777 RAM tmpfs holding `props.jsonl` & `cov.shm`) RW
+        // into the container so non-root OCI apps can emit Antithesis-style property assertions
+        // and live SanCov edge bitmaps with zero NBD pollution.
+        let host_run_nemesis = Path::new(crate::props::RUN_NEMESIS_DIR);
+        if host_run_nemesis.is_dir() {
+            if let Ok(confined_run_nemesis) = ensure_confined_dir(&merged_dir, "run/nemesis") {
+                if mount_sys(
+                    crate::props::RUN_NEMESIS_DIR,
+                    &confined_run_nemesis,
+                    None,
+                    libc::MS_BIND,
+                    None,
+                )
+                .is_ok()
+                {
+                    let _ = mount_sys(
+                        crate::props::RUN_NEMESIS_DIR,
+                        &confined_run_nemesis,
+                        None,
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                        None,
+                    );
+                }
+            }
+        }
+
         // Write IPv4-only `/etc/hosts` and fail-fast `/etc/resolv.conf` strictly inside `merged_dir`,
         // unlinking any existing symlink first (e.g. systemd's dangling `/etc/resolv.conf`).
         let etc_dir = ensure_confined_dir(&merged_dir, "etc")?;
@@ -1506,6 +1561,16 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         }
     };
 
+    // Ensure target cgroup exists BEFORE forking mini_init so mini_init enters it BEFORE execing app!
+    let target_cg_procs: Option<Vec<u8>> =
+        crate::cgroup::ensure_target_cgroup(&format!("ctr-{}", spec.name))
+            .ok()
+            .map(|d| {
+                let mut b = d.join("cgroup.procs").to_string_lossy().into_owned().into_bytes();
+                b.push(0);
+                b
+            });
+
     // Fork Mini-Init (PID 1 inside the new PID namespace — 100% single-threaded here!).
     let init_pid = unsafe { libc::fork() };
     if init_pid < 0 {
@@ -1522,8 +1587,15 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
 
     if init_pid == 0 {
         // Inside Container PID-1 Mini-Init!
+        // Enter `/sys/fs/cgroup/target/ctr-<name>` BEFORE pivot_root/exec so 100% of container memory
+        // is charged to the target memcg, and set mini_init oom_score_adj = -500 so `oom_worker`
+        // kills child app processes (score 0) instead of crashing container PID 1.
         drop(log_file);
         unsafe {
+            if let Some(ref p) = target_cg_procs {
+                crate::cgroup::enter_self_cgroup_raw(p);
+            }
+            crate::cgroup::set_self_oom_score_adj_raw(b"-500\n");
             // Tie container PID-1 lifetime to supervisor so supervisor kill/timeout ALWAYS kills
             // the container PID namespace & releases `/mnt/data` mounts immediately (`K-2`).
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -1621,6 +1693,8 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
         }
         if app_pid == 0 {
             unsafe {
+                // Reset app oom_score_adj back to 0 so cgroup OOM kills the app before mini_init (-500).
+                crate::cgroup::set_self_oom_score_adj_raw(b"0\n");
                 libc::close(ready_wr);
                 let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
                 if devnull >= 0 {
@@ -2204,6 +2278,14 @@ fn build_clean_container_env(
     env.insert("CHECKPOINT_DISABLE".to_string(), "1".to_string());
     env.insert("NEXT_TELEMETRY_DISABLED".to_string(), "1".to_string());
     env.insert("DO_NOT_TRACK".to_string(), "1".to_string());
+    env.insert(
+        "NEMESIS_ASSERTIONS_FILE".to_string(),
+        crate::props::PROPS_FILE_PATH.to_string(),
+    );
+    env.insert(
+        "NEMESIS_COV_SHM".to_string(),
+        crate::coverage::COV_SHM_PATH.to_string(),
+    );
     for (k, v) in user_env {
         env.insert(k.clone(), v.clone());
     }

@@ -320,6 +320,34 @@ pub struct HttpFaultsSpec {
     /// Optional explicit BYO marker name at which `disk_eio` arms (disarms at `after_<marker>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eio_at_marker: Option<String>,
+    // --- v0.5 Non-Storage Live Chaos & Gray-Failure Controls ---
+    /// Step guest wall-clock (`CLOCK_REALTIME`) mid-workload by `clock_step_ms` (+/- ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_step_ms: Option<i64>,
+    /// Optional deterministic initial RTC base (e.g. `"2026-01-01T00:00:00"`) when clock chaos is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc_base: Option<String>,
+    /// Freeze target cgroup v2 (`cgroup.freeze`, zero signals) mid-workload for `cpu_freeze_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_freeze_ms: Option<u64>,
+    /// Throttle target cgroup v2 CPU quota (`1..=100` percent) during workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttle_pct: Option<u8>,
+    /// Soft memory pressure (`memory.high` as percentage of unreclaimable baseline RAM, e.g. `80`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure_pct: Option<u8>,
+    /// Hard OOMKill injection (`memory.max = unreclaimable + oom_headroom_mb`).
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub oom_kill: bool,
+    /// Headroom MiB above unreclaimable memory when `oom_kill = true` (default 4 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_headroom_mb: Option<u64>,
+    /// Kill entire cgroup on OOM (`memory.oom.group=1`) vs single worker (`0`).
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub oom_group: bool,
+    /// Pre-commit slow-disk NBD latency (ms) injected on writes/flushes during workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_disk_ms: Option<u64>,
 }
 
 pub(super) fn default_enospc_leave_bytes() -> u64 {
@@ -345,7 +373,28 @@ impl Default for HttpFaultsSpec {
             nbd_fault_schedule: None,
             eio_at_op: None,
             eio_at_marker: None,
+            clock_step_ms: None,
+            rtc_base: None,
+            cpu_freeze_ms: None,
+            cpu_throttle_pct: None,
+            memory_pressure_pct: None,
+            oom_kill: false,
+            oom_headroom_mb: None,
+            oom_group: false,
+            slow_disk_ms: None,
         }
+    }
+}
+
+impl HttpFaultsSpec {
+    /// Returns true if any v0.5 live non-storage chaos fault is armed.
+    pub fn has_live_non_storage_chaos(&self) -> bool {
+        self.clock_step_ms.is_some()
+            || self.cpu_freeze_ms.is_some()
+            || self.cpu_throttle_pct.is_some()
+            || self.memory_pressure_pct.is_some()
+            || self.oom_kill
+            || self.slow_disk_ms.is_some()
     }
 }
 
@@ -357,9 +406,14 @@ pub struct HttpGateConfig {
     pub webhook: Option<HttpWebhookWorkloadSpec>,
     /// When `Some(...)`, runs the generic BYO workload/verifier gate (`[workload.byo]`).
     pub byo: Option<ByoWorkloadSpec>,
+    /// When `Some(...)`, runs the concurrent `@http-stateful` / S3 ETag CAS fuzzer (`[workload.fuzz]`).
+    pub fuzz: Option<crate::http_stateful::HttpStatefulFuzzSpec>,
     /// Canonical SHA-256 of packed `[workload.byo].scripts_dir` (anti-smuggling lock for `verify-fix`).
     pub byo_scripts_sha256: Option<String>,
     pub faults: HttpFaultsSpec,
+    /// Antithesis-style property assertion configuration (`[properties]` + `--strict-properties`).
+    pub properties: crate::properties::PropertyConfig,
+    pub strict_properties: bool,
     pub sqlite_integrity_check: Option<String>,
     pub accel: VmAccel,
     pub fs_type: FsType,
@@ -397,8 +451,12 @@ pub struct HttpServiceSeed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byo: Option<ByoWorkloadSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzz: Option<crate::http_stateful::HttpStatefulFuzzSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byo_scripts_sha256: Option<String>,
     pub faults: HttpFaultsSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<crate::properties::PropertyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_integrity_check: Option<String>,
     pub accel: VmAccel,
@@ -491,6 +549,8 @@ impl HttpServiceSeed {
         // Preserve 100% hash compatibility with existing v2 ledger/webhook seeds while
         // tamper-locking BYO, oneshot, scripts_sha256, mocks, and all executed service fields!
         if self.byo.is_some()
+            || self.fuzz.is_some()
+            || self.properties.is_some()
             || self.byo_scripts_sha256.is_some()
             || self.service.oneshot
             || !self.service.mocks.is_empty()
@@ -507,6 +567,15 @@ impl HttpServiceSeed {
             }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("byo".to_string(), serde_json::to_value(&self.byo)?);
+                if self.fuzz.is_some() {
+                    obj.insert("fuzz".to_string(), serde_json::to_value(&self.fuzz)?);
+                }
+                if self.properties.is_some() {
+                    obj.insert(
+                        "properties".to_string(),
+                        serde_json::to_value(&self.properties)?,
+                    );
+                }
                 obj.insert(
                     "byo_scripts_sha256".to_string(),
                     serde_json::to_value(&self.byo_scripts_sha256)?,

@@ -320,14 +320,19 @@ pub async fn replay_http_service_seed_with_sidecars(
         seed_sha256: None,
         config_sha256: seed.config_sha256.clone(),
         partial_coverage_note_extra: None,
+        live_verify_attempts: 0,
+        min_live_verify_attempts: 0,
     };
     let cfg = HttpGateConfig {
         service,
         workload: seed.workload,
         webhook: seed.webhook,
         byo: seed.byo,
+        fuzz: seed.fuzz,
         byo_scripts_sha256: seed.byo_scripts_sha256,
         faults: seed.faults,
+        properties: seed.properties.unwrap_or_default(),
+        strict_properties: false,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
         fs_type: seed.fs_type,
@@ -688,14 +693,25 @@ pub async fn verify_fix_http_service_seed(
         } else {
             None
         },
+        live_verify_attempts: 0,
+        min_live_verify_attempts: 0,
     };
+    let min_live_verify_attempts = if seed.faults.has_live_non_storage_chaos() && !accel.is_tcg() {
+        3usize
+    } else {
+        0usize
+    };
+    let total_attempts = min_live_verify_attempts.max(1);
     let gate_cfg = HttpGateConfig {
         service,
         workload: seed.workload,
         webhook: seed.webhook,
         byo: seed.byo,
+        fuzz: seed.fuzz,
         byo_scripts_sha256: seed.byo_scripts_sha256,
         faults: seed.faults,
+        properties: seed.properties.unwrap_or_default(),
+        strict_properties: false,
         sqlite_integrity_check: seed.sqlite_integrity_check,
         accel,
         fs_type: seed.fs_type,
@@ -704,13 +720,33 @@ pub async fn verify_fix_http_service_seed(
         out_dir: cfg.out_dir.clone(),
     };
 
-    let report = run_http_service_gate_inner(
-        assets,
-        &effective_base_disk,
-        &gate_cfg,
-        Some(&replay_target),
-    )
-    .await?;
+    let mut last_report: Option<HttpGateReport> = None;
+    for attempt in 1..=total_attempts {
+        let mut rt = replay_target.clone();
+        rt.live_verify_attempts = attempt;
+        // Enforce `min_live_verify_attempts` on the final attempt so real intermediate
+        // inconclusive causes (e.g. MisconfiguredDataMount, 0 ops, unfired chaos) still short-circuit immediately.
+        rt.min_live_verify_attempts = if attempt == total_attempts {
+            min_live_verify_attempts
+        } else {
+            0
+        };
+        let rep = run_http_service_gate_inner(
+            assets,
+            &effective_base_disk,
+            &gate_cfg,
+            Some(&rt),
+        )
+        .await?;
+        let should_stop = !rep.violations.is_empty()
+            || attempt == total_attempts
+            || rep.trial_verdict.as_ref().is_some_and(|tv| tv.is_inconclusive());
+        last_report = Some(rep);
+        if should_stop {
+            break;
+        }
+    }
+    let report = last_report.expect("total_attempts >= 1");
 
     let wall_ms = start.elapsed().as_millis() as u64;
     let observed_kinds = report

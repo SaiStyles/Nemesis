@@ -8,11 +8,11 @@ pub use crash::{
     OpCrashAction, Tear4kPattern,
 };
 pub use server::{
-    NbdErrKind, NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule, NbdServerHandle,
-    NbdServerOptions,
+    NbdErrKind, NbdFaultAction, NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule,
+    NbdServerHandle, NbdServerOptions,
 };
 pub use store::{
-    BaseDisk, BlockStore, DurableSector, DurableSnapshot, NbdEventKind, NbdTraceEvent,
-    PreFlushBarrier, StoreMetrics, SuperblockHealth, VolatileOp, VolatileOpKind, VolatilePayload,
-    SECTOR_SIZE,
+    BaseDisk, BlockStore, DurableSector, DurableSnapshot, LiveBlockState, NbdEventKind,
+    NbdTraceEvent, PreFlushBarrier, StoreMetrics, SuperblockHealth, VolatileOp, VolatileOpKind,
+    VolatilePayload, SECTOR_SIZE,
 };

@@ -518,6 +518,19 @@ pub enum NbdEventKind {
         #[serde(default)]
         quiesced: bool,
     },
+    FaultDelayed {
+        cmd: String,
+        offset: u64,
+        len: u32,
+        delay_ms: u64,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        marker_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +554,8 @@ pub struct StoreMetrics {
     pub durable_dirty_sectors: usize,
     #[serde(default)]
     pub faults_injected: u64,
+    #[serde(default)]
+    pub delays_injected: u64,
     #[serde(default)]
     pub barriers_dropped: u64,
     #[serde(default)]
@@ -599,9 +614,73 @@ fn build_written_bitmap(durable: &DurableSnapshot) -> Vec<u64> {
     bm
 }
 
+/// Coherent live NBD block-store state captured alongside a QMP-stopped VM RAM snapshot
+/// so every restored Depth-1 CoW fork sees the exact durable + volatile sectors matching
+/// the guest kernel's live ext4/XFS page cache.
+#[derive(Debug, Clone)]
+pub struct LiveBlockState {
+    pub durable: DurableSnapshot,
+    pub live: HashMap<u64, [u8; SECTOR_SIZE]>,
+    pub volatile: Vec<VolatileOp>,
+    pub volatile_bytes: usize,
+    pub op_seq: u64,
+    pub flush_epoch: u64,
+    pub written_bitmap: Vec<u64>,
+    pub current_marker: Option<String>,
+    pub current_op_index: Option<u64>,
+    pub last_ok_barrier_op_seq: u64,
+    pub metrics: StoreMetrics,
+}
+
 impl BlockStore {
     pub fn new(base: BaseDisk) -> Self {
         Self::from_durable_snapshot(DurableSnapshot::from_base(base))
+    }
+
+    /// Capture a coherent clone of live + durable + volatile state for Depth-1 CoW VM forking.
+    pub fn snapshot_live_state(&self) -> LiveBlockState {
+        let mut metrics = self.metrics.clone();
+        metrics.pending_volatile_ops = self.volatile.len();
+        metrics.durable_dirty_sectors = self.durable.dirty_sector_count();
+        LiveBlockState {
+            durable: self.durable.clone(),
+            live: self.live.clone(),
+            volatile: self.volatile.clone(),
+            volatile_bytes: self.volatile_bytes,
+            op_seq: self.op_seq,
+            flush_epoch: self.flush_epoch,
+            written_bitmap: self.written_bitmap.clone(),
+            current_marker: self.current_marker.clone(),
+            current_op_index: self.current_op_index,
+            last_ok_barrier_op_seq: self.last_ok_barrier_op_seq,
+            metrics,
+        }
+    }
+
+    /// Restore a fresh `BlockStore` from a captured `LiveBlockState` (clean trace & barriers from fork point).
+    pub fn from_live_state(state: LiveBlockState) -> Self {
+        Self {
+            durable: state.durable,
+            live: state.live,
+            volatile: state.volatile,
+            volatile_bytes: state.volatile_bytes,
+            op_seq: state.op_seq,
+            flush_epoch: state.flush_epoch,
+            trace_seq: 0,
+            trace: Vec::new(),
+            record_reads_in_trace: false,
+            record_barriers: false,
+            barriers: Vec::new(),
+            barrier_bytes: 0,
+            written_bitmap: state.written_bitmap,
+            current_marker: state.current_marker,
+            current_op_index: state.current_op_index,
+            first_fault_op_seq: None,
+            last_ok_barrier_op_seq: state.last_ok_barrier_op_seq,
+            read_4k_blocks_by_marker: BTreeMap::new(),
+            read_4k_blocks_tracked: 0,
+            metrics: state.metrics,
+        }
     }
 
     pub fn from_durable_snapshot(durable: DurableSnapshot) -> Self {
@@ -759,6 +838,32 @@ impl BlockStore {
             let s = sec as usize;
             self.written_bitmap[s / 64] &= !(1u64 << (s % 64));
         }
+    }
+
+    /// Record an NBD slow-disk/hang/throttle gray-failure delay event in the forensic trace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fault_delayed(
+        &mut self,
+        cmd: &str,
+        offset: u64,
+        len: u32,
+        delay_ms: u64,
+        kind: &str,
+        rule_index: Option<usize>,
+        label: Option<String>,
+    ) {
+        self.metrics.delays_injected = self.metrics.delays_injected.saturating_add(1);
+        let marker_id = self.current_marker.clone();
+        self.push_trace(NbdEventKind::FaultDelayed {
+            cmd: cmd.to_string(),
+            offset,
+            len,
+            delay_ms,
+            kind: kind.to_string(),
+            rule_index,
+            label,
+            marker_id,
+        });
     }
 
     pub fn trace(&self) -> &[NbdTraceEvent] {

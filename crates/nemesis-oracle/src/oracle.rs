@@ -29,6 +29,12 @@ pub enum ViolationKind {
     ExternalSideEffectDivergence,
     /// Reserved v2 variant: BYO `verify_cmd` failed after crash recovery.
     VerifyCmdFailed,
+    /// v3 Antithesis-style safety property (`always` / `always_or_unreachable`) evaluated to false.
+    PropertyAlwaysViolated,
+    /// v3 Antithesis-style `unreachable` marker was executed.
+    PropertyUnreachableHit,
+    /// v3 Antithesis-style `sometimes` / `reachable` property with `severity = "fail"` was never met.
+    PropertySometimesUnmet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

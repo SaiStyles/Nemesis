@@ -15,6 +15,8 @@ use crate::linearizability::{
     check_linearizability, HistoryOp, KvOp, KvOutput, LinearizabilityVerdict, OpOutcome,
 };
 use crate::oracle::{Violation, ViolationKind};
+use crate::properties::{PropertyConfig, PropertyLedger};
+use crate::redact::Redactor;
 use crate::artifacts::ArtifactResolver;
 use crate::schema::{FsType, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
 use crate::verdict::{ArtifactPaths, CoverageProof, CoverageRequirements, TrialVerdict};
@@ -236,6 +238,61 @@ pub enum ClusterFaultAction {
         #[serde(default = "default_power_cut_flush_timeout_ms")]
         timeout_ms: u64,
     },
+    /// v0.5 Clock chaos: step guest `CLOCK_REALTIME` on `node` by `delta_ms` (+/-).
+    ClockStep {
+        node: u8,
+        delta_ms: i64,
+    },
+    /// v0.5 Clock chaos: apply simultaneous asymmetric wall-clock offsets across cluster nodes.
+    ClockSkew {
+        offsets_ms: BTreeMap<u8, i64>,
+    },
+    /// v0.5 CPU / process freeze-stall: pause `node` via guest cgroup v2 `cgroup.freeze` (`use_qmp = false`,
+    /// modeling JVM/Go GC pauses) or QEMU QMP `stop`/`cont` (`use_qmp = true`, freezing `kvmclock` + TCP
+    /// stack to model hypervisor blackout / monotonic lease-expiry split-brain), then auto-thaw after `duration_ms`.
+    FreezeNode {
+        node: u8,
+        #[serde(default)]
+        use_qmp: bool,
+        duration_ms: u64,
+    },
+    /// v0.5 CPU starvation: throttle `node` target cgroup to `quota_pct` (`1..=100`, `None` restores `"max"`).
+    ThrottleCpu {
+        node: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_pct: Option<u8>,
+    },
+    /// v0.5 Gray failure: inject pre-commit slow-disk NBD latency `[min_ms..=max_ms]` on `node`.
+    SlowDisk {
+        node: u8,
+        min_ms: u64,
+        max_ms: u64,
+        #[serde(default = "default_true")]
+        flushes_only: bool,
+    },
+    /// Clear active slow-disk NBD delays/hangs on `node`.
+    ClearSlowDisk {
+        node: u8,
+    },
+    /// v0.5 Guest cgroup v2 memory pressure (`high_pct` of unreclaimable RAM) or OOMKill (`headroom_mb`).
+    MemoryPressure {
+        node: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        high_pct: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headroom_mb: Option<u64>,
+        #[serde(default)]
+        oom_group: bool,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// v0.5 Directed link gray-failure / L4 TCP chaos (`base_delay_ms`, `jitter_ms`, `burst_loss_pct`,
+    /// `rate_kbps`, `port_filter`, `mss_clamp`, RFC-5961 `rst_after_payload_pct`).
+    SetLinkGrayFailure {
+        src: u8,
+        dst: u8,
+        impairment: LinkImpairment,
+    },
 }
 
 fn default_power_cut_flush_timeout_ms() -> u64 {
@@ -341,7 +398,20 @@ pub struct ClusterTrialConfig {
     pub fault_schedule: ClusterFaultSchedule,
     pub accel: VmAccel,
     pub fs_type: FsType,
+    pub properties: PropertyConfig,
+    pub strict_properties: bool,
     pub out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct ClusterV05Counters {
+    clock_steps_applied: u64,
+    cpu_freezes_verified: u64,
+    cpu_throttles_applied: u64,
+    memory_high_events: u64,
+    memory_oom_kills: u64,
+    nbd_delays_injected: u64,
+    properties: PropertyLedger,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,8 +627,136 @@ pub fn preset_cluster_schedule(preset: &str, seed: u64, total_ops: usize) -> Res
                 },
             ],
         }),
+        "clock-skew" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: (mid / 2).max(1) },
+                    action: ClusterFaultAction::ClockSkew {
+                        offsets_ms: BTreeMap::from([(1, 15_000), (2, 0), (3, -15_000)]),
+                    },
+                },
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                    action: ClusterFaultAction::ClockStep {
+                        node: 1,
+                        delta_ms: -30_000,
+                    },
+                },
+            ],
+        }),
+        "gc-pause-leader" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![ScheduledFault {
+                trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                action: ClusterFaultAction::FreezeNode {
+                    node: 1,
+                    use_qmp: false,
+                    duration_ms: 3_000,
+                },
+            }],
+        }),
+        "vm-pause-leader" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![ScheduledFault {
+                trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                action: ClusterFaultAction::FreezeNode {
+                    node: 1,
+                    use_qmp: true,
+                    duration_ms: 3_000,
+                },
+            }],
+        }),
+        "slow-disk-leader" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                    action: ClusterFaultAction::SlowDisk {
+                        node: 1,
+                        min_ms: 1_200,
+                        max_ms: 1_800,
+                        flushes_only: true,
+                    },
+                },
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterPrevMs { ms: 3_000 },
+                    action: ClusterFaultAction::ClearSlowDisk { node: 1 },
+                },
+            ],
+        }),
+        "gray-link-quorum" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                    action: ClusterFaultAction::SetLinkGrayFailure {
+                        src: 1,
+                        dst: 2,
+                        impairment: LinkImpairment {
+                            base_delay_ms: 350,
+                            jitter_ms: 75,
+                            burst_loss_pct: 15,
+                            burst_len_frames: 4,
+                            rate_kbps: 512,
+                            ..Default::default()
+                        },
+                    },
+                },
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterPrevMs { ms: 2_500 },
+                    action: ClusterFaultAction::HealNetwork,
+                },
+            ],
+        }),
+        "oom-node" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                    action: ClusterFaultAction::MemoryPressure {
+                        node: 1,
+                        high_pct: Some(80),
+                        headroom_mb: Some(4),
+                        oom_group: true,
+                        clear: false,
+                    },
+                },
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterPrevMs { ms: 2_000 },
+                    action: ClusterFaultAction::MemoryPressure {
+                        node: 1,
+                        high_pct: None,
+                        headroom_mb: None,
+                        oom_group: false,
+                        clear: true,
+                    },
+                },
+            ],
+        }),
+        "tcp-rst-storm" => Ok(ClusterFaultSchedule {
+            net_seed: seed,
+            faults: vec![
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterOpsCompleted { ops: mid },
+                    action: ClusterFaultAction::SetLinkGrayFailure {
+                        src: 1,
+                        dst: 2,
+                        impairment: LinkImpairment {
+                            mss_clamp: Some(88),
+                            rst_after_payload_pct: 25,
+                            ..Default::default()
+                        },
+                    },
+                },
+                ScheduledFault {
+                    trigger: FaultTrigger::AfterPrevMs { ms: 2_000 },
+                    action: ClusterFaultAction::HealNetwork,
+                },
+            ],
+        }),
         other => bail!(
-            "unknown cluster fault preset {other:?} (expected: none, split-brain, asym-partition, power-cut-leader, partition-and-cut, fsyncgate-eio)"
+            "unknown cluster fault preset {other:?} (expected: none, split-brain, asym-partition, power-cut-leader, partition-and-cut, fsyncgate-eio, clock-skew, gc-pause-leader, vm-pause-leader, slow-disk-leader, gray-link-quorum, oom-node, tcp-rst-storm)"
         ),
     }
 }
@@ -677,6 +875,31 @@ fn validate_cluster_fault_schedule(
             }
             ClusterFaultAction::SetNetImpairment { links: None, .. }
             | ClusterFaultAction::HealNetwork => {}
+            ClusterFaultAction::ClockStep { node, .. }
+            | ClusterFaultAction::FreezeNode { node, .. }
+            | ClusterFaultAction::ThrottleCpu { node, .. }
+            | ClusterFaultAction::SlowDisk { node, .. }
+            | ClusterFaultAction::ClearSlowDisk { node }
+            | ClusterFaultAction::MemoryPressure { node, .. } => {
+                anyhow::ensure!(
+                    servers.contains(node),
+                    "cluster fault #{idx}: action references unknown server node {node}"
+                );
+            }
+            ClusterFaultAction::ClockSkew { offsets_ms } => {
+                for n in offsets_ms.keys() {
+                    anyhow::ensure!(
+                        servers.contains(n),
+                        "cluster fault #{idx}: ClockSkew references unknown server node {n}"
+                    );
+                }
+            }
+            ClusterFaultAction::SetLinkGrayFailure { src, dst, .. } => {
+                anyhow::ensure!(
+                    all_nodes.contains(src) && all_nodes.contains(dst),
+                    "cluster fault #{idx}: SetLinkGrayFailure ({src}, {dst}) references unknown node"
+                );
+            }
         }
     }
     Ok(())
@@ -719,7 +942,9 @@ async fn boot_server_node(
     )
     .await?;
 
-    let mut cfg = VmConfig::new(assets, nbd_sock, &dir, accel);
+    let mut cfg = VmConfig::new(assets, nbd_sock, &dir, accel)
+        .enable_qmp(&dir)
+        .enable_props_stream(&dir);
     cfg.memory_mb = memory_mb;
     cfg.fs_type = fs_type.as_str().to_string();
     cfg.tools_disk = Some(tools_path);
@@ -1204,6 +1429,11 @@ pub async fn run_cluster_trial(
     let mut prev_fault_time = fault_start;
     let mut recovery_errors: Vec<String> = Vec::new();
     let mut harness_error: Option<anyhow::Error> = None;
+    let redactor = Redactor::default();
+    let mut v05 = ClusterV05Counters {
+        properties: PropertyLedger::from_config(&cfg.properties),
+        ..Default::default()
+    };
 
     for sf in &cfg.fault_schedule.faults {
         // Wait for trigger; skip an unreachable single trigger (e.g. dead node flush) without dropping later Heal/Restart!
@@ -1235,6 +1465,8 @@ pub async fn run_cluster_trial(
             cfg.accel,
             cfg.fs_type,
             cfg.topology.server_memory_mb,
+            &mut v05,
+            &redactor,
         )
         .await
         {
@@ -1269,6 +1501,24 @@ pub async fn run_cluster_trial(
         sw.heal_all();
     }
     for srv in guard.servers.values_mut() {
+        if let Some(nbd) = srv.nbd.as_ref() {
+            nbd.release_hangs();
+            let _ = nbd.set_fault_schedule(None);
+        }
+        if let Some(vm) = srv.vm.as_mut() {
+            if vm.is_vcpu_paused() {
+                let _ = vm.qmp_cont().await;
+            }
+            if let Ok(ms) = vm.memory_stats(None).await {
+                v05.memory_high_events = v05.memory_high_events.saturating_add(ms.high_events);
+                v05.memory_oom_kills = v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+            }
+            let _ = vm.process_freeze(None, false, 5_000).await;
+            let _ = vm.cpu_throttle(None, None, 100_000).await;
+            let _ = vm
+                .memory_limit(None, None, None, None, None, false, true)
+                .await;
+        }
         if srv.disk_filled {
             if let Some(vm) = srv.vm.as_mut() {
                 let _ = vm.release_disk().await;
@@ -1298,6 +1548,8 @@ pub async fn run_cluster_trial(
             cfg.accel,
             cfg.fs_type,
             cfg.topology.server_memory_mb,
+            &mut v05,
+            &redactor,
         )
         .await
         {
@@ -1453,21 +1705,37 @@ pub async fn run_cluster_trial(
         }
     }
 
-    // Collect aggregate NBD eviction/drop counters across all server nodes BEFORE tearing down.
+    // Collect aggregate NBD eviction/drop/delay counters and drain Antithesis-style property
+    // assertions across all live server nodes BEFORE tearing down.
     let mut cluster_evicted_bytes: u64 = 0;
     let mut cluster_barriers_dropped: u64 = 0;
     let mut cluster_trace_dropped: u64 = 0;
     let mut cluster_nbd_writes: u64 = 0;
-    for node in guard.servers.values() {
+    for node in guard.servers.values_mut() {
         if let Some(nbd) = &node.nbd {
             cluster_evicted_bytes = cluster_evicted_bytes.saturating_add(nbd.volatile_bytes_evicted());
             cluster_barriers_dropped = cluster_barriers_dropped.saturating_add(nbd.barriers_dropped());
             cluster_trace_dropped = cluster_trace_dropped.saturating_add(nbd.trace_events_dropped());
             cluster_nbd_writes = cluster_nbd_writes.saturating_add(nbd.writes_seen());
+            v05.nbd_delays_injected = v05.nbd_delays_injected.saturating_add(nbd.delays_injected());
+        }
+        if let Some(vm) = node.vm.as_mut() {
+            let streamed = vm.take_streamed_properties();
+            v05.properties.ingest_lines(&streamed.lines, &redactor);
+            v05.properties.record_dropped(streamed.dropped, false);
+            if !vm.is_vcpu_paused() {
+                if let Ok((lines, dropped, truncated)) = vm.drain_properties(false).await {
+                    v05.properties.ingest_lines(&lines, &redactor);
+                    v05.properties.record_dropped(dropped, truncated);
+                }
+            }
         }
     }
 
     let switch_stats = guard.teardown().await;
+
+    let prop_eval = v05.properties.evaluate(true, cfg.strict_properties);
+    violations.extend(prop_eval.violations.clone());
 
     // Run pure-Rust Porcupine / Wing-Gong Linearizability Oracle on full recorded history!
     let hist_vec = std::mem::take(&mut *history.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1509,6 +1777,88 @@ pub async fn run_cluster_trial(
         LinearizabilityVerdict::Linearizable { .. } => {}
     }
 
+    // Derive exact v0.5 CoverageRequirements from the armed ClusterFaultSchedule so zero-fire
+    // schedules cannot silently mint Pass!
+    let mut reqs = CoverageRequirements {
+        min_committed_ops: 0,
+        require_nbd_writes: false,
+        require_crash_states_evaluated: true,
+        ..Default::default()
+    };
+    for sf in &cfg.fault_schedule.faults {
+        match &sf.action {
+            ClusterFaultAction::ClockStep { delta_ms, .. } if *delta_ms != 0 => {
+                reqs.require_clock_chaos_fired = true;
+            }
+            ClusterFaultAction::ClockSkew { offsets_ms }
+                if offsets_ms.values().any(|&d| d != 0) =>
+            {
+                reqs.require_clock_chaos_fired = true;
+            }
+            ClusterFaultAction::FreezeNode { .. } => {
+                reqs.require_cpu_chaos_fired = true;
+            }
+            ClusterFaultAction::ThrottleCpu {
+                quota_pct: Some(_), ..
+            } => {
+                reqs.require_cpu_chaos_fired = true;
+            }
+            ClusterFaultAction::SlowDisk { .. } => {
+                reqs.require_slow_disk_fired = true;
+            }
+            ClusterFaultAction::MemoryPressure {
+                high_pct,
+                headroom_mb,
+                clear: false,
+                ..
+            } => {
+                if high_pct.is_some() {
+                    reqs.require_memory_pressure_fired = true;
+                }
+                if headroom_mb.is_some() {
+                    reqs.require_memory_oom_fired = true;
+                }
+            }
+            ClusterFaultAction::SetLinkGrayFailure { impairment, .. } => {
+                if impairment.base_delay_ms > 0
+                    || impairment.jitter_ms > 0
+                    || impairment.burst_loss_pct > 0
+                    || impairment.rate_kbps > 0
+                {
+                    reqs.require_net_gray_fired = true;
+                }
+                if impairment.mss_clamp.is_some() || impairment.rst_after_payload_pct > 0 {
+                    reqs.require_tcp_chaos_fired = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut cov = CoverageProof {
+        ops_attempted: ops_attempted as u64,
+        ops_committed: ops_ok as u64,
+        nbd_writes_workload: cluster_nbd_writes,
+        barriers_dropped: cluster_barriers_dropped,
+        volatile_bytes_evicted: cluster_evicted_bytes,
+        trace_events_dropped: cluster_trace_dropped,
+        crash_states_evaluated: 1,
+        crash_states_failed: usize::from(!violations.is_empty()),
+        oracle_budget_exceeded: budget_exceeded,
+        clock_steps_applied: v05.clock_steps_applied,
+        cpu_freezes_verified: v05.cpu_freezes_verified,
+        cpu_throttles_applied: v05.cpu_throttles_applied,
+        memory_high_events: v05.memory_high_events,
+        memory_oom_kills: v05.memory_oom_kills,
+        nbd_delays_injected: v05.nbd_delays_injected,
+        net_gray_frames_affected: switch_stats.gray_frames_affected,
+        tcp_mss_clamped: switch_stats.tcp_mss_clamped,
+        tcp_rsts_injected: switch_stats.tcp_rsts_injected,
+        ..Default::default()
+    };
+    v05.properties
+        .apply_to_coverage(&prop_eval, true, &mut cov, &mut reqs);
+
     let total_wall_ms = total_start.elapsed().as_millis() as u64;
     let (cluster_verdict, _) = TrialVerdict::finalize(
         cfg.target.name.clone(),
@@ -1518,24 +1868,8 @@ pub async fn run_cluster_trial(
         Some("cluster".to_string()),
         violations.clone(),
         None,
-        CoverageProof {
-            ops_attempted: ops_attempted as u64,
-            ops_committed: ops_ok as u64,
-            nbd_writes_workload: cluster_nbd_writes,
-            barriers_dropped: cluster_barriers_dropped,
-            volatile_bytes_evicted: cluster_evicted_bytes,
-            trace_events_dropped: cluster_trace_dropped,
-            crash_states_evaluated: 1,
-            crash_states_failed: usize::from(!violations.is_empty()),
-            oracle_budget_exceeded: budget_exceeded,
-            ..Default::default()
-        },
-        &CoverageRequirements {
-            min_committed_ops: 0,
-            require_nbd_writes: false,
-            require_crash_states_evaluated: true,
-            ..Default::default()
-        },
+        cov,
+        &reqs,
         ArtifactPaths::default(),
         None,
     );
@@ -1572,6 +1906,12 @@ pub async fn run_cluster_trial(
     let mut saved_seed = None;
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
+        if !v05.properties.records.is_empty() || v05.properties.dropped_events > 0 {
+            std::fs::write(
+                out_dir.join("properties.json"),
+                serde_json::to_string_pretty(&v05.properties)?,
+            )?;
+        }
         // Always write history NDJSON so `--check-history` works offline in <5ms!
         let hist_name = "cluster-history.jsonl".to_string();
         let hist_path = out_dir.join(&hist_name);
@@ -1731,6 +2071,8 @@ async fn execute_cluster_fault_action(
     accel: VmAccel,
     fs_type: FsType,
     server_memory_mb: u32,
+    v05: &mut ClusterV05Counters,
+    redactor: &Redactor,
 ) -> Result<()> {
     match action {
         ClusterFaultAction::SetPartition {
@@ -1757,6 +2099,7 @@ async fn execute_cluster_fault_action(
                         drop_pct: *drop_pct,
                         duplicate_pct: *duplicate_pct,
                         delay_ms: *delay_ms,
+                        ..Default::default()
                     };
                     for &(src, dst) in list {
                         sw.set_link_impairment(src, dst, imp);
@@ -1816,6 +2159,170 @@ async fn execute_cluster_fault_action(
                 sw.block_after_tcp_payload(*trigger_src, *trigger_dst, *block_src, *block_dst);
             }
         }
+        ClusterFaultAction::ClockStep { node, delta_ms } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(vm) = srv.vm.as_mut() {
+                    let _ = vm
+                        .clock_step(*delta_ms)
+                        .await
+                        .with_context(|| format!("ClockStep failed on node {node}"))?;
+                    v05.clock_steps_applied = v05.clock_steps_applied.saturating_add(1);
+                }
+            }
+        }
+        ClusterFaultAction::ClockSkew { offsets_ms } => {
+            for (&node, &delta_ms) in offsets_ms {
+                if delta_ms == 0 {
+                    continue;
+                }
+                if let Some(srv) = guard.servers.get_mut(&node) {
+                    if let Some(vm) = srv.vm.as_mut() {
+                        let _ = vm
+                            .clock_step(delta_ms)
+                            .await
+                            .with_context(|| format!("ClockSkew failed on node {node}"))?;
+                        v05.clock_steps_applied = v05.clock_steps_applied.saturating_add(1);
+                    }
+                }
+            }
+        }
+        ClusterFaultAction::FreezeNode {
+            node,
+            use_qmp,
+            duration_ms,
+        } => {
+            let dur = (*duration_ms).clamp(50, 30_000);
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if *use_qmp {
+                    // Deadlock guard: release any active NBD hangs before QMP `stop` (`bdrv_drain_all`).
+                    if let Some(nbd) = srv.nbd.as_ref() {
+                        if nbd.active_hangs() > 0 {
+                            nbd.release_hangs();
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    if let Some(vm) = srv.vm.as_mut() {
+                        vm.qmp_stop()
+                            .await
+                            .with_context(|| format!("QMP stop failed on node {node}"))?;
+                        v05.cpu_freezes_verified = v05.cpu_freezes_verified.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(dur)).await;
+                        vm.qmp_cont()
+                            .await
+                            .with_context(|| format!("QMP cont failed on node {node}"))?;
+                    }
+                } else if let Some(vm) = srv.vm.as_mut() {
+                    let frz = vm
+                        .process_freeze(None, true, dur.saturating_add(5_000))
+                        .await
+                        .with_context(|| format!("cgroup freeze failed on node {node}"))?;
+                    if frz.frozen_verified {
+                        v05.cpu_freezes_verified = v05.cpu_freezes_verified.saturating_add(1);
+                    }
+                    tokio::time::sleep(Duration::from_millis(dur)).await;
+                    let _ = vm
+                        .process_freeze(None, false, 5_000)
+                        .await
+                        .with_context(|| format!("cgroup thaw failed on node {node}"))?;
+                }
+            }
+        }
+        ClusterFaultAction::ThrottleCpu { node, quota_pct } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(vm) = srv.vm.as_mut() {
+                    let _ = vm
+                        .cpu_throttle(None, *quota_pct, 100_000)
+                        .await
+                        .with_context(|| format!("ThrottleCpu failed on node {node}"))?;
+                    if quota_pct.is_some() {
+                        v05.cpu_throttles_applied = v05.cpu_throttles_applied.saturating_add(1);
+                    }
+                }
+            }
+        }
+        ClusterFaultAction::SlowDisk {
+            node,
+            min_ms,
+            max_ms,
+            flushes_only,
+        } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(nbd) = srv.nbd.as_ref() {
+                    let cmd = if *flushes_only {
+                        nemesis_nbd::NbdFaultCmd::Flush
+                    } else {
+                        nemesis_nbd::NbdFaultCmd::Write
+                    };
+                    let sched = NbdFaultSchedule {
+                        rules: vec![nemesis_nbd::NbdFaultRule {
+                            matcher: nemesis_nbd::NbdFaultMatcher::NthCmd { cmd, nth: 1 },
+                            action: nemesis_nbd::NbdFaultAction::Delay {
+                                min_ms: *min_ms,
+                                max_ms: (*max_ms).max(*min_ms),
+                            },
+                            error: nemesis_nbd::NbdErrKind::Eio,
+                            count: 1000,
+                            sticky: true,
+                            label: Some(format!("cluster-slow-disk-node-{node}")),
+                        }],
+                        ..Default::default()
+                    };
+                    nbd.set_fault_schedule(Some(sched))?;
+                }
+            }
+        }
+        ClusterFaultAction::ClearSlowDisk { node } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(nbd) = srv.nbd.as_ref() {
+                    nbd.release_hangs();
+                    nbd.set_fault_schedule(None)?;
+                }
+            }
+        }
+        ClusterFaultAction::MemoryPressure {
+            node,
+            high_pct,
+            headroom_mb,
+            oom_group,
+            clear,
+        } => {
+            if let Some(srv) = guard.servers.get_mut(node) {
+                if let Some(vm) = srv.vm.as_mut() {
+                    if *clear {
+                        if let Ok(ms) = vm.memory_stats(None).await {
+                            v05.memory_high_events =
+                                v05.memory_high_events.saturating_add(ms.high_events);
+                            v05.memory_oom_kills =
+                                v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+                        }
+                    }
+                    let headroom_bytes = headroom_mb.map(|mb| mb.saturating_mul(1024 * 1024));
+                    let ms = vm
+                        .memory_limit(
+                            None,
+                            None,
+                            None,
+                            *high_pct,
+                            headroom_bytes,
+                            *oom_group,
+                            *clear,
+                        )
+                        .await
+                        .with_context(|| format!("MemoryPressure failed on node {node}"))?;
+                    v05.memory_high_events = v05.memory_high_events.saturating_add(ms.high_events);
+                    v05.memory_oom_kills = v05.memory_oom_kills.saturating_add(ms.oom_kill_events);
+                }
+            }
+        }
+        ClusterFaultAction::SetLinkGrayFailure {
+            src,
+            dst,
+            impairment,
+        } => {
+            if let Some(sw) = guard.switch.as_ref() {
+                sw.set_link_impairment(*src, *dst, *impairment);
+            }
+        }
         ClusterFaultAction::PowerCutOnFlush {
             node,
             relative_flushes,
@@ -1852,9 +2359,14 @@ async fn execute_cluster_fault_action(
                     nbd.freeze();
                 }
                 if let Some(vm) = srv.vm.take() {
+                    let streamed = vm.take_streamed_properties();
+                    v05.properties.ingest_lines(&streamed.lines, redactor);
+                    v05.properties.record_dropped(streamed.dropped, false);
                     let _ = vm.kill_hard().await;
                 }
                 if let Some(nbd) = srv.nbd.take() {
+                    v05.nbd_delays_injected =
+                        v05.nbd_delays_injected.saturating_add(nbd.delays_injected());
                     let had_faults = nbd.faults_injected() > 0;
                     let store = nbd.shutdown().await?;
                     let outcome = apply_crash(
@@ -2075,6 +2587,8 @@ pub async fn replay_cluster_seed(
                     fault_schedule: seed.fault_schedule.clone(),
                     accel,
                     fs_type: seed.fs_type,
+                    properties: PropertyConfig::default(),
+                    strict_properties: false,
                     out_dir: None,
                 };
                 let report = run_cluster_trial(assets, base_disk, &cfg).await?;

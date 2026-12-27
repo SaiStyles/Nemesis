@@ -1,3 +1,4 @@
+pub mod qmp;
 pub mod runner;
 
 pub use nemesis_protocol::{
@@ -6,7 +7,9 @@ pub use nemesis_protocol::{
     MockFaultSpec, MockRuleSpec, MockServerSpec, PackVerifyResult, ReadyInfo, RpcRequest,
     RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
+pub use qmp::{QmpClient, QmpEvent, QmpVersion};
 pub use runner::{
-    ClientOpOutcome, GuestAssets, MultiplexedVm, RunCommandOutcome, RunningVm, VmAccel, VmConfig,
-    VmNetConfig,
+    CgroupControlInfo, ClientOpOutcome, ClockStateInfo, CoverageSnapshotInfo, GuestAssets,
+    MemoryStateInfo, MultiplexedVm, PropsStreamSnapshot, RamBackingConfig, RunCommandOutcome,
+    RunningVm, VmAccel, VmConfig, VmLiveSnapshot, VmNetConfig,
 };

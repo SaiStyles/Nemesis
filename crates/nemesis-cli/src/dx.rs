@@ -316,7 +316,41 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         },
     });
 
-    // 3d. Optional bundled ICM Agent Skill (`skills/nemesis/SKILL.md`)
+    // 3d. Depth-1 VM RAM Snapshot & CoW Multiverse capability (`microvm` + `memory-backend-file` + `/dev/shm`)
+    let snap_support = Command::new("qemu-system-x86_64")
+        .args(["-object", "memory-backend-file,help"])
+        .output()
+        .map(|o| {
+            let txt = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            txt.contains("mem-path") && txt.contains("share")
+        })
+        .unwrap_or(false);
+    let shm_mib = nemesis_oracle::available_fs_bytes(Path::new("/dev/shm"))
+        .map(|b| b / (1024 * 1024))
+        .unwrap_or(0);
+    checks.push(DoctorCheck {
+        name: "vm-snapshot".into(),
+        ok: snap_support,
+        detail: if snap_support {
+            format!(
+                "QEMU memory-backend-file CoW VM templating ready (/dev/shm free={} MiB; Depth-1 multiverse enabled)",
+                shm_mib
+            )
+        } else {
+            "QEMU memory-backend-file unavailable".into()
+        },
+        fix: if snap_support {
+            None
+        } else {
+            Some("Upgrade QEMU (`qemu-system-x86_64 >= 8.0`) to enable Depth-1 VM RAM snapshot forking".into())
+        },
+    });
+
+    // 3e. Optional bundled ICM Agent Skill (`skills/nemesis/SKILL.md`)
     let skill_path = find_bundled_skill_path(cache_dir);
     checks.push(DoctorCheck {
         name: "agent-skill".into(),

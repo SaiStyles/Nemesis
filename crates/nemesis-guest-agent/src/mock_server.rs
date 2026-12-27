@@ -730,13 +730,16 @@ fn handle_mock_connection(
         let is_success_status = (200..300).contains(&status_out);
         let would_commit = spec.side_effect
             && match rule.fault {
-                MockFaultSpec::None | MockFaultSpec::DelayMs { .. } => is_success_status,
+                MockFaultSpec::None
+                | MockFaultSpec::DelayMs { .. }
+                | MockFaultSpec::DripBytes { .. } => is_success_status,
                 MockFaultSpec::Status { code } => {
                     (200..300).contains(&code) || rule.commit_before_fault
                 }
                 MockFaultSpec::TimeoutHang
                 | MockFaultSpec::ResetBeforeHeaders
                 | MockFaultSpec::DropAfterBytes { .. }
+                | MockFaultSpec::HalfCloseAfterBytes { .. }
                 | MockFaultSpec::SseDropAfterChunk { .. } => rule.commit_before_fault,
             };
 
@@ -869,6 +872,81 @@ fn handle_mock_connection(
         let _ = stream.write_all(&rendered_body.as_bytes()[..cut]);
         let _ = stream.flush();
         force_tcp_rst(&stream);
+        return;
+    }
+
+    if let MockFaultSpec::HalfCloseAfterBytes { bytes } = matched_rule.fault {
+        let has_ct = matched_rule
+            .response_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-type"));
+        let mut head = format!(
+            "HTTP/1.1 {status_out} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+            rendered_body.len()
+        );
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        for (k, v) in &matched_rule.response_headers {
+            if !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("connection")
+            {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let cut = bytes.min(rendered_body.len());
+        let _ = stream.write_all(&rendered_body.as_bytes()[..cut]);
+        let _ = stream.flush();
+        // Clean FIN half-close without triggering kernel RST from unread client bytes.
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut drain = [0u8; 1024];
+        let mut drained = 0usize;
+        while drained < 64 * 1024 {
+            match stream.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+        return;
+    }
+
+    if let MockFaultSpec::DripBytes {
+        chunk_bytes,
+        delay_ms,
+    } = matched_rule.fault
+    {
+        let _ = stream.set_nodelay(true);
+        let mut raw = format!(
+            "HTTP/1.1 {status_out} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            rendered_body.len()
+        );
+        for (k, v) in &matched_rule.response_headers {
+            if !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("connection")
+            {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&rendered_body);
+        let step = chunk_bytes.clamp(1, 256);
+        let pause = Duration::from_millis(delay_ms.min(500));
+        for chunk in raw.as_bytes().chunks(step) {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            if stream.write_all(chunk).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            if !pause.is_zero() {
+                thread::sleep(pause);
+            }
+        }
         return;
     }
 

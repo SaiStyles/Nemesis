@@ -65,6 +65,7 @@ mod topology;
 mod mocks;
 mod ledger;
 mod byo;
+mod fuzz;
 mod replay;
 mod webhook;
 #[cfg(test)]
@@ -75,5 +76,6 @@ pub use topology::*;
 pub use ledger::*;
 pub use replay::*;
 use byo::*;
+use fuzz::*;
 use mocks::*;
 use webhook::*;

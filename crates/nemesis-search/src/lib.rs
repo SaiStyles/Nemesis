@@ -1,3 +1,10 @@
+pub mod coverage;
+
+pub use coverage::{
+    build_tier_c_bitmap, hit_count_to_bucket, merge_sancov_edges, CoverageCorpus, CoverageGain,
+    COV_MAP_SIZE,
+};
+
 use nemesis_nbd::{CrashPolicy, DurableSnapshot, PreFlushBarrier, Tear4kPattern, VolatileOp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -826,6 +833,18 @@ impl CostAwareUcb1Scheduler {
     }
 
     pub fn observe(&mut self, arm: &MultiModalArm, outcome: ProbeOutcome) -> f64 {
+        self.observe_with_guidance(arm, outcome, None, 0.0)
+    }
+
+    /// Record a probe outcome together with optional v0.5 `CoverageGain` (Tier-C + live SanCov)
+    /// and Antithesis-style `property_distance_delta` (`sometimes` guidance improvement).
+    pub fn observe_with_guidance(
+        &mut self,
+        arm: &MultiModalArm,
+        outcome: ProbeOutcome,
+        coverage_gain: Option<CoverageGain>,
+        property_distance_delta: f64,
+    ) -> f64 {
         if !self.stats.contains_key(arm) {
             return 0.0;
         }
@@ -844,6 +863,10 @@ impl CostAwareUcb1Scheduler {
                 if structural_signal > 0 {
                     r += (0.25 * (structural_signal as f64).ln_1p()).min(0.75);
                 }
+                if let Some(cg) = coverage_gain {
+                    r += cg.reward_score();
+                }
+                r += sanitize_nonneg_finite(property_distance_delta, 0.0).min(4.0);
                 if bug_found {
                     r += 5.0;
                 }

@@ -1,3 +1,4 @@
+use crate::qmp::{QmpClient, QmpVersion};
 use anyhow::{bail, Context, Result};
 use nemesis_protocol::{
     CmdStreamEventKind, CommandExecTarget, ContainerSpec, DuckdbVerifyResult, FileExtentMap,
@@ -6,6 +7,7 @@ use nemesis_protocol::{
     RpcResponse, SqliteVerifyResult, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -176,6 +178,15 @@ pub struct VmNetConfig {
     pub node_id: u8,
 }
 
+/// File-backed guest RAM configuration used for instant Depth-1 VM RAM snapshots & CoW forking.
+#[derive(Debug, Clone)]
+pub struct RamBackingConfig {
+    /// Path to sparse backing file (e.g. `/dev/shm/nemesis-snap-.../ram.bin`).
+    pub path: PathBuf,
+    /// `true` on Root VM taking the snapshot (`share=on`); `false` on CoW forks (`share=off` -> `MAP_PRIVATE`).
+    pub share: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub qemu_bin: PathBuf,
@@ -184,9 +195,19 @@ pub struct VmConfig {
     /// Optional 2nd NBD data disk (`serial=nemesis-data2`, mounted at `/mnt/data2`, e.g., Litestream replica).
     pub extra_nbd_socket: Option<PathBuf>,
     pub ctl_socket: PathBuf,
+    /// Optional QMP Unix control socket (`-qmp unix:<path>,server=on,wait=off`, 0 virtio-mmio slots).
+    pub qmp_socket: Option<PathBuf>,
+    /// Optional 2nd virtio-serial port socket (`nemesis.props`, 0 extra virtio-mmio slots) for live property streaming.
+    pub props_socket: Option<PathBuf>,
     pub console_log: PathBuf,
     pub stderr_log: PathBuf,
     pub accel: VmAccel,
+    /// Optional deterministic initial RTC base (e.g. `"2026-01-01T00:00:00"`) for wall-clock TTL chaos tests.
+    pub rtc_base: Option<String>,
+    /// Optional file-backed RAM (`memory-backend-file`) for Depth-1 VM RAM snapshots & CoW forks.
+    pub ram_backing: Option<RamBackingConfig>,
+    /// Optional vmstate file to restore via `-incoming defer` + QMP `migrate-incoming`.
+    pub incoming_vmstate: Option<PathBuf>,
     /// Data disk filesystem type mounted by guest `/init` (`"ext4"` or `"xfs"`).
     pub fs_type: String,
     pub memory_mb: u32,
@@ -220,9 +241,14 @@ impl VmConfig {
             nbd_socket,
             extra_nbd_socket: None,
             ctl_socket: work_dir.join("ctl.sock"),
+            qmp_socket: None,
+            props_socket: None,
             console_log: work_dir.join("console.log"),
             stderr_log: work_dir.join("qemu.stderr.log"),
             accel,
+            rtc_base: None,
+            ram_backing: None,
+            incoming_vmstate: None,
             fs_type: "ext4".to_string(),
             memory_mb: 256,
             tools_disk: None,
@@ -232,6 +258,134 @@ impl VmConfig {
             rpc_timeout,
             require_mount_ok: true,
         }
+    }
+
+    /// Enable the QMP control socket inside `work_dir` (0 virtio-mmio slots).
+    pub fn enable_qmp(mut self, work_dir: &Path) -> Self {
+        self.qmp_socket = Some(work_dir.join("qmp.sock"));
+        self
+    }
+
+    /// Enable the `nemesis.props` live property stream socket inside `work_dir` (0 extra virtio-mmio slots).
+    pub fn enable_props_stream(mut self, work_dir: &Path) -> Self {
+        self.props_socket = Some(work_dir.join("props.sock"));
+        self
+    }
+
+    /// Deterministic SHA-256 fingerprint of the QEMU machine/device topology (excluding per-VM socket paths)
+    /// used to verify that Depth-1 CoW forks match the exact snapshot layout.
+    pub fn topology_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        let effective_mem_mb = self.memory_mb.max(192);
+        let spec = serde_json::json!({
+            "accel": self.accel,
+            "memory_mb": effective_mem_mb,
+            "fs_type": self.fs_type,
+            "has_tools": self.tools_disk.is_some(),
+            "has_extra_nbd": self.extra_nbd_socket.is_some(),
+            "has_net": self.net.is_some(),
+            "container_disks": self.container_disks.len(),
+            "has_props": self.props_socket.is_some(),
+            "rtc_base": self.rtc_base,
+        });
+        h.update(spec.to_string().as_bytes());
+        let bytes = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+/// RAII ownership guard keeping immutable `ram.bin` (+ optional `vmstate.bin`) alive until
+/// the snapshot AND every Depth-1 CoW fork referencing it have dropped — and cleaning up `ram.bin`
+/// if a `share=on` Root VM fails before or during `take_live_snapshot`!
+struct RamFileGuard {
+    ram_path: PathBuf,
+    vmstate_path: Option<PathBuf>,
+    armed: AtomicBool,
+}
+
+impl Drop for RamFileGuard {
+    fn drop(&mut self) {
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.ram_path);
+        if let Some(vp) = &self.vmstate_path {
+            let _ = std::fs::remove_file(vp);
+        }
+    }
+}
+
+/// Immutable Depth-1 Golden VM RAM Snapshot produced by [`RunningVm::take_live_snapshot`].
+/// Can spawn arbitrary parallel `MAP_PRIVATE` CoW forks via [`RunningVm::restore_from_snapshot`].
+#[derive(Clone)]
+pub struct VmLiveSnapshot {
+    ram_guard: Arc<RamFileGuard>,
+    vmstate_path: PathBuf,
+    qemu_version: QmpVersion,
+    accel: VmAccel,
+    memory_mb: u32,
+    fs_type: String,
+    topology_sha256: String,
+    used_ignore_shared: bool,
+    ready: ReadyInfo,
+    next_req_id: u64,
+    save_wall_ms: u64,
+    vmstate_bytes: u64,
+    warmup_props: PropsStreamSnapshot,
+}
+
+impl VmLiveSnapshot {
+    pub fn ram_path(&self) -> &Path {
+        &self.ram_guard.ram_path
+    }
+
+    pub fn vmstate_path(&self) -> &Path {
+        &self.vmstate_path
+    }
+
+    pub fn warmup_props(&self) -> &PropsStreamSnapshot {
+        &self.warmup_props
+    }
+
+    pub fn qemu_version(&self) -> &QmpVersion {
+        &self.qemu_version
+    }
+
+    pub fn accel(&self) -> VmAccel {
+        self.accel
+    }
+
+    pub fn memory_mb(&self) -> u32 {
+        self.memory_mb
+    }
+
+    pub fn fs_type(&self) -> &str {
+        &self.fs_type
+    }
+
+    pub fn topology_sha256(&self) -> &str {
+        &self.topology_sha256
+    }
+
+    pub fn used_ignore_shared(&self) -> bool {
+        self.used_ignore_shared
+    }
+
+    pub fn save_wall_ms(&self) -> u64 {
+        self.save_wall_ms
+    }
+
+    pub fn vmstate_bytes(&self) -> u64 {
+        self.vmstate_bytes
+    }
+
+    pub fn ready_info(&self) -> &ReadyInfo {
+        &self.ready
     }
 }
 
@@ -314,18 +468,79 @@ pub struct RunCommandOutcome {
     pub protocol_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PropsStreamSnapshot {
+    pub lines: Vec<String>,
+    pub dropped: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClockStateInfo {
+    pub pre_unix_ns: i64,
+    pub post_unix_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CgroupControlInfo {
+    pub frozen_verified: bool,
+    pub cgroup_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryStateInfo {
+    pub cgroup_path: String,
+    pub current_bytes: u64,
+    pub unreclaimable_bytes: u64,
+    pub file_cache_bytes: u64,
+    pub peak_bytes: u64,
+    pub oom_events: u64,
+    pub oom_kill_events: u64,
+    pub high_events: u64,
+    pub psi_some_total_us: u64,
+    pub applied_high_bytes: Option<u64>,
+    pub applied_max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverageSnapshotInfo {
+    pub shm_present: bool,
+    pub non_zero_edges: Vec<(u16, u8)>,
+    pub syscall_errnos: Vec<(u32, i32)>,
+}
+
+const MAX_HOST_PROPS_LINES: usize = 16_384;
+const MAX_HOST_PROPS_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct PropsStreamBuffer {
+    lines: Vec<String>,
+    bytes: usize,
+    dropped: u64,
+}
+
 pub struct RunningVm {
     child: Option<Child>,
     reader: Option<BufReader<OwnedReadHalf>>,
     writer: Option<OwnedWriteHalf>,
     ctl_guard: Option<SocketGuard>,
+    qmp: Option<QmpClient>,
+    qmp_guard: Option<SocketGuard>,
+    props_buf: Arc<StdMutex<PropsStreamBuffer>>,
+    props_task: Option<JoinHandle<()>>,
+    props_guard: Option<SocketGuard>,
     console_log: PathBuf,
     stderr_log: PathBuf,
     accel: VmAccel,
+    memory_mb: u32,
+    fs_type: String,
+    topology_sha256: String,
+    ram_backing: Option<RamBackingConfig>,
+    _ram_guard: Option<Arc<RamFileGuard>>,
     rpc_timeout: Duration,
     ready: ReadyInfo,
     boot_wall_ms: u64,
     next_req_id: u64,
+    vcpu_paused: bool,
     stream_poisoned: bool,
     exited: bool,
 }
@@ -378,6 +593,14 @@ impl RunningVm {
         }
         let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
         let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
+        let qmp_str = match &cfg.qmp_socket {
+            Some(p) => Some(validate_sock_path("qmp_socket", p)?),
+            None => None,
+        };
+        let props_str = match &cfg.props_socket {
+            Some(p) => Some(validate_sock_path("props_socket", p)?),
+            None => None,
+        };
 
         if let Some(parent) = cfg.ctl_socket.parent() {
             std::fs::create_dir_all(parent)?;
@@ -385,6 +608,65 @@ impl RunningVm {
         if cfg.ctl_socket.exists() {
             let _ = std::fs::remove_file(&cfg.ctl_socket);
         }
+        let qmp_guard = if let Some(qpath) = &cfg.qmp_socket {
+            if let Some(parent) = qpath.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if qpath.exists() {
+                let _ = std::fs::remove_file(qpath);
+            }
+            Some(SocketGuard::new(qpath.clone()))
+        } else {
+            None
+        };
+        let props_buf = Arc::new(StdMutex::new(PropsStreamBuffer::default()));
+        let (props_task, props_guard) = if let Some(ppath) = &cfg.props_socket {
+            if let Some(parent) = ppath.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if ppath.exists() {
+                let _ = std::fs::remove_file(ppath);
+            }
+            let plistener = UnixListener::bind(ppath).with_context(|| {
+                format!("failed to bind props virtio-serial socket {}", ppath.display())
+            })?;
+            let pbuf = Arc::clone(&props_buf);
+            let task = tokio::spawn(async move {
+                if let Ok((stream, _)) = plistener.accept().await {
+                    let mut br = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match read_line_capped(&mut br, &mut line, 16 * 1024).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let t = line.trim();
+                                if t.is_empty() {
+                                    continue;
+                                }
+                                let mut g = pbuf.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.lines.len() >= MAX_HOST_PROPS_LINES
+                                    || g.bytes.saturating_add(t.len() + 1) > MAX_HOST_PROPS_BYTES
+                                {
+                                    g.dropped = g.dropped.saturating_add(1);
+                                } else {
+                                    g.bytes = g.bytes.saturating_add(t.len() + 1);
+                                    g.lines.push(t.to_string());
+                                }
+                            }
+                            Err(_) => {
+                                let mut g = pbuf.lock().unwrap_or_else(|e| e.into_inner());
+                                g.dropped = g.dropped.saturating_add(1);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(task), Some(SocketGuard::new(ppath.clone())))
+        } else {
+            (None, None)
+        };
         if let Some(parent) = cfg.console_log.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -407,252 +689,31 @@ impl RunningVm {
         let start = Instant::now();
         let boot_deadline = tokio::time::Instant::now() + cfg.boot_timeout;
 
-        let mut cmd = Command::new(&cfg.qemu_bin);
-        cmd.kill_on_drop(true);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file));
-        let parent_pid = unsafe { libc::getpid() };
-        // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) and getppid()/_exit() are async-signal-safe.
-        // Guarantees zero orphaned QEMU processes even if the host receives SIGKILL or OOM-kill.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    libc::_exit(1);
-                }
-                Ok(())
+        let topology_sha256 = cfg.topology_sha256();
+        let fs_type = cfg.fs_type.clone();
+        let incoming_defer = cfg.incoming_vmstate.is_some();
+        // Attach RAII cleanup guard for `share=on` RAM backing file BEFORE spawning QEMU so any
+        // boot/warmup/snapshot error never leaks 256+ MiB in `/dev/shm`!
+        let root_ram_guard = cfg
+            .ram_backing
+            .as_ref()
+            .filter(|rb| rb.share)
+            .map(|rb| {
+                Arc::new(RamFileGuard {
+                    ram_path: rb.path.clone(),
+                    vmstate_path: None,
+                    armed: AtomicBool::new(true),
+                })
             });
-        }
-
-        // Enforce QEMU microvm (acpi=off) live-verified hard limit of 8 virtio-mmio slots:
-        // 1=disk0(NBD), 2=virtio-serial + optional virtio-rng (omitted in TcgIcount for determinism!),
-        // tools, data2, net, container_disks.
-        let attach_virtio_rng = !matches!(cfg.accel, VmAccel::TcgIcount);
-        let virtio_slots = 2
-            + usize::from(attach_virtio_rng)
-            + usize::from(cfg.tools_disk.is_some())
-            + usize::from(cfg.extra_nbd_socket.is_some())
-            + usize::from(cfg.net.is_some())
-            + cfg.container_disks.len();
-        if virtio_slots > 8 {
-            bail!(
-                "QEMU microvm supports at most 8 virtio-mmio devices (requested {virtio_slots}: {} container disks + base devices)",
-                cfg.container_disks.len()
-            );
-        }
-
-        let machine_arg = match cfg.accel {
-            VmAccel::Kvm => {
-                "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=off,pit=off,auto-kernel-cmdline=on,accel=kvm"
-            }
-            VmAccel::TcgFast | VmAccel::TcgIcount => {
-                "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=on,pit=on,auto-kernel-cmdline=on"
-            }
-        };
-
-        cmd.arg("-M").arg(machine_arg);
-        let smp_str = match cfg.accel {
-            VmAccel::Kvm => {
-                cmd.arg("-cpu").arg("host");
-                "1"
-            }
-            VmAccel::TcgFast => {
-                cmd.arg("-accel").arg("tcg,thread=multi");
-                cmd.arg("-cpu").arg("max");
-                "2"
-            }
-            VmAccel::TcgIcount => {
-                cmd.arg("-accel").arg("tcg,thread=single");
-                // Fixed instruction rate (`shift=2`) with `sleep=on` so guest `HLT` waits on host
-                // virtio-serial RPCs do not warp QEMU_CLOCK_VIRTUAL past RPC timeouts (`sleep=off`
-                // breaks interactive guest RPC waits). Note: `sleep=on` means idle time tracks host
-                // wall clock; use `--exact-disk` for 100% bit-deterministic recovery replay.
-                cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
-                cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
-                cmd.arg("-cpu").arg("max,rdrand=off");
-                "1"
-            }
-        };
-
-        // JSON -blockdev avoids QemuOpts comma ambiguity entirely.
-        let blockdev_json = serde_json::json!({
-            "driver": "nbd",
-            "node-name": "disk0",
-            "server": {
-                "type": "unix",
-                "path": nbd_str,
-            },
-            "export": "main",
-            "cache": {
-                "direct": false,
-                "no-flush": false,
-            }
-        })
-        .to_string();
-
-        let chardev_arg = format!("socket,id=ctl0,path={},server=off", escape_qemu_opt(&ctl_str));
-        let serial_arg = format!(
-            "file:{}",
-            cfg.console_log
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 console_log path"))?
-        );
-
-        let mut append_cmdline =
-            "console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1"
-                .to_string();
-        let guest_rpc_ms = cfg
-            .rpc_timeout
-            .as_millis()
-            .saturating_sub(1_000)
-            .clamp(2_000, 120_000);
-        append_cmdline.push_str(&format!(" nemesis.rpc_timeout_ms={guest_rpc_ms}"));
-        if cfg.tools_disk.is_some() {
-            append_cmdline.push_str(" nemesis.expect_tools=1");
-        }
-        if cfg.extra_nbd_socket.is_some() {
-            append_cmdline.push_str(" nemesis.expect_data2=1");
-        }
-        if !cfg.container_disks.is_empty() {
-            append_cmdline.push_str(&format!(
-                " nemesis.expect_containers={}",
-                cfg.container_disks.len()
-            ));
-        }
-        if let Some(net) = &cfg.net {
-            append_cmdline.push_str(&format!(" nemesis.node_id={}", net.node_id));
-        }
-        if cfg.fs_type == "xfs" {
-            append_cmdline.push_str(" nemesis.fs=xfs");
-        }
-
-        // Enforce a 192 MiB floor so Linux 7.x `do_populate_rootfs` never OOMs unpacking our
-        // ~21 MiB uncompressed initramfs (KVM demand-pages unused RAM, so host RSS delta is ~0).
-        let effective_mem_mb = cfg.memory_mb.max(192);
-        cmd.arg("-m")
-            .arg(format!("{effective_mem_mb}M"))
-            .arg("-smp")
-            .arg(smp_str)
-            .arg("-display")
-            .arg("none")
-            .arg("-monitor")
-            .arg("none")
-            .arg("-nodefaults")
-            .arg("-no-reboot")
-            .arg("-kernel")
-            .arg(&cfg.assets.kernel)
-            .arg("-initrd")
-            .arg(&cfg.assets.initramfs)
-            .arg("-append")
-            .arg(&append_cmdline)
-            .arg("-serial")
-            .arg(&serial_arg)
-            .arg("-blockdev")
-            .arg(&blockdev_json)
-            .arg("-device")
-            .arg("virtio-blk-device,drive=disk0,serial=nemesis-data,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
-
-        if let Some(tools_path) = &cfg.tools_disk {
-            let tools_str = tools_path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 tools_disk path"))?;
-            let tools_blockdev = serde_json::json!({
-                "driver": "raw",
-                "node-name": "tools0",
-                "read-only": true,
-                "file": {
-                    "driver": "file",
-                    "filename": tools_str,
-                    "locking": "off"
-                }
-            })
-            .to_string();
-            cmd.arg("-blockdev")
-                .arg(&tools_blockdev)
-                .arg("-device")
-                .arg("virtio-blk-device,drive=tools0,serial=nemesis-tools");
-        }
-
-        if let Some(extra_sock) = &cfg.extra_nbd_socket {
-            let extra_str = validate_sock_path("extra_nbd_socket", extra_sock)?;
-            let extra_blockdev = serde_json::json!({
-                "driver": "nbd",
-                "node-name": "disk1",
-                "server": {
-                    "type": "unix",
-                    "path": extra_str,
-                },
-                "export": "main",
-                "cache": {
-                    "direct": false,
-                    "no-flush": false,
-                }
-            })
-            .to_string();
-            cmd.arg("-blockdev")
-                .arg(&extra_blockdev)
-                .arg("-device")
-                .arg("virtio-blk-device,drive=disk1,serial=nemesis-data2,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
-        }
-
-        if let Some(net) = &cfg.net {
-            let net_sock = validate_sock_path("net_socket", &net.socket)?;
-            let mac_str = format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                net.mac[0], net.mac[1], net.mac[2], net.mac[3], net.mac[4], net.mac[5]
-            );
-            let netdev_arg = format!(
-                "stream,id=net0,server=off,addr.type=unix,addr.path={}",
-                escape_qemu_opt(&net_sock)
-            );
-            // Disable virtio-net hardware offloads so the userspace L2 switch receives clean <=1518B Ethernet frames.
-            let dev_arg = format!(
-                "virtio-net-device,netdev=net0,mac={mac_str},csum=off,gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off"
-            );
-            cmd.arg("-netdev")
-                .arg(&netdev_arg)
-                .arg("-device")
-                .arg(&dev_arg);
-        }
-
-        for (idx, cpath) in cfg.container_disks.iter().enumerate() {
-            let cstr = cpath
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 container_disk path"))?;
-            let node_name = format!("ctr{idx}");
-            let c_blockdev = serde_json::json!({
-                "driver": "raw",
-                "node-name": node_name,
-                "read-only": true,
-                "file": {
-                    "driver": "file",
-                    "filename": cstr,
-                    "locking": "off"
-                }
-            })
-            .to_string();
-            cmd.arg("-blockdev")
-                .arg(&c_blockdev)
-                .arg("-device")
-                .arg(format!(
-                    "virtio-blk-device,drive={node_name},serial=nemesis-c{idx}"
-                ));
-        }
-
-        // Attach virtio-rng only under KVM / TcgFast; omit under TcgIcount so host OS entropy
-        // NEVER leaks into deterministic `-icount` / `rdrand=off` replays!
-        if attach_virtio_rng {
-            cmd.arg("-device").arg("virtio-rng-device");
-        }
-        cmd.arg("-chardev")
-            .arg(&chardev_arg)
-            .arg("-device")
-            .arg("virtio-serial-device")
-            .arg("-device")
-            .arg("virtserialport,chardev=ctl0,name=nemesis.ctl");
+        let mut cmd = build_qemu_command(
+            &cfg,
+            &nbd_str,
+            &ctl_str,
+            qmp_str.as_deref(),
+            props_str.as_deref(),
+            stderr_file,
+            incoming_defer,
+        )?;
 
         debug!("spawning QEMU: {:?}", cmd.as_std());
         let mut child = cmd
@@ -832,21 +893,464 @@ impl RunningVm {
             );
         }
 
+        let qmp = if let Some(qpath) = &cfg.qmp_socket {
+            match QmpClient::connect(qpath, boot_deadline).await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    kill_and_reap(&mut child).await;
+                    if let Some(t) = props_task {
+                        t.abort();
+                    }
+                    return Err(e.context("failed connecting QMP after VM Ready"));
+                }
+            }
+        } else {
+            None
+        };
+
+        let effective_mem_mb = cfg.memory_mb.max(192);
         Ok(Some(Self {
             child: Some(child),
             reader: Some(reader),
             writer: Some(write_half),
             ctl_guard: Some(ctl_guard),
+            qmp,
+            qmp_guard,
+            props_buf,
+            props_task,
+            props_guard,
             console_log: cfg.console_log,
             stderr_log: cfg.stderr_log,
             accel: cfg.accel,
+            memory_mb: effective_mem_mb,
+            fs_type,
+            topology_sha256,
+            ram_backing: cfg.ram_backing,
+            _ram_guard: root_ram_guard,
             rpc_timeout: cfg.rpc_timeout,
             ready,
             boot_wall_ms,
             next_req_id: 1,
+            vcpu_paused: false,
             stream_poisoned: false,
             exited: false,
         }))
+    }
+
+    /// Freeze this `share=on` Root VM into an immutable Depth-1 [`VmLiveSnapshot`] (`chmod 0444 ram.bin`
+    /// + compact ~60 KiB `vmstate.bin` via `x-ignore-shared`, falling back to `mapped-ram`).
+    ///
+    /// Consumes `self` so Root can NEVER resume and mutate `ram.bin` out from under live CoW forks!
+    /// Callers MUST ensure no NBD `Hang` is active before calling (QMP `stop` drains inflight NBD).
+    pub async fn take_live_snapshot(mut self, snap_dir: &Path) -> Result<VmLiveSnapshot> {
+        if self.stream_poisoned {
+            bail!("cannot snapshot a VM with a poisoned control stream");
+        }
+        let rb = self
+            .ram_backing
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("take_live_snapshot requires VmConfig.ram_backing (share=on)"))?;
+        if !rb.share {
+            bail!("take_live_snapshot requires ram_backing.share == true (got share=off fork)");
+        }
+        if self.qmp.is_none() {
+            bail!("take_live_snapshot requires QMP enabled on the VM");
+        }
+
+        std::fs::create_dir_all(snap_dir)
+            .with_context(|| format!("failed creating snapshot dir {}", snap_dir.display()))?;
+        let vmstate_path = snap_dir.join("vmstate.bin");
+        if vmstate_path.exists() {
+            let _ = std::fs::remove_file(&vmstate_path);
+        }
+        // Clean up partial `vmstate.bin` if QMP save fails before snapshot ownership is minted.
+        struct VmstateCleanupGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for VmstateCleanupGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut vmstate_guard = VmstateCleanupGuard {
+            path: vmstate_path.clone(),
+            armed: true,
+        };
+
+        // Drain warmup/boot-time property declarations (e.g. `catalog`) BEFORE freezing vCPUs
+        // so Depth-1 multiverse branches inherit them rather than losing boot-time assertions.
+        let mut warmup_props = self.take_streamed_properties();
+        if !self.vcpu_paused {
+            if let Ok((lines, dropped, _)) = self.drain_properties(false).await {
+                warmup_props.lines.extend(lines);
+                warmup_props.dropped = warmup_props.dropped.saturating_add(dropped);
+            }
+        }
+
+        let save_start = Instant::now();
+        if !self.vcpu_paused {
+            self.qmp_stop().await?;
+        }
+
+        let (qemu_version, used_ignore_shared) = {
+            let qmp = self.qmp.as_mut().unwrap();
+            let caps = qmp
+                .query_migrate_capabilities(Duration::from_secs(10))
+                .await
+                .context("query-migrate-capabilities failed")?;
+            let has_ignore_shared = caps.iter().any(|(c, _)| c == "x-ignore-shared");
+            let has_mapped_ram = caps.iter().any(|(c, _)| c == "mapped-ram");
+            if has_ignore_shared {
+                qmp.migrate_set_capabilities(&[("x-ignore-shared", true)], Duration::from_secs(10))
+                    .await
+                    .context("enabling x-ignore-shared failed")?;
+            } else if has_mapped_ram {
+                qmp.migrate_set_capabilities(&[("mapped-ram", true)], Duration::from_secs(10))
+                    .await
+                    .context("enabling mapped-ram fallback failed")?;
+            }
+            qmp.migrate_to_file(&vmstate_path, Duration::from_secs(15))
+                .await
+                .context("QMP migrate to vmstate.bin failed")?;
+            qmp.query_migrate_until_done(Duration::from_secs(30))
+                .await
+                .context("waiting for QMP migration completion failed")?;
+            (qmp.qemu_version().clone(), has_ignore_shared)
+        };
+        let save_wall_ms = save_start.elapsed().as_millis() as u64;
+        let vmstate_bytes = std::fs::metadata(&vmstate_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let accel = self.accel;
+        let memory_mb = self.memory_mb;
+        let fs_type = self.fs_type.clone();
+        let topology_sha256 = self.topology_sha256.clone();
+        let ready = self.ready.clone();
+        let next_req_id = self.next_req_id;
+        // Capture any trailing streamed properties before kill_hard aborts props_task.
+        let tail_props = self.take_streamed_properties();
+        warmup_props.lines.extend(tail_props.lines);
+        warmup_props.dropped = warmup_props.dropped.saturating_add(tail_props.dropped);
+
+        // Disarm Root's boot-time `RamFileGuard` BEFORE `kill_hard` drops `self`, transferring
+        // cleanup ownership cleanly to the immutable `VmLiveSnapshot` with zero leak!
+        if let Some(g) = self._ram_guard.take() {
+            g.armed.store(false, Ordering::Release);
+        }
+
+        // Terminate Root QEMU immediately so it can NEVER touch `ram.bin` again.
+        self.kill_hard().await?;
+
+        // Mark `ram.bin` read-only (`0444`) so CoW forks (`share=off`, `MAP_PRIVATE`) can never mutate it.
+        if let Ok(meta) = std::fs::metadata(&rb.path) {
+            let mut perms = meta.permissions();
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o444);
+            let _ = std::fs::set_permissions(&rb.path, perms);
+        }
+
+        vmstate_guard.armed = false;
+        let ram_guard = Arc::new(RamFileGuard {
+            ram_path: rb.path,
+            vmstate_path: Some(vmstate_path.clone()),
+            armed: AtomicBool::new(true),
+        });
+
+        Ok(VmLiveSnapshot {
+            ram_guard,
+            vmstate_path,
+            qemu_version,
+            accel,
+            memory_mb,
+            fs_type,
+            topology_sha256,
+            used_ignore_shared,
+            ready,
+            next_req_id,
+            save_wall_ms,
+            vmstate_bytes,
+            warmup_props,
+        })
+    }
+
+    /// Restore a Depth-1 `MAP_PRIVATE` CoW fork from an immutable [`VmLiveSnapshot`] (~40 ms KVM / ~70 ms TCG).
+    /// Caller MUST provide fresh per-fork `nbd_socket`, `ctl_socket`, `qmp_socket`, and `props_socket`
+    /// backed by a cloned [`nemesis_nbd::LiveBlockState`].
+    pub async fn restore_from_snapshot(snap: &VmLiveSnapshot, mut cfg: VmConfig) -> Result<Self> {
+        cfg.assets.validate()?;
+        if cfg.accel != snap.accel {
+            bail!(
+                "cannot restore {:?} VM snapshot under {:?} (cross-accelerator restore unsupported)",
+                snap.accel,
+                cfg.accel
+            );
+        }
+        let effective_mem_mb = cfg.memory_mb.max(192);
+        if effective_mem_mb != snap.memory_mb {
+            bail!(
+                "snapshot memory mismatch: snapshot={}M, fork cfg={}M",
+                snap.memory_mb,
+                effective_mem_mb
+            );
+        }
+        if cfg.fs_type != snap.fs_type {
+            bail!(
+                "snapshot fs_type mismatch: snapshot={:?}, fork cfg={:?}",
+                snap.fs_type,
+                cfg.fs_type
+            );
+        }
+        let fork_topo = cfg.topology_sha256();
+        if fork_topo != snap.topology_sha256 {
+            bail!(
+                "snapshot topology_sha256 mismatch (snapshot={}, fork={}) — fork device layout must match snapshot",
+                snap.topology_sha256,
+                fork_topo
+            );
+        }
+        let qmp_path = cfg
+            .qmp_socket
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("restore_from_snapshot requires VmConfig::enable_qmp"))?;
+
+        // Force MAP_PRIVATE CoW RAM mapping (`share=off`) pointing at immutable `ram.bin`.
+        cfg.ram_backing = Some(RamBackingConfig {
+            path: snap.ram_path().to_path_buf(),
+            share: false,
+        });
+        cfg.incoming_vmstate = Some(snap.vmstate_path().to_path_buf());
+
+        let nbd_str = validate_sock_path("nbd_socket", &cfg.nbd_socket)?;
+        let ctl_str = validate_sock_path("ctl_socket", &cfg.ctl_socket)?;
+        let qmp_str = validate_sock_path("qmp_socket", &qmp_path)?;
+        let props_str = match &cfg.props_socket {
+            Some(p) => Some(validate_sock_path("props_socket", p)?),
+            None => None,
+        };
+
+        if let Some(parent) = cfg.ctl_socket.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if cfg.ctl_socket.exists() {
+            let _ = std::fs::remove_file(&cfg.ctl_socket);
+        }
+        if let Some(parent) = qmp_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if qmp_path.exists() {
+            let _ = std::fs::remove_file(&qmp_path);
+        }
+        if let Some(parent) = cfg.console_log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = cfg.stderr_log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let listener = UnixListener::bind(&cfg.ctl_socket).with_context(|| {
+            format!(
+                "failed to bind fork virtio-serial socket {}",
+                cfg.ctl_socket.display()
+            )
+        })?;
+        let ctl_guard = SocketGuard::new(cfg.ctl_socket.clone());
+        let qmp_guard = Some(SocketGuard::new(qmp_path.clone()));
+
+        let props_buf = Arc::new(StdMutex::new(PropsStreamBuffer::default()));
+        let (props_task, props_guard) = if let Some(ppath) = &cfg.props_socket {
+            if let Some(parent) = ppath.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if ppath.exists() {
+                let _ = std::fs::remove_file(ppath);
+            }
+            let plistener = UnixListener::bind(ppath)?;
+            let pbuf = Arc::clone(&props_buf);
+            let task = tokio::spawn(async move {
+                if let Ok((stream, _)) = plistener.accept().await {
+                    let mut br = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match read_line_capped(&mut br, &mut line, 16 * 1024).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let t = line.trim();
+                                if t.is_empty() {
+                                    continue;
+                                }
+                                let mut g = pbuf.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.lines.len() >= MAX_HOST_PROPS_LINES
+                                    || g.bytes.saturating_add(t.len() + 1) > MAX_HOST_PROPS_BYTES
+                                {
+                                    g.dropped = g.dropped.saturating_add(1);
+                                } else {
+                                    g.bytes = g.bytes.saturating_add(t.len() + 1);
+                                    g.lines.push(t.to_string());
+                                }
+                            }
+                            Err(_) => {
+                                let mut g = pbuf.lock().unwrap_or_else(|e| e.into_inner());
+                                g.dropped = g.dropped.saturating_add(1);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(task), Some(SocketGuard::new(ppath.clone())))
+        } else {
+            (None, None)
+        };
+
+        let stderr_file = File::create(&cfg.stderr_log)?;
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + cfg.boot_timeout;
+
+        let mut cmd = build_qemu_command(
+            &cfg,
+            &nbd_str,
+            &ctl_str,
+            Some(&qmp_str),
+            props_str.as_deref(),
+            stderr_file,
+            true,
+        )?;
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning fork QEMU {}", cfg.qemu_bin.display()))?;
+
+        // QEMU connects `ctl0` chardev during startup before entering `-incoming defer`.
+        let stream = match timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                res = listener.accept() => Ok(res),
+                status = child.wait() => Err(status),
+            }
+        })
+        .await
+        {
+            Ok(Ok(Ok((s, _)))) => s,
+            Ok(Ok(Err(e))) => {
+                kill_and_reap(&mut child).await;
+                if let Some(t) = props_task {
+                    t.abort();
+                }
+                bail!("fork ctl.sock accept failed: {e}");
+            }
+            Ok(Err(st)) => {
+                if let Some(t) = props_task {
+                    t.abort();
+                }
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                bail!("fork QEMU exited before incoming restore ({st:?})\n{diag}");
+            }
+            Err(_) => {
+                kill_and_reap(&mut child).await;
+                if let Some(t) = props_task {
+                    t.abort();
+                }
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                bail!("fork QEMU timed out before ctl connect\n{diag}");
+            }
+        };
+
+        let mut qmp = match QmpClient::connect(&qmp_path, deadline).await {
+            Ok(c) => c,
+            Err(e) => {
+                kill_and_reap(&mut child).await;
+                if let Some(t) = props_task {
+                    t.abort();
+                }
+                let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+                return Err(e.context(format!("fork QMP connect failed\n{diag}")));
+            }
+        };
+
+        let restore_res: Result<()> = async {
+            if snap.used_ignore_shared {
+                qmp.migrate_set_capabilities(&[("x-ignore-shared", true)], Duration::from_secs(10))
+                    .await
+                    .context("fork enabling x-ignore-shared failed")?;
+            } else {
+                let caps = qmp
+                    .query_migrate_capabilities(Duration::from_secs(10))
+                    .await?;
+                if caps.iter().any(|(c, _)| c == "mapped-ram") {
+                    qmp.migrate_set_capabilities(&[("mapped-ram", true)], Duration::from_secs(10))
+                        .await?;
+                }
+            }
+            qmp.migrate_incoming_file(snap.vmstate_path(), Duration::from_secs(15))
+                .await
+                .context("fork migrate-incoming failed")?;
+            qmp.query_migrate_until_done(Duration::from_secs(30))
+                .await
+                .context("fork waiting for incoming migration completion failed")?;
+            qmp.cont(Duration::from_secs(10))
+                .await
+                .context("fork QMP cont failed")?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = restore_res {
+            kill_and_reap(&mut child).await;
+            if let Some(t) = props_task {
+                t.abort();
+            }
+            let diag = read_vm_diag(&cfg.console_log, &cfg.stderr_log);
+            return Err(e.context(format!("fork restore failed\n{diag}")));
+        }
+
+        let (read_half, write_half) = stream.into_split();
+        let mut vm = Self {
+            child: Some(child),
+            reader: Some(BufReader::new(read_half)),
+            writer: Some(write_half),
+            ctl_guard: Some(ctl_guard),
+            qmp: Some(qmp),
+            qmp_guard,
+            props_buf,
+            props_task,
+            props_guard,
+            console_log: cfg.console_log,
+            stderr_log: cfg.stderr_log,
+            accel: cfg.accel,
+            memory_mb: effective_mem_mb,
+            fs_type: cfg.fs_type,
+            topology_sha256: fork_topo,
+            ram_backing: cfg.ram_backing,
+            _ram_guard: Some(Arc::clone(&snap.ram_guard)),
+            rpc_timeout: cfg.rpc_timeout,
+            ready: snap.ready.clone(),
+            boot_wall_ms: start.elapsed().as_millis() as u64,
+            next_req_id: snap.next_req_id,
+            vcpu_paused: false,
+            stream_poisoned: false,
+            exited: false,
+        };
+
+        // Liveness check proving the restored guest agent immediately responds over fresh ctl.sock.
+        vm.ping()
+            .await
+            .context("restored CoW fork failed post-restore Ping liveness check")?;
+        vm.boot_wall_ms = start.elapsed().as_millis() as u64;
+        Ok(vm)
+    }
+
+    pub async fn ping(&mut self) -> Result<()> {
+        let resp = self.call(GuestRequest::Ping).await?;
+        match resp {
+            GuestResponse::Pong { ok: true } => Ok(()),
+            GuestResponse::Error { error, .. } => bail!("ping failed: {error}"),
+            other => bail!("unexpected ping response: {other:?}"),
+        }
     }
 
     pub fn ready_info(&self) -> &ReadyInfo {
@@ -875,6 +1379,9 @@ impl RunningVm {
         req: GuestRequest,
         call_timeout: Duration,
     ) -> Result<GuestResponse> {
+        if self.vcpu_paused {
+            bail!("refusing virtio-serial RPC while vCPU is QMP-paused (call qmp_cont first)");
+        }
         if self.stream_poisoned {
             bail!("virtio-serial control stream was poisoned by a prior cancelled/timed-out RPC");
         }
@@ -1265,6 +1772,7 @@ impl RunningVm {
         let resp = self
             .call_with_timeout(
                 GuestRequest::ServiceStart {
+                    name: None,
                     program: program.to_string(),
                     args,
                     env,
@@ -1466,6 +1974,9 @@ impl RunningVm {
     where
         F: FnMut(u64, CmdStreamEventKind),
     {
+        if self.vcpu_paused {
+            bail!("refusing RunCommand while vCPU is QMP-paused (call qmp_cont first)");
+        }
         if self.stream_poisoned {
             bail!("virtio-serial control stream was poisoned by a prior cancelled/timed-out RPC");
         }
@@ -1625,12 +2136,280 @@ impl RunningVm {
         }
     }
 
+    pub fn is_vcpu_paused(&self) -> bool {
+        self.vcpu_paused
+    }
+
+    pub fn memory_mb(&self) -> u32 {
+        self.memory_mb
+    }
+
+    pub fn accel(&self) -> VmAccel {
+        self.accel
+    }
+
+    pub fn ram_backing(&self) -> Option<&RamBackingConfig> {
+        self.ram_backing.as_ref()
+    }
+
+    /// Pause all guest vCPUs via QMP (`stop`), freezing `kvmclock` and the guest TCP stack cleanly.
+    /// Callers MUST ensure no NBD `Hang` fault is active before invoking `qmp_stop` (`bdrv_drain_all`).
+    pub async fn qmp_stop(&mut self) -> Result<()> {
+        let qmp = self
+            .qmp
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("QMP is not enabled on this VM (set VmConfig::enable_qmp)"))?;
+        qmp.stop(self.rpc_timeout).await?;
+        self.vcpu_paused = true;
+        Ok(())
+    }
+
+    /// Resume all QMP-paused guest vCPUs (`cont`).
+    pub async fn qmp_cont(&mut self) -> Result<()> {
+        let qmp = self
+            .qmp
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("QMP is not enabled on this VM"))?;
+        qmp.cont(self.rpc_timeout).await?;
+        self.vcpu_paused = false;
+        Ok(())
+    }
+
+    /// Mutable access to the connected `QmpClient` (used by Depth-1 VM RAM snapshot save/restore).
+    pub fn qmp_mut(&mut self) -> Option<&mut QmpClient> {
+        self.qmp.as_mut()
+    }
+
+    /// Drain buffered live property JSONL lines received over the `nemesis.props` stream.
+    pub fn take_streamed_properties(&self) -> PropsStreamSnapshot {
+        let mut g = self.props_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let lines = std::mem::take(&mut g.lines);
+        g.bytes = 0;
+        let dropped = g.dropped;
+        g.dropped = 0;
+        PropsStreamSnapshot { lines, dropped }
+    }
+
+    pub async fn clock_set(&mut self, unix_sec: i64, unix_nsec: u32) -> Result<ClockStateInfo> {
+        let resp = self
+            .call(GuestRequest::ClockSet {
+                unix_sec,
+                unix_nsec,
+            })
+            .await?;
+        match resp {
+            GuestResponse::ClockState {
+                ok: true,
+                pre_unix_ns,
+                post_unix_ns,
+            } => Ok(ClockStateInfo {
+                pre_unix_ns,
+                post_unix_ns,
+            }),
+            GuestResponse::Error { error, .. } => bail!("clock_set failed: {error}"),
+            other => bail!("unexpected clock_set response: {other:?}"),
+        }
+    }
+
+    pub async fn clock_step(&mut self, delta_ms: i64) -> Result<ClockStateInfo> {
+        let resp = self.call(GuestRequest::ClockStep { delta_ms }).await?;
+        match resp {
+            GuestResponse::ClockState {
+                ok: true,
+                pre_unix_ns,
+                post_unix_ns,
+            } => Ok(ClockStateInfo {
+                pre_unix_ns,
+                post_unix_ns,
+            }),
+            GuestResponse::Error { error, .. } => bail!("clock_step failed: {error}"),
+            other => bail!("unexpected clock_step response: {other:?}"),
+        }
+    }
+
+    pub async fn process_freeze(
+        &mut self,
+        target: Option<String>,
+        frozen: bool,
+        max_duration_ms: u64,
+    ) -> Result<CgroupControlInfo> {
+        let resp = self
+            .call(GuestRequest::ProcessFreeze {
+                target,
+                frozen,
+                max_duration_ms,
+            })
+            .await?;
+        match resp {
+            GuestResponse::CgroupControlResult {
+                ok: true,
+                frozen_verified,
+                cgroup_path,
+            } => Ok(CgroupControlInfo {
+                frozen_verified,
+                cgroup_path,
+            }),
+            GuestResponse::Error { error, .. } => bail!("process_freeze failed: {error}"),
+            other => bail!("unexpected process_freeze response: {other:?}"),
+        }
+    }
+
+    pub async fn cpu_throttle(
+        &mut self,
+        target: Option<String>,
+        quota_pct: Option<u8>,
+        period_us: u32,
+    ) -> Result<CgroupControlInfo> {
+        let resp = self
+            .call(GuestRequest::CpuThrottle {
+                target,
+                quota_pct,
+                period_us,
+            })
+            .await?;
+        match resp {
+            GuestResponse::CgroupControlResult {
+                ok: true,
+                frozen_verified,
+                cgroup_path,
+            } => Ok(CgroupControlInfo {
+                frozen_verified,
+                cgroup_path,
+            }),
+            GuestResponse::Error { error, .. } => bail!("cpu_throttle failed: {error}"),
+            other => bail!("unexpected cpu_throttle response: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn memory_limit(
+        &mut self,
+        target: Option<String>,
+        high_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        relative_unreclaimable_pct: Option<u8>,
+        headroom_bytes: Option<u64>,
+        oom_group: bool,
+        clear: bool,
+    ) -> Result<MemoryStateInfo> {
+        let resp = self
+            .call(GuestRequest::MemoryLimit {
+                target,
+                high_bytes,
+                max_bytes,
+                relative_unreclaimable_pct,
+                headroom_bytes,
+                oom_group,
+                clear,
+            })
+            .await?;
+        match resp {
+            GuestResponse::MemoryState {
+                ok: true,
+                cgroup_path,
+                current_bytes,
+                unreclaimable_bytes,
+                file_cache_bytes,
+                peak_bytes,
+                oom_events,
+                oom_kill_events,
+                high_events,
+                psi_some_total_us,
+                applied_high_bytes,
+                applied_max_bytes,
+            } => Ok(MemoryStateInfo {
+                cgroup_path,
+                current_bytes,
+                unreclaimable_bytes,
+                file_cache_bytes,
+                peak_bytes,
+                oom_events,
+                oom_kill_events,
+                high_events,
+                psi_some_total_us,
+                applied_high_bytes,
+                applied_max_bytes,
+            }),
+            GuestResponse::Error { error, .. } => bail!("memory_limit failed: {error}"),
+            other => bail!("unexpected memory_limit response: {other:?}"),
+        }
+    }
+
+    pub async fn memory_stats(&mut self, target: Option<String>) -> Result<MemoryStateInfo> {
+        let resp = self.call(GuestRequest::MemoryStats { target }).await?;
+        match resp {
+            GuestResponse::MemoryState {
+                ok: true,
+                cgroup_path,
+                current_bytes,
+                unreclaimable_bytes,
+                file_cache_bytes,
+                peak_bytes,
+                oom_events,
+                oom_kill_events,
+                high_events,
+                psi_some_total_us,
+                applied_high_bytes,
+                applied_max_bytes,
+            } => Ok(MemoryStateInfo {
+                cgroup_path,
+                current_bytes,
+                unreclaimable_bytes,
+                file_cache_bytes,
+                peak_bytes,
+                oom_events,
+                oom_kill_events,
+                high_events,
+                psi_some_total_us,
+                applied_high_bytes,
+                applied_max_bytes,
+            }),
+            GuestResponse::Error { error, .. } => bail!("memory_stats failed: {error}"),
+            other => bail!("unexpected memory_stats response: {other:?}"),
+        }
+    }
+
+    pub async fn drain_properties(&mut self, reset: bool) -> Result<(Vec<String>, u64, bool)> {
+        let resp = self.call(GuestRequest::DrainProperties { reset }).await?;
+        match resp {
+            GuestResponse::PropertiesBatch {
+                ok: true,
+                lines,
+                dropped,
+                truncated,
+            } => Ok((lines, dropped, truncated)),
+            GuestResponse::Error { error, .. } => bail!("drain_properties failed: {error}"),
+            other => bail!("unexpected drain_properties response: {other:?}"),
+        }
+    }
+
+    pub async fn read_coverage(&mut self, reset: bool) -> Result<CoverageSnapshotInfo> {
+        let resp = self.call(GuestRequest::ReadCoverage { reset }).await?;
+        match resp {
+            GuestResponse::CoverageSnapshot {
+                ok: true,
+                shm_present,
+                non_zero_edges,
+                syscall_errnos,
+            } => Ok(CoverageSnapshotInfo {
+                shm_present,
+                non_zero_edges,
+                syscall_errnos,
+            }),
+            GuestResponse::Error { error, .. } => bail!("read_coverage failed: {error}"),
+            other => bail!("unexpected read_coverage response: {other:?}"),
+        }
+    }
+
     /// Convert this `RunningVm` into a concurrent `id`-multiplexed `MultiplexedVm`
     /// supporting parallel `client_op()` calls over one `virtio-serial` channel with
     /// zero stream poisoning on timeout or cancellation.
     pub fn into_multiplexed(mut self) -> Result<MultiplexedVm> {
         if self.stream_poisoned {
             bail!("cannot multiplex a poisoned RunningVm stream");
+        }
+        if self.vcpu_paused {
+            bail!("cannot multiplex RunningVm while vCPUs are QMP-paused; resume with qmp_cont() first");
         }
         let child = self
             .child
@@ -1648,6 +2427,12 @@ impl RunningVm {
             .ctl_guard
             .take()
             .ok_or_else(|| anyhow::anyhow!("VM ctl_guard already moved"))?;
+        let qmp = self.qmp.take();
+        let qmp_guard = self.qmp_guard.take();
+        let props_buf = Arc::clone(&self.props_buf);
+        let props_task = self.props_task.take();
+        let props_guard = self.props_guard.take();
+        let ram_guard = self._ram_guard.take();
         let console_log = self.console_log.clone();
         let stderr_log = self.stderr_log.clone();
         let accel = self.accel;
@@ -1709,6 +2494,12 @@ impl RunningVm {
             pending,
             reader_task,
             ctl_guard: StdMutex::new(Some(ctl_guard)),
+            _qmp: AsyncMutex::new(qmp),
+            qmp_guard: StdMutex::new(qmp_guard),
+            props_buf,
+            props_task: StdMutex::new(props_task),
+            props_guard: StdMutex::new(props_guard),
+            _ram_guard: ram_guard,
             console_log,
             stderr_log,
             accel,
@@ -1721,6 +2512,10 @@ impl RunningVm {
     /// Simulated sudden AC power loss: immediate SIGKILL and wait to reap QEMU.
     /// Caller MUST freeze the NBD server first so zero trailing writes/flushes race.
     pub async fn kill_hard(mut self) -> Result<()> {
+        if let Some(t) = self.props_task.take() {
+            t.abort();
+        }
+        self.qmp = None;
         if !self.exited {
             if let Some(mut child) = self.child.take() {
                 kill_and_reap(&mut child).await;
@@ -1730,11 +2525,20 @@ impl RunningVm {
         if let Some(mut g) = self.ctl_guard.take() {
             g.cleanup();
         }
+        if let Some(mut g) = self.qmp_guard.take() {
+            g.cleanup();
+        }
+        if let Some(mut g) = self.props_guard.take() {
+            g.cleanup();
+        }
         Ok(())
     }
 
     /// Clean guest shutdown (used after recovery verification).
     pub async fn shutdown_graceful(mut self) -> Result<()> {
+        if self.vcpu_paused {
+            let _ = self.qmp_cont().await;
+        }
         if !self.exited {
             if !self.stream_poisoned {
                 let _ = self.call(GuestRequest::Shutdown).await;
@@ -1752,7 +2556,17 @@ impl RunningVm {
             }
             self.exited = true;
         }
+        if let Some(t) = self.props_task.take() {
+            t.abort();
+        }
+        self.qmp = None;
         if let Some(mut g) = self.ctl_guard.take() {
+            g.cleanup();
+        }
+        if let Some(mut g) = self.qmp_guard.take() {
+            g.cleanup();
+        }
+        if let Some(mut g) = self.props_guard.take() {
             g.cleanup();
         }
         Ok(())
@@ -1761,6 +2575,10 @@ impl RunningVm {
 
 impl Drop for RunningVm {
     fn drop(&mut self) {
+        if let Some(t) = self.props_task.take() {
+            t.abort();
+        }
+        self.qmp = None;
         if !self.exited {
             if let Some(mut child) = self.child.take() {
                 let _ = child.start_kill();
@@ -1769,6 +2587,12 @@ impl Drop for RunningVm {
             self.exited = true;
         }
         if let Some(mut g) = self.ctl_guard.take() {
+            g.cleanup();
+        }
+        if let Some(mut g) = self.qmp_guard.take() {
+            g.cleanup();
+        }
+        if let Some(mut g) = self.props_guard.take() {
             g.cleanup();
         }
     }
@@ -1793,6 +2617,12 @@ pub struct MultiplexedVm {
     pending: Arc<StdMutex<PendingState>>,
     reader_task: JoinHandle<()>,
     ctl_guard: StdMutex<Option<SocketGuard>>,
+    _qmp: AsyncMutex<Option<QmpClient>>,
+    qmp_guard: StdMutex<Option<SocketGuard>>,
+    props_buf: Arc<StdMutex<PropsStreamBuffer>>,
+    props_task: StdMutex<Option<JoinHandle<()>>>,
+    props_guard: StdMutex<Option<SocketGuard>>,
+    _ram_guard: Option<Arc<RamFileGuard>>,
     console_log: PathBuf,
     stderr_log: PathBuf,
     accel: VmAccel,
@@ -1808,6 +2638,15 @@ impl MultiplexedVm {
 
     pub fn boot_wall_ms(&self) -> u64 {
         self.boot_wall_ms
+    }
+
+    pub fn take_streamed_properties(&self) -> PropsStreamSnapshot {
+        let mut g = self.props_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let lines = std::mem::take(&mut g.lines);
+        let dropped = g.dropped;
+        g.bytes = 0;
+        g.dropped = 0;
+        PropsStreamSnapshot { lines, dropped }
     }
 
     pub fn read_console_log(&self) -> String {
@@ -2018,18 +2857,38 @@ impl MultiplexedVm {
         st.waiters.clear();
     }
 
-    pub async fn kill_hard(&self) -> Result<()> {
-        self.reader_task.abort();
-        self.close_pending();
-        let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            kill_and_reap(&mut child).await;
+    fn cleanup_aux(&self) {
+        if let Ok(mut t) = self.props_task.lock() {
+            if let Some(h) = t.take() {
+                h.abort();
+            }
         }
         if let Ok(mut g) = self.ctl_guard.lock() {
             if let Some(mut sg) = g.take() {
                 sg.cleanup();
             }
         }
+        if let Ok(mut g) = self.qmp_guard.lock() {
+            if let Some(mut sg) = g.take() {
+                sg.cleanup();
+            }
+        }
+        if let Ok(mut g) = self.props_guard.lock() {
+            if let Some(mut sg) = g.take() {
+                sg.cleanup();
+            }
+        }
+    }
+
+    pub async fn kill_hard(&self) -> Result<()> {
+        self.reader_task.abort();
+        self.close_pending();
+        *self._qmp.lock().await = None;
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take() {
+            kill_and_reap(&mut child).await;
+        }
+        self.cleanup_aux();
         Ok(())
     }
 
@@ -2043,6 +2902,7 @@ impl MultiplexedVm {
             .await;
         self.reader_task.abort();
         self.close_pending();
+        *self._qmp.lock().await = None;
         let mut child_guard = self.child.lock().await;
         if let Some(mut child) = child_guard.take() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
@@ -2051,11 +2911,7 @@ impl MultiplexedVm {
                 kill_and_reap(&mut child).await;
             }
         }
-        if let Ok(mut g) = self.ctl_guard.lock() {
-            if let Some(mut sg) = g.take() {
-                sg.cleanup();
-            }
-        }
+        self.cleanup_aux();
         Ok(())
     }
 }
@@ -2064,23 +2920,314 @@ impl Drop for MultiplexedVm {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.close_pending();
+        if let Ok(mut q) = self._qmp.try_lock() {
+            *q = None;
+        }
         if let Ok(mut child_guard) = self.child.try_lock() {
             if let Some(mut child) = child_guard.take() {
                 let _ = child.start_kill();
                 let _ = child.try_wait();
             }
         }
-        if let Ok(mut g) = self.ctl_guard.lock() {
-            if let Some(mut sg) = g.take() {
-                sg.cleanup();
-            }
-        }
+        self.cleanup_aux();
     }
 }
 
 async fn kill_and_reap(child: &mut Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+fn build_qemu_command(
+    cfg: &VmConfig,
+    nbd_str: &str,
+    ctl_str: &str,
+    qmp_str: Option<&str>,
+    props_str: Option<&str>,
+    stderr_file: File,
+    incoming_defer: bool,
+) -> Result<Command> {
+    let mut cmd = Command::new(&cfg.qemu_bin);
+    cmd.kill_on_drop(true);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: prctl(PR_SET_PDEATHSIG, SIGKILL) and getppid()/_exit() are async-signal-safe.
+    // Guarantees zero orphaned QEMU processes even if the host receives SIGKILL or OOM-kill.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+
+    // Enforce QEMU microvm (acpi=off) live-verified hard limit of 8 virtio-mmio slots:
+    // 1=disk0(NBD), 2=virtio-serial + optional virtio-rng (omitted in TcgIcount for determinism!),
+    // tools, data2, net, container_disks.
+    let attach_virtio_rng = !matches!(cfg.accel, VmAccel::TcgIcount);
+    let virtio_slots = 2
+        + usize::from(attach_virtio_rng)
+        + usize::from(cfg.tools_disk.is_some())
+        + usize::from(cfg.extra_nbd_socket.is_some())
+        + usize::from(cfg.net.is_some())
+        + cfg.container_disks.len();
+    if virtio_slots > 8 {
+        bail!(
+            "QEMU microvm supports at most 8 virtio-mmio devices (requested {virtio_slots}: {} container disks + base devices)",
+            cfg.container_disks.len()
+        );
+    }
+
+    let machine_arg = match cfg.accel {
+        VmAccel::Kvm => {
+            "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=off,pit=off,auto-kernel-cmdline=on,accel=kvm"
+        }
+        VmAccel::TcgFast | VmAccel::TcgIcount => {
+            "microvm,x-option-roms=off,isa-serial=on,rtc=on,acpi=off,pic=on,pit=on,auto-kernel-cmdline=on"
+        }
+    };
+
+    cmd.arg("-M").arg(machine_arg);
+    let smp_str = match cfg.accel {
+        VmAccel::Kvm => {
+            cmd.arg("-cpu").arg("host");
+            "1"
+        }
+        VmAccel::TcgFast => {
+            cmd.arg("-accel").arg("tcg,thread=multi");
+            cmd.arg("-cpu").arg("max");
+            "2"
+        }
+        VmAccel::TcgIcount => {
+            cmd.arg("-accel").arg("tcg,thread=single");
+            cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
+            cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
+            cmd.arg("-cpu").arg("max,rdrand=off");
+            "1"
+        }
+    };
+
+    let blockdev_json = serde_json::json!({
+        "driver": "nbd",
+        "node-name": "disk0",
+        "server": {
+            "type": "unix",
+            "path": nbd_str,
+        },
+        "export": "main",
+        "cache": {
+            "direct": false,
+            "no-flush": false,
+        }
+    })
+    .to_string();
+
+    let chardev_arg = format!("socket,id=ctl0,path={},server=off", escape_qemu_opt(ctl_str));
+    let serial_arg = format!(
+        "file:{}",
+        cfg.console_log
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 console_log path"))?
+    );
+
+    let mut append_cmdline =
+        "console=ttyS0 loglevel=4 nokaslr rdinit=/init reboot=t acpi=off pci=off 8250.nr_uarts=1 psi=1"
+            .to_string();
+    let guest_rpc_ms = cfg
+        .rpc_timeout
+        .as_millis()
+        .saturating_sub(1_000)
+        .clamp(2_000, 120_000);
+    append_cmdline.push_str(&format!(" nemesis.rpc_timeout_ms={guest_rpc_ms}"));
+    if cfg.tools_disk.is_some() {
+        append_cmdline.push_str(" nemesis.expect_tools=1");
+    }
+    if cfg.extra_nbd_socket.is_some() {
+        append_cmdline.push_str(" nemesis.expect_data2=1");
+    }
+    if props_str.is_some() {
+        append_cmdline.push_str(" nemesis.expect_props=1");
+    }
+    if !cfg.container_disks.is_empty() {
+        append_cmdline.push_str(&format!(
+            " nemesis.expect_containers={}",
+            cfg.container_disks.len()
+        ));
+    }
+    if let Some(net) = &cfg.net {
+        append_cmdline.push_str(&format!(" nemesis.node_id={}", net.node_id));
+    }
+    if cfg.fs_type == "xfs" {
+        append_cmdline.push_str(" nemesis.fs=xfs");
+    }
+
+    let effective_mem_mb = cfg.memory_mb.max(192);
+    if let Some(rtc_base) = &cfg.rtc_base {
+        if !matches!(cfg.accel, VmAccel::TcgIcount) {
+            cmd.arg("-rtc")
+                .arg(format!("base={},clock=vm", escape_qemu_opt(rtc_base)));
+        }
+    }
+    if let Some(rb) = &cfg.ram_backing {
+        let rb_str = rb
+            .path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 ram_backing path"))?;
+        let obj_arg = if rb.share {
+            format!(
+                "memory-backend-file,id=mem0,size={effective_mem_mb}M,mem-path={},share=on",
+                escape_qemu_opt(rb_str)
+            )
+        } else {
+            // QEMU VM Templating mode: opens 0444 read-only backing file O_RDONLY while giving
+            // the guest writable MAP_PRIVATE CoW RAM (zero cross-fork mutation possible!).
+            format!(
+                "memory-backend-file,id=mem0,size={effective_mem_mb}M,mem-path={},share=off,readonly=on,rom=off",
+                escape_qemu_opt(rb_str)
+            )
+        };
+        cmd.arg("-object").arg(obj_arg);
+        cmd.arg("-machine").arg("memory-backend=mem0");
+    }
+    if let Some(qs) = qmp_str {
+        cmd.arg("-qmp")
+            .arg(format!("unix:{},server=on,wait=off", escape_qemu_opt(qs)));
+    }
+    if incoming_defer {
+        cmd.arg("-incoming").arg("defer");
+    }
+    cmd.arg("-m")
+        .arg(format!("{effective_mem_mb}M"))
+        .arg("-smp")
+        .arg(smp_str)
+        .arg("-display")
+        .arg("none")
+        .arg("-monitor")
+        .arg("none")
+        .arg("-nodefaults")
+        .arg("-no-reboot")
+        .arg("-kernel")
+        .arg(&cfg.assets.kernel)
+        .arg("-initrd")
+        .arg(&cfg.assets.initramfs)
+        .arg("-append")
+        .arg(&append_cmdline)
+        .arg("-serial")
+        .arg(&serial_arg)
+        .arg("-blockdev")
+        .arg(&blockdev_json)
+        .arg("-device")
+        .arg("virtio-blk-device,drive=disk0,serial=nemesis-data,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
+
+    if let Some(tools_path) = &cfg.tools_disk {
+        let tools_str = tools_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 tools_disk path"))?;
+        let tools_blockdev = serde_json::json!({
+            "driver": "raw",
+            "node-name": "tools0",
+            "read-only": true,
+            "file": {
+                "driver": "file",
+                "filename": tools_str,
+                "locking": "off"
+            }
+        })
+        .to_string();
+        cmd.arg("-blockdev")
+            .arg(&tools_blockdev)
+            .arg("-device")
+            .arg("virtio-blk-device,drive=tools0,serial=nemesis-tools");
+    }
+
+    if let Some(extra_sock) = &cfg.extra_nbd_socket {
+        let extra_str = validate_sock_path("extra_nbd_socket", extra_sock)?;
+        let extra_blockdev = serde_json::json!({
+            "driver": "nbd",
+            "node-name": "disk1",
+            "server": {
+                "type": "unix",
+                "path": extra_str,
+            },
+            "export": "main",
+            "cache": {
+                "direct": false,
+                "no-flush": false,
+            }
+        })
+        .to_string();
+        cmd.arg("-blockdev")
+            .arg(&extra_blockdev)
+            .arg("-device")
+            .arg("virtio-blk-device,drive=disk1,serial=nemesis-data2,write-cache=on,config-wce=on,rerror=report,werror=report,logical_block_size=512,physical_block_size=4096");
+    }
+
+    if let Some(net) = &cfg.net {
+        let net_sock = validate_sock_path("net_socket", &net.socket)?;
+        let mac_str = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            net.mac[0], net.mac[1], net.mac[2], net.mac[3], net.mac[4], net.mac[5]
+        );
+        let netdev_arg = format!(
+            "stream,id=net0,server=off,addr.type=unix,addr.path={}",
+            escape_qemu_opt(&net_sock)
+        );
+        let dev_arg = format!(
+            "virtio-net-device,netdev=net0,mac={mac_str},csum=off,gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off"
+        );
+        cmd.arg("-netdev")
+            .arg(&netdev_arg)
+            .arg("-device")
+            .arg(&dev_arg);
+    }
+
+    for (idx, cpath) in cfg.container_disks.iter().enumerate() {
+        let cstr = cpath
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 container_disk path"))?;
+        let node_name = format!("ctr{idx}");
+        let c_blockdev = serde_json::json!({
+            "driver": "raw",
+            "node-name": node_name,
+            "read-only": true,
+            "file": {
+                "driver": "file",
+                "filename": cstr,
+                "locking": "off"
+            }
+        })
+        .to_string();
+        cmd.arg("-blockdev")
+            .arg(&c_blockdev)
+            .arg("-device")
+            .arg(format!(
+                "virtio-blk-device,drive={node_name},serial=nemesis-c{idx}"
+            ));
+    }
+
+    if attach_virtio_rng {
+        cmd.arg("-device").arg("virtio-rng-device");
+    }
+    cmd.arg("-chardev")
+        .arg(&chardev_arg)
+        .arg("-device")
+        .arg("virtio-serial-device")
+        .arg("-device")
+        .arg("virtserialport,chardev=ctl0,name=nemesis.ctl");
+    if let Some(ps) = props_str {
+        let pchardev = format!("socket,id=props0,path={},server=off", escape_qemu_opt(ps));
+        cmd.arg("-chardev")
+            .arg(&pchardev)
+            .arg("-device")
+            .arg("virtserialport,chardev=props0,name=nemesis.props");
+    }
+    Ok(cmd)
 }
 
 fn read_file_tail(path: &Path, max_bytes: u64) -> String {

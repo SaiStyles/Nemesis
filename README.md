@@ -24,7 +24,7 @@
 
 </div>
 
-Nemesis runs your unmodified app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks with no `sudo`, no Docker daemon, and no code changes. It tests your service against sudden power cuts, OOMKills, 4 KiB torn writes, disk `EIO` errors, full disks (`-ENOSPC`), asymmetric network splits, and mid-stream external API or LLM SSE drops. When a service loses acknowledged data, corrupts storage, or double-charges an external API, Nemesis saves a `<5 KB` `bug.seed` (and a `.cow.json` crashed-disk sidecar) that replays the exact crashed disk in under a second on any Linux machine or in GitHub Actions.
+Nemesis runs your unmodified app inside ~350 ms Linux microVMs on real `ext4` and `XFS` disks with no `sudo`, no Docker daemon, and no code changes. It tests your service against sudden power cuts, 4 KiB torn writes, disk `EIO` and full-disk `-ENOSPC`, slow-disk pre-commit stalls, wall-clock jumps, zero-signal cgroup v2 process freezes, hypervisor vCPU pauses, CPU throttling, memory pressure and OOMKills, gray-failure links (jitter, Gilbert-Elliott burst loss, MSS clamping, RFC-5961 mid-flight `TCP RST`), and mid-stream external API or LLM SSE drops. It also snapshots warm VMs into ~10 ms Depth-1 CoW forks (~50 ms restore) for coverage-guided multiverse hunting, evaluates Antithesis-style property assertions (`always`/`sometimes`/`reachable`/`unreachable`), and renders offline interactive HTML reports. When a service loses acknowledged data, corrupts storage, violates linearizability, or double-charges an external API, Nemesis saves a `<5 KB` `bug.seed` (and a `.cow.json` crashed-disk sidecar) that replays the exact crashed disk in under a second on any Linux machine or in GitHub Actions.
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Nemesis 17-second terminal demo: Qdrant #12243 accepted bug replay (770ms), Restic #22294 pure power-cut revoked-key resurrection, and live KVM HTTP payment ledger PR gate" width="100%">
@@ -84,10 +84,14 @@ Then finish two quick steps:
 Run the gate locally across filesystems and fault modes:
 
 ```bash
-nemesis gate nemesis.toml --accel auto             # ext4 power cuts + torn writes
-nemesis gate nemesis.toml --fs xfs --accel auto    # same test on XFS
-nemesis gate nemesis.toml --disk-eio --accel auto  # disk I/O errors
-nemesis gate nemesis.toml --enospc --accel auto    # full-disk (-ENOSPC)
+nemesis gate nemesis.toml --accel auto                                       # ext4 power cuts + torn writes
+nemesis gate nemesis.toml --fs xfs --accel auto                              # same test on XFS
+nemesis gate nemesis.toml --disk-eio --accel auto                            # disk I/O errors
+nemesis gate nemesis.toml --enospc --accel auto                              # full-disk (-ENOSPC)
+nemesis gate nemesis.toml --clock-step 60000 --cpu-freeze-ms 250 \
+  --cpu-throttle-pct 25 --slow-disk-ms 60 --report-out report.html           # live non-fsync chaos + HTML report
+nemesis hunt --target kv-naive --branches 6 --jobs 4 --out hunt-out          # Depth-1 CoW multiverse hunt
+nemesis report hunt-out --out report.html                                    # offline interactive HTML DAG report
 ```
 
 If a gate catches a bug (`exit 2`), replay the exact crashed disk in under a second, then verify your fix against the original seed:
@@ -126,11 +130,11 @@ jobs:
           docker build --platform linux/amd64 -t my-app:nemesis .
           docker save my-app:nemesis -o .nemesis-app.tar
       - name: Run Nemesis Crash-Consistency Gate
-        uses: SaiStyles/Nemesis/nemesis-action@v0.4.3
+        uses: SaiStyles/Nemesis/nemesis-action@v0.5.0
         with:
           config: nemesis.toml
           accel: auto
-          version: "v0.4.3"
+          version: "v0.5.0"
           comment: "true"
 ```
 
@@ -177,11 +181,13 @@ Mocking syscalls in user space misses `mmap(MAP_SHARED)` writes, `ext4`/`XFS` jo
 
 ## What Nemesis catches
 
-- Any stateful Linux target via `[workload.byo]`: HTTP APIs, gRPC or Unix-socket daemons, multi-container OCI pods with Postgres or Redis sidecars, or `oneshot = true` CLIs and embedded DBs. A 4-part anti-tautology canary (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops broken verify scripts from passing on empty or fake data.
+- Any stateful Linux target via `[workload.byo]`, `[workload.webhook]`, `[workload.http]`, or `[workload.fuzz]`: HTTP APIs, S3/ETag CAS endpoints (`@http-stateful` concurrent linearizability fuzzer), gRPC or Unix-socket daemons, multi-container OCI pods with Postgres or Redis sidecars, or `oneshot = true` CLIs and embedded DBs. A 4-part anti-tautology canary (intact check, blank-disk canary, CSPRNG phantom-receipt canary, and kernel `inotify` receipt-read check) stops broken verify scripts from passing on empty or fake data.
 - Cross-filesystem bugs on real `ext4` and `XFS`: run the exact same `nemesis.toml` on `ext4` and `--fs xfs` without copying configs. Read-only `FS_IOC_FIEMAP` checks separate `ext4` unwritten-extent kernel quirks from real application bugs.
-- External API and LLM stream divergence via `[[service.mocks]]`: loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets) drop TCP or SSE streams after external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
-- Regression-proof fixes via `nemesis verify-fix`: hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates every barrier in the bug's window on a live rebooted binary or container, and writes `verify-fix.trace.jsonl` on failure without overwriting `bug.seed`.
-- Guided fault search and multi-node clusters: UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`) with Porcupine linearizability checks.
+- Non-`fsync` and gray-failure chaos: wall-clock jumps (`--clock-step`), zero-signal cgroup v2 process freezes (`--cpu-freeze-ms`), QMP hypervisor vCPU pauses, CPU throttling (`--cpu-throttle-pct`), memory pressure and OOMKills (`--mem-pressure-pct`, `--oom-kill`), pre-commit slow-disk NBD stalls (`--slow-disk-ms`), and L2/L4 gray-link chaos (jitter, Gilbert-Elliott burst loss, token-bucket bandwidth caps, RFC-1624 MSS clamping, and RFC-5961 mid-flight `TCP RST`).
+- Depth-1 CoW multiverse hunting and Antithesis-style properties: snapshot a warm VM in ~10 ms (`x-ignore-shared`/`mapped-ram`), fan out parallel `MAP_PRIVATE` CoW forks in ~50 ms (`nemesis hunt`), guide exploration with 2-run anti-noise 64 KiB coverage calibration (zero-instrumentation Tier-C + optional atomic live SanCov via `sdk/cov/`), check 5-modality property assertions (`always`, `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`) with zero-dep single-file SDKs in `sdk/{rust,go,python,ts,c}/`, and inspect causal swimlanes and multiverse DAGs in zero-CDN interactive HTML reports (`nemesis report`).
+- External API and LLM stream divergence via `[[service.mocks]]`: loopback chaos servers (including `stripe`, `openai-sse`, and `anthropic-sse` presets, plus `drip_bytes` and `half_close_after_bytes`) drop TCP or SSE streams after external commit to catch duplicate charges, orphan external calls, and phantom DB records (`ExternalSideEffectDivergence`).
+- Regression-proof fixes via `nemesis verify-fix`: hash-locks `nemesis.toml`, BYO scripts, and the original `bug.seed`, evaluates every barrier in the bug's window on a live rebooted binary or container (plus `>= 3` independent live attempts on non-storage live-chaos seeds), and writes `verify-fix.trace.jsonl` on failure without overwriting `bug.seed`.
+- Guided fault search and multi-node clusters: UCB1 fault search (`nemesis search`) and 3-node rootless cluster chaos (`nemesis cluster`, including `clock-skew`, `gc-pause-leader`, `vm-pause-leader`, `slow-disk-leader`, `gray-link-quorum`, `oom-node`, and `tcp-rst-storm` presets) with Porcupine linearizability checks.
 
 ---
 
@@ -267,15 +273,16 @@ cargo build --locked --release --manifest-path examples/ai-pr-ledger-gate/http-l
 
 | Crate / directory | Role |
 |---|---|
-| `crates/nemesis-nbd` | Async Unix-socket NBD server, 512B CoW block store, 4 KiB torn writes, causal `EIO`/`ENOSPC` injection, `OpMarker` + flush-barrier recorder |
-| `crates/nemesis-net` | Userspace L2 Ethernet switch over Unix sockets for multi-node partitions, packet drops, duplication, and delay |
-| `crates/nemesis-vm` | Rootless QEMU `microvm` runner (`KVM`, `TcgFast`, `TcgIcount`), `ext4`/`XFS` boot, and `SIGKILL` power-cut harness |
+| `crates/nemesis-nbd` | Async Unix-socket NBD server, 512B CoW block store, `LiveBlockState` cloning, 4 KiB torn writes, causal `EIO`/`ENOSPC` + pre-commit delay/hang/throttle stalls, `OpMarker` + flush-barrier recorder |
+| `crates/nemesis-net` | Userspace L2 Ethernet switch over Unix sockets: partitions, FIFO jitter/reorder, Gilbert-Elliott burst loss, token-bucket rate caps, variable-IHL port filter, RFC-1624 MSS clamp, and RFC-5961 mid-flight `TCP RST` |
+| `crates/nemesis-vm` | Rootless QEMU `microvm` runner (`KVM`, `TcgFast`, `TcgIcount`), async QMP client, Depth-1 Golden RAM snapshots & ~50 ms `MAP_PRIVATE` CoW forks, live `nemesis.props` stream, `ext4`/`XFS` boot, and `SIGKILL` power-cut harness |
 | `crates/nemesis-oci` | Rootless `docker save` / `oci-archive` converter to deterministic LZ4 EROFS images |
-| `crates/nemesis-guest-agent` | Static musl guest daemon: container pods (`CLONE_NEWNS \| CLONE_NEWPID`, `idle_init`), streaming `RunCommand` with `inotify` receipt watch, built-in `/usr/bin/nemesis-http` client, loopback HTTP/SSE chaos server, `FS_IOC_FIEMAP`, `-ENOSPC` disk fill, and `ext4`/`XFS` checks |
-| `crates/nemesis-protocol` | Framed NDJSON control protocol (`PROTOCOL_VERSION = 10`) shared between host and guest |
-| `crates/nemesis-search` | Multi-modal Cost-Aware UCB1 guided fault optimizer combining FIEMAP-guided CoW amnesia, live `EIO`, and `ENOSPC` |
-| `crates/nemesis-oracle` | Sealed `TrialVerdict` + `--check-out check.md`, FIEMAP attribution, anti-cheat `verify-fix`, env-taint `Redactor`, BYO + mock divergence, Porcupine linearizability, ledger/webhook oracles, and `ddmin` shrinker |
-| `crates/nemesis-cli` | `nemesis` CLI (`scan`, `skill`, `init`, `doctor`, `oci-import`, `gate`, `verify-fix`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `crates/nemesis-guest-agent` | Static musl guest daemon: cgroup v2 target isolation (`freeze`/`cpu.max`/`memory.high`/`memory.max`/PSI), live `inotify` property forwarder & SanCov SHM reader, container pods (`CLONE_NEWNS \| CLONE_NEWPID`, `idle_init`), streaming `RunCommand` with `inotify` receipt watch, built-in `/usr/bin/nemesis-http` client, loopback HTTP/SSE chaos server, `FS_IOC_FIEMAP`, `-ENOSPC` disk fill, and `ext4`/`XFS` checks |
+| `crates/nemesis-protocol` | Framed NDJSON control protocol (`PROTOCOL_VERSION = 11`) shared between host and guest |
+| `crates/nemesis-search` | Multi-modal Cost-Aware UCB1 guided fault optimizer + 64 KiB AFL-style `CoverageCorpus` with 2-run anti-noise calibration, Entropic rarity, and `sometimes` guidance minimization |
+| `crates/nemesis-oracle` | Sealed `TrialVerdict` (`SCHEMA_VERSION = 3`) + `--check-out check.md`, 5-modality `PropertyLedger`, Depth-1 multiverse `hunt`, `@http-stateful` / S3 CAS fuzzer, zero-CDN interactive HTML report (`report_html`), FIEMAP attribution, anti-cheat `verify-fix`, env-taint `Redactor`, BYO + mock divergence, Porcupine linearizability, ledger/webhook oracles, and `ddmin` shrinker |
+| `crates/nemesis-cli` | `nemesis` CLI (`scan`, `skill`, `init`, `doctor`, `oci-import`, `gate`, `hunt`, `report`, `verify-fix`, `run`, `sweep`, `search`, `cluster`, `replay`, `inspect`) |
+| `sdk/` | Zero-dep single-file property assertion SDKs (`rust`, `go`, `python`, `ts`, `c`) and atomic live SanCov runtimes (`sdk/cov/`) |
 | `skills/nemesis/` | Optional zero-API-key ICM Agent Skill (`SKILL.md`, `onboard`/`hunt`/`repair` playbooks, 8 bug-class pattern cards, declarative mock templates) |
 | `nemesis-action/` & `examples/` | GitHub Action PR gate plus runnable Python+SQLite, Node+Postgres 18, and Rust HTTP ledger examples |
 

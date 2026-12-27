@@ -2,10 +2,15 @@ pub mod artifacts;
 pub mod cluster;
 pub mod engine;
 pub mod http_gate;
+pub mod http_stateful;
+pub mod hunt;
 pub mod ledger;
 pub mod linearizability;
+pub mod multiverse;
 pub mod oracle;
+pub mod properties;
 pub mod redact;
+pub mod report_html;
 pub mod schema;
 pub mod shrink;
 pub mod verdict;
@@ -34,6 +39,11 @@ pub use http_gate::{
     HttpEndpointsSpec, HttpFailureSignature, HttpFaultsSpec, HttpGateConfig, HttpGateReport,
     HttpLedgerWorkloadSpec, HttpReplayResult, HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
 };
+pub use http_stateful::{
+    classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
+    make_verifiable_value, verify_value_integrity, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
+};
+pub use hunt::{default_hunt_arms, run_autonomous_hunt, HuntConfig, HuntFaultArm, HuntReport};
 pub use ledger::{
     evaluate_ledger_oracle, BalanceSnapshot, LedgerOracleVerdict, LedgerSpec, TransferAttempt,
     TransferOutcome,
@@ -42,15 +52,27 @@ pub use linearizability::{
     check_linearizability, check_linearizability_with_initial, HistoryOp, KvOp, KvOutput,
     LinearizabilityConfig, LinearizabilityVerdict, OpOutcome,
 };
+pub use multiverse::{
+    available_fs_bytes, select_ram_snapshot_dir, MultiverseBranchRecord, MultiverseConfig,
+    MultiverseTreeSummary, MIN_DEV_SHM_HEADROOM_BYTES,
+};
 pub use oracle::{
     attribute_fiemap_quirk, evaluate_oracles, evaluate_oracles_full,
     evaluate_oracles_with_ambiguous, FiemapAttribution, FiemapEvidence, InFlightTx, OracleVerdict,
     ValueMismatch, Violation, ViolationKind,
 };
+pub use properties::{
+    PropertyConfig, PropertyEvalResult, PropertyExpectation, PropertyKind, PropertyLedger,
+    PropertyRecord, PropertySeverity,
+};
 pub use redact::{
     redact_args_vec, redact_env_map_with_keys, redact_json_string_secrets,
     redact_query_string_secrets, redact_raw_text_secrets, redact_uri_userinfo, strip_control_chars,
     Redactor,
+};
+pub use report_html::{
+    load_report_input_from_dir, render_interactive_html_report, write_html_report_atomic,
+    HtmlReportInput, TimelineEvent,
 };
 pub use schema::{
     parse_op_marker_id, ArtifactRef, BarrierAnchor, BugSeed, CausalTarget, CrashSpec,
