@@ -9,6 +9,30 @@ inputs:
     description: "Path to nemesis.toml gate manifest"
     required: true
     default: "nemesis.toml"
+  mode:
+    description: "Execution mode: 'gate' (default crash & chaos merge gate) or 'hunt' (CoW multiverse chaos hunt)"
+    required: false
+    default: "gate"
+  fs:
+    description: "Optional filesystem override ('ext4' or 'xfs'; empty uses nemesis.toml)"
+    required: false
+    default: ""
+  disk-eio:
+    description: "Enable live block-layer -EIO injection in gate mode ('true' or 'false')"
+    required: false
+    default: "false"
+  enospc:
+    description: "Enable true guest -ENOSPC full-disk injection in gate mode ('true' or 'false')"
+    required: false
+    default: "false"
+  vcpus:
+    description: "Optional guest vCPU count override (1..=4, unlocks multi-core KVM concurrency)"
+    required: false
+    default: ""
+  branches:
+    description: "Optional CoW multiverse branch count override when mode is 'hunt' (empty uses nemesis.toml or default 9)"
+    required: false
+    default: ""
   accel:
     description: "QEMU acceleration mode: auto (uses /dev/kvm if R/W else tcg-fast/tcg), kvm, tcg, or tcg-fast"
     required: false
@@ -26,7 +50,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.5.0', or 'source' to build locally)"
+    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.5.1', or 'source' to build locally)"
     required: false
     default: "auto"
   release-repo:
@@ -38,20 +62,27 @@ inputs:
     required: false
     default: "auto"
   artifact-name:
-    description: "Uploaded artifact name on failure (defaults to unique job-scoped name to avoid matrix 409 collisions)"
+    description: "Uploaded artifact name (defaults to unique job-scoped name to avoid matrix 409 collisions)"
     required: false
     default: ""
+  upload-report:
+    description: "Upload interactive HTML report & artifacts: 'always' (default), 'on-failure', or 'never'"
+    required: false
+    default: "always"
 
 outputs:
   exit-code:
-    description: "Nemesis gate exit code (0 = passed, 2 = crash-consistency violation caught, 3 = oracle budget exceeded / inconclusive)"
+    description: "Nemesis exit code (0 = passed, 2 = crash/chaos violation caught, 3 = inconclusive)"
     value: ${{ steps.gate.outputs.exit_code }}
   bug-seed:
     description: "Path to generated bug.seed if a violation was caught"
     value: ${{ steps.gate.outputs.bug_seed }}
   check-md:
-    description: "Path to compact redacted ICM check.md verdict (<=6144 B)"
+    description: "Path to compact redacted check.md verdict (<=6144 B)"
     value: ${{ steps.gate.outputs.check_md }}
+  report-html:
+    description: "Path to offline interactive HTML timeline & multiverse report (report.html)"
+    value: ${{ steps.gate.outputs.report_html }}
 
 runs:
   using: "composite"
@@ -146,6 +177,14 @@ runs:
         }
 
         if [ -z "$BIN_PATH" ] && [ "$RESOLVED_VERSION" != "source" ]; then
+          if [[ ! "$INPUT_RELEASE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid release-repo '$INPUT_RELEASE_REPO' (expected owner/repo)."
+            exit 1
+          fi
+          if [ "$RESOLVED_VERSION" != "latest" ] && [[ ! "$RESOLVED_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '$RESOLVED_VERSION' (expected 'auto', 'latest', 'source', or vX.Y.Z)."
+            exit 1
+          fi
           BIN_PATH="$INPUT_CACHE_DIR/bin/nemesis"
           STAMP_FILE="$INPUT_CACHE_DIR/.nemesis-release-version"
           CACHED_VER="$(cat "$STAMP_FILE" 2>/dev/null || true)"
@@ -154,12 +193,17 @@ runs:
             trap 'rm -rf "$DL_TMP"' EXIT
             if [ "$RESOLVED_VERSION" = "latest" ]; then
               BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/latest/download"
-              curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
+              curl -fsSL -o "$DL_TMP/SHA256SUMS.txt" -- "${BASE_URL}/SHA256SUMS.txt"
               CLI_TAR="$(awk '$2 ~ /^nemesis-[A-Za-z0-9._-]+-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
               GUEST_TAR="$(awk '$2 ~ /^nemesis-guest-core-[A-Za-z0-9._-]+\.tar\.zst$/ {print $2; exit}' "$DL_TMP/SHA256SUMS.txt")"
+              PINNED_TAG="${CLI_TAR#nemesis-}"
+              PINNED_TAG="${PINNED_TAG%-x86_64-unknown-linux-musl.tar.zst}"
+              if [[ "$PINNED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+                BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/download/${PINNED_TAG}"
+              fi
             else
               BASE_URL="https://github.com/${INPUT_RELEASE_REPO}/releases/download/${RESOLVED_VERSION}"
-              curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$DL_TMP/SHA256SUMS.txt"
+              curl -fsSL -o "$DL_TMP/SHA256SUMS.txt" -- "${BASE_URL}/SHA256SUMS.txt"
               CLI_TAR="nemesis-${RESOLVED_VERSION}-x86_64-unknown-linux-musl.tar.zst"
               GUEST_TAR="nemesis-guest-core-${RESOLVED_VERSION}.tar.zst"
             fi
@@ -167,16 +211,17 @@ runs:
               echo "::error::Invalid archive filenames resolved from SHA256SUMS.txt"
               exit 1
             fi
-            curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$DL_TMP/${CLI_TAR}"
-            curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$DL_TMP/${GUEST_TAR}"
+            curl -fsSL -o "$DL_TMP/${CLI_TAR}" -- "${BASE_URL}/${CLI_TAR}"
+            curl -fsSL -o "$DL_TMP/${GUEST_TAR}" -- "${BASE_URL}/${GUEST_TAR}"
             (
               cd "$DL_TMP"
-              MATCHED="$(awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt)"
-              if [ "$(printf '%s\n' "$MATCHED" | grep -c .)" -ne 2 ]; then
-                echo "::error::Expected exactly 2 SHA256SUMS entries for $CLI_TAR and $GUEST_TAR"
+              CLI_CNT="$(awk -v a="$CLI_TAR" '$2 == a {c++} END {print c+0}' SHA256SUMS.txt)"
+              GUEST_CNT="$(awk -v b="$GUEST_TAR" '$2 == b {c++} END {print c+0}' SHA256SUMS.txt)"
+              if [ "$CLI_CNT" -ne 1 ] || [ "$GUEST_CNT" -ne 1 ]; then
+                echo "::error::Expected exactly 1 SHA256SUMS entry each for $CLI_TAR ($CLI_CNT) and $GUEST_TAR ($GUEST_CNT)"
                 exit 1
               fi
-              printf '%s\n' "$MATCHED" | sha256sum -c -
+              awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt | sha256sum -c -
             )
             mkdir -p "$INPUT_CACHE_DIR/bin"
             zstd -dc "$DL_TMP/${CLI_TAR}" | tar -xf - -C "$INPUT_CACHE_DIR/bin"
@@ -201,18 +246,25 @@ runs:
           fi
         fi
 
+        EOF_DELIM="NEMESIS_EOF_$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$(date +%s%N)")"
         {
-          echo "resolved_bin<<NEMESIS_EOF_BIN"
+          echo "resolved_bin<<${EOF_DELIM}"
           printf '%s\n' "$BIN_PATH"
-          echo "NEMESIS_EOF_BIN"
+          echo "${EOF_DELIM}"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Run Nemesis PR Gate
+    - name: Run Nemesis PR Gate / Hunt
       id: gate
       shell: bash
       env:
         RESOLVED_BIN: ${{ steps.build.outputs.resolved_bin }}
         INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FS: ${{ inputs.fs }}
+        INPUT_DISK_EIO: ${{ inputs.disk-eio }}
+        INPUT_ENOSPC: ${{ inputs.enospc }}
+        INPUT_VCPUS: ${{ inputs.vcpus }}
+        INPUT_BRANCHES: ${{ inputs.branches }}
         INPUT_ACCEL: ${{ inputs.accel }}
         INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
@@ -222,56 +274,125 @@ runs:
         GITHUB_EVENT_NAME: ${{ github.event_name }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_JOB_ID: ${{ github.job }}
+        STRATEGY_JOB_INDEX: ${{ strategy.job-index }}
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set +e
         mkdir -p "$INPUT_OUT_DIR"
-        rm -f "$INPUT_OUT_DIR/summary.md" "$INPUT_OUT_DIR/check.md"
-        "$RESOLVED_BIN" --cache-dir "$INPUT_CACHE_DIR" --check-out "$INPUT_OUT_DIR/check.md" gate "$INPUT_CONFIG" \
-          --accel "$INPUT_ACCEL" \
-          --out-dir "$INPUT_OUT_DIR" \
-          --markdown "$INPUT_OUT_DIR/summary.md"
+        rm -f "$INPUT_OUT_DIR/summary.md" "$INPUT_OUT_DIR/hunt-comment.md" \
+          "$INPUT_OUT_DIR/check.md" "$INPUT_OUT_DIR/report.html" \
+          "$INPUT_OUT_DIR/bug.seed" "$INPUT_OUT_DIR/bug.seed.cow.json" \
+          "$INPUT_OUT_DIR/trace.jsonl" "$INPUT_OUT_DIR/verdict.json" \
+          "$INPUT_OUT_DIR/multiverse.json" "$INPUT_OUT_DIR/properties.json" \
+          "$INPUT_OUT_DIR"/branch-*.bug.seed "$INPUT_OUT_DIR"/branch-*.bug.seed.cow.json
+
+        CMD_ARGS=(--cache-dir "$INPUT_CACHE_DIR" --check-out "$INPUT_OUT_DIR/check.md")
+        if [ "$INPUT_MODE" = "hunt" ]; then
+          CMD_ARGS+=(hunt --config "$INPUT_CONFIG" --accel "$INPUT_ACCEL" --out "$INPUT_OUT_DIR" --report-out "$INPUT_OUT_DIR/report.html")
+          if [ -n "$INPUT_FS" ]; then
+            CMD_ARGS+=(--fs "$INPUT_FS")
+          fi
+          if [ -n "$INPUT_BRANCHES" ]; then
+            CMD_ARGS+=(--branches "$INPUT_BRANCHES")
+          fi
+          if [ -n "$INPUT_VCPUS" ]; then
+            CMD_ARGS+=(--vcpus "$INPUT_VCPUS")
+          fi
+        elif [ "$INPUT_MODE" = "gate" ]; then
+          CMD_ARGS+=(gate --accel "$INPUT_ACCEL" --out-dir "$INPUT_OUT_DIR" --markdown "$INPUT_OUT_DIR/summary.md" --report-out "$INPUT_OUT_DIR/report.html")
+          if [ -n "$INPUT_FS" ]; then
+            CMD_ARGS+=(--fs "$INPUT_FS")
+          fi
+          if [ "$INPUT_DISK_EIO" = "true" ]; then
+            CMD_ARGS+=(--disk-eio)
+          fi
+          if [ "$INPUT_ENOSPC" = "true" ]; then
+            CMD_ARGS+=(--enospc)
+          fi
+          if [ -n "$INPUT_VCPUS" ]; then
+            CMD_ARGS+=(--vcpus "$INPUT_VCPUS")
+          fi
+          CMD_ARGS+=(-- "$INPUT_CONFIG")
+        else
+          echo "::error::Invalid mode '$INPUT_MODE' (expected 'gate' or 'hunt')."
+          exit 1
+        fi
+
+        "$RESOLVED_BIN" "${CMD_ARGS[@]}"
         RC=$?
         set -e
 
+        EOF_DELIM="NEMESIS_EOF_$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$(date +%s%N)")"
+        if [ -f "$INPUT_OUT_DIR/report.html" ]; then
+          {
+            echo "report_html<<${EOF_DELIM}"
+            printf '%s/report.html\n' "$INPUT_OUT_DIR"
+            echo "${EOF_DELIM}"
+          } >> "$GITHUB_OUTPUT"
+        fi
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ]; then
           cat "$INPUT_OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        elif [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUT_DIR/check.md" ]; then
+          cat "$INPUT_OUT_DIR/check.md" >> "$GITHUB_STEP_SUMMARY"
         fi
         echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
         if [ -f "$INPUT_OUT_DIR/check.md" ]; then
           {
-            echo "check_md<<NEMESIS_EOF_CHECK"
+            echo "check_md<<${EOF_DELIM}"
             printf '%s/check.md\n' "$INPUT_OUT_DIR"
-            echo "NEMESIS_EOF_CHECK"
+            echo "${EOF_DELIM}"
           } >> "$GITHUB_OUTPUT"
         fi
         if [ "$RC" -eq 2 ] && [ -f "$INPUT_OUT_DIR/bug.seed" ]; then
           {
-            echo "bug_seed<<NEMESIS_EOF_SEED"
+            echo "bug_seed<<${EOF_DELIM}"
             printf '%s/bug.seed\n' "$INPUT_OUT_DIR"
-            echo "NEMESIS_EOF_SEED"
+            echo "${EOF_DELIM}"
           } >> "$GITHUB_OUTPUT"
         fi
 
+        SAFE_CFG="$(printf '%s' "$INPUT_CONFIG" | tr -c 'A-Za-z0-9_-' '-')"
         ART_NAME="$INPUT_ARTIFACT_NAME"
         if [ -z "$ART_NAME" ]; then
-          SAFE_CFG="$(printf '%s' "$INPUT_CONFIG" | tr -c 'A-Za-z0-9_-' '-')"
-          ART_NAME="nemesis-bug-seed-${GITHUB_JOB_ID}-${SAFE_CFG}-a${GITHUB_RUN_ATTEMPT:-1}"
+          MATRIX_HASH="$(printf '%s|%s|%s|%s|%s|%s|%s' "$INPUT_MODE" "$INPUT_CONFIG" "$INPUT_FS" "$INPUT_VCPUS" "$INPUT_DISK_EIO" "$INPUT_ENOSPC" "$INPUT_ACCEL" | sha256sum | cut -c1-8)"
+          ART_NAME="nemesis-${INPUT_MODE}-${GITHUB_JOB_ID}-j${STRATEGY_JOB_INDEX:-0}-${SAFE_CFG}-${MATRIX_HASH}-a${GITHUB_RUN_ATTEMPT:-1}"
         fi
         {
-          echo "artifact_name<<NEMESIS_EOF_ART"
+          echo "artifact_name<<${EOF_DELIM}"
           printf '%s\n' "$ART_NAME"
-          echo "NEMESIS_EOF_ART"
+          echo "${EOF_DELIM}"
         } >> "$GITHUB_OUTPUT"
 
-        # Sticky PR comment (pure GITHUB_TOKEN + gh api, restricted strictly to github-actions[bot] to prevent comment hijacking!)
+        # Sticky PR comment (works in BOTH gate and hunt modes; restricted strictly to github-actions[bot])
+        COMMENT_FILE=""
+        if [ -f "$INPUT_OUT_DIR/summary.md" ]; then
+          COMMENT_FILE="$INPUT_OUT_DIR/summary.md"
+        elif [ -f "$INPUT_OUT_DIR/check.md" ]; then
+          if [ "$INPUT_MODE" = "hunt" ]; then
+            {
+              echo "<!-- nemesis-pr-gate:v1:hunt-${SAFE_CFG} -->"
+              echo "### Nemesis Multiverse Hunt (\`${INPUT_CONFIG}\`)"
+              echo ""
+              cat "$INPUT_OUT_DIR/check.md"
+            } > "$INPUT_OUT_DIR/hunt-comment.md"
+            COMMENT_FILE="$INPUT_OUT_DIR/hunt-comment.md"
+          else
+            {
+              echo "<!-- nemesis-pr-gate:v1:gate-${SAFE_CFG} -->"
+              echo "### Nemesis Crash & Chaos Gate (\`${INPUT_CONFIG}\`)"
+              echo ""
+              cat "$INPUT_OUT_DIR/check.md"
+            } > "$INPUT_OUT_DIR/hunt-comment.md"
+            COMMENT_FILE="$INPUT_OUT_DIR/hunt-comment.md"
+          fi
+        fi
         SHOULD_COMMENT=0
         if [ "$INPUT_COMMENT" = "true" ] || { [ "$INPUT_COMMENT" = "auto" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; }; then
           SHOULD_COMMENT=1
         fi
-        if [ "$SHOULD_COMMENT" -eq 1 ] && [ -n "${PR_NUMBER:-}" ] && [ -f "$INPUT_OUT_DIR/summary.md" ] && command -v gh >/dev/null 2>&1; then
-          MARKER="$(grep -m1 '^<!-- nemesis-pr-gate:v1:' "$INPUT_OUT_DIR/summary.md" || true)"
+        if [ "$SHOULD_COMMENT" -eq 1 ] && [ -n "${PR_NUMBER:-}" ] && [ -n "$COMMENT_FILE" ] && command -v gh >/dev/null 2>&1; then
+          MARKER="$(grep -m1 '^<!-- nemesis-pr-gate:v1:' "$COMMENT_FILE" || true)"
           if [[ ! "$MARKER" =~ ^\<\!--\ nemesis-pr-gate:v1:[A-Za-z0-9_-]+\ --\>$ ]]; then
             MARKER="<!-- nemesis-pr-gate:v1:default -->"
           fi
@@ -279,27 +400,32 @@ runs:
             --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARKER))) | .id' 2>/dev/null | head -n1 || true)"
           if [ -n "$EXISTING_ID" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
-              -F "body=@${INPUT_OUT_DIR}/summary.md" >/dev/null 2>&1 \
+              -F "body=@${COMMENT_FILE}" >/dev/null 2>&1 \
               || echo "::warning::Nemesis sticky PR comment update skipped (missing pull-requests: write or fork PR token)."
           else
             gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              -F "body=@${INPUT_OUT_DIR}/summary.md" >/dev/null 2>&1 \
+              -F "body=@${COMMENT_FILE}" >/dev/null 2>&1 \
               || echo "::warning::Nemesis sticky PR comment post skipped (missing pull-requests: write or fork PR token)."
           fi
         fi
 
         exit "${RC}"
 
-    - name: Upload <5 KB bug.seed reproducer artifact on violation
-      if: failure()
+    - name: Upload interactive HTML report & reproducer artifacts
+      if: ${{ !cancelled() && steps.gate.outputs.artifact_name != '' && inputs.upload-report != 'never' && (inputs.upload-report == 'always' || steps.gate.outcome == 'failure') }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ steps.gate.outputs.artifact_name }}
         path: |
+          ${{ inputs.out-dir }}/report.html
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json
+          ${{ inputs.out-dir }}/branch-*.bug.seed
+          ${{ inputs.out-dir }}/branch-*.bug.seed.cow.json
           ${{ inputs.out-dir }}/trace.jsonl
           ${{ inputs.out-dir }}/verdict.json
+          ${{ inputs.out-dir }}/multiverse.json
+          ${{ inputs.out-dir }}/properties.json
           ${{ inputs.out-dir }}/check.md
           ${{ inputs.out-dir }}/summary.md
         if-no-files-found: ignore

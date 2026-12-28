@@ -32,6 +32,13 @@ This document tracks what has shipped in Nemesis and what is planned next.
 - Built-in guest HTTP/1.1 client (`/usr/bin/nemesis-http`), language-agnostic `nemesis scan [DIR] --json` (`<= 2048 B`), scan-powered 2-mode `nemesis init`, `nemesis gate` CLI overrides (`--fs`, `--disk-eio`, `--enospc`, `--enospc-release-before-crash`), full verifier `Stderr Tail`, chronological NBD `trace.jsonl` (including `verify-fix.trace.jsonl`), and active `[marker=...]` labels.
 - Optional zero-API-key Agent Skill (`skills/nemesis/`, bundled in `install.sh` and accessible via `nemesis skill`), validated end-to-end on unmodified non-database repos (`pueue`, `zoxide`, and `dufs`).
 
+### `v0.5` (`v0.5.0` → `v0.5.1`) — Live non-`fsync` chaos, CoW multiverse hunting, properties, and 5-second demo
+- Upgraded to `PROTOCOL_VERSION = 11` and `SCHEMA_VERSION = 3` with live wall-clock jumps (`--clock-step`), zero-signal cgroup v2 process freezes (`--cpu-freeze-ms`), QMP hypervisor pauses, CPU throttling (`--cpu-throttle-pct`), memory pressure & OOMKills (`--mem-pressure-pct`, `--oom-kill`), pre-commit slow-disk NBD stalls (`--slow-disk-ms`), and L2/L4 gray-link chaos (jitter, Gilbert-Elliott burst loss, RFC-1624 MSS clamping, RFC-5961 mid-flight `TCP RST`).
+- Multi-vCPU KVM (`--vcpus 1..=4` / `[service].vcpus`) hash-locked into `workload_sha256`, `config_sha256`, and snapshot `topology_sha256`.
+- Depth-1 Golden VM RAM snapshots (~10 ms save) & ~50 ms `MAP_PRIVATE` CoW forks driving `nemesis hunt` across 11 fault families (including `DiskEio`, true VFS `Enospc`, power cuts, 4 KiB torn writes, clock jumps, freezes, slow-disk, and OOM) with AFL-style directed edge coverage (`sdk/cov/`), UCB1 steering, replayable `bug.seed` output, and zero-CDN interactive HTML reports (`nemesis report`).
+- Zero-dependency 5-modality Antithesis-style property assertion SDKs (`sdk/{rust,go,python,ts,c}/`) and `@http-stateful` / S3 ETag CAS linearizability fuzzing (`[workload.fuzz]`).
+- `O(volatile)` NBD CoW overlay, 5-second zero-setup `nemesis demo`, hardened `https://` URL replay/inspect, upgraded `nemesis-action` (`gate`/`hunt`, `fs`, `disk-eio`, `enospc`, `vcpus`, `branches`, HTML report upload & sticky PR comments), and 7-verb primary CLI `--help`.
+
 ---
 
 ## Next
@@ -47,4 +54,4 @@ This document tracks what has shipped in Nemesis and what is planned next.
 Longer-term ideas to evaluate only if real usage calls for them:
 - `aarch64` Linux builds and a macOS local runner wrapper (e.g., via Lima / OrbStack / Virtualization.framework).
 - Zero-adapter multi-node BYO clusters (`[[cluster.services]]`) bringing `[workload.byo]` and `[[service.mocks]]` into `nemesis cluster`.
-- Additional filesystems (`btrfs`) and deterministic clock-skew / time-jump fault injection.
+- Additional filesystems (`btrfs`) and deeper multi-depth CoW branch trees.

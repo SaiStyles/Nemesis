@@ -164,7 +164,7 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
-/// Resolve the bundled ICM Agent Skill (`SKILL.md`) across cache and local repo locations.
+/// Resolve the bundled Agent Skill (`SKILL.md`) across cache and local repo locations.
 pub fn find_bundled_skill_path(cache_dir: &Path) -> Option<std::path::PathBuf> {
     let mut candidates = vec![cache_dir.join("skills/nemesis/SKILL.md")];
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -350,7 +350,7 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
         },
     });
 
-    // 3e. Optional bundled ICM Agent Skill (`skills/nemesis/SKILL.md`)
+    // 3e. Optional bundled Agent Skill (`skills/nemesis/SKILL.md`)
     let skill_path = find_bundled_skill_path(cache_dir);
     checks.push(DoctorCheck {
         name: "agent-skill".into(),

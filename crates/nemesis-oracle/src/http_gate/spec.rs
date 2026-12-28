@@ -12,6 +12,14 @@ pub(super) fn default_mem() -> u32 {
     256
 }
 
+pub(super) fn default_vcpus() -> u8 {
+    1
+}
+
+pub(super) fn is_default_vcpus(v: &u8) -> bool {
+    *v <= 1
+}
+
 pub(super) fn default_ops() -> usize {
     10
 }
@@ -115,6 +123,9 @@ pub struct HttpServiceSpec {
     pub oneshot: bool,
     #[serde(default = "default_mem")]
     pub memory_mb: u32,
+    /// Guest vCPU count (`1..=4`, default `1`; unlocks multi-core Go/Tokio concurrency on KVM).
+    #[serde(default = "default_vcpus", skip_serializing_if = "is_default_vcpus")]
+    pub vcpus: u8,
     #[serde(default)]
     pub sidecars: Vec<HttpSidecarSpec>,
     /// Declarative guest loopback HTTP/1.1 + SSE chaos mock servers (`[[service.mocks]]`).
@@ -330,6 +341,9 @@ pub struct HttpFaultsSpec {
     /// Freeze target cgroup v2 (`cgroup.freeze`, zero signals) mid-workload for `cpu_freeze_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_freeze_ms: Option<u64>,
+    /// Hypervisor QMP stop/cont VM pause duration (ms) mid-workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_pause_ms: Option<u64>,
     /// Throttle target cgroup v2 CPU quota (`1..=100` percent) during workload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_throttle_pct: Option<u8>,
@@ -376,6 +390,7 @@ impl Default for HttpFaultsSpec {
             clock_step_ms: None,
             rtc_base: None,
             cpu_freeze_ms: None,
+            vm_pause_ms: None,
             cpu_throttle_pct: None,
             memory_pressure_pct: None,
             oom_kill: false,
@@ -391,6 +406,7 @@ impl HttpFaultsSpec {
     pub fn has_live_non_storage_chaos(&self) -> bool {
         self.clock_step_ms.is_some()
             || self.cpu_freeze_ms.is_some()
+            || self.vm_pause_ms.is_some()
             || self.cpu_throttle_pct.is_some()
             || self.memory_pressure_pct.is_some()
             || self.oom_kill
@@ -606,6 +622,16 @@ impl HttpServiceSeed {
                 obj.insert(
                     "header_hashes".to_string(),
                     serde_json::to_value(&hashed_headers)?,
+                );
+            }
+        }
+        // Conditionally tamper-lock `vcpus` when > 1 (preserving 100% hash compatibility with
+        // existing 1-vCPU seeds while blocking multi-core race verification downgrade attacks).
+        if self.service.vcpus > 1 {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "vcpus".to_string(),
+                    serde_json::Value::from(self.service.vcpus.clamp(1, 4)),
                 );
             }
         }

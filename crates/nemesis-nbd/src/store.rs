@@ -573,7 +573,7 @@ const MAX_BARRIER_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Debug)]
 pub struct BlockStore {
     durable: DurableSnapshot,
-    live: HashMap<u64, [u8; SECTOR_SIZE]>,
+    live: HashMap<u64, (u64, [u8; SECTOR_SIZE])>,
     volatile: Vec<VolatileOp>,
     volatile_bytes: usize,
     op_seq: u64,
@@ -615,12 +615,16 @@ fn build_written_bitmap(durable: &DurableSnapshot) -> Vec<u64> {
 }
 
 /// Coherent live NBD block-store state captured alongside a QMP-stopped VM RAM snapshot
-/// so every restored Depth-1 CoW fork sees the exact durable + volatile sectors matching
+/// so every restored CoW fork sees the exact durable + volatile sectors matching
 /// the guest kernel's live ext4/XFS page cache.
+///
+/// `live` stores ONLY the volatile (unflushed) sector overlay `(op_seq, bytes)` on top of
+/// `durable`'s `O(dirty_chunks)`-cloneable 32 KiB `Arc<DurableChunk>` tree, keeping snapshot/fork
+/// cloning `O(volatile_sectors + dirty_chunks)` instead of `O(total_dirty_sectors)`.
 #[derive(Debug, Clone)]
 pub struct LiveBlockState {
     pub durable: DurableSnapshot,
-    pub live: HashMap<u64, [u8; SECTOR_SIZE]>,
+    pub live: HashMap<u64, (u64, [u8; SECTOR_SIZE])>,
     pub volatile: Vec<VolatileOp>,
     pub volatile_bytes: usize,
     pub op_seq: u64,
@@ -642,9 +646,16 @@ impl BlockStore {
         let mut metrics = self.metrics.clone();
         metrics.pending_volatile_ops = self.volatile.len();
         metrics.durable_dirty_sectors = self.durable.dirty_sector_count();
+        let live = if self.live.is_empty() {
+            HashMap::new()
+        } else {
+            let mut m = HashMap::with_capacity(self.live.len());
+            m.extend(self.live.iter().map(|(&k, &v)| (k, v)));
+            m
+        };
         LiveBlockState {
             durable: self.durable.clone(),
-            live: self.live.clone(),
+            live,
             volatile: self.volatile.clone(),
             volatile_bytes: self.volatile_bytes,
             op_seq: self.op_seq,
@@ -684,16 +695,12 @@ impl BlockStore {
     }
 
     pub fn from_durable_snapshot(durable: DurableSnapshot) -> Self {
-        let mut live = HashMap::with_capacity(durable.dirty_sector_count());
-        for (sec, dur) in durable.iter_sectors() {
-            live.insert(sec, dur.data);
-        }
         let max_seq = durable.max_seq();
         let durable_dirty = durable.dirty_sector_count();
         let written_bitmap = build_written_bitmap(&durable);
         Self {
             durable,
-            live,
+            live: HashMap::new(),
             volatile: Vec::new(),
             volatile_bytes: 0,
             op_seq: max_seq,
@@ -970,8 +977,10 @@ impl BlockStore {
 
     #[inline]
     fn read_live_sector(&self, sector: u64) -> [u8; SECTOR_SIZE] {
-        if let Some(buf) = self.live.get(&sector) {
+        if let Some((_, buf)) = self.live.get(&sector) {
             *buf
+        } else if let Some(dur) = self.durable.get_sector(sector) {
+            dur.data
         } else {
             self.durable.base().read_sector(sector)
         }
@@ -1083,10 +1092,12 @@ impl BlockStore {
 
         for (i, &buf) in data.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
             let sec = start_sec + i as u64;
-            self.live.insert(sec, buf);
             if fua {
                 self.durable.apply_sector_if_newer(sec, buf, seq);
+                // Committed straight to durable; drop any older volatile overlay for this sector.
+                self.live.remove(&sec);
             } else {
+                self.live.insert(sec, (seq, buf));
                 sector_writes.push((sec, buf));
             }
         }
@@ -1153,14 +1164,24 @@ impl BlockStore {
             let sec = start_sec + i;
             let off = (sec as usize) * SECTOR_SIZE;
             let base_is_zero = base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0);
-            if base_is_zero {
-                // Base disk already holds zeros here: remove any live overlay instead of growing `self.live`.
+            if fua {
+                if !base_is_zero || self.durable.get_sector(sec).is_some() {
+                    self.durable.apply_sector_if_newer(sec, ZERO_SECTOR, seq);
+                }
                 self.live.remove(&sec);
             } else {
-                self.live.insert(sec, ZERO_SECTOR);
-            }
-            if fua && (!base_is_zero || self.durable.get_sector(sec).is_some()) {
-                self.durable.apply_sector_if_newer(sec, ZERO_SECTOR, seq);
+                // Keep a volatile ZERO_SECTOR overlay whenever an older volatile write OR a
+                // non-zero durable/base sector exists for `sec`; otherwise evicting the older
+                // volatile write into `durable` would resurrect stale non-zero bytes on read.
+                let durable_is_zero = match self.durable.get_sector(sec) {
+                    Some(dur) => dur.data.iter().all(|&b| b == 0),
+                    None => base_is_zero,
+                };
+                if !self.live.contains_key(&sec) && durable_is_zero {
+                    // Inductively no older volatile op holds non-zero data for `sec`.
+                } else {
+                    self.live.insert(sec, (seq, ZERO_SECTOR));
+                }
             }
         }
 
@@ -1176,14 +1197,18 @@ impl BlockStore {
             self.recompute_volatile_bytes();
             self.metrics.fua_writes += 1;
         } else {
-            self.volatile.push(VolatileOp {
+            let op = VolatileOp {
                 op_seq: seq,
                 flush_epoch: self.flush_epoch,
                 kind,
                 offset,
                 len,
                 payload: VolatilePayload::ZeroRanges(vec![(start_sec, count)]),
-            });
+            };
+            let op_mem = Self::volatile_op_mem_bytes(&op);
+            self.volatile.push(op);
+            self.volatile_bytes = self.volatile_bytes.saturating_add(op_mem);
+            self.evict_volatile_if_over_cap();
         }
 
         match kind {
@@ -1226,30 +1251,50 @@ impl BlockStore {
     }
 
     /// Finite NVMe DRAM write-back cache eviction: if an un-flushed workload (e.g. `fsync=off`)
-    /// exceeds `MAX_VOLATILE_BYTES`, destage the oldest volatile ops into `durable` respecting `op_seq`
-    /// so host RAM stays strictly bounded without ever dropping newer writes.
+    /// exceeds `MAX_VOLATILE_BYTES` (or `live` overlay bytes exceed `MAX_VOLATILE_BYTES`), destage
+    /// the oldest volatile ops into `durable` respecting `op_seq` so host RAM stays strictly bounded
+    /// without ever dropping newer writes or resurrecting zeroed sectors.
     fn evict_volatile_if_over_cap(&mut self) {
-        if self.volatile_bytes <= MAX_VOLATILE_BYTES {
+        self.evict_volatile_to_cap(MAX_VOLATILE_BYTES);
+    }
+
+    fn evict_volatile_to_cap(&mut self, max_bytes: usize) {
+        if self.volatile_bytes <= max_bytes
+            && self.live.len().saturating_mul(SECTOR_SIZE) <= max_bytes
+        {
             return;
         }
         let base = self.durable.base().clone();
         let base_bytes = base.as_bytes();
         let mut evicted_count = 0usize;
         for op in &self.volatile {
-            if self.volatile_bytes <= MAX_VOLATILE_BYTES {
+            if self.volatile_bytes <= max_bytes
+                && self.live.len().saturating_mul(SECTOR_SIZE) <= max_bytes
+            {
                 break;
             }
             let op_mem = Self::volatile_op_mem_bytes(op);
             let seq = op.op_seq;
             let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
             op.for_each_sector(|sec, buf| {
+                let mut skip_durable = false;
                 if is_zero_op && self.durable.get_sector(sec).is_none() {
                     let off = (sec as usize) * SECTOR_SIZE;
                     if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
-                        return;
+                        skip_durable = true;
                     }
                 }
-                self.durable.apply_sector_if_newer(sec, buf, seq);
+                if !skip_durable {
+                    self.durable.apply_sector_if_newer(sec, buf, seq);
+                }
+                // Evict from `self.live` iff no newer volatile op has overwritten or zeroed `sec`.
+                if self
+                    .live
+                    .get(&sec)
+                    .is_some_and(|&(live_seq, _)| live_seq <= seq)
+                {
+                    self.live.remove(&sec);
+                }
             });
             self.volatile_bytes = self.volatile_bytes.saturating_sub(op_mem);
             self.metrics.volatile_bytes_evicted =
@@ -1258,6 +1303,13 @@ impl BlockStore {
         }
         if evicted_count > 0 {
             self.volatile.drain(..evicted_count);
+            if self.volatile.is_empty() {
+                self.live = HashMap::new();
+            } else if self.live.capacity()
+                > self.live.len().saturating_mul(4).saturating_add(1024)
+            {
+                self.live.shrink_to_fit();
+            }
         }
     }
 
@@ -1308,6 +1360,9 @@ impl BlockStore {
             });
         }
         self.volatile_bytes = 0;
+        // All volatile writes are now committed in `self.durable`; replace `self.live` with an
+        // unallocated `HashMap::new()` so `snapshot_live_state()` never clones stale buckets!
+        self.live = HashMap::new();
 
         self.metrics.flushes += 1;
         self.last_ok_barrier_op_seq = self.last_ok_barrier_op_seq.max(self.op_seq);
@@ -1320,10 +1375,7 @@ impl BlockStore {
 
     /// Replace state with a post-crash durable snapshot (reconciling `op_seq` and resetting epoch cleanly).
     pub fn reset_to_durable(&mut self, crashed: DurableSnapshot) {
-        self.live.clear();
-        for (sec, dur) in crashed.iter_sectors() {
-            self.live.insert(sec, dur.data);
-        }
+        self.live = HashMap::new();
         self.volatile.clear();
         self.volatile_bytes = 0;
         self.barriers.clear();
@@ -1356,4 +1408,87 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod volatile_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn live_overlay_is_o_volatile_and_preserves_zero_over_durable_semantics() {
+        let base = BaseDisk::from_bytes(vec![0u8; 64 * SECTOR_SIZE]).unwrap();
+        let mut store = BlockStore::new(base);
+
+        // 1. Write 16 non-FUA sectors -> live overlay holds 16 volatile sectors.
+        let payload = vec![0xABu8; 16 * SECTOR_SIZE];
+        store.write(0, &payload, false).unwrap();
+        assert_eq!(store.snapshot_live_state().live.len(), 16);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0xAB);
+
+        // 2. Flush commits into durable Arc chunks and releases the volatile overlay bucket table!
+        store.flush();
+        let post_flush = store.snapshot_live_state();
+        assert_eq!(post_flush.live.len(), 0);
+        assert_eq!(post_flush.live.capacity(), 0);
+        assert_eq!(post_flush.durable.dirty_sector_count(), 16);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0xAB);
+
+        // 3. Non-FUA write_zeroes over a non-zero durable sector inserts ZERO_SECTOR into live
+        // overlay so live reads see zeros while durable still preserves 0xAB across power cut.
+        store.write_zeroes(0, SECTOR_SIZE as u32, false).unwrap();
+        assert_eq!(store.snapshot_live_state().live.len(), 1);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0x00);
+        assert_eq!(store.durable_snapshot().get_sector(0).unwrap().data[0], 0xAB);
+
+        // 4. FUA overwrite commits straight to durable and removes the volatile overlay entry.
+        let fua_sec = vec![0xCDu8; SECTOR_SIZE];
+        store.write(0, &fua_sec, true).unwrap();
+        assert_eq!(store.snapshot_live_state().live.len(), 0);
+        assert_eq!(store.snapshot_live_state().live.capacity(), 0);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0xCD);
+        assert_eq!(store.durable_snapshot().get_sector(0).unwrap().data[0], 0xCD);
+
+        // 5. Restoring from LiveBlockState preserves both durable and volatile overlay reads.
+        store.write(SECTOR_SIZE as u64, &vec![0xEFu8; SECTOR_SIZE], false).unwrap();
+        let snap = store.snapshot_live_state();
+        assert_eq!(snap.live.len(), 1);
+        let mut forked = BlockStore::from_live_state(snap);
+        assert_eq!(forked.read(0, SECTOR_SIZE as u32).unwrap()[0], 0xCD);
+        assert_eq!(forked.read(SECTOR_SIZE as u64, SECTOR_SIZE as u32).unwrap()[0], 0xEF);
+        assert_eq!(forked.read(2 * SECTOR_SIZE as u64, SECTOR_SIZE as u32).unwrap()[0], 0xAB);
+    }
+
+    #[test]
+    fn eviction_reclaims_live_overlay_and_never_resurrects_zeroed_sectors() {
+        let base = BaseDisk::from_bytes(vec![0u8; 64 * SECTOR_SIZE]).unwrap();
+        let mut store = BlockStore::new(base);
+
+        // Op1: non-FUA write 0xAA to sector 0.
+        store.write(0, &[0xAAu8; SECTOR_SIZE], false).unwrap();
+        // Op2: non-FUA write 0xBB to sectors 1..4 (3 sectors = 1536 bytes).
+        store.write(SECTOR_SIZE as u64, &[0xBBu8; 3 * SECTOR_SIZE], false).unwrap();
+        // Op3: non-FUA write_zeroes on sector 0 while durable[0] is still empty (zero).
+        store.write_zeroes(0, SECTOR_SIZE as u32, false).unwrap();
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0x00);
+
+        // Evict Op1 (destaging 0xAA into durable[0]) while Op2+Op3 stay volatile (cap = 1600B).
+        store.evict_volatile_to_cap(3 * SECTOR_SIZE + 64);
+        assert_eq!(store.durable_snapshot().get_sector(0).unwrap().data[0], 0xAA);
+        // Critical invariant: sector 0 MUST still read 0x00 (NOT resurrected 0xAA!).
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0x00);
+
+        // Evict Op2 too (cap = 512B, fitting Op3's 1-sector overlay): sectors 1..4 must be
+        // reclaimed from `self.live` while sector 0's newer ZERO_SECTOR stays in `self.live`!
+        store.evict_volatile_to_cap(SECTOR_SIZE);
+        assert_eq!(store.durable_snapshot().get_sector(1).unwrap().data[0], 0xBB);
+        assert_eq!(store.read(SECTOR_SIZE as u64, SECTOR_SIZE as u32).unwrap()[0], 0xBB);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0x00);
+        assert_eq!(store.snapshot_live_state().live.len(), 1);
+
+        // Evicting below 1 sector (cap = 64B) also destages Op3 cleanly to durable and frees `live`.
+        store.evict_volatile_to_cap(64);
+        assert_eq!(store.read(0, SECTOR_SIZE as u32).unwrap()[0], 0x00);
+        assert_eq!(store.snapshot_live_state().live.len(), 0);
+        assert_eq!(store.snapshot_live_state().live.capacity(), 0);
+    }
 }

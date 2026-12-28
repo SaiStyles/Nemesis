@@ -18,9 +18,7 @@ use crate::http_stateful::{
 };
 use crate::linearizability::{HistoryOp, KvOp, OpOutcome};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
 
 pub(super) async fn run_http_fuzz_gate(
     assets: &GuestAssets,
@@ -84,8 +82,12 @@ pub(super) async fn run_http_fuzz_gate(
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel)
         .enable_props_stream(&srv_dir);
+    if cfg.faults.vm_pause_ms.is_some() {
+        srv_vm_cfg = srv_vm_cfg.enable_qmp(&srv_dir);
+    }
     srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
+    srv_vm_cfg.vcpus = cfg.service.vcpus.clamp(1, 4);
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
     srv_vm_cfg.rtc_base = cfg.faults.rtc_base.clone();
@@ -177,6 +179,8 @@ pub(super) async fn run_http_fuzz_gate(
     let mut history: Vec<HistoryOp> = Vec::with_capacity(plan.len() + fuzz.key_space);
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
+    let mut writes_before_enospc_fill: Option<u64> = None;
+    let mut live_enospc_fired = false;
     let mut live_violations: Vec<Violation> = Vec::new();
     let mut live_budget_exceeded = false;
 
@@ -198,17 +202,19 @@ pub(super) async fn run_http_fuzz_gate(
             srv_nbd.set_barrier_recording(true);
         }
 
-        let midpoint = plan.len() / 2;
+        let midpoint = cfg
+            .faults
+            .eio_at_op
+            .unwrap_or(plan.len() / 2)
+            .min(plan.len().saturating_sub(1));
         if let Some(cli_mux) = client_mux_opt.as_ref() {
-            // TRUE CONCURRENT MULTI-CLIENT EXECUTION: spawn `fuzz.concurrency` simultaneous
-            // Tokio workers over `MultiplexedVm` while Server VM 1 injects midpoint chaos!
+            // TRUE CONCURRENT MULTI-CLIENT EXECUTION: split into pre-chaos (`0..midpoint`) and
+            // post-chaos (`midpoint..plan.len()`) parallel waves so midpoint chaos (`disk_eio`,
+            // `enospc`, `cgroup.freeze`, `oom_kill`, `clock_step`, `slow_disk`) is guaranteed to
+            // overlap phase-2 workers with zero polling race and immediate panic propagation!
             let workers = fuzz.concurrency.clamp(1, 8);
-            let queue: Arc<StdMutex<VecDeque<(usize, PlannedHttpFuzzOp)>>> = Arc::new(
-                StdMutex::new(plan.iter().cloned().enumerate().collect()),
-            );
             let hist_shared: Arc<StdMutex<Vec<HistoryOp>>> =
                 Arc::new(StdMutex::new(Vec::with_capacity(plan.len())));
-            let ops_done = Arc::new(AtomicUsize::new(0));
             let base_headers: BTreeMap<String, String> = {
                 let mut h = cfg.service.headers.clone();
                 for (k, v) in &fuzz.headers {
@@ -217,112 +223,125 @@ pub(super) async fn run_http_fuzz_gate(
                 h
             };
 
-            let mut set: JoinSet<Result<()>> = JoinSet::new();
-            for wid in 0..workers {
-                let q = Arc::clone(&queue);
-                let hs = Arc::clone(&hist_shared);
-                let done_c = Arc::clone(&ops_done);
-                let cmux = Arc::clone(cli_mux);
-                let burl = base_url.clone();
-                let bheaders = base_headers.clone();
-                set.spawn(async move {
-                    loop {
-                        let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
-                        let Some((_, op)) = next else {
-                            break;
-                        };
-                        let url = format!("{burl}{}", op.path);
-                        let mut headers = bheaders.clone();
-                        if let Some(etag) = &op.if_match {
-                            headers.insert("If-Match".to_string(), etag.clone());
-                        }
-                        let body = op.body.as_deref().unwrap_or("");
-                        let op_json = serde_json::json!({
-                            "method": op.method,
-                            "url": url,
-                            "headers": headers,
-                            "body": body,
-                            "concurrent": 1,
-                        })
-                        .to_string();
-                        let inv = start.elapsed().as_nanos() as u64;
-                        let out = cmux.client_op(wid as u8, "@http", &op_json, 4_000).await;
-                        let ret = start.elapsed().as_nanos() as u64;
-                        let outcome = match out {
-                            Ok(o) => {
-                                if let Ok(resp) = serde_json::from_str::<GuestHttpResp>(&o.result_json) {
-                                    if let Some(att) = resp.attempts.into_iter().next() {
-                                        classify_http_stateful_outcome(
-                                            &op.kv_op,
-                                            att.status,
-                                            &att.body,
-                                            att.timed_out,
-                                            att.error.as_deref(),
-                                        )
+            let run_concurrent_wave = |wave_ops: Vec<(usize, PlannedHttpFuzzOp)>| {
+                let queue: Arc<StdMutex<VecDeque<(usize, PlannedHttpFuzzOp)>>> =
+                    Arc::new(StdMutex::new(wave_ops.into()));
+                let mut set: JoinSet<Result<()>> = JoinSet::new();
+                for wid in 0..workers {
+                    let q = Arc::clone(&queue);
+                    let hs = Arc::clone(&hist_shared);
+                    let cmux = Arc::clone(cli_mux);
+                    let burl = base_url.clone();
+                    let bheaders = base_headers.clone();
+                    set.spawn(async move {
+                        loop {
+                            let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
+                            let Some((_, op)) = next else {
+                                break;
+                            };
+                            let url = format!("{burl}{}", op.path);
+                            let mut headers = bheaders.clone();
+                            if let Some(etag) = &op.if_match {
+                                headers.insert("If-Match".to_string(), etag.clone());
+                            }
+                            let body = op.body.as_deref().unwrap_or("");
+                            let op_json = serde_json::json!({
+                                "method": op.method,
+                                "url": url,
+                                "headers": headers,
+                                "body": body,
+                                "concurrent": 1,
+                            })
+                            .to_string();
+                            let inv = start.elapsed().as_nanos() as u64;
+                            let out = cmux.client_op(wid as u8, "@http", &op_json, 4_000).await;
+                            let ret = start.elapsed().as_nanos() as u64;
+                            let outcome = match out {
+                                Ok(o) => {
+                                    if let Ok(resp) =
+                                        serde_json::from_str::<GuestHttpResp>(&o.result_json)
+                                    {
+                                        if let Some(att) = resp.attempts.into_iter().next() {
+                                            classify_http_stateful_outcome(
+                                                &op.kv_op,
+                                                att.status,
+                                                &att.body,
+                                                att.timed_out,
+                                                att.error.as_deref(),
+                                            )
+                                        } else {
+                                            OpOutcome::Indeterminate {
+                                                reason: "empty HTTP attempt list".to_string(),
+                                            }
+                                        }
                                     } else {
                                         OpOutcome::Indeterminate {
-                                            reason: "empty HTTP attempt list".to_string(),
+                                            reason: o
+                                                .error
+                                                .unwrap_or_else(|| "malformed @http reply".to_string()),
                                         }
                                     }
-                                } else {
-                                    OpOutcome::Indeterminate {
-                                        reason: o
-                                            .error
-                                            .unwrap_or_else(|| "malformed @http reply".to_string()),
-                                    }
                                 }
-                            }
-                            Err(e) => OpOutcome::Indeterminate {
-                                reason: format!("client_op err: {e:#}"),
-                            },
-                        };
-                        hs.lock().unwrap_or_else(|e| e.into_inner()).push(HistoryOp {
-                            op_id: op.op_id,
-                            client_id: (wid + 1) as u8,
-                            target_node: 1,
-                            invoke_ns: inv,
-                            return_ns: ret,
-                            op: op.kv_op,
-                            outcome,
-                        });
-                        done_c.fetch_add(1, Ordering::Release);
-                    }
-                    Ok(())
-                });
+                                Err(e) => OpOutcome::Indeterminate {
+                                    reason: format!("client_op err: {e:#}"),
+                                },
+                            };
+                            hs.lock().unwrap_or_else(|e| e.into_inner()).push(HistoryOp {
+                                op_id: op.op_id,
+                                client_id: (wid + 1) as u8,
+                                target_node: 1,
+                                invoke_ns: inv,
+                                return_ns: ret,
+                                op: op.kv_op,
+                                outcome,
+                            });
+                        }
+                        Ok(())
+                    });
+                }
+                set
+            };
+
+            let indexed: Vec<(usize, PlannedHttpFuzzOp)> =
+                plan.iter().cloned().enumerate().collect();
+            let (wave1, wave2) = indexed.split_at(midpoint);
+            let mut set1 = run_concurrent_wave(wave1.to_vec());
+            while let Some(res) = set1.join_next().await {
+                res.context("concurrent fuzz wave-1 worker panicked")??;
             }
 
-            // Drive midpoint OpMarker + live non-storage chaos CONCURRENTLY while workers are in-flight!
-            let total_ops = plan.len();
-            let mut chaos_armed = false;
-            loop {
-                let done = ops_done.load(Ordering::Acquire);
-                if !chaos_armed && done >= midpoint {
-                    chaos_armed = true;
-                    stamp_http_marker(
-                        &mut srv_vm,
-                        &srv_nbd,
-                        &format!("fuzz:{midpoint}"),
-                        Some(midpoint as u64),
-                        MarkerFence::QuiesceInflight,
-                    )
-                    .await;
-                    if cfg.faults.has_live_non_storage_chaos() {
-                        inject_http_v05_live_chaos(
-                            &mut srv_vm,
-                            &cfg.faults,
-                            !cfg.service.oneshot,
-                            &mut v05_ev,
-                        )
-                        .await?;
-                    }
-                }
-                if done >= total_ops {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                &format!("fuzz:{midpoint}"),
+                Some(midpoint as u64),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+            if cfg.faults.has_live_non_storage_chaos() {
+                inject_http_v05_live_chaos(
+                    &mut srv_vm,
+                    &cfg.faults,
+                    !cfg.service.oneshot,
+                    &mut v05_ev,
+                )
+                .await?;
             }
-            while let Some(res) = set.join_next().await {
-                res.context("concurrent fuzz worker panicked")??;
+            if cfg.faults.enospc {
+                let _ = srv_vm.trigger_writeback().await;
+                writes_before_enospc_fill = Some(srv_nbd.writes_seen());
+                if srv_vm
+                    .fill_disk(cfg.faults.enospc_leave_bytes)
+                    .await
+                    .is_ok()
+                {
+                    live_enospc_fired = true;
+                }
+            }
+
+            let mut set2 = run_concurrent_wave(wave2.to_vec());
+            while let Some(res) = set2.join_next().await {
+                res.context("concurrent fuzz wave-2 worker panicked")??;
             }
             stamp_http_marker(
                 &mut srv_vm,
@@ -334,8 +353,7 @@ pub(super) async fn run_http_fuzz_gate(
             .await;
             history = std::mem::take(&mut *hist_shared.lock().unwrap_or_else(|e| e.into_inner()));
         } else {
-            // 1-VM TCG fallback: drive plan with overlapping `@http` bursts when concurrent same-key
-            // mutations occur or sequential requests otherwise.
+            // 1-VM TCG fallback: drive plan sequentially with midpoint chaos & ENOSPC injection.
             for (idx, op) in plan.iter().enumerate() {
                 stamp_http_marker(
                     &mut srv_vm,
@@ -345,14 +363,27 @@ pub(super) async fn run_http_fuzz_gate(
                     MarkerFence::QuiesceInflight,
                 )
                 .await;
-                if idx == midpoint && cfg.faults.has_live_non_storage_chaos() {
-                    inject_http_v05_live_chaos(
-                        &mut srv_vm,
-                        &cfg.faults,
-                        !cfg.service.oneshot,
-                        &mut v05_ev,
-                    )
-                    .await?;
+                if idx == midpoint {
+                    if cfg.faults.has_live_non_storage_chaos() {
+                        inject_http_v05_live_chaos(
+                            &mut srv_vm,
+                            &cfg.faults,
+                            !cfg.service.oneshot,
+                            &mut v05_ev,
+                        )
+                        .await?;
+                    }
+                    if cfg.faults.enospc {
+                        let _ = srv_vm.trigger_writeback().await;
+                        writes_before_enospc_fill = Some(srv_nbd.writes_seen());
+                        if srv_vm
+                            .fill_disk(cfg.faults.enospc_leave_bytes)
+                            .await
+                            .is_ok()
+                        {
+                            live_enospc_fired = true;
+                        }
+                    }
                 }
                 let url = format!("{base_url}{}", op.path);
                 let mut headers = cfg.service.headers.clone();
@@ -418,6 +449,9 @@ pub(super) async fn run_http_fuzz_gate(
                 message: format!("{e:#}"),
             });
         }
+        if cfg.faults.enospc && cfg.faults.enospc_release_before_crash && live_enospc_fired {
+            let _ = srv_vm.release_disk().await;
+        }
         drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         let _ = srv_vm.trigger_writeback().await;
         writes_after_workload = srv_nbd.writes_seen();
@@ -446,7 +480,11 @@ pub(super) async fn run_http_fuzz_gate(
     let srv_store = srv_store_res?;
 
     let live_faults_injected = srv_store.metrics().faults_injected;
-    let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
+    let nbd_writes_delta = if let Some(pre_fill) = writes_before_enospc_fill {
+        pre_fill.saturating_sub(writes_before_workload)
+    } else {
+        writes_after_workload.saturating_sub(writes_before_workload)
+    };
     let live_committed = history
         .iter()
         .filter(|h| matches!(h.outcome, OpOutcome::Ok { .. }))
@@ -464,39 +502,90 @@ pub(super) async fn run_http_fuzz_gate(
     let mut crash_states_failed = 0usize;
     let mut failing_patch: Option<CowDiskPatch> = None;
     let mut failing_phase = "fuzz_live".to_string();
+    let mut failing_policy_torn_4k = false;
+    let want_torn = cfg.faults.torn_4k || replay_target.is_some_and(|rt| rt.require_torn_4k);
+    let mut total_volatile_ops_torn = 0usize;
+    let mut window_multipage_ops = 0usize;
 
     if live_violations.is_empty() && cfg.faults.power_cut && live_committed > 0 {
-        let cut = apply_crash(
+        let allow_pre_fs_err = live_faults_injected > 0 || live_enospc_fired;
+        let mut candidates: Vec<(String, bool, DurableSnapshot, usize)> = Vec::new();
+        let drop_cut = apply_crash(
             srv_store.durable_snapshot(),
             srv_store.volatile_ops(),
             &CrashPolicy::DropAllUnflushed,
             cfg.faults.base_seed,
         );
-        crash_states_evaluated += 1;
-        let rec_dir = work_root.join("rec_post");
-        std::fs::create_dir_all(&rec_dir)?;
-        let (rec_viols, rec_budget, rec_props) = evaluate_fuzz_recovery_candidate(
-            assets,
-            &cfg.service,
-            fuzz,
-            &resolved_disks,
-            cfg.sqlite_integrity_check.as_deref(),
-            cfg.accel,
-            cfg.fs_type,
-            live_faults_injected > 0,
-            &rec_dir,
-            cut.snapshot.clone(),
-            pre_crash_history.clone(),
-            "fuzz_post_crash",
-        )
-        .await?;
-        v05_ev.properties.merge(&rec_props);
-        live_violations.extend(rec_viols);
-        live_budget_exceeded |= rec_budget;
-        if !live_violations.is_empty() {
-            crash_states_failed += 1;
-            failing_phase = "fuzz_post_crash".to_string();
-            failing_patch = CowDiskPatch::from_snapshot(&cut.snapshot).ok();
+        candidates.push(("fuzz_post_crash".to_string(), false, drop_cut.snapshot, 0));
+
+        if want_torn {
+            // Evaluate TornWrite4K on the trailing volatile buffer (after all ops in
+            // `pre_crash_history` completed) so Porcupine compares strictly consistent history
+            // with zero false positives on crash-safe fsyncing DBs, while matching `hunt.rs`
+            // `PowerCutTorn4k` seeds 1:1.
+            let trailing_mp = srv_store
+                .volatile_ops()
+                .iter()
+                .filter(|op| op.len > 4096)
+                .count();
+            window_multipage_ops = window_multipage_ops.saturating_add(trailing_mp);
+            for (pat_idx, pat) in [Tear4kPattern::HeadOnly, Tear4kPattern::TailOnly]
+                .into_iter()
+                .enumerate()
+            {
+                let cut = apply_crash(
+                    srv_store.durable_snapshot(),
+                    srv_store.volatile_ops(),
+                    &CrashPolicy::TornWrite4K {
+                        keep_prob_pct: 100,
+                        tear_prob_pct: 100,
+                        pattern: pat,
+                    },
+                    cfg.faults.base_seed ^ ((pat_idx as u64) + 1),
+                );
+                if cut.volatile_ops_torn > 0 {
+                    candidates.push((
+                        format!("fuzz_torn4k_trailing_{pat_idx}"),
+                        true,
+                        cut.snapshot,
+                        cut.volatile_ops_torn,
+                    ));
+                }
+            }
+        }
+
+        for (c_idx, (phase_label, is_torn, snap_cand, torn_cnt)) in
+            candidates.into_iter().enumerate()
+        {
+            crash_states_evaluated += 1;
+            total_volatile_ops_torn = total_volatile_ops_torn.saturating_add(torn_cnt);
+            let rec_dir = work_root.join(format!("rec_{c_idx}"));
+            std::fs::create_dir_all(&rec_dir)?;
+            let (rec_viols, rec_budget, rec_props) = evaluate_fuzz_recovery_candidate(
+                assets,
+                &cfg.service,
+                fuzz,
+                &resolved_disks,
+                cfg.sqlite_integrity_check.as_deref(),
+                cfg.accel,
+                cfg.fs_type,
+                allow_pre_fs_err,
+                &rec_dir,
+                snap_cand.clone(),
+                pre_crash_history.clone(),
+                &phase_label,
+            )
+            .await?;
+            v05_ev.properties.merge(&rec_props);
+            live_violations.extend(rec_viols);
+            live_budget_exceeded |= rec_budget;
+            if !live_violations.is_empty() {
+                crash_states_failed += 1;
+                failing_phase = phase_label;
+                failing_policy_torn_4k = is_torn;
+                failing_patch = CowDiskPatch::from_snapshot(&snap_cand).ok();
+                break;
+            }
         }
     }
 
@@ -519,7 +608,7 @@ pub(super) async fn run_http_fuzz_gate(
             &failing_phase,
             None,
             None,
-            false,
+            failing_policy_torn_4k,
             false,
             failing_patch,
             None,
@@ -558,9 +647,9 @@ pub(super) async fn run_http_fuzz_gate(
         srv_store.trace_events_dropped(),
         live_faults_expected,
         live_faults_injected,
-        false,
-        0,
-        None,
+        replay_target.is_some_and(|rt| rt.require_torn_4k) && cfg.faults.power_cut,
+        total_volatile_ops_torn,
+        Some(window_multipage_ops),
         0,
         0,
         0,
@@ -611,6 +700,7 @@ pub(crate) async fn evaluate_fuzz_recovery_candidate(
         VmConfig::new(assets.clone(), nbd_sock, work_dir, accel).enable_props_stream(work_dir);
     rec_vm_cfg.fs_type = fs_type.as_str().to_string();
     rec_vm_cfg.memory_mb = svc.memory_mb;
+    rec_vm_cfg.vcpus = svc.vcpus.clamp(1, 4);
     rec_vm_cfg.tools_disk = disks.tools_disk.clone();
     rec_vm_cfg.container_disks = disks.container_disks.clone();
     rec_vm_cfg.require_mount_ok = false;

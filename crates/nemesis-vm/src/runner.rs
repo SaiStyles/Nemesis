@@ -211,6 +211,8 @@ pub struct VmConfig {
     /// Data disk filesystem type mounted by guest `/init` (`"ext4"` or `"xfs"`).
     pub fs_type: String,
     pub memory_mb: u32,
+    /// Guest vCPU count (`1..=4`, default `1`; forced to `1` on deterministic `TcgIcount`).
+    pub vcpus: u8,
     /// Optional read-only ext4 tools disk attached with `serial=nemesis-tools` -> `/mnt/tools`.
     pub tools_disk: Option<PathBuf>,
     /// Optional read-only EROFS OCI container disks (`serial=nemesis-c0`..`nemesis-c3`, max 4 within QEMU microvm 8-slot virtio-mmio limit).
@@ -251,6 +253,7 @@ impl VmConfig {
             incoming_vmstate: None,
             fs_type: "ext4".to_string(),
             memory_mb: 256,
+            vcpus: 1,
             tools_disk: None,
             container_disks: Vec::new(),
             net: None,
@@ -272,6 +275,15 @@ impl VmConfig {
         self
     }
 
+    /// Effective QEMU `-smp` vCPU count after accelerator rules (`TcgIcount` is strictly 1-vCPU).
+    pub fn effective_vcpus(&self) -> u8 {
+        match self.accel {
+            VmAccel::Kvm => self.vcpus.clamp(1, 4),
+            VmAccel::TcgFast => self.vcpus.clamp(1, 4).max(2),
+            VmAccel::TcgIcount => 1,
+        }
+    }
+
     /// Deterministic SHA-256 fingerprint of the QEMU machine/device topology (excluding per-VM socket paths)
     /// used to verify that Depth-1 CoW forks match the exact snapshot layout.
     pub fn topology_sha256(&self) -> String {
@@ -280,6 +292,7 @@ impl VmConfig {
         let spec = serde_json::json!({
             "accel": self.accel,
             "memory_mb": effective_mem_mb,
+            "vcpus": self.effective_vcpus(),
             "fs_type": self.fs_type,
             "has_tools": self.tools_disk.is_some(),
             "has_extra_nbd": self.extra_nbd_socket.is_some(),
@@ -329,6 +342,7 @@ pub struct VmLiveSnapshot {
     qemu_version: QmpVersion,
     accel: VmAccel,
     memory_mb: u32,
+    vcpus: u8,
     fs_type: String,
     topology_sha256: String,
     used_ignore_shared: bool,
@@ -358,6 +372,10 @@ impl VmLiveSnapshot {
 
     pub fn accel(&self) -> VmAccel {
         self.accel
+    }
+
+    pub fn vcpus(&self) -> u8 {
+        self.vcpus
     }
 
     pub fn memory_mb(&self) -> u32 {
@@ -532,6 +550,7 @@ pub struct RunningVm {
     stderr_log: PathBuf,
     accel: VmAccel,
     memory_mb: u32,
+    vcpus: u8,
     fs_type: String,
     topology_sha256: String,
     ram_backing: Option<RamBackingConfig>,
@@ -909,6 +928,7 @@ impl RunningVm {
         };
 
         let effective_mem_mb = cfg.memory_mb.max(192);
+        let effective_vcpus = cfg.effective_vcpus();
         Ok(Some(Self {
             child: Some(child),
             reader: Some(reader),
@@ -923,6 +943,7 @@ impl RunningVm {
             stderr_log: cfg.stderr_log,
             accel: cfg.accel,
             memory_mb: effective_mem_mb,
+            vcpus: effective_vcpus,
             fs_type,
             topology_sha256,
             ram_backing: cfg.ram_backing,
@@ -1027,6 +1048,7 @@ impl RunningVm {
 
         let accel = self.accel;
         let memory_mb = self.memory_mb;
+        let vcpus = self.vcpus;
         let fs_type = self.fs_type.clone();
         let topology_sha256 = self.topology_sha256.clone();
         let ready = self.ready.clone();
@@ -1066,6 +1088,7 @@ impl RunningVm {
             qemu_version,
             accel,
             memory_mb,
+            vcpus,
             fs_type,
             topology_sha256,
             used_ignore_shared,
@@ -1095,6 +1118,14 @@ impl RunningVm {
                 "snapshot memory mismatch: snapshot={}M, fork cfg={}M",
                 snap.memory_mb,
                 effective_mem_mb
+            );
+        }
+        let effective_vcpus = cfg.effective_vcpus();
+        if effective_vcpus != snap.vcpus {
+            bail!(
+                "snapshot vCPU mismatch: snapshot={} vCPU(s), fork cfg={} vCPU(s)",
+                snap.vcpus,
+                effective_vcpus
             );
         }
         if cfg.fs_type != snap.fs_type {
@@ -1323,6 +1354,7 @@ impl RunningVm {
             stderr_log: cfg.stderr_log,
             accel: cfg.accel,
             memory_mb: effective_mem_mb,
+            vcpus: effective_vcpus,
             fs_type: cfg.fs_type,
             topology_sha256: fork_topo,
             ram_backing: cfg.ram_backing,
@@ -2148,6 +2180,10 @@ impl RunningVm {
         self.accel
     }
 
+    pub fn vcpus(&self) -> u8 {
+        self.vcpus
+    }
+
     pub fn ram_backing(&self) -> Option<&RamBackingConfig> {
         self.ram_backing.as_ref()
     }
@@ -2436,6 +2472,7 @@ impl RunningVm {
         let console_log = self.console_log.clone();
         let stderr_log = self.stderr_log.clone();
         let accel = self.accel;
+        let rpc_timeout = self.rpc_timeout;
         let ready = self.ready.clone();
         let boot_wall_ms = self.boot_wall_ms;
         let next_req_id = self.next_req_id;
@@ -2503,6 +2540,7 @@ impl RunningVm {
             console_log,
             stderr_log,
             accel,
+            rpc_timeout,
             ready,
             boot_wall_ms,
             next_req_id: AtomicU64::new(next_req_id),
@@ -2626,6 +2664,7 @@ pub struct MultiplexedVm {
     console_log: PathBuf,
     stderr_log: PathBuf,
     accel: VmAccel,
+    rpc_timeout: Duration,
     ready: ReadyInfo,
     boot_wall_ms: u64,
     next_req_id: AtomicU64,
@@ -2638,6 +2677,10 @@ impl MultiplexedVm {
 
     pub fn boot_wall_ms(&self) -> u64 {
         self.boot_wall_ms
+    }
+
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
     }
 
     pub fn take_streamed_properties(&self) -> PropsStreamSnapshot {
@@ -2774,7 +2817,7 @@ impl MultiplexedVm {
 
     pub async fn fs_health(&self) -> Result<FsHealthInfo> {
         let resp = self
-            .call(GuestRequest::FsHealth, Duration::from_secs(10))
+            .call(GuestRequest::FsHealth, self.rpc_timeout)
             .await?;
         match resp {
             GuestResponse::FsHealthState { ok: true, health } => Ok(health),
@@ -2790,7 +2833,7 @@ impl MultiplexedVm {
                     marker_id: marker_id.to_string(),
                     fence,
                 },
-                Duration::from_secs(10),
+                self.rpc_timeout,
             )
             .await?;
         match resp {
@@ -2805,6 +2848,57 @@ impl MultiplexedVm {
         }
     }
 
+    pub async fn trigger_writeback(&self) -> Result<(usize, Vec<String>)> {
+        let resp = self
+            .call(GuestRequest::TriggerWriteback, self.rpc_timeout)
+            .await?;
+        match resp {
+            GuestResponse::WritebackDone {
+                files_flushed,
+                errors,
+                ..
+            } => Ok((files_flushed, errors)),
+            GuestResponse::Error { error, .. } => bail!("trigger_writeback failed: {error}"),
+            other => bail!("unexpected trigger_writeback response: {other:?}"),
+        }
+    }
+
+    pub async fn drain_properties(&self, reset: bool) -> Result<(Vec<String>, u64, bool)> {
+        let resp = self
+            .call(GuestRequest::DrainProperties { reset }, self.rpc_timeout)
+            .await?;
+        match resp {
+            GuestResponse::PropertiesBatch {
+                ok: true,
+                lines,
+                dropped,
+                truncated,
+            } => Ok((lines, dropped, truncated)),
+            GuestResponse::Error { error, .. } => bail!("drain_properties failed: {error}"),
+            other => bail!("unexpected drain_properties response: {other:?}"),
+        }
+    }
+
+    pub async fn read_coverage(&self, reset: bool) -> Result<CoverageSnapshotInfo> {
+        let resp = self
+            .call(GuestRequest::ReadCoverage { reset }, self.rpc_timeout)
+            .await?;
+        match resp {
+            GuestResponse::CoverageSnapshot {
+                ok: true,
+                shm_present,
+                non_zero_edges,
+                syscall_errnos,
+            } => Ok(CoverageSnapshotInfo {
+                shm_present,
+                non_zero_edges,
+                syscall_errnos,
+            }),
+            GuestResponse::Error { error, .. } => bail!("read_coverage failed: {error}"),
+            other => bail!("unexpected read_coverage response: {other:?}"),
+        }
+    }
+
     pub async fn client_op(
         &self,
         worker_id: u8,
@@ -2812,8 +2906,8 @@ impl MultiplexedVm {
         op_json: &str,
         timeout_ms: u64,
     ) -> Result<ClientOpOutcome> {
-        // Give host a generous 4s cushion beyond guest's own `timeout_ms` so guest reports `timed_out: true` cleanly.
-        let host_timeout = Duration::from_millis(timeout_ms.saturating_add(4_000));
+        // Give host a generous 4s cushion beyond guest's own `timeout_ms` (at least `self.rpc_timeout` for slow TCG).
+        let host_timeout = Duration::from_millis(timeout_ms.saturating_add(4_000)).max(self.rpc_timeout);
         match self
             .call_typed(
                 GuestRequest::ClientOp {
@@ -2994,24 +3088,22 @@ fn build_qemu_command(
     };
 
     cmd.arg("-M").arg(machine_arg);
-    let smp_str = match cfg.accel {
+    match cfg.accel {
         VmAccel::Kvm => {
             cmd.arg("-cpu").arg("host");
-            "1"
         }
         VmAccel::TcgFast => {
             cmd.arg("-accel").arg("tcg,thread=multi");
             cmd.arg("-cpu").arg("max");
-            "2"
         }
         VmAccel::TcgIcount => {
             cmd.arg("-accel").arg("tcg,thread=single");
             cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
             cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
             cmd.arg("-cpu").arg("max,rdrand=off");
-            "1"
         }
-    };
+    }
+    let smp_str = cfg.effective_vcpus().to_string();
 
     let blockdev_json = serde_json::json!({
         "driver": "nbd",
@@ -3105,7 +3197,7 @@ fn build_qemu_command(
     cmd.arg("-m")
         .arg(format!("{effective_mem_mb}M"))
         .arg("-smp")
-        .arg(smp_str)
+        .arg(&smp_str)
         .arg("-display")
         .arg("none")
         .arg("-monitor")

@@ -12,28 +12,37 @@
 //!   `CpuThrottle`, `MemoryPressure`, `OomKill` + Kubernetes-style restart, `SlowDisk`, `PowerCut`)
 //! - Antithesis-Style `PropertyLedger` + Offline Interactive HTML Multiverse DAG & Swimlane Report.
 
-use crate::artifacts::ArtifactResolver;
+use crate::artifacts::{compute_file_sha256, ArtifactResolver};
+use crate::engine::generate_workload_ops;
 use crate::http_gate::{
     build_byo_env, build_service_redactor_with_fuzz, cap_jobs_for_memory, classify_http_attempt,
     classify_webhook_attempt, clear_http_v05_live_chaos, drain_vm_properties,
     evaluate_byo_recovery_candidate, evaluate_fuzz_recovery_candidate,
     evaluate_http_recovery_candidate, evaluate_webhook_recovery_candidate, format_byo_receipts,
     parse_method_path, plan_transfers, plan_webhook_events, query_ledger_snapshot,
-    query_webhook_observation, render_template, resolve_and_verify_service_disks,
-    resolve_byo_exec_target, send_http_via_vm, start_service_stack_with_mocks, ByoReceipt,
-    HttpFaultsSpec, HttpGateConfig, HttpV05Evidence, ResolvedServiceDisks,
+    query_webhook_observation, redact_byo_for_seed, redact_fuzz_for_seed,
+    redact_ledger_workload_for_seed, redact_service_for_seed, redact_webhook_for_seed,
+    render_template, resolve_and_verify_service_disks, sanitize_history_op_for_seed,
+    sanitize_transfer_attempt_for_seed, sanitize_webhook_attempt_for_seed, resolve_byo_exec_target,
+    send_http_via_vm, start_service_stack_with_mocks, ByoReceipt, GuestHttpResp,
+    HttpFailureSignature, HttpFaultsSpec, HttpGateConfig, HttpLedgerWorkloadSpec, HttpServiceSeed,
+    HttpV05Evidence, ResolvedServiceDisks,
 };
 use crate::http_stateful::{
     classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
+    HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
 };
 use crate::ledger::{evaluate_ledger_oracle, LedgerSpec, TransferAttempt, TransferOutcome};
 use crate::linearizability::{HistoryOp, OpOutcome};
 use crate::multiverse::{select_ram_snapshot_dir, MultiverseBranchRecord, MultiverseTreeSummary};
-use crate::oracle::{evaluate_oracles, Violation, ViolationKind};
+use crate::oracle::{evaluate_oracles_with_ambiguous, InFlightTx, Violation, ViolationKind};
 use crate::properties::{PropertyConfig, PropertyLedger};
 use crate::redact::Redactor;
 use crate::report_html::{write_html_report_atomic, HtmlReportInput, TimelineEvent};
-use crate::schema::FsType;
+use crate::schema::{
+    BugSeed, CrashSpec, FailureSignature, FsType, NbdSummary, TargetSpec, WorkloadSpec,
+    SCHEMA_VERSION,
+};
 use crate::verdict::{
     write_check_md_atomic, write_verdict_json_atomic, ArtifactPaths, CoverageProof,
     CoverageRequirements, TrialVerdict,
@@ -41,22 +50,25 @@ use crate::verdict::{
 use crate::webhook::{evaluate_webhook_oracle, WebhookAttempt, WebhookOutcome};
 use anyhow::{Context, Result};
 use nemesis_nbd::{
-    apply_crash, BaseDisk, BlockStore, CrashPolicy, LiveBlockState, NbdErrKind, NbdFaultAction,
-    NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule, NbdServerHandle,
-    NbdServerOptions, Tear4kPattern,
+    apply_crash, BaseDisk, BlockStore, CowDiskPatch, CrashOutcome, CrashPolicy, LiveBlockState,
+    NbdErrKind, NbdFaultAction, NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule,
+    NbdServerHandle, NbdServerOptions, Tear4kPattern,
 };
-use nemesis_protocol::CmdStreamEventKind;
+use nemesis_protocol::{CmdStreamEventKind, GuestRequest, GuestResponse, MockEffectRecord};
 use nemesis_search::{
     build_tier_c_bitmap, merge_sancov_edges, CoverageCorpus, SearchArm, Ucb1Scheduler,
 };
 use nemesis_vm::{
-    GuestAssets, KvSyncMode, RamBackingConfig, RunningVm, VmAccel, VmConfig, VmLiveSnapshot,
+    GuestAssets, KvSyncMode, MultiplexedVm, RamBackingConfig, RunningVm, VmAccel, VmConfig,
+    VmLiveSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 /// Chaos arm family steered adaptively by `Ucb1Scheduler<HuntArmFamily>` based on coverage gain,
 /// `sometimes` guidance progress, and bug discovery.
@@ -64,6 +76,8 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "snake_case")]
 pub enum HuntArmFamily {
     PowerCut,
+    DiskEio,
+    Enospc,
     ClockBackward,
     ClockForward,
     QmpVmPause,
@@ -80,6 +94,8 @@ impl HuntArmFamily {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PowerCut => "power_cut",
+            Self::DiskEio => "disk_eio",
+            Self::Enospc => "enospc",
             Self::ClockBackward => "clock_backward",
             Self::ClockForward => "clock_forward",
             Self::QmpVmPause => "qmp_vm_pause",
@@ -94,6 +110,8 @@ impl HuntArmFamily {
     pub fn prior(self) -> f64 {
         match self {
             Self::PowerCut => 0.90,
+            Self::DiskEio => 0.83,
+            Self::Enospc => 0.81,
             Self::CgroupFreeze => 0.80,
             Self::ClockForward => 0.78,
             Self::SlowDisk => 0.76,
@@ -122,6 +140,11 @@ impl HuntArmFamily {
                     tail_only: true,
                 },
             },
+            Self::DiskEio => HuntFaultArm::DiskEio {
+                seed,
+                on_flush: pull_idx % 2 == 1,
+            },
+            Self::Enospc => HuntFaultArm::Enospc { seed },
             Self::ClockBackward => {
                 const DELTAS: [i64; 3] = [-30_000, -120_000, -300_000];
                 HuntFaultArm::ClockStep {
@@ -188,6 +211,8 @@ pub enum HuntFaultArm {
     OomKill { headroom_mb: u64, oom_group: bool },
     PowerCutDrop { seed: u64 },
     PowerCutTorn4k { seed: u64, tail_only: bool },
+    DiskEio { seed: u64, on_flush: bool },
+    Enospc { seed: u64 },
 }
 
 impl HuntFaultArm {
@@ -207,6 +232,12 @@ impl HuntFaultArm {
                 if *tail_only { "tail" } else { "head" },
                 seed % 10_000
             ),
+            Self::DiskEio { seed, on_flush } => format!(
+                "disk-eio-{}:#{}",
+                if *on_flush { "flush" } else { "write" },
+                seed % 10_000
+            ),
+            Self::Enospc { seed } => format!("enospc:#{}", seed % 10_000),
         }
     }
 
@@ -238,6 +269,13 @@ impl HuntFaultArm {
                 "SIGKILL + TornWrite4K({}, seed={seed}) cold recovery",
                 if *tail_only { "TailOnly" } else { "HeadOnly" }
             ),
+            Self::DiskEio { seed, on_flush } => format!(
+                "NBD EIO injection on {} (seed={seed})",
+                if *on_flush { "FLUSH" } else { "WRITE" }
+            ),
+            Self::Enospc { seed } => {
+                format!("Guest VFS fill_disk(-ENOSPC) + cold recovery (seed={seed})")
+            }
         }
     }
 }
@@ -254,6 +292,7 @@ pub struct HuntConfig {
     pub accel: VmAccel,
     pub fs_type: FsType,
     pub memory_mb: u32,
+    pub vcpus: u8,
     pub branches: usize,
     pub jobs: usize,
     pub base_seed: u64,
@@ -316,6 +355,37 @@ pub async fn run_autonomous_hunt(
         .map(|g| g.service.memory_mb)
         .unwrap_or(cfg.memory_mb)
         .max(256);
+    let effective_vcpus = cfg
+        .service_gate
+        .as_ref()
+        .map(|g| g.service.vcpus)
+        .unwrap_or(cfg.vcpus)
+        .clamp(1, 4);
+
+    std::fs::create_dir_all(&cfg.out_dir)?;
+    // Clean stale artifacts from any prior hunt/gate run in the same output directory.
+    for stale in [
+        "bug.seed",
+        "bug.seed.cow.json",
+        "multiverse.json",
+        "properties.json",
+        "verdict.json",
+        "check.md",
+        "hunt.html",
+    ] {
+        let _ = std::fs::remove_file(cfg.out_dir.join(stale));
+    }
+    if let Ok(entries) = std::fs::read_dir(&cfg.out_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("branch-")
+                && (s.ends_with(".bug.seed") || s.ends_with(".bug.seed.cow.json"))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 
     let work_root = std::env::temp_dir().join(format!(
         "nemesis-hunt-{}-{}",
@@ -370,6 +440,7 @@ pub async fn run_autonomous_hunt(
         .enable_qmp(&root_dir)
         .enable_props_stream(&root_dir);
     root_cfg.memory_mb = effective_mem_mb;
+    root_cfg.vcpus = effective_vcpus;
     root_cfg.fs_type = cfg.fs_type.as_str().to_string();
     root_cfg.rtc_base = rtc_base.clone();
     root_cfg.ram_backing = Some(RamBackingConfig {
@@ -428,9 +499,8 @@ pub async fn run_autonomous_hunt(
         }
         let _ = root_vm.trigger_writeback().await;
     } else {
-        for i in 1..=2u64 {
-            let k = format!("golden_{i}");
-            let v = format!("seed_val_{i}");
+        let kv_ops = generate_workload_ops(&hunt_kv_workload(cfg.base_seed));
+        for (k, v) in kv_ops.into_iter().take(2) {
             root_vm.kv_put(KvSyncMode::FullFsync, &k, &v).await?;
             golden_ack.insert(k, v);
         }
@@ -480,6 +550,8 @@ pub async fn run_autonomous_hunt(
     let eligible_families: Vec<HuntArmFamily> = if let Some(sg) = &cfg.service_gate {
         let mut fams = vec![
             HuntArmFamily::PowerCut,
+            HuntArmFamily::DiskEio,
+            HuntArmFamily::Enospc,
             HuntArmFamily::ClockForward,
             HuntArmFamily::ClockBackward,
             HuntArmFamily::QmpVmPause,
@@ -497,6 +569,8 @@ pub async fn run_autonomous_hunt(
     } else {
         vec![
             HuntArmFamily::PowerCut,
+            HuntArmFamily::DiskEio,
+            HuntArmFamily::Enospc,
             HuntArmFamily::ClockForward,
             HuntArmFamily::ClockBackward,
             HuntArmFamily::QmpVmPause,
@@ -504,9 +578,24 @@ pub async fn run_autonomous_hunt(
         ]
     };
 
+    let explicit_mem_pressure = cfg
+        .service_gate
+        .as_ref()
+        .is_some_and(|g| g.faults.memory_pressure_pct.is_some());
+    let explicit_oom = cfg
+        .service_gate
+        .as_ref()
+        .is_some_and(|g| g.faults.oom_kill);
     let priors: Vec<(HuntArmFamily, f64)> = eligible_families
         .iter()
-        .map(|&f| (f, f.prior()))
+        .map(|&f| {
+            let p = match f {
+                HuntArmFamily::MemoryPressure if explicit_mem_pressure => 0.96,
+                HuntArmFamily::OomKill if explicit_oom => 0.95,
+                _ => f.prior(),
+            };
+            (f, p)
+        })
         .collect();
     let mut scheduler = Ucb1Scheduler::new(priors, 1.25);
     let mut fam_pulls: BTreeMap<HuntArmFamily, usize> = BTreeMap::new();
@@ -529,6 +618,7 @@ pub async fn run_autonomous_hunt(
     let mut total_cpu_freezes = 0u64;
     let mut total_cpu_throttles = 0u64;
     let mut total_nbd_delays = 0u64;
+    let mut total_faults_injected = 0u64;
     let mut total_mem_high = 0u64;
     let mut total_oom_kills = 0u64;
     let mut total_committed = 0u64;
@@ -536,6 +626,14 @@ pub async fn run_autonomous_hunt(
     let mut crash_states_eval = 0usize;
     let mut crash_states_fail = 0usize;
     let mut arms_executed: BTreeSet<HuntArmFamily> = BTreeSet::new();
+    let mut first_bug_seed_path: Option<String> = None;
+    let mut first_bug_cow_path: Option<String> = None;
+    let mut first_bug_seed_sha256: Option<String> = None;
+    let cache_dir_opt = assets
+        .base_ext4
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
 
     let mut next_branch_id = 1usize;
     while branch_records.len() < total_budget {
@@ -661,14 +759,39 @@ pub async fn run_autonomous_hunt(
             total_cpu_freezes += out.cpu_freezes;
             total_cpu_throttles += out.cpu_throttles;
             total_nbd_delays += out.nbd_delays;
+            total_faults_injected += out.faults_injected;
             total_mem_high += out.mem_high;
             total_oom_kills += out.oom_kills;
             total_committed += out.ops_committed;
             total_nbd_writes += out.nbd_writes;
             crash_states_eval += 1;
+            let mut branch_seed_path: Option<String> = None;
             if bug_found {
                 crash_states_fail += 1;
                 all_violations.extend(out.violations.clone());
+                if let Some(seed_payload) = out.seed_payload {
+                    let is_first = first_bug_seed_path.is_none();
+                    let (written_path, has_cow) = write_hunt_branch_seed(
+                        &cfg.out_dir,
+                        branch_id,
+                        is_first,
+                        seed_payload,
+                        cfg,
+                        &base_disk,
+                        cache_dir_opt.as_deref(),
+                        &eff_redactor,
+                    )?;
+                    if is_first {
+                        let canon_seed = cfg.out_dir.join("bug.seed");
+                        first_bug_seed_sha256 = compute_file_sha256(&canon_seed).ok();
+                        first_bug_seed_path = Some(canon_seed.display().to_string());
+                        if has_cow {
+                            first_bug_cow_path =
+                                Some(cfg.out_dir.join("bug.seed.cow.json").display().to_string());
+                        }
+                    }
+                    branch_seed_path = Some(written_path.display().to_string());
+                }
             }
 
             let status = if bug_found {
@@ -686,7 +809,9 @@ pub async fn run_autonomous_hunt(
                 lane: match arm {
                     HuntFaultArm::SlowDisk { .. }
                     | HuntFaultArm::PowerCutDrop { .. }
-                    | HuntFaultArm::PowerCutTorn4k { .. } => "nbd",
+                    | HuntFaultArm::PowerCutTorn4k { .. }
+                    | HuntFaultArm::DiskEio { .. }
+                    | HuntFaultArm::Enospc { .. } => "nbd",
                     _ => "client",
                 }
                 .to_string(),
@@ -701,6 +826,17 @@ pub async fn run_autonomous_hunt(
                 .values()
                 .filter(|r| r.pass_count > 0)
                 .count();
+            let scrubbed_violations: Vec<Violation> = out
+                .violations
+                .into_iter()
+                .map(|v| Violation {
+                    kind: v.kind,
+                    message: eff_redactor.scrub_untrusted_output(&v.message),
+                })
+                .collect();
+            let scrubbed_inconc = out
+                .inconclusive_reason
+                .map(|r| eff_redactor.scrub_untrusted_output(&r));
             branch_records.push(MultiverseBranchRecord {
                 branch_id,
                 parent_id: None,
@@ -712,9 +848,9 @@ pub async fn run_autonomous_hunt(
                 new_edges: cov_gain.new_edges,
                 new_buckets: cov_gain.new_buckets,
                 properties_met: prop_met,
-                violations: out.violations,
-                inconclusive_reason: out.inconclusive_reason,
-                seed_path: None,
+                violations: scrubbed_violations,
+                inconclusive_reason: scrubbed_inconc,
+                seed_path: branch_seed_path,
             });
         }
     }
@@ -751,6 +887,7 @@ pub async fn run_autonomous_hunt(
         aggregate_properties: agg_props.clone(),
     };
 
+    let disk_eio_ran = arms_executed.contains(&HuntArmFamily::DiskEio);
     let mut cov = CoverageProof {
         ops_attempted: total_committed.max(1),
         ops_committed: total_committed,
@@ -763,28 +900,24 @@ pub async fn run_autonomous_hunt(
         memory_high_events: total_mem_high,
         memory_oom_kills: total_oom_kills,
         nbd_delays_injected: total_nbd_delays,
+        faults_expected: disk_eio_ran,
+        faults_injected: total_faults_injected,
         ..Default::default()
     };
-    let explicit_mem_pressure = cfg
-        .service_gate
-        .as_ref()
-        .is_some_and(|g| g.faults.memory_pressure_pct.is_some());
-    let explicit_oom = cfg
-        .service_gate
-        .as_ref()
-        .is_some_and(|g| g.faults.oom_kill);
     let mut reqs = CoverageRequirements {
         min_committed_ops: 1,
         require_nbd_writes: true,
         require_crash_states_evaluated: true,
+        require_faults_fired: disk_eio_ran,
         require_clock_chaos_fired: arms_executed.contains(&HuntArmFamily::ClockForward)
             || arms_executed.contains(&HuntArmFamily::ClockBackward),
         require_cpu_chaos_fired: arms_executed.contains(&HuntArmFamily::QmpVmPause)
             || arms_executed.contains(&HuntArmFamily::CgroupFreeze)
             || arms_executed.contains(&HuntArmFamily::CpuThrottle),
         require_slow_disk_fired: arms_executed.contains(&HuntArmFamily::SlowDisk),
-        require_memory_pressure_fired: explicit_mem_pressure,
-        require_memory_oom_fired: explicit_oom,
+        require_memory_pressure_fired: explicit_mem_pressure
+            && arms_executed.contains(&HuntArmFamily::MemoryPressure),
+        require_memory_oom_fired: explicit_oom && arms_executed.contains(&HuntArmFamily::OomKill),
         ..Default::default()
     };
     agg_props.apply_to_coverage(&prop_eval, true, &mut cov, &mut reqs);
@@ -798,6 +931,25 @@ pub async fn run_autonomous_hunt(
         None
     };
 
+    let repro_cmd = first_bug_seed_path.as_ref().map(|p| {
+        if first_bug_cow_path.is_some() {
+            format!("nemesis replay {p} --exact-disk")
+        } else {
+            format!("nemesis replay {p}")
+        }
+    });
+    let verify_fix_cmd = first_bug_seed_path.as_ref().map(|p| {
+        if let Some(sha) = &first_bug_seed_sha256 {
+            format!("nemesis verify-fix {p} --expect-seed-sha256 {sha}")
+        } else {
+            format!("nemesis verify-fix {p}")
+        }
+    });
+    let cfg_sha = cfg
+        .service_gate
+        .as_ref()
+        .and_then(|g| g.config_sha256.clone());
+
     let wall_ms = total_start.elapsed().as_millis() as u64;
     let (verdict, _) = TrialVerdict::finalize(
         cfg.target_name.clone(),
@@ -809,7 +961,15 @@ pub async fn run_autonomous_hunt(
         first_branch_inconclusive,
         cov,
         &reqs,
-        ArtifactPaths::default(),
+        ArtifactPaths {
+            bug_seed: first_bug_seed_path,
+            exact_disk_patch: first_bug_cow_path,
+            seed_sha256: first_bug_seed_sha256,
+            config_sha256: cfg_sha,
+            repro_cmd,
+            verify_fix_cmd,
+            ..Default::default()
+        },
         None,
     );
 
@@ -860,6 +1020,414 @@ fn compute_bitmap_fingerprint(bm: &[u8; nemesis_search::COV_MAP_SIZE], fam: Hunt
     h
 }
 
+#[allow(clippy::large_enum_variant)]
+enum HuntBranchSeed {
+    Kv {
+        crash_policy: CrashPolicy,
+        crash_seed: u64,
+        fault_schedule: Option<NbdFaultSchedule>,
+        fill_disk_after_op: Option<u64>,
+        acked_op_count: u64,
+        acked_count: usize,
+        ambiguous_op_indices: Vec<u64>,
+        nbd_summary: NbdSummary,
+        failure: FailureSignature,
+        cow_patch: Option<CowDiskPatch>,
+    },
+    Service {
+        faults: HttpFaultsSpec,
+        failure: HttpFailureSignature,
+        live_committed: u64,
+        post_crash_replay_key: Option<String>,
+        workload_override: Option<HttpLedgerWorkloadSpec>,
+        fuzz_override: Option<HttpStatefulFuzzSpec>,
+        cow_patch: Option<CowDiskPatch>,
+        exact_disk_attempts: Vec<TransferAttempt>,
+        exact_disk_webhook_attempts: Vec<WebhookAttempt>,
+        exact_disk_fuzz_history: Vec<HistoryOp>,
+        exact_disk_byo_receipts: Vec<ByoReceipt>,
+        exact_disk_byo_ambiguous: Vec<ByoReceipt>,
+        exact_disk_mock_effects: Vec<MockEffectRecord>,
+    },
+}
+
+fn hunt_kv_workload(base_seed: u64) -> WorkloadSpec {
+    WorkloadSpec {
+        total_ops: 4,
+        crash_after_op: 4,
+        value_bytes: 64,
+        workload_seed: base_seed,
+        trigger_writeback: true,
+    }
+}
+
+fn sorted_violation_kinds(violations: &[Violation]) -> Vec<ViolationKind> {
+    let mut kinds: Vec<ViolationKind> = violations.iter().map(|v| v.kind).collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+fn hash_failure_digest(phase: &str, violations: &[Violation]) -> String {
+    let mut h = Sha256::new();
+    h.update(phase.as_bytes());
+    for v in violations {
+        h.update(b"|");
+        h.update(format!("{:?}:{}", v.kind, v.message).as_bytes());
+    }
+    let out = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn build_hunt_nbd_schedule(
+    arm: &HuntFaultArm,
+    branch_id: usize,
+    prefix: &str,
+) -> Option<NbdFaultSchedule> {
+    match arm {
+        HuntFaultArm::SlowDisk { min_ms, max_ms } => Some(NbdFaultSchedule {
+            rules: vec![NbdFaultRule {
+                matcher: NbdFaultMatcher::NthCmd {
+                    cmd: NbdFaultCmd::Write,
+                    nth: 1,
+                },
+                action: NbdFaultAction::Delay {
+                    min_ms: *min_ms,
+                    max_ms: *max_ms,
+                },
+                error: NbdErrKind::Eio,
+                count: 8,
+                sticky: false,
+                label: Some(format!("{prefix}-slow-disk-b{branch_id}")),
+            }],
+            ..Default::default()
+        }),
+        HuntFaultArm::DiskEio { on_flush, .. } => Some(NbdFaultSchedule {
+            rules: vec![NbdFaultRule {
+                matcher: NbdFaultMatcher::NthCmd {
+                    cmd: if *on_flush {
+                        NbdFaultCmd::Flush
+                    } else {
+                        NbdFaultCmd::Write
+                    },
+                    nth: 1,
+                },
+                action: NbdFaultAction::Error,
+                error: NbdErrKind::Eio,
+                count: 2,
+                sticky: false,
+                label: Some(format!("{prefix}-disk-eio-b{branch_id}")),
+            }],
+            ..Default::default()
+        }),
+        // Note: `HuntFaultArm::Enospc` uses true guest VFS `vm.fill_disk()` instead of
+        // `NbdErrKind::Enospc` because QEMU `virtio-blk` downgrades NBD ENOSPC to `-EIO`.
+        _ => None,
+    }
+}
+
+fn arm_errnos(arm: &HuntFaultArm, faults_injected: u64, enospc_fired: bool) -> Vec<(u32, i32)> {
+    match arm {
+        HuntFaultArm::DiskEio { on_flush: true, .. } if faults_injected > 0 => vec![(74, 5)],
+        HuntFaultArm::DiskEio { on_flush: false, .. } if faults_injected > 0 => vec![(1, 5)],
+        HuntFaultArm::Enospc { .. } if enospc_fired => vec![(1, 28)],
+        _ => Vec::new(),
+    }
+}
+
+fn bounded_cow_patch(snap: &nemesis_nbd::DurableSnapshot) -> Option<CowDiskPatch> {
+    if snap.dirty_sector_count() <= 150_000 {
+        CowDiskPatch::from_snapshot(snap).ok()
+    } else {
+        None
+    }
+}
+
+async fn drain_mux_properties(
+    mux: &MultiplexedVm,
+    ledger: &mut PropertyLedger,
+    redactor: &Redactor,
+) {
+    // Match `drain_vm_properties`: call DrainProperties RPC FIRST so the guest flushes buffered
+    // lines, sleep 20ms for in-flight virtio-serial delivery, THEN drain `take_streamed_properties()`.
+    if let Ok((lines, dropped, truncated)) = mux.drain_properties(false).await {
+        ledger.ingest_lines(&lines, redactor);
+        ledger.record_dropped(dropped, truncated);
+    }
+    if mux.ready_info().props_port_ready {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let streamed = mux.take_streamed_properties();
+    ledger.ingest_lines(&streamed.lines, redactor);
+    ledger.record_dropped(streamed.dropped, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_hunt_branch_seed(
+    out_dir: &Path,
+    branch_id: usize,
+    also_write_canonical: bool,
+    payload: HuntBranchSeed,
+    cfg: &HuntConfig,
+    base_disk: &BaseDisk,
+    cache_dir: Option<&Path>,
+    redactor: &Redactor,
+) -> Result<(PathBuf, bool)> {
+    let branch_seed_path = out_dir.join(format!("branch-{branch_id}.bug.seed"));
+    let branch_patch_name = format!("branch-{branch_id}.bug.seed.cow.json");
+    let mut has_cow_patch = false;
+    match payload {
+        HuntBranchSeed::Kv {
+            crash_policy,
+            crash_seed,
+            fault_schedule,
+            fill_disk_after_op,
+            acked_op_count,
+            acked_count,
+            ambiguous_op_indices,
+            nbd_summary,
+            failure,
+            cow_patch,
+        } => {
+            if let Some(patch) = &cow_patch {
+                std::fs::write(
+                    out_dir.join(&branch_patch_name),
+                    serde_json::to_vec(patch)?,
+                )?;
+                if also_write_canonical {
+                    std::fs::write(
+                        out_dir.join("bug.seed.cow.json"),
+                        serde_json::to_vec(patch)?,
+                    )?;
+                }
+                has_cow_patch = true;
+            }
+            let mut seed = BugSeed {
+                schema_version: SCHEMA_VERSION,
+                nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
+                target: TargetSpec::Kv {
+                    mode: cfg.kv_sync_mode,
+                },
+                workload: hunt_kv_workload(cfg.base_seed),
+                crash: CrashSpec {
+                    seed: crash_seed,
+                    policy: crash_policy,
+                    accel: cfg.accel,
+                    freeze_before_flush: None,
+                    fs_type: cfg.fs_type,
+                    fault_schedule,
+                    nested_crash: None,
+                    fill_disk_after_op,
+                    fill_disk_leave_bytes: fill_disk_after_op.map(|_| 4096),
+                    release_disk_before_crash: false,
+                    continue_after_fault: !ambiguous_op_indices.is_empty(),
+                },
+                acked_op_count: acked_op_count.max(1),
+                in_flight_op: None,
+                bootstrap_completed: false,
+                acknowledged_count: acked_count,
+                expected_failure: failure,
+                nbd_summary,
+                exact_disk_patch_file: cow_patch.as_ref().map(|_| branch_patch_name.clone()),
+                ambiguous_op_indices,
+                highlighted_decisions: Vec::new(),
+                config_sha256: None,
+                workload_sha256: None,
+            };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
+            std::fs::write(&branch_seed_path, serde_json::to_string_pretty(&seed)?)?;
+            if also_write_canonical {
+                let mut canon = seed;
+                canon.exact_disk_patch_file =
+                    cow_patch.as_ref().map(|_| "bug.seed.cow.json".to_string());
+                canon.workload_sha256 = Some(canon.compute_workload_sha256()?);
+                std::fs::write(out_dir.join("bug.seed"), serde_json::to_string_pretty(&canon)?)?;
+            }
+        }
+        HuntBranchSeed::Service {
+            faults,
+            failure,
+            live_committed,
+            post_crash_replay_key,
+            workload_override,
+            fuzz_override,
+            cow_patch,
+            exact_disk_attempts,
+            exact_disk_webhook_attempts,
+            exact_disk_fuzz_history,
+            exact_disk_byo_receipts,
+            exact_disk_byo_ambiguous,
+            exact_disk_mock_effects,
+        } => {
+            let sg = cfg
+                .service_gate
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing service_gate for Service hunt seed"))?;
+            let (svc_spec, needs_env) = redact_service_for_seed(&sg.service, cache_dir);
+            let wl_src = workload_override.as_ref().unwrap_or(&sg.workload);
+            let fuzz_src = fuzz_override.as_ref().or(sg.fuzz.as_ref());
+            let has_patch = cow_patch.is_some();
+            let sanitized_attempts: Vec<TransferAttempt> = if has_patch {
+                exact_disk_attempts
+                    .iter()
+                    .map(|a| sanitize_transfer_attempt_for_seed(a, redactor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let sanitized_wh_attempts: Vec<WebhookAttempt> = if has_patch {
+                exact_disk_webhook_attempts
+                    .iter()
+                    .map(|a| sanitize_webhook_attempt_for_seed(a, redactor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let sanitized_fuzz_history: Vec<HistoryOp> = if has_patch {
+                exact_disk_fuzz_history
+                    .iter()
+                    .map(|h| sanitize_history_op_for_seed(h, redactor))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let scrub_receipts = |rs: &[ByoReceipt]| -> Vec<ByoReceipt> {
+                if !has_patch {
+                    return Vec::new();
+                }
+                rs.iter()
+                    .map(|r| ByoReceipt {
+                        id: redactor.scrub_untrusted_output(&r.id),
+                        payload: redactor.scrub_untrusted_output(&r.payload),
+                        ..r.clone()
+                    })
+                    .collect()
+            };
+            let sanitized_byo_receipts = scrub_receipts(&exact_disk_byo_receipts);
+            let sanitized_byo_ambiguous = scrub_receipts(&exact_disk_byo_ambiguous);
+            let sanitized_mock_effects: Vec<MockEffectRecord> = if has_patch {
+                exact_disk_mock_effects
+                    .iter()
+                    .map(|m| MockEffectRecord {
+                        mock: m.mock.clone(),
+                        effect_id: m
+                            .effect_id
+                            .as_deref()
+                            .map(|id| redactor.scrub_untrusted_output(id)),
+                        method: m.method.clone(),
+                        path: redactor.scrub_untrusted_output(&m.path),
+                        ..m.clone()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut seed = HttpServiceSeed {
+                schema_version: SCHEMA_VERSION,
+                kind: "http_service_seed".to_string(),
+                nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
+                service: svc_spec,
+                workload: redact_ledger_workload_for_seed(wl_src, redactor),
+                webhook: sg
+                    .webhook
+                    .as_ref()
+                    .map(|w| redact_webhook_for_seed(w, redactor)),
+                byo: sg.byo.as_ref().map(|b| redact_byo_for_seed(b, redactor)),
+                fuzz: fuzz_src.map(|f| redact_fuzz_for_seed(f, redactor)),
+                byo_scripts_sha256: sg.byo_scripts_sha256.clone(),
+                faults,
+                properties: (!sg.properties.is_default()).then(|| sg.properties.clone()),
+                sqlite_integrity_check: sg.sqlite_integrity_check.clone(),
+                accel: cfg.accel,
+                base_disk_sha256: base_disk.sha256().to_string(),
+                expected_failure: failure,
+                post_crash_replay_key,
+                exact_disk_patch_file: cow_patch.as_ref().map(|_| branch_patch_name.clone()),
+                exact_disk_attempts: sanitized_attempts,
+                exact_disk_webhook_attempts: sanitized_wh_attempts,
+                exact_disk_byo_receipts: sanitized_byo_receipts,
+                exact_disk_byo_ambiguous: sanitized_byo_ambiguous,
+                exact_disk_mock_effects: sanitized_mock_effects,
+                exact_disk_fuzz_history: sanitized_fuzz_history,
+                needs_env,
+                fs_type: cfg.fs_type,
+                config_sha256: sg.config_sha256.clone(),
+                workload_sha256: None,
+                live_committed_count: Some(live_committed),
+            };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
+            let pretty = serde_json::to_string_pretty(&seed)?;
+            let mut encoded = if pretty.len() <= 4800 {
+                pretty
+            } else {
+                serde_json::to_string(&seed)?
+            };
+            // Soundly prune pure Read / failed-CAS fuzz ops first if > 5120 B, then drop
+            // exact_disk payload + sidecar cleanly BEFORE writing `.cow.json` so zero orphans occur.
+            if encoded.len() > 5120 && !seed.exact_disk_fuzz_history.is_empty() {
+                seed.exact_disk_fuzz_history.retain(|h| {
+                    use crate::linearizability::{KvOp, KvOutput, OpOutcome};
+                    !matches!(
+                        (&h.op, &h.outcome),
+                        (KvOp::Read { .. }, _)
+                            | (
+                                KvOp::Cas { .. },
+                                OpOutcome::Ok {
+                                    output: KvOutput::CasResult { swapped: false },
+                                },
+                            )
+                            | (_, OpOutcome::Err { .. })
+                    )
+                });
+                encoded = serde_json::to_string(&seed)?;
+            }
+            if encoded.len() > 5120 {
+                seed.exact_disk_attempts.clear();
+                seed.exact_disk_webhook_attempts.clear();
+                seed.exact_disk_fuzz_history.clear();
+                seed.exact_disk_byo_receipts.clear();
+                seed.exact_disk_byo_ambiguous.clear();
+                seed.exact_disk_mock_effects.clear();
+                seed.exact_disk_patch_file = None;
+                encoded = serde_json::to_string(&seed)?;
+            }
+            if let (Some(patch), Some(_)) = (&cow_patch, seed.exact_disk_patch_file.as_ref()) {
+                std::fs::write(
+                    out_dir.join(&branch_patch_name),
+                    serde_json::to_vec(patch)?,
+                )?;
+                if also_write_canonical {
+                    std::fs::write(
+                        out_dir.join("bug.seed.cow.json"),
+                        serde_json::to_vec(patch)?,
+                    )?;
+                }
+                has_cow_patch = true;
+            }
+            std::fs::write(&branch_seed_path, encoded)?;
+            if also_write_canonical {
+                let mut canon = seed;
+                canon.exact_disk_patch_file =
+                    has_cow_patch.then(|| "bug.seed.cow.json".to_string());
+                canon.workload_sha256 = Some(canon.compute_workload_sha256()?);
+                let p = serde_json::to_string_pretty(&canon)?;
+                let enc = if p.len() <= 4800 {
+                    p
+                } else {
+                    serde_json::to_string(&canon)?
+                };
+                std::fs::write(out_dir.join("bug.seed"), enc)?;
+            }
+        }
+    }
+    Ok((branch_seed_path, has_cow_patch))
+}
+
 struct BranchRunOutput {
     restore_wall_ms: u64,
     run_wall_ms: u64,
@@ -873,8 +1441,10 @@ struct BranchRunOutput {
     cpu_freezes: u64,
     cpu_throttles: u64,
     nbd_delays: u64,
+    faults_injected: u64,
     mem_high: u64,
     oom_kills: u64,
+    seed_payload: Option<HuntBranchSeed>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,26 +1518,7 @@ async fn run_single_service_hunt_branch(
     std::fs::create_dir_all(&dir)?;
     let nbd_sock = dir.join("nbd.sock");
 
-    let initial_sched = match arm {
-        HuntFaultArm::SlowDisk { min_ms, max_ms } => Some(NbdFaultSchedule {
-            rules: vec![NbdFaultRule {
-                matcher: NbdFaultMatcher::NthCmd {
-                    cmd: NbdFaultCmd::Write,
-                    nth: 1,
-                },
-                action: NbdFaultAction::Delay {
-                    min_ms: *min_ms,
-                    max_ms: *max_ms,
-                },
-                error: NbdErrKind::Eio,
-                count: 8,
-                sticky: false,
-                label: Some(format!("hunt-svc-slow-disk-b{branch_id}")),
-            }],
-            ..Default::default()
-        }),
-        _ => None,
-    };
+    let initial_sched = build_hunt_nbd_schedule(arm, branch_id, "hunt-svc");
 
     let nbd = NbdServerHandle::start(
         nbd_sock.clone(),
@@ -975,7 +1526,7 @@ async fn run_single_service_hunt_branch(
         NbdServerOptions {
             export_name: "main".to_string(),
             freeze_before_flush: None,
-            fault_schedule: initial_sched,
+            fault_schedule: initial_sched.clone(),
         },
     )
     .await?;
@@ -984,6 +1535,7 @@ async fn run_single_service_hunt_branch(
         .enable_qmp(&dir)
         .enable_props_stream(&dir);
     fcfg.memory_mb = effective_mem_mb;
+    fcfg.vcpus = sg.service.vcpus.clamp(1, 4);
     fcfg.fs_type = cfg.fs_type.as_str().to_string();
     fcfg.rtc_base = rtc_base.map(ToString::to_string);
     fcfg.tools_disk = rd.tools_disk.clone();
@@ -998,16 +1550,95 @@ async fn run_single_service_hunt_branch(
     let mut inconclusive_reason = None;
     let mut http_statuses: Vec<u16> = Vec::new();
     let mut ops_committed = 0u64;
+    let mut enospc_fired = false;
+    let mut enospc_fill_writes = 0u64;
+
+    let needs_cold_recovery = matches!(
+        arm,
+        HuntFaultArm::PowerCutDrop { .. }
+            | HuntFaultArm::PowerCutTorn4k { .. }
+            | HuntFaultArm::DiskEio { .. }
+            | HuntFaultArm::Enospc { .. }
+    );
+    let allow_pre_fs_err = matches!(
+        arm,
+        HuntFaultArm::DiskEio { .. } | HuntFaultArm::Enospc { .. }
+    );
+    let branch_seed = cfg.base_seed ^ (branch_id as u64);
+
+    // Anchor replayable `DiskEio { on_flush: true }` schedules to the workload's real first
+    // op marker so cold Boot-1 mount / `setup_cmd` / seeding in `replay` & `verify-fix` are
+    // never aborted by an unanchored `NthCmd { Flush, nth: 1 }`.
+    let replay_flush_eio_sched = match arm {
+        HuntFaultArm::DiskEio { on_flush: true, .. } => {
+            let marker = if sg.webhook.is_some() {
+                Some("webhook:0")
+            } else if sg.fuzz.is_some() {
+                Some("fuzz:0")
+            } else if sg.byo.is_some() {
+                sg.faults.eio_at_marker.as_deref()
+            } else {
+                Some("transfer:0")
+            };
+            marker.map(|m| NbdFaultSchedule {
+                rules: vec![NbdFaultRule {
+                    matcher: NbdFaultMatcher::FlushAfterMarker {
+                        after_marker: m.to_string(),
+                        before_marker: None,
+                        nth: 1,
+                    },
+                    action: NbdFaultAction::Error,
+                    error: NbdErrKind::Eio,
+                    count: 2,
+                    sticky: false,
+                    label: Some(format!("hunt-svc-flush-eio-b{branch_id}")),
+                }],
+                ..Default::default()
+            })
+        }
+        _ => None,
+    };
 
     // 1. Arm chaos directly against the ALREADY-RUNNING warm `[service]` / OCI container!
     let mut arm_faults = HttpFaultsSpec {
-        power_cut: matches!(
-            arm,
-            HuntFaultArm::PowerCutDrop { .. } | HuntFaultArm::PowerCutTorn4k { .. }
-        ),
-        ..Default::default()
+        power_cut: needs_cold_recovery,
+        network_chaos: false,
+        torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+        enospc: matches!(arm, HuntFaultArm::Enospc { .. }),
+        enospc_leave_bytes: sg.faults.enospc_leave_bytes,
+        enospc_release_before_crash: sg.faults.enospc_release_before_crash,
+        branches_per_barrier: 2,
+        base_seed: branch_seed,
+        disk_eio: matches!(arm, HuntFaultArm::DiskEio { .. }),
+        nbd_fault_schedule: replay_flush_eio_sched,
+        eio_at_op: None,
+        eio_at_marker: None,
+        clock_step_ms: None,
+        rtc_base: sg.faults.rtc_base.clone(),
+        cpu_freeze_ms: None,
+        vm_pause_ms: match arm {
+            HuntFaultArm::QmpVmPause { duration_ms } => Some((*duration_ms).min(3_000)),
+            _ => None,
+        },
+        cpu_throttle_pct: None,
+        memory_pressure_pct: None,
+        oom_kill: false,
+        oom_headroom_mb: None,
+        oom_group: false,
+        slow_disk_ms: match arm {
+            HuntFaultArm::SlowDisk { max_ms, .. } => Some(*max_ms),
+            _ => None,
+        },
     };
     match arm {
+        HuntFaultArm::Enospc { .. } => {
+            let writes_pre = nbd.writes_seen();
+            if vm.fill_disk(sg.faults.enospc_leave_bytes).await.is_ok() {
+                enospc_fired = true;
+                let _ = vm.trigger_writeback().await;
+                enospc_fill_writes = nbd.writes_seen().saturating_sub(writes_pre);
+            }
+        }
         HuntFaultArm::ClockStep { delta_ms } => {
             let _ = vm.clock_step(*delta_ms).await?;
             ev.clock_steps_applied += 1;
@@ -1065,28 +1696,16 @@ async fn run_single_service_hunt_branch(
         _ => {}
     }
 
-    let is_power_cut = matches!(
-        arm,
-        HuntFaultArm::PowerCutDrop { .. } | HuntFaultArm::PowerCutTorn4k { .. }
-    );
     let base_url = format!("http://127.0.0.1:{}", sg.service.effective_port());
 
     // 2. Drive the real `[service]` workload (Webhook / Ledger / Fuzz / BYO) & evaluate oracle!
     if let Some(wh) = &sg.webhook {
-        let mut events = plan_webhook_events(3, wh);
-        // Tag event IDs uniquely per branch for clarity in violation diagnostics.
-        for e in &mut events {
-            e.event_id = format!("b{branch_id}_{}", e.event_id);
-            e.body = render_template(
-                &wh.body,
-                &[
-                    ("event_id", e.event_id.clone()),
-                    ("key", e.event_id.clone()),
-                    ("idempotency_key", e.event_id.clone()),
-                    ("seq", e.seq.to_string()),
-                ],
-            );
-        }
+        // Keep canonical event_ids from `plan_webhook_events` and match `branch_wh_wl.ops` so
+        // `expected_fields` AND `http_gate/replay.rs` `post_crash_replay_key` stay 100% in sync!
+        let wh_ops = sg.workload.ops.clamp(2, 4);
+        let mut branch_wh_wl = sg.workload.clone();
+        branch_wh_wl.ops = wh_ops;
+        let events = plan_webhook_events(wh_ops, wh);
         let (mut_method, mut_path_tpl) = parse_method_path(&wh.mutate)?;
         let mut attempts = Vec::with_capacity(events.len());
         for (i, ev_item) in events.iter().enumerate() {
@@ -1132,21 +1751,29 @@ async fn run_single_service_hunt_branch(
         drain_vm_properties(&mut vm, &mut ev.properties, redactor).await;
         let sancov = vm.read_coverage(false).await.ok();
 
-        if is_power_cut {
+        if needs_cold_recovery {
+            if enospc_fired && sg.faults.enospc_release_before_crash {
+                let _ = vm.release_disk().await;
+            }
             let _ = vm.trigger_writeback().await;
             nbd.freeze();
             let nbd_delays = nbd.delays_injected();
+            let faults_injected = nbd.faults_injected();
             vm.kill_hard().await?;
             let store = nbd.shutdown().await?;
             let nbd_writes = store
                 .metrics()
                 .writes
-                .saturating_sub(live_disk.metrics.writes);
-            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+                .saturating_sub(live_disk.metrics.writes)
+                .saturating_sub(enospc_fill_writes);
+            let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
             if let Some(sc) = sancov {
                 merge_sancov_edges(&mut bm, &sc.non_zero_edges);
             }
-            let crash_snap = apply_hunt_crash(&store, arm);
+            let crash_out = apply_hunt_crash(&store, arm);
+            let crash_snap = crash_out.snapshot;
+            let cow_patch = bounded_cow_patch(&crash_snap);
             let rec_dir = dir.join("rec");
             std::fs::create_dir_all(&rec_dir)?;
             let last_committed_evt = if wh.idempotent {
@@ -1158,6 +1785,7 @@ async fn run_single_service_hunt_branch(
             } else {
                 None
             };
+            let post_crash_key = last_committed_evt.map(|e| e.event_id.clone());
             let (rec_v, rec_inconc, rec_props) = evaluate_webhook_recovery_candidate(
                 assets,
                 &sg.service,
@@ -1166,10 +1794,10 @@ async fn run_single_service_hunt_branch(
                 sg.sqlite_integrity_check.as_deref(),
                 cfg.accel,
                 cfg.fs_type,
-                false,
+                allow_pre_fs_err,
                 &rec_dir,
                 crash_snap,
-                attempts,
+                attempts.clone(),
                 last_committed_evt,
                 &arm.label(),
             )
@@ -1181,6 +1809,29 @@ async fn run_single_service_hunt_branch(
             }
             let pe = ev.properties.evaluate(false, cfg.strict_properties);
             violations.extend(pe.violations);
+            let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                faults: arm_faults.clone(),
+                failure: HttpFailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    phase: format!("hunt_{}", arm.label()),
+                    failing_barrier_flush: None,
+                    failing_policy_torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+                    failing_policy_keep_all: false,
+                    digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                    barrier_anchor: None,
+                },
+                live_committed: ops_committed,
+                post_crash_replay_key: post_crash_key,
+                workload_override: Some(branch_wh_wl),
+                fuzz_override: None,
+                cow_patch,
+                exact_disk_attempts: Vec::new(),
+                exact_disk_webhook_attempts: attempts,
+                exact_disk_fuzz_history: Vec::new(),
+                exact_disk_byo_receipts: Vec::new(),
+                exact_disk_byo_ambiguous: Vec::new(),
+                exact_disk_mock_effects: Vec::new(),
+            });
             return Ok(BranchRunOutput {
                 restore_wall_ms,
                 run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1194,8 +1845,10 @@ async fn run_single_service_hunt_branch(
                 cpu_freezes: ev.cpu_freezes_verified,
                 cpu_throttles: ev.cpu_throttles_applied,
                 nbd_delays,
+                faults_injected,
                 mem_high: ev.memory_high_events,
                 oom_kills: ev.memory_oom_kills,
+                seed_payload,
             });
         }
 
@@ -1237,18 +1890,43 @@ async fn run_single_service_hunt_branch(
             }
         }
         let _ = vm.trigger_writeback().await;
-        // Sample workload NBD writes BEFORE `shutdown_graceful()` so ext4 clean-unmount
+        // Sample fork-local NBD writes BEFORE `shutdown_graceful()` so ext4 clean-unmount
         // superblock flushes never mask `MisconfiguredDataMount` (`nbd_writes == 0`)!
-        let nbd_writes = nbd.writes_seen().saturating_sub(live_disk.metrics.writes);
+        let nbd_writes = nbd.writes_seen();
         let nbd_delays = nbd.delays_injected();
+        let faults_injected = nbd.faults_injected();
         vm.shutdown_graceful().await?;
         let store = nbd.shutdown().await?;
-        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+        let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
         if let Some(sc) = sancov {
             merge_sancov_edges(&mut bm, &sc.non_zero_edges);
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
+        let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+            faults: arm_faults.clone(),
+            failure: HttpFailureSignature {
+                violation_kinds: sorted_violation_kinds(&violations),
+                phase: format!("hunt_{}", arm.label()),
+                failing_barrier_flush: None,
+                failing_policy_torn_4k: false,
+                failing_policy_keep_all: false,
+                digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                barrier_anchor: None,
+            },
+            live_committed: ops_committed,
+            post_crash_replay_key: None,
+            workload_override: Some(branch_wh_wl),
+            fuzz_override: None,
+            cow_patch: None,
+            exact_disk_attempts: Vec::new(),
+            exact_disk_webhook_attempts: Vec::new(),
+            exact_disk_fuzz_history: Vec::new(),
+            exact_disk_byo_receipts: Vec::new(),
+            exact_disk_byo_ambiguous: Vec::new(),
+            exact_disk_mock_effects: Vec::new(),
+        });
         Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1262,15 +1940,326 @@ async fn run_single_service_hunt_branch(
             cpu_freezes: ev.cpu_freezes_verified,
             cpu_throttles: ev.cpu_throttles_applied,
             nbd_delays,
+            faults_injected,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
+            seed_payload,
         })
     } else if let Some(fuzz) = &sg.fuzz {
         let mut branch_fuzz = fuzz.clone();
-        branch_fuzz.ops = branch_fuzz.ops.clamp(4, 10);
+        branch_fuzz.ops = branch_fuzz.ops.clamp(4, 16);
         branch_fuzz.seed = fuzz.seed ^ (branch_id as u64);
         let plan = generate_http_stateful_plan(&branch_fuzz);
         let mut history = Vec::with_capacity(plan.len() + branch_fuzz.key_space);
+        let use_concurrent_mux =
+            branch_fuzz.concurrency > 1 && !matches!(arm, HuntFaultArm::OomKill { .. });
+        if use_concurrent_mux {
+            let mux = Arc::new(vm.into_multiplexed()?);
+            let workers = branch_fuzz.concurrency.clamp(1, 8);
+            let queue: Arc<StdMutex<VecDeque<PlannedHttpFuzzOp>>> =
+                Arc::new(StdMutex::new(plan.iter().cloned().collect()));
+            let hist_shared: Arc<StdMutex<Vec<HistoryOp>>> =
+                Arc::new(StdMutex::new(Vec::with_capacity(plan.len())));
+            let statuses_shared: Arc<StdMutex<Vec<u16>>> =
+                Arc::new(StdMutex::new(Vec::with_capacity(plan.len())));
+            let mut base_headers = sg.service.headers.clone();
+            for (k, v) in &branch_fuzz.headers {
+                base_headers.insert(k.clone(), v.clone());
+            }
+            let mut set: JoinSet<Result<()>> = JoinSet::new();
+            for wid in 0..workers {
+                let q = Arc::clone(&queue);
+                let hs = Arc::clone(&hist_shared);
+                let ss = Arc::clone(&statuses_shared);
+                let cmux = Arc::clone(&mux);
+                let burl = base_url.clone();
+                let bheaders = base_headers.clone();
+                set.spawn(async move {
+                    loop {
+                        let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
+                        let Some(op) = next else { break };
+                        let url = format!("{burl}{}", op.path);
+                        let mut headers = bheaders.clone();
+                        if let Some(etag) = &op.if_match {
+                            headers.insert("If-Match".to_string(), etag.clone());
+                        }
+                        let body = op.body.as_deref().unwrap_or("");
+                        let op_json = serde_json::json!({
+                            "method": op.method,
+                            "url": url,
+                            "headers": headers,
+                            "body": body,
+                            "concurrent": 1,
+                        })
+                        .to_string();
+                        let inv = run_start.elapsed().as_nanos() as u64;
+                        let out = cmux.client_op(wid as u8, "@http", &op_json, 4_000).await;
+                        let ret = run_start.elapsed().as_nanos() as u64;
+                        let outcome = match out {
+                            Ok(o) => {
+                                if let Ok(resp) = serde_json::from_str::<GuestHttpResp>(&o.result_json) {
+                                    if let Some(att) = resp.attempts.into_iter().next() {
+                                        if let Some(code) = att.status {
+                                            ss.lock().unwrap_or_else(|e| e.into_inner()).push(code);
+                                        }
+                                        classify_http_stateful_outcome(
+                                            &op.kv_op,
+                                            att.status,
+                                            &att.body,
+                                            att.timed_out,
+                                            att.error.as_deref(),
+                                        )
+                                    } else {
+                                        OpOutcome::Indeterminate {
+                                            reason: "empty HTTP attempt list".to_string(),
+                                        }
+                                    }
+                                } else {
+                                    OpOutcome::Indeterminate {
+                                        reason: o
+                                            .error
+                                            .unwrap_or_else(|| "malformed @http reply".to_string()),
+                                    }
+                                }
+                            }
+                            Err(e) => OpOutcome::Indeterminate {
+                                reason: format!("{e:#}"),
+                            },
+                        };
+                        hs.lock().unwrap_or_else(|e| e.into_inner()).push(HistoryOp {
+                            op_id: op.op_id,
+                            client_id: (wid + 1) as u8,
+                            target_node: 1,
+                            invoke_ns: inv,
+                            return_ns: ret,
+                            op: op.kv_op,
+                            outcome,
+                        });
+                    }
+                    Ok(())
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                joined.context("hunt concurrent fuzz worker panicked")??;
+            }
+            history = std::mem::take(&mut *hist_shared.lock().unwrap_or_else(|e| e.into_inner()));
+            http_statuses.extend(std::mem::take(
+                &mut *statuses_shared.lock().unwrap_or_else(|e| e.into_inner()),
+            ));
+            ops_committed = history
+                .iter()
+                .filter(|h| matches!(h.outcome, OpOutcome::Ok { .. }))
+                .count() as u64;
+            drain_mux_properties(&mux, &mut ev.properties, redactor).await;
+            let sancov = mux.read_coverage(false).await.ok();
+            let (_, fv, live_budget) = evaluate_http_stateful_history(&history);
+            violations.extend(fv);
+            if live_budget && violations.is_empty() {
+                inconclusive_reason = Some("fuzz live oracle budget exceeded".to_string());
+            }
+
+            if needs_cold_recovery && violations.is_empty() {
+                if enospc_fired && sg.faults.enospc_release_before_crash {
+                    let _ = mux
+                        .call(GuestRequest::ReleaseDisk, mux.rpc_timeout())
+                        .await;
+                }
+                let _ = mux.trigger_writeback().await;
+                nbd.freeze();
+                let nbd_delays = nbd.delays_injected();
+                let faults_injected = nbd.faults_injected();
+                mux.kill_hard().await?;
+                let store = nbd.shutdown().await?;
+                let nbd_writes = store
+                    .metrics()
+                    .writes
+                    .saturating_sub(live_disk.metrics.writes)
+                    .saturating_sub(enospc_fill_writes);
+                let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+                let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
+                if let Some(sc) = sancov {
+                    merge_sancov_edges(&mut bm, &sc.non_zero_edges);
+                }
+                let crash_out = apply_hunt_crash(&store, arm);
+                let crash_snap = crash_out.snapshot;
+                let cow_patch = bounded_cow_patch(&crash_snap);
+                let rec_dir = dir.join("rec");
+                std::fs::create_dir_all(&rec_dir)?;
+                let (rec_v, rec_budget, rec_props) = evaluate_fuzz_recovery_candidate(
+                    assets,
+                    &sg.service,
+                    &branch_fuzz,
+                    rd,
+                    sg.sqlite_integrity_check.as_deref(),
+                    cfg.accel,
+                    cfg.fs_type,
+                    allow_pre_fs_err,
+                    &rec_dir,
+                    crash_snap,
+                    history.clone(),
+                    &arm.label(),
+                )
+                .await?;
+                ev.properties.merge(&rec_props);
+                violations.extend(rec_v);
+                if rec_budget && violations.is_empty() {
+                    inconclusive_reason = Some("fuzz recovery oracle budget exceeded".to_string());
+                }
+                let pe = ev.properties.evaluate(false, cfg.strict_properties);
+                violations.extend(pe.violations);
+                let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                    faults: arm_faults.clone(),
+                    failure: HttpFailureSignature {
+                        violation_kinds: sorted_violation_kinds(&violations),
+                        phase: format!("hunt_{}", arm.label()),
+                        failing_barrier_flush: None,
+                        failing_policy_torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+                        failing_policy_keep_all: false,
+                        digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                        barrier_anchor: None,
+                    },
+                    live_committed: ops_committed,
+                    post_crash_replay_key: None,
+                    workload_override: None,
+                    fuzz_override: Some(branch_fuzz.clone()),
+                    cow_patch,
+                    exact_disk_attempts: Vec::new(),
+                    exact_disk_webhook_attempts: Vec::new(),
+                    exact_disk_fuzz_history: history,
+                    exact_disk_byo_receipts: Vec::new(),
+                    exact_disk_byo_ambiguous: Vec::new(),
+                    exact_disk_mock_effects: Vec::new(),
+                });
+                return Ok(BranchRunOutput {
+                    restore_wall_ms,
+                    run_wall_ms: run_start.elapsed().as_millis() as u64,
+                    bitmap: bm,
+                    properties: ev.properties,
+                    violations,
+                    inconclusive_reason,
+                    ops_committed,
+                    nbd_writes,
+                    clock_steps: ev.clock_steps_applied,
+                    cpu_freezes: ev.cpu_freezes_verified,
+                    cpu_throttles: ev.cpu_throttles_applied,
+                    nbd_delays,
+                    faults_injected,
+                    mem_high: ev.memory_high_events,
+                    oom_kills: ev.memory_oom_kills,
+                    seed_payload,
+                });
+            }
+
+            // Clear live cgroup chaos on MultiplexedVm before graceful shutdown, preserving
+            // post-workload `memory.high` / `oom_kill` counters from the guest reply!
+            if !sg.service.oneshot && arm_faults.has_live_non_storage_chaos() {
+                let rpc_to = mux.rpc_timeout();
+                let _ = mux
+                    .call(
+                        GuestRequest::ProcessFreeze {
+                            target: None,
+                            frozen: false,
+                            max_duration_ms: 3_000,
+                        },
+                        rpc_to,
+                    )
+                    .await;
+                let _ = mux
+                    .call(
+                        GuestRequest::CpuThrottle {
+                            target: None,
+                            quota_pct: None,
+                            period_us: 100_000,
+                        },
+                        rpc_to,
+                    )
+                    .await;
+                if let Ok(GuestResponse::MemoryState {
+                    high_events,
+                    oom_kill_events,
+                    ..
+                }) = mux
+                    .call(
+                        GuestRequest::MemoryLimit {
+                            target: None,
+                            high_bytes: None,
+                            max_bytes: None,
+                            relative_unreclaimable_pct: None,
+                            headroom_bytes: None,
+                            oom_group: false,
+                            clear: true,
+                        },
+                        rpc_to,
+                    )
+                    .await
+                {
+                    ev.memory_high_events = ev.memory_high_events.max(high_events);
+                    ev.memory_oom_kills = ev.memory_oom_kills.max(oom_kill_events);
+                }
+            }
+            let _ = mux.trigger_writeback().await;
+            let nbd_writes = nbd.writes_seen();
+            let nbd_delays = nbd.delays_injected();
+            let faults_injected = nbd.faults_injected();
+            mux.shutdown_graceful().await?;
+            let store = nbd.shutdown().await?;
+            let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
+            if let Some(sc) = sancov {
+                merge_sancov_edges(&mut bm, &sc.non_zero_edges);
+            }
+            let pe = ev.properties.evaluate(false, cfg.strict_properties);
+            violations.extend(pe.violations);
+            let mut live_faults = arm_faults.clone();
+            live_faults.power_cut = false;
+            live_faults.torn_4k = false;
+            let live_phase = if needs_cold_recovery {
+                "hunt_live_fuzz".to_string()
+            } else {
+                format!("hunt_{}", arm.label())
+            };
+            let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                faults: live_faults,
+                failure: HttpFailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    phase: live_phase.clone(),
+                    failing_barrier_flush: None,
+                    failing_policy_torn_4k: false,
+                    failing_policy_keep_all: false,
+                    digest_sha256: hash_failure_digest(&live_phase, &violations),
+                    barrier_anchor: None,
+                },
+                live_committed: ops_committed,
+                post_crash_replay_key: None,
+                workload_override: None,
+                fuzz_override: Some(branch_fuzz.clone()),
+                cow_patch: None,
+                exact_disk_attempts: Vec::new(),
+                exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_fuzz_history: Vec::new(),
+                exact_disk_byo_receipts: Vec::new(),
+                exact_disk_byo_ambiguous: Vec::new(),
+                exact_disk_mock_effects: Vec::new(),
+            });
+            return Ok(BranchRunOutput {
+                restore_wall_ms,
+                run_wall_ms: run_start.elapsed().as_millis() as u64,
+                bitmap: bm,
+                properties: ev.properties,
+                violations,
+                inconclusive_reason,
+                ops_committed,
+                nbd_writes,
+                clock_steps: ev.clock_steps_applied,
+                cpu_freezes: ev.cpu_freezes_verified,
+                cpu_throttles: ev.cpu_throttles_applied,
+                nbd_delays,
+                faults_injected,
+                mem_high: ev.memory_high_events,
+                oom_kills: ev.memory_oom_kills,
+                seed_payload,
+            });
+        }
         for op in &plan {
             let url = format!("{base_url}{}", op.path);
             let mut headers = sg.service.headers.clone();
@@ -1317,24 +2306,35 @@ async fn run_single_service_hunt_branch(
         }
         drain_vm_properties(&mut vm, &mut ev.properties, redactor).await;
         let sancov = vm.read_coverage(false).await.ok();
-        let (_, fv, _) = evaluate_http_stateful_history(&history);
+        let (_, fv, live_budget) = evaluate_http_stateful_history(&history);
         violations.extend(fv);
+        if live_budget && violations.is_empty() {
+            inconclusive_reason = Some("fuzz live oracle budget exceeded".to_string());
+        }
 
-        if is_power_cut && violations.is_empty() {
+        if needs_cold_recovery && violations.is_empty() {
+            if enospc_fired && sg.faults.enospc_release_before_crash {
+                let _ = vm.release_disk().await;
+            }
             let _ = vm.trigger_writeback().await;
             nbd.freeze();
             let nbd_delays = nbd.delays_injected();
+            let faults_injected = nbd.faults_injected();
             vm.kill_hard().await?;
             let store = nbd.shutdown().await?;
             let nbd_writes = store
                 .metrics()
                 .writes
-                .saturating_sub(live_disk.metrics.writes);
-            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+                .saturating_sub(live_disk.metrics.writes)
+                .saturating_sub(enospc_fill_writes);
+            let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
             if let Some(sc) = sancov {
                 merge_sancov_edges(&mut bm, &sc.non_zero_edges);
             }
-            let crash_snap = apply_hunt_crash(&store, arm);
+            let crash_out = apply_hunt_crash(&store, arm);
+            let crash_snap = crash_out.snapshot;
+            let cow_patch = bounded_cow_patch(&crash_snap);
             let rec_dir = dir.join("rec");
             std::fs::create_dir_all(&rec_dir)?;
             let (rec_v, rec_budget, rec_props) = evaluate_fuzz_recovery_candidate(
@@ -1345,10 +2345,10 @@ async fn run_single_service_hunt_branch(
                 sg.sqlite_integrity_check.as_deref(),
                 cfg.accel,
                 cfg.fs_type,
-                false,
+                allow_pre_fs_err,
                 &rec_dir,
                 crash_snap,
-                history,
+                history.clone(),
                 &arm.label(),
             )
             .await?;
@@ -1359,6 +2359,29 @@ async fn run_single_service_hunt_branch(
             }
             let pe = ev.properties.evaluate(false, cfg.strict_properties);
             violations.extend(pe.violations);
+            let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                faults: arm_faults.clone(),
+                failure: HttpFailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    phase: format!("hunt_{}", arm.label()),
+                    failing_barrier_flush: None,
+                    failing_policy_torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+                    failing_policy_keep_all: false,
+                    digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                    barrier_anchor: None,
+                },
+                live_committed: ops_committed,
+                post_crash_replay_key: None,
+                workload_override: None,
+                fuzz_override: Some(branch_fuzz.clone()),
+                cow_patch,
+                exact_disk_attempts: Vec::new(),
+                exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_fuzz_history: history,
+                exact_disk_byo_receipts: Vec::new(),
+                exact_disk_byo_ambiguous: Vec::new(),
+                exact_disk_mock_effects: Vec::new(),
+            });
             return Ok(BranchRunOutput {
                 restore_wall_ms,
                 run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1372,8 +2395,10 @@ async fn run_single_service_hunt_branch(
                 cpu_freezes: ev.cpu_freezes_verified,
                 cpu_throttles: ev.cpu_throttles_applied,
                 nbd_delays,
+                faults_injected,
                 mem_high: ev.memory_high_events,
                 oom_kills: ev.memory_oom_kills,
+                seed_payload,
             });
         }
 
@@ -1395,16 +2420,49 @@ async fn run_single_service_hunt_branch(
             });
         }
         let _ = vm.trigger_writeback().await;
-        let nbd_writes = nbd.writes_seen().saturating_sub(live_disk.metrics.writes);
+        let nbd_writes = nbd.writes_seen();
         let nbd_delays = nbd.delays_injected();
+        let faults_injected = nbd.faults_injected();
         vm.shutdown_graceful().await?;
         let store = nbd.shutdown().await?;
-        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+        let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
         if let Some(sc) = sancov {
             merge_sancov_edges(&mut bm, &sc.non_zero_edges);
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
+        let mut live_faults = arm_faults.clone();
+        live_faults.power_cut = false;
+        live_faults.torn_4k = false;
+        let live_phase = if needs_cold_recovery {
+            "hunt_live_fuzz".to_string()
+        } else {
+            format!("hunt_{}", arm.label())
+        };
+        let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+            faults: live_faults,
+            failure: HttpFailureSignature {
+                violation_kinds: sorted_violation_kinds(&violations),
+                phase: live_phase.clone(),
+                failing_barrier_flush: None,
+                failing_policy_torn_4k: false,
+                failing_policy_keep_all: false,
+                digest_sha256: hash_failure_digest(&live_phase, &violations),
+                barrier_anchor: None,
+            },
+            live_committed: ops_committed,
+            post_crash_replay_key: None,
+            workload_override: None,
+            fuzz_override: Some(branch_fuzz),
+            cow_patch: None,
+            exact_disk_attempts: Vec::new(),
+            exact_disk_webhook_attempts: Vec::new(),
+            exact_disk_fuzz_history: Vec::new(),
+            exact_disk_byo_receipts: Vec::new(),
+            exact_disk_byo_ambiguous: Vec::new(),
+            exact_disk_mock_effects: Vec::new(),
+        });
         Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1418,8 +2476,10 @@ async fn run_single_service_hunt_branch(
             cpu_freezes: ev.cpu_freezes_verified,
             cpu_throttles: ev.cpu_throttles_applied,
             nbd_delays,
+            faults_injected,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
+            seed_payload,
         })
     } else if let Some(byo) = &sg.byo {
         let exec_target = resolve_byo_exec_target(&byo.exec_in, &sg.service, rd)?;
@@ -1475,10 +2535,22 @@ async fn run_single_service_hunt_branch(
             )
             .await?;
         ops_committed = receipts.len() as u64;
+        let mut byo_statuses: Vec<u16> = Vec::with_capacity(4);
+        byo_statuses.push(if wl_out.exit_code == 0 {
+            200
+        } else {
+            500 + (wl_out.exit_code.unsigned_abs().min(99) as u16)
+        });
+        if !ambiguous.is_empty() {
+            byo_statuses.push(202);
+        }
         drain_vm_properties(&mut vm, &mut ev.properties, redactor).await;
         let sancov = vm.read_coverage(false).await.ok();
 
-        if is_power_cut {
+        if needs_cold_recovery {
+            if enospc_fired && sg.faults.enospc_release_before_crash {
+                let _ = vm.release_disk().await;
+            }
             let pre_crash_effects = if !sg.service.mocks.is_empty() {
                 vm.mock_drain(false).await.map(|(r, _)| r).unwrap_or_default()
             } else {
@@ -1487,17 +2559,25 @@ async fn run_single_service_hunt_branch(
             let _ = vm.trigger_writeback().await;
             nbd.freeze();
             let nbd_delays = nbd.delays_injected();
+            let faults_injected = nbd.faults_injected();
+            if faults_injected > 0 || enospc_fired {
+                byo_statuses.push(503);
+            }
             vm.kill_hard().await?;
             let store = nbd.shutdown().await?;
             let nbd_writes = store
                 .metrics()
                 .writes
-                .saturating_sub(live_disk.metrics.writes);
-            let mut bm = build_tier_c_bitmap(store.trace(), &[200], &[]);
+                .saturating_sub(live_disk.metrics.writes)
+                .saturating_sub(enospc_fill_writes);
+            let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+            let mut bm = build_tier_c_bitmap(store.trace(), &byo_statuses, &errnos);
             if let Some(sc) = sancov {
                 merge_sancov_edges(&mut bm, &sc.non_zero_edges);
             }
-            let crash_snap = apply_hunt_crash(&store, arm);
+            let crash_out = apply_hunt_crash(&store, arm);
+            let crash_snap = crash_out.snapshot;
+            let cow_patch = bounded_cow_patch(&crash_snap);
             let rec_dir = dir.join("rec");
             std::fs::create_dir_all(&rec_dir)?;
             let out = evaluate_byo_recovery_candidate(
@@ -1508,8 +2588,8 @@ async fn run_single_service_hunt_branch(
                 sg.sqlite_integrity_check.as_deref(),
                 cfg.accel,
                 cfg.fs_type,
-                false,
-                cfg.base_seed,
+                allow_pre_fs_err,
+                branch_seed,
                 &rec_dir,
                 crash_snap,
                 &receipts,
@@ -1528,6 +2608,29 @@ async fn run_single_service_hunt_branch(
             }
             let pe = ev.properties.evaluate(false, cfg.strict_properties);
             violations.extend(pe.violations);
+            let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                faults: arm_faults.clone(),
+                failure: HttpFailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    phase: format!("hunt_{}", arm.label()),
+                    failing_barrier_flush: None,
+                    failing_policy_torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+                    failing_policy_keep_all: false,
+                    digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                    barrier_anchor: None,
+                },
+                live_committed: ops_committed,
+                post_crash_replay_key: None,
+                workload_override: None,
+                fuzz_override: None,
+                cow_patch,
+                exact_disk_attempts: Vec::new(),
+                exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_fuzz_history: Vec::new(),
+                exact_disk_byo_receipts: receipts,
+                exact_disk_byo_ambiguous: ambiguous,
+                exact_disk_mock_effects: pre_crash_effects,
+            });
             return Ok(BranchRunOutput {
                 restore_wall_ms,
                 run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1541,8 +2644,10 @@ async fn run_single_service_hunt_branch(
                 cpu_freezes: ev.cpu_freezes_verified,
                 cpu_throttles: ev.cpu_throttles_applied,
                 nbd_delays,
+                faults_injected,
                 mem_high: ev.memory_high_events,
                 oom_kills: ev.memory_oom_kills,
+                seed_payload,
             });
         }
 
@@ -1558,6 +2663,7 @@ async fn run_single_service_hunt_branch(
         )
         .await
         {
+            byo_statuses.push(503);
             violations.push(Violation {
                 kind: ViolationKind::RecoveryHealthViolation,
                 message: format!("{e:#}"),
@@ -1581,6 +2687,11 @@ async fn run_single_service_hunt_branch(
                     |_, _| {},
                 )
                 .await?;
+            byo_statuses.push(if v_out.exit_code == 0 {
+                200
+            } else {
+                500 + (v_out.exit_code.unsigned_abs().min(99) as u16)
+            });
             if v_out.exit_code != 0 {
                 violations.push(Violation {
                     kind: ViolationKind::VerifyCmdFailed,
@@ -1592,7 +2703,7 @@ async fn run_single_service_hunt_branch(
                     ),
                 });
             }
-        } else if wl_out.exit_code != 0 && ev.memory_oom_kills == 0 {
+        } else if wl_out.exit_code != 0 && ev.memory_oom_kills == 0 && nbd.faults_injected() == 0 {
             inconclusive_reason = Some(format!(
                 "BYO workload_cmd exited {} with 0 receipts",
                 wl_out.exit_code
@@ -1600,16 +2711,44 @@ async fn run_single_service_hunt_branch(
         }
 
         let _ = vm.trigger_writeback().await;
-        let nbd_writes = nbd.writes_seen().saturating_sub(live_disk.metrics.writes);
+        let nbd_writes = nbd.writes_seen();
         let nbd_delays = nbd.delays_injected();
+        let faults_injected = nbd.faults_injected();
+        if faults_injected > 0 || ev.memory_oom_kills > 0 {
+            byo_statuses.push(503);
+        }
         vm.shutdown_graceful().await?;
         let store = nbd.shutdown().await?;
-        let mut bm = build_tier_c_bitmap(store.trace(), &[200], &[]);
+        let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+        let mut bm = build_tier_c_bitmap(store.trace(), &byo_statuses, &errnos);
         if let Some(sc) = sancov {
             merge_sancov_edges(&mut bm, &sc.non_zero_edges);
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
+        let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+            faults: arm_faults.clone(),
+            failure: HttpFailureSignature {
+                violation_kinds: sorted_violation_kinds(&violations),
+                phase: format!("hunt_{}", arm.label()),
+                failing_barrier_flush: None,
+                failing_policy_torn_4k: false,
+                failing_policy_keep_all: false,
+                digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                barrier_anchor: None,
+            },
+            live_committed: ops_committed,
+            post_crash_replay_key: None,
+            workload_override: None,
+            fuzz_override: None,
+            cow_patch: None,
+            exact_disk_attempts: Vec::new(),
+            exact_disk_webhook_attempts: Vec::new(),
+            exact_disk_fuzz_history: Vec::new(),
+            exact_disk_byo_receipts: Vec::new(),
+            exact_disk_byo_ambiguous: Vec::new(),
+            exact_disk_mock_effects: Vec::new(),
+        });
         Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1623,13 +2762,19 @@ async fn run_single_service_hunt_branch(
             cpu_freezes: ev.cpu_freezes_verified,
             cpu_throttles: ev.cpu_throttles_applied,
             nbd_delays,
+            faults_injected,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
+            seed_payload,
         })
     } else {
         // Default `[workload.http]` Payment Ledger mode!
         let mut branch_wl = sg.workload.clone();
-        branch_wl.ops = branch_wl.ops.clamp(2, 4);
+        branch_wl.ops = if matches!(arm, HuntFaultArm::Enospc { .. }) {
+            sg.workload.ops.clamp(3, 4)
+        } else {
+            sg.workload.ops.clamp(2, 4)
+        };
         branch_wl.workload_seed = sg.workload.workload_seed ^ (branch_id as u64);
         let transfers = plan_transfers(&branch_wl)?;
         let ledger_spec = LedgerSpec {
@@ -1687,21 +2832,29 @@ async fn run_single_service_hunt_branch(
         drain_vm_properties(&mut vm, &mut ev.properties, redactor).await;
         let sancov = vm.read_coverage(false).await.ok();
 
-        if is_power_cut {
+        if needs_cold_recovery {
+            if enospc_fired && sg.faults.enospc_release_before_crash {
+                let _ = vm.release_disk().await;
+            }
             let _ = vm.trigger_writeback().await;
             nbd.freeze();
             let nbd_delays = nbd.delays_injected();
+            let faults_injected = nbd.faults_injected();
             vm.kill_hard().await?;
             let store = nbd.shutdown().await?;
             let nbd_writes = store
                 .metrics()
                 .writes
-                .saturating_sub(live_disk.metrics.writes);
-            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+                .saturating_sub(live_disk.metrics.writes)
+                .saturating_sub(enospc_fill_writes);
+            let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+            let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
             if let Some(sc) = sancov {
                 merge_sancov_edges(&mut bm, &sc.non_zero_edges);
             }
-            let crash_snap = apply_hunt_crash(&store, arm);
+            let crash_out = apply_hunt_crash(&store, arm);
+            let crash_snap = crash_out.snapshot;
+            let cow_patch = bounded_cow_patch(&crash_snap);
             let rec_dir = dir.join("rec");
             std::fs::create_dir_all(&rec_dir)?;
             let last_committed_tx = transfers.iter().rev().find(|pt| {
@@ -1710,6 +2863,7 @@ async fn run_single_service_hunt_branch(
                         && matches!(a.outcome, TransferOutcome::Committed { .. })
                 })
             });
+            let post_crash_key = last_committed_tx.map(|pt| pt.key.clone());
             let (rec_v, rec_budget, rec_props) = evaluate_http_recovery_candidate(
                 assets,
                 &sg.service,
@@ -1719,10 +2873,10 @@ async fn run_single_service_hunt_branch(
                 sg.sqlite_integrity_check.as_deref(),
                 cfg.accel,
                 cfg.fs_type,
-                false,
+                allow_pre_fs_err,
                 &rec_dir,
                 crash_snap,
-                attempts,
+                attempts.clone(),
                 last_committed_tx,
                 &arm.label(),
             )
@@ -1734,6 +2888,29 @@ async fn run_single_service_hunt_branch(
             }
             let pe = ev.properties.evaluate(false, cfg.strict_properties);
             violations.extend(pe.violations);
+            let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+                faults: arm_faults.clone(),
+                failure: HttpFailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    phase: format!("hunt_{}", arm.label()),
+                    failing_barrier_flush: None,
+                    failing_policy_torn_4k: matches!(arm, HuntFaultArm::PowerCutTorn4k { .. }),
+                    failing_policy_keep_all: false,
+                    digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                    barrier_anchor: None,
+                },
+                live_committed: ops_committed,
+                post_crash_replay_key: post_crash_key,
+                workload_override: Some(branch_wl.clone()),
+                fuzz_override: None,
+                cow_patch,
+                exact_disk_attempts: attempts,
+                exact_disk_webhook_attempts: Vec::new(),
+                exact_disk_fuzz_history: Vec::new(),
+                exact_disk_byo_receipts: Vec::new(),
+                exact_disk_byo_ambiguous: Vec::new(),
+                exact_disk_mock_effects: Vec::new(),
+            });
             return Ok(BranchRunOutput {
                 restore_wall_ms,
                 run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1747,8 +2924,10 @@ async fn run_single_service_hunt_branch(
                 cpu_freezes: ev.cpu_freezes_verified,
                 cpu_throttles: ev.cpu_throttles_applied,
                 nbd_delays,
+                faults_injected,
                 mem_high: ev.memory_high_events,
                 oom_kills: ev.memory_oom_kills,
+                seed_payload,
             });
         }
 
@@ -1793,16 +2972,41 @@ async fn run_single_service_hunt_branch(
             }
         }
         let _ = vm.trigger_writeback().await;
-        let nbd_writes = nbd.writes_seen().saturating_sub(live_disk.metrics.writes);
+        let nbd_writes = nbd.writes_seen();
         let nbd_delays = nbd.delays_injected();
+        let faults_injected = nbd.faults_injected();
         vm.shutdown_graceful().await?;
         let store = nbd.shutdown().await?;
-        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &[]);
+        let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+        let mut bm = build_tier_c_bitmap(store.trace(), &http_statuses, &errnos);
         if let Some(sc) = sancov {
             merge_sancov_edges(&mut bm, &sc.non_zero_edges);
         }
         let pe = ev.properties.evaluate(false, cfg.strict_properties);
         violations.extend(pe.violations);
+        let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Service {
+            faults: arm_faults.clone(),
+            failure: HttpFailureSignature {
+                violation_kinds: sorted_violation_kinds(&violations),
+                phase: format!("hunt_{}", arm.label()),
+                failing_barrier_flush: None,
+                failing_policy_torn_4k: false,
+                failing_policy_keep_all: false,
+                digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                barrier_anchor: None,
+            },
+            live_committed: ops_committed,
+            post_crash_replay_key: None,
+            workload_override: Some(branch_wl),
+            fuzz_override: None,
+            cow_patch: None,
+            exact_disk_attempts: Vec::new(),
+            exact_disk_webhook_attempts: Vec::new(),
+            exact_disk_fuzz_history: Vec::new(),
+            exact_disk_byo_receipts: Vec::new(),
+            exact_disk_byo_ambiguous: Vec::new(),
+            exact_disk_mock_effects: Vec::new(),
+        });
         Ok(BranchRunOutput {
             restore_wall_ms,
             run_wall_ms: run_start.elapsed().as_millis() as u64,
@@ -1816,41 +3020,44 @@ async fn run_single_service_hunt_branch(
             cpu_freezes: ev.cpu_freezes_verified,
             cpu_throttles: ev.cpu_throttles_applied,
             nbd_delays,
+            faults_injected,
             mem_high: ev.memory_high_events,
             oom_kills: ev.memory_oom_kills,
+            seed_payload,
         })
     }
 }
 
-fn apply_hunt_crash(store: &BlockStore, arm: &HuntFaultArm) -> nemesis_nbd::DurableSnapshot {
+fn apply_hunt_crash(store: &BlockStore, arm: &HuntFaultArm) -> CrashOutcome {
     match arm {
-        HuntFaultArm::PowerCutTorn4k { seed, tail_only } => {
-            apply_crash(
-                store.durable_snapshot(),
-                store.volatile_ops(),
-                &CrashPolicy::TornWrite4K {
-                    keep_prob_pct: 50,
-                    tear_prob_pct: 100,
-                    pattern: if *tail_only {
-                        Tear4kPattern::TailOnly
-                    } else {
-                        Tear4kPattern::HeadOnly
-                    },
+        HuntFaultArm::PowerCutTorn4k { seed, tail_only } => apply_crash(
+            store.durable_snapshot(),
+            store.volatile_ops(),
+            &CrashPolicy::TornWrite4K {
+                keep_prob_pct: 100,
+                tear_prob_pct: 100,
+                pattern: if *tail_only {
+                    Tear4kPattern::TailOnly
+                } else {
+                    Tear4kPattern::HeadOnly
                 },
-                *seed,
-            )
-            .snapshot
-        }
-        HuntFaultArm::PowerCutDrop { seed } => {
-            apply_crash(
-                store.durable_snapshot(),
-                store.volatile_ops(),
-                &CrashPolicy::DropAllUnflushed,
-                *seed,
-            )
-            .snapshot
-        }
-        _ => store.durable_snapshot().clone(),
+            },
+            *seed,
+        ),
+        HuntFaultArm::PowerCutDrop { seed }
+        | HuntFaultArm::DiskEio { seed, .. }
+        | HuntFaultArm::Enospc { seed } => apply_crash(
+            store.durable_snapshot(),
+            store.volatile_ops(),
+            &CrashPolicy::DropAllUnflushed,
+            *seed,
+        ),
+        _ => apply_crash(
+            store.durable_snapshot(),
+            store.volatile_ops(),
+            &CrashPolicy::KeepAllUnflushed,
+            0,
+        ),
     }
 }
 
@@ -1872,26 +3079,7 @@ async fn run_single_kv_hunt_branch(
     std::fs::create_dir_all(&dir)?;
     let nbd_sock = dir.join("nbd.sock");
 
-    let initial_sched = match arm {
-        HuntFaultArm::SlowDisk { min_ms, max_ms } => Some(NbdFaultSchedule {
-            rules: vec![NbdFaultRule {
-                matcher: NbdFaultMatcher::NthCmd {
-                    cmd: NbdFaultCmd::Write,
-                    nth: 1,
-                },
-                action: NbdFaultAction::Delay {
-                    min_ms: *min_ms,
-                    max_ms: *max_ms,
-                },
-                error: NbdErrKind::Eio,
-                count: 4,
-                sticky: false,
-                label: Some(format!("hunt-slow-disk-b{branch_id}")),
-            }],
-            ..Default::default()
-        }),
-        _ => None,
-    };
+    let initial_sched = build_hunt_nbd_schedule(arm, branch_id, "hunt-kv");
 
     let nbd = NbdServerHandle::start(
         nbd_sock.clone(),
@@ -1899,7 +3087,7 @@ async fn run_single_kv_hunt_branch(
         NbdServerOptions {
             export_name: "main".to_string(),
             freeze_before_flush: None,
-            fault_schedule: initial_sched,
+            fault_schedule: initial_sched.clone(),
         },
     )
     .await?;
@@ -1908,6 +3096,7 @@ async fn run_single_kv_hunt_branch(
         .enable_qmp(&dir)
         .enable_props_stream(&dir);
     fcfg.memory_mb = effective_mem_mb;
+    fcfg.vcpus = cfg.vcpus.clamp(1, 4);
     fcfg.fs_type = cfg.fs_type.as_str().to_string();
     fcfg.rtc_base = rtc_base.map(ToString::to_string);
 
@@ -1920,8 +3109,19 @@ async fn run_single_kv_hunt_branch(
     let mut cpu_freezes = 0u64;
     let mut violations = Vec::new();
     let mut inconclusive_reason = None;
+    let mut kv_statuses: Vec<u16> = Vec::new();
 
+    let mut enospc_fired = false;
+    let mut enospc_fill_writes = 0u64;
     match arm {
+        HuntFaultArm::Enospc { .. } => {
+            let writes_pre = nbd.writes_seen();
+            if vm.fill_disk(4096).await.is_ok() {
+                enospc_fired = true;
+                let _ = vm.trigger_writeback().await;
+                enospc_fill_writes = nbd.writes_seen().saturating_sub(writes_pre);
+            }
+        }
         HuntFaultArm::ClockStep { delta_ms } => {
             let _ = vm.clock_step(*delta_ms).await?;
             clock_steps += 1;
@@ -1938,38 +3138,85 @@ async fn run_single_kv_hunt_branch(
         _ => {}
     }
 
+    let is_io_fault = matches!(
+        arm,
+        HuntFaultArm::DiskEio { .. } | HuntFaultArm::Enospc { .. }
+    );
     let mut ops_committed = 0u64;
-    for step in 1..=2u64 {
-        let k = format!("b{branch_id}_k{step}");
-        let v = format!("val_{branch_id}_{step}_{}", "x".repeat(64));
-        vm.kv_put(cfg.kv_sync_mode, &k, &v).await?;
-        ack.insert(k, v);
-        ops_committed += 1;
+    let mut highest_acked_op: u64 = 2; // golden root ops 1 & 2
+    let mut ambiguous_op_indices: Vec<u64> = Vec::new();
+    let mut ambiguous_txs: Vec<InFlightTx> = Vec::new();
+    let kv_ops = generate_workload_ops(&hunt_kv_workload(cfg.base_seed));
+    for (offset_idx, (k, v)) in kv_ops.into_iter().skip(2).take(2).enumerate() {
+        let op_idx = (offset_idx as u64) + 3;
+        match vm.kv_put(cfg.kv_sync_mode, &k, &v).await {
+            Ok(_) => {
+                ack.insert(k, v);
+                ops_committed += 1;
+                highest_acked_op = op_idx;
+                kv_statuses.push(200);
+            }
+            Err(_) if is_io_fault => {
+                // Target rejected write on injected EIO/ENOSPC (ambiguous: may have persisted
+                // e.g. if `rename()` succeeded before `dir.sync_all()` returned `-EIO`).
+                ambiguous_op_indices.push(op_idx);
+                ambiguous_txs.push(InFlightTx {
+                    put: (k, v),
+                    delete_key: None,
+                });
+                kv_statuses.push(503);
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let mut props = PropertyLedger::from_config(&cfg.properties);
     drain_vm_properties(&mut vm, &mut props, redactor).await;
     let sancov = vm.read_coverage(false).await.ok();
 
-    if matches!(
+    let needs_cold_recovery = matches!(
         arm,
-        HuntFaultArm::PowerCutDrop { .. } | HuntFaultArm::PowerCutTorn4k { .. }
-    ) {
+        HuntFaultArm::PowerCutDrop { .. }
+            | HuntFaultArm::PowerCutTorn4k { .. }
+            | HuntFaultArm::DiskEio { .. }
+            | HuntFaultArm::Enospc { .. }
+    );
+
+    if needs_cold_recovery {
         let _ = vm.trigger_writeback().await;
         nbd.freeze();
         let nbd_delays = nbd.delays_injected();
+        let faults_injected = nbd.faults_injected();
         vm.kill_hard().await?;
         let store = nbd.shutdown().await?;
         let nbd_writes = store
             .metrics()
             .writes
-            .saturating_sub(live_disk.metrics.writes);
-        let mut bm = build_tier_c_bitmap(store.trace(), &[200], &[]);
+            .saturating_sub(live_disk.metrics.writes)
+            .saturating_sub(enospc_fill_writes);
+        let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+        let mut bm = build_tier_c_bitmap(store.trace(), &kv_statuses, &errnos);
         if let Some(sc) = sancov {
             merge_sancov_edges(&mut bm, &sc.non_zero_edges);
         }
 
-        let crash_snap = apply_hunt_crash(&store, arm);
+        let crash_out = apply_hunt_crash(&store, arm);
+        let crash_snap = crash_out.snapshot;
+        let cow_patch = bounded_cow_patch(&crash_snap);
+        let nbd_summary = NbdSummary {
+            base_disk_sha256: store.durable_snapshot().base().sha256().to_string(),
+            pre_crash_durable_sha256: crash_out.pre_crash_durable_sha256,
+            post_crash_disk_sha256: crash_out.post_crash_disk_sha256,
+            writes: store.metrics().writes,
+            fua_writes: store.metrics().fua_writes,
+            flushes: store.metrics().flushes,
+            volatile_ops_total: crash_out.volatile_ops_total,
+            volatile_ops_kept: crash_out.volatile_ops_kept,
+            volatile_ops_dropped: crash_out.volatile_ops_dropped,
+            volatile_ops_torn: crash_out.volatile_ops_torn,
+            dirty_sectors_post_crash: crash_snap.dirty_sector_count(),
+            faults_injected,
+        };
         let rec_dir = dir.join("rec");
         std::fs::create_dir_all(&rec_dir)?;
         let rec_sock = rec_dir.join("nbd.sock");
@@ -1982,6 +3229,7 @@ async fn run_single_kv_hunt_branch(
         let mut rec_cfg = VmConfig::new(assets.clone(), rec_sock, &rec_dir, cfg.accel)
             .enable_props_stream(&rec_dir);
         rec_cfg.memory_mb = effective_mem_mb;
+        rec_cfg.vcpus = cfg.vcpus.clamp(1, 4);
         rec_cfg.fs_type = cfg.fs_type.as_str().to_string();
         rec_cfg.require_mount_ok = false;
         let mut rec_vm = RunningVm::boot(rec_cfg).await?;
@@ -2003,18 +3251,104 @@ async fn run_single_kv_hunt_branch(
         rec_vm.shutdown_graceful().await?;
         rec_nbd.shutdown().await?;
 
-        let ov = evaluate_oracles(
+        let ov = evaluate_oracles_with_ambiguous(
             mount_ok,
             mount_err,
             kv.integrity_ok,
             kv.error.unwrap_or_else(|| "ok".to_string()),
             &ack,
+            &BTreeSet::new(),
             None,
+            &ambiguous_txs,
             &kv.entries,
         );
+        let missing_key_count = ack.keys().filter(|k| !kv.entries.contains_key(*k)).count();
+        let mismatched_key_count = ack
+            .iter()
+            .filter(|(k, v)| kv.entries.get(*k).is_some_and(|a| a != *v))
+            .count();
+        let oracle_sig = ov.failure_signature;
         violations.extend(ov.violations);
         let pe = props.evaluate(false, cfg.strict_properties);
+        let prop_failed = !pe.violations.is_empty();
         violations.extend(pe.violations);
+
+        let seed_payload = (!violations.is_empty()).then(|| {
+            let (crash_policy, crash_seed) = match arm {
+                HuntFaultArm::PowerCutTorn4k { seed, tail_only } => (
+                    CrashPolicy::TornWrite4K {
+                        keep_prob_pct: 100,
+                        tear_prob_pct: 100,
+                        pattern: if *tail_only {
+                            Tear4kPattern::TailOnly
+                        } else {
+                            Tear4kPattern::HeadOnly
+                        },
+                    },
+                    *seed,
+                ),
+                HuntFaultArm::PowerCutDrop { seed }
+                | HuntFaultArm::DiskEio { seed, .. }
+                | HuntFaultArm::Enospc { seed } => (CrashPolicy::DropAllUnflushed, *seed),
+                _ => (CrashPolicy::DropAllUnflushed, cfg.base_seed),
+            };
+            // For live replay compatibility on KV DiskEio seeds, anchor the fault at op 3
+            // (after Boot-1 ext4 mount and ops 1..2) so Boot-1 mount isn't aborted by nth=1!
+            let replay_sched = match arm {
+                HuntFaultArm::DiskEio { on_flush, .. } => Some(NbdFaultSchedule {
+                    rules: vec![NbdFaultRule {
+                        matcher: if *on_flush {
+                            NbdFaultMatcher::FlushAfterMarker {
+                                after_marker: "op:3".to_string(),
+                                before_marker: None,
+                                nth: 1,
+                            }
+                        } else {
+                            NbdFaultMatcher::WriteShape {
+                                after_marker: Some("op:3".to_string()),
+                                before_marker: None,
+                                min_len: Some(512),
+                                max_len: None,
+                                inplace: None,
+                                fua: None,
+                                nth: 1,
+                            }
+                        },
+                        action: NbdFaultAction::Error,
+                        error: NbdErrKind::Eio,
+                        count: 2,
+                        sticky: false,
+                        label: Some(format!("hunt-kv-disk-eio-b{branch_id}")),
+                    }],
+                    ..Default::default()
+                }),
+                _ => initial_sched.clone(),
+            };
+            let failure = match oracle_sig {
+                Some(sig) if !prop_failed => sig,
+                _ => FailureSignature {
+                    violation_kinds: sorted_violation_kinds(&violations),
+                    missing_key_count,
+                    mismatched_key_count,
+                    integrity_ok: kv.integrity_ok,
+                    mount_ok,
+                    digest_sha256: hash_failure_digest(&arm.label(), &violations),
+                    barrier_anchor: None,
+                },
+            };
+            HuntBranchSeed::Kv {
+                crash_policy,
+                crash_seed,
+                fault_schedule: replay_sched,
+                fill_disk_after_op: matches!(arm, HuntFaultArm::Enospc { .. }).then_some(2),
+                acked_op_count: highest_acked_op,
+                acked_count: ack.len(),
+                ambiguous_op_indices: ambiguous_op_indices.clone(),
+                nbd_summary,
+                failure,
+                cow_patch,
+            }
+        });
 
         return Ok(BranchRunOutput {
             restore_wall_ms,
@@ -2029,8 +3363,10 @@ async fn run_single_kv_hunt_branch(
             cpu_freezes,
             cpu_throttles: 0,
             nbd_delays,
+            faults_injected,
             mem_high: 0,
             oom_kills: 0,
+            seed_payload,
         });
     }
 
@@ -2044,17 +3380,25 @@ async fn run_single_kv_hunt_branch(
                 .unwrap_or_else(|| "live branch KV integrity check failed".to_string()),
         });
     }
+    let mut missing_key_count = 0usize;
+    let mut mismatched_key_count = 0usize;
     for (k, expected) in &ack {
         match kv.entries.get(k) {
             Some(actual) if actual == expected => {}
-            Some(_) => violations.push(Violation {
-                kind: ViolationKind::CorruptedWriteValue,
-                message: format!("live branch value mismatch for key {k}"),
-            }),
-            None => violations.push(Violation {
-                kind: ViolationKind::LostAcknowledgedWrite,
-                message: format!("live branch lost acknowledged key {k}"),
-            }),
+            Some(_) => {
+                mismatched_key_count += 1;
+                violations.push(Violation {
+                    kind: ViolationKind::CorruptedWriteValue,
+                    message: format!("live branch value mismatch for key {k}"),
+                });
+            }
+            None => {
+                missing_key_count += 1;
+                violations.push(Violation {
+                    kind: ViolationKind::LostAcknowledgedWrite,
+                    message: format!("live branch lost acknowledged key {k}"),
+                });
+            }
         }
     }
     let pe = props.evaluate(false, cfg.strict_properties);
@@ -2063,14 +3407,49 @@ async fn run_single_kv_hunt_branch(
         inconclusive_reason = Some("property events dropped/truncated during branch".to_string());
     }
 
-    let nbd_writes = nbd.writes_seen().saturating_sub(live_disk.metrics.writes);
+    let nbd_writes = nbd.writes_seen();
     let nbd_delays = nbd.delays_injected();
+    let faults_injected = nbd.faults_injected();
     vm.shutdown_graceful().await?;
     let store = nbd.shutdown().await?;
-    let mut bm = build_tier_c_bitmap(store.trace(), &[200], &[]);
+    let errnos = arm_errnos(arm, faults_injected, enospc_fired);
+    let mut bm = build_tier_c_bitmap(store.trace(), &kv_statuses, &errnos);
     if let Some(sc) = sancov {
         merge_sancov_edges(&mut bm, &sc.non_zero_edges);
     }
+    let seed_payload = (!violations.is_empty()).then(|| HuntBranchSeed::Kv {
+        crash_policy: CrashPolicy::KeepAllUnflushed,
+        crash_seed: cfg.base_seed ^ (branch_id as u64),
+        fault_schedule: initial_sched,
+        fill_disk_after_op: None,
+        acked_op_count: highest_acked_op,
+        acked_count: ack.len(),
+        ambiguous_op_indices,
+        nbd_summary: NbdSummary {
+            base_disk_sha256: store.durable_snapshot().base().sha256().to_string(),
+            pre_crash_durable_sha256: store.durable_snapshot().disk_sha256(),
+            post_crash_disk_sha256: store.durable_snapshot().disk_sha256(),
+            writes: store.metrics().writes,
+            fua_writes: store.metrics().fua_writes,
+            flushes: store.metrics().flushes,
+            volatile_ops_total: store.volatile_ops().len(),
+            volatile_ops_kept: 0,
+            volatile_ops_dropped: 0,
+            volatile_ops_torn: 0,
+            dirty_sectors_post_crash: store.durable_snapshot().dirty_sector_count(),
+            faults_injected,
+        },
+        failure: FailureSignature {
+            violation_kinds: sorted_violation_kinds(&violations),
+            missing_key_count,
+            mismatched_key_count,
+            integrity_ok: kv.integrity_ok,
+            mount_ok: true,
+            digest_sha256: hash_failure_digest(&arm.label(), &violations),
+            barrier_anchor: None,
+        },
+        cow_patch: None,
+    });
 
     Ok(BranchRunOutput {
         restore_wall_ms,
@@ -2085,7 +3464,9 @@ async fn run_single_kv_hunt_branch(
         cpu_freezes,
         cpu_throttles: 0,
         nbd_delays,
+        faults_injected,
         mem_high: 0,
         oom_kills: 0,
+        seed_payload,
     })
 }

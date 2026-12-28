@@ -125,6 +125,9 @@ pub struct TomlService {
     /// Guest RAM in MiB. If omitted: auto-defaults to 256 (binary/pack), 512 (single container), 1024 (with DB sidecar).
     #[serde(default)]
     pub memory_mb: Option<u32>,
+    /// Guest vCPU count (`1..=4`, default `1`; unlocks multi-core Go/Tokio concurrency on KVM).
+    #[serde(default)]
+    pub vcpus: Option<u8>,
     #[serde(default)]
     pub size_mb: Option<u64>,
     #[serde(default)]
@@ -694,6 +697,11 @@ impl NemesisToml {
                 if !expanded_mocks.is_empty() {
                     if let Some(map) = obj.as_object_mut() {
                         map.insert("mocks".to_string(), serde_json::to_value(&expanded_mocks)?);
+                    }
+                }
+                if let Some(vc) = s.vcpus.filter(|&v| v > 1) {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("vcpus".to_string(), serde_json::Value::from(vc.clamp(1, 4)));
                     }
                 }
                 Some(obj)

@@ -138,6 +138,7 @@ fn sqlite_path_translation_uses_longest_prefix_with_slash_boundary() {
         health: Some("GET /healthz".into()),
         oneshot: false,
         memory_mb: 512,
+        vcpus: 1,
         sidecars: Vec::new(),
         mocks: Vec::new(),
         erofs_img: Some("/tmp/app.erofs".into()),
@@ -279,6 +280,7 @@ fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
             health: None,
             oneshot: true,
             memory_mb: 256,
+            vcpus: 1,
             sidecars: vec![],
             mocks: vec![],
             erofs_img: None,
@@ -341,6 +343,18 @@ fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
     assert!(seed.validate_workload_hash().is_ok());
     seed.byo_scripts_sha256 = Some("2".repeat(64));
     assert!(seed.validate_workload_hash().is_err());
+
+    // Tamper-locking multi-vCPU seeds: downgrading vcpus=4 -> vcpus=1 MUST invalidate hash!
+    seed.byo_scripts_sha256 = Some("1".repeat(64));
+    seed.service.vcpus = 4;
+    let h4 = seed.compute_workload_sha256().unwrap();
+    seed.workload_sha256 = Some(h4);
+    assert!(seed.validate_workload_hash().is_ok());
+    seed.service.vcpus = 1;
+    assert!(
+        seed.validate_workload_hash().is_err(),
+        "downgrading vcpus from 4 to 1 must fail workload_sha256 anti-cheat validation"
+    );
 }
 
 #[test]

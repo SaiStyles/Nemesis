@@ -143,7 +143,14 @@ jobs:
           # Nemesis rootless installer (Linux x86_64 static musl binary + guest-core assets)
           set -euo pipefail
           if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
-            echo "ERROR: Nemesis currently supports Linux x86_64 only (detected $(uname -s)/$(uname -m))." >&2
+            echo "Nemesis native binaries currently target Linux x86_64 (detected $(uname -s)/$(uname -m))." >&2
+            echo "" >&2
+            echo "Fastest ways to run Nemesis from macOS / ARM64 today:" >&2
+            echo "  1. Free GitHub Actions /dev/kvm (2-minute setup):" >&2
+            echo "     uses: SaiStyles/Nemesis/nemesis-action@__NEMESIS_TAG__" >&2
+            echo "  2. Local x86_64 Linux VM on macOS via Lima:" >&2
+            echo "     limactl start --name=nemesis --arch=x86_64 template://ubuntu-lts" >&2
+            echo "     limactl shell nemesis -- bash -lc 'sudo apt-get update -qq && sudo apt-get install -y -qq zstd qemu-system-x86 && curl -fsSL https://github.com/SaiStyles/Nemesis/releases/latest/download/install.sh | bash && \"\$HOME/.local/bin/nemesis\" demo'" >&2
             exit 1
           fi
           for req in curl sha256sum zstd tar; do
@@ -157,6 +164,14 @@ jobs:
           fi
           REPO="${NEMESIS_REPO:-SaiStyles/Nemesis}"
           TAG="${NEMESIS_VERSION:-latest}"
+          if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "ERROR: Invalid NEMESIS_REPO '$REPO' (expected owner/repo)." >&2
+            exit 1
+          fi
+          if [ "$TAG" != "latest" ] && [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid NEMESIS_VERSION '$TAG' (expected 'latest' or vX.Y.Z)." >&2
+            exit 1
+          fi
           BIN_DIR="${NEMESIS_BIN_DIR:-$HOME/.local/bin}"
           CACHE_DIR="${NEMESIS_CACHE_DIR:-$HOME/.nemesis-cache}"
           mkdir -p "$BIN_DIR" "$CACHE_DIR"
@@ -164,14 +179,17 @@ jobs:
           trap 'rm -rf "$TMP"' EXIT
           if [ "$TAG" = "latest" ]; then
             BASE_URL="https://github.com/${REPO}/releases/latest/download"
-            curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
+            curl -fsSL -o "$TMP/SHA256SUMS.txt" -- "${BASE_URL}/SHA256SUMS.txt"
             CLI_TAR="$(awk '$2 ~ /^nemesis-[A-Za-z0-9._-]+-x86_64-unknown-linux-musl\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
             GUEST_TAR="$(awk '$2 ~ /^nemesis-guest-core-[A-Za-z0-9._-]+\.tar\.zst$/ {print $2; exit}' "$TMP/SHA256SUMS.txt")"
             RESOLVED_TAG="${CLI_TAR#nemesis-}"
             RESOLVED_TAG="${RESOLVED_TAG%-x86_64-unknown-linux-musl.tar.zst}"
+            if [[ "$RESOLVED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              BASE_URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}"
+            fi
           else
             BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-            curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
+            curl -fsSL -o "$TMP/SHA256SUMS.txt" -- "${BASE_URL}/SHA256SUMS.txt"
             CLI_TAR="nemesis-${TAG}-x86_64-unknown-linux-musl.tar.zst"
             GUEST_TAR="nemesis-guest-core-${TAG}.tar.zst"
             RESOLVED_TAG="$TAG"
@@ -180,16 +198,17 @@ jobs:
             echo "ERROR: Invalid archive filenames in SHA256SUMS.txt" >&2
             exit 1
           fi
-          curl -fsSL "${BASE_URL}/${CLI_TAR}" -o "$TMP/${CLI_TAR}"
-          curl -fsSL "${BASE_URL}/${GUEST_TAR}" -o "$TMP/${GUEST_TAR}"
+          curl -fsSL -o "$TMP/${CLI_TAR}" -- "${BASE_URL}/${CLI_TAR}"
+          curl -fsSL -o "$TMP/${GUEST_TAR}" -- "${BASE_URL}/${GUEST_TAR}"
           (
             cd "$TMP"
-            MATCHED="$(awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt)"
-            if [ "$(printf '%s\n' "$MATCHED" | grep -c .)" -ne 2 ]; then
-              echo "ERROR: Expected exactly 2 checksum entries for $CLI_TAR and $GUEST_TAR" >&2
+            CLI_CNT="$(awk -v a="$CLI_TAR" '$2 == a {c++} END {print c+0}' SHA256SUMS.txt)"
+            GUEST_CNT="$(awk -v b="$GUEST_TAR" '$2 == b {c++} END {print c+0}' SHA256SUMS.txt)"
+            if [ "$CLI_CNT" -ne 1 ] || [ "$GUEST_CNT" -ne 1 ]; then
+              echo "ERROR: Expected exactly 1 checksum entry each for $CLI_TAR ($CLI_CNT) and $GUEST_TAR ($GUEST_CNT)" >&2
               exit 1
             fi
-            printf '%s\n' "$MATCHED" | sha256sum -c -
+            awk -v a="$CLI_TAR" -v b="$GUEST_TAR" '$2 == a || $2 == b {print}' SHA256SUMS.txt | sha256sum -c -
           )
           zstd -dc "$TMP/${CLI_TAR}" | tar -xf - -C "$BIN_DIR" nemesis
           chmod 0755 "$BIN_DIR/nemesis"
@@ -197,14 +216,16 @@ jobs:
           printf '%s\n' "$RESOLVED_TAG" > "$CACHE_DIR/.nemesis-release-version"
           echo "Installed nemesis (${RESOLVED_TAG}) -> $BIN_DIR/nemesis"
           echo "Installed guest-core + skills/nemesis/ + sdk/ + LICENSE + THIRD_PARTY_NOTICES.txt -> $CACHE_DIR (auto-discovered by nemesis)"
-          echo "Agent Skill (ICM): $CACHE_DIR/skills/nemesis/SKILL.md"
+          echo "Agent Skill: $CACHE_DIR/skills/nemesis/SKILL.md"
           echo "Property & SanCov SDKs: $CACHE_DIR/sdk/"
           case ":${PATH}:" in
             *":${BIN_DIR}:"*) ;;
             *) echo "Note: add $BIN_DIR to your PATH -> export PATH=\"$BIN_DIR:\$PATH\"" ;;
           esac
-          echo "Run: $BIN_DIR/nemesis doctor   (or \`$BIN_DIR/nemesis skill\` for coding-agent playbooks)"
+          echo "Next: \"$BIN_DIR/nemesis\" demo   (5-second live power-cut catch, <1s replay, fix proof & report.html)"
+          echo "      \"$BIN_DIR/nemesis\" doctor (check QEMU, /dev/kvm, and guest cache)"
           INSTALL_EOF
+          sed -i "s|__NEMESIS_TAG__|${TAG}|g" "$DIST/install.sh"
           chmod 0755 "$DIST/install.sh"
           bash -n "$DIST/install.sh"
 

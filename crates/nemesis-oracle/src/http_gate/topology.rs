@@ -396,7 +396,7 @@ pub(crate) fn build_service_redactor_with_fuzz(
     r
 }
 
-pub(super) fn redact_fuzz_for_seed(
+pub(crate) fn redact_fuzz_for_seed(
     fuzz: &crate::http_stateful::HttpStatefulFuzzSpec,
     redactor: &Redactor,
 ) -> crate::http_stateful::HttpStatefulFuzzSpec {
@@ -442,7 +442,7 @@ pub(super) fn cap_outcome_reason(raw: &str) -> String {
     Redactor::default().cap_outcome_reason(raw)
 }
 
-pub(super) fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec, redactor: &Redactor) -> HttpWebhookWorkloadSpec {
+pub(crate) fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec, redactor: &Redactor) -> HttpWebhookWorkloadSpec {
     let mut copy = wh.clone();
     copy.mutate = redact_query_string_secrets(&redactor.apply_taint(&copy.mutate));
     if let Some(l) = &copy.list {
@@ -455,7 +455,7 @@ pub(super) fn redact_webhook_for_seed(wh: &HttpWebhookWorkloadSpec, redactor: &R
     copy
 }
 
-pub(super) fn redact_ledger_workload_for_seed(
+pub(crate) fn redact_ledger_workload_for_seed(
     wl: &HttpLedgerWorkloadSpec,
     redactor: &Redactor,
 ) -> HttpLedgerWorkloadSpec {
@@ -471,7 +471,7 @@ pub(super) fn redact_ledger_workload_for_seed(
     copy
 }
 
-pub(super) fn redact_byo_for_seed(byo: &ByoWorkloadSpec, redactor: &Redactor) -> ByoWorkloadSpec {
+pub(crate) fn redact_byo_for_seed(byo: &ByoWorkloadSpec, redactor: &Redactor) -> ByoWorkloadSpec {
     let mut copy = byo.clone();
     copy.workload_cmd = redact_args_vec(&copy.workload_cmd);
     copy.verify_cmd = redact_args_vec(&copy.verify_cmd);
@@ -481,7 +481,7 @@ pub(super) fn redact_byo_for_seed(byo: &ByoWorkloadSpec, redactor: &Redactor) ->
     copy
 }
 
-pub(super) fn redact_service_for_seed(
+pub(crate) fn redact_service_for_seed(
     svc: &HttpServiceSpec,
     cache_dir: Option<&Path>,
 ) -> (HttpServiceSpec, Vec<String>) {
@@ -521,7 +521,7 @@ pub(super) fn redact_service_for_seed(
     (copy, redacted_keys.into_iter().collect())
 }
 
-pub(super) fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt, redactor: &Redactor) -> TransferAttempt {
+pub(crate) fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt, redactor: &Redactor) -> TransferAttempt {
     let mut c = att.clone();
     match &mut c.outcome {
         TransferOutcome::Rejected { reason } | TransferOutcome::Indeterminate { reason } => {
@@ -536,7 +536,7 @@ pub(super) fn sanitize_transfer_attempt_for_seed(att: &TransferAttempt, redactor
     c
 }
 
-pub(super) fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: &Redactor) -> WebhookAttempt {
+pub(crate) fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: &Redactor) -> WebhookAttempt {
     let mut c = att.clone();
     match &mut c.outcome {
         WebhookOutcome::Rejected { reason } | WebhookOutcome::Indeterminate { reason } => {
@@ -547,7 +547,7 @@ pub(super) fn sanitize_webhook_attempt_for_seed(att: &WebhookAttempt, redactor: 
     c
 }
 
-pub(super) fn sanitize_history_op_for_seed(
+pub(crate) fn sanitize_history_op_for_seed(
     op: &crate::linearizability::HistoryOp,
     redactor: &Redactor,
 ) -> crate::linearizability::HistoryOp {
@@ -1055,7 +1055,10 @@ impl HttpV05Evidence {
         if faults.clock_step_ms.is_some() {
             reqs.require_clock_chaos_fired = true;
         }
-        if faults.cpu_freeze_ms.is_some_and(|m| m > 0) || faults.cpu_throttle_pct.is_some() {
+        if faults.cpu_freeze_ms.is_some_and(|m| m > 0)
+            || faults.vm_pause_ms.is_some_and(|m| m > 0)
+            || faults.cpu_throttle_pct.is_some()
+        {
             reqs.require_cpu_chaos_fired = true;
         }
         if faults.memory_pressure_pct.is_some() {
@@ -1226,6 +1229,13 @@ pub(super) async fn inject_http_v05_live_chaos(
     if let Some(delta_ms) = faults.clock_step_ms {
         let _ = srv_vm.clock_step(delta_ms).await?;
         ev.clock_steps_applied = ev.clock_steps_applied.saturating_add(1);
+    }
+    if let Some(pause_ms) = faults.vm_pause_ms.filter(|&m| m > 0) {
+        let dur = pause_ms.min(3_000);
+        srv_vm.qmp_stop().await?;
+        tokio::time::sleep(std::time::Duration::from_millis(dur)).await;
+        srv_vm.qmp_cont().await?;
+        ev.cpu_freezes_verified = ev.cpu_freezes_verified.saturating_add(1);
     }
     if allow_cgroup_ops {
         if let Some(pct) = faults.cpu_throttle_pct {

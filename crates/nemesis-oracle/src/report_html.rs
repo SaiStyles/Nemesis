@@ -116,28 +116,51 @@ pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result
         if let Ok(raw) = std::fs::read_to_string(&trace_p) {
             for (idx, line) in raw.lines().take(500).enumerate() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                    let rec_name = val.get("record").and_then(|v| v.as_str());
                     let kind = val
                         .get("event")
                         .and_then(|ev| {
                             ev.as_str()
+                                .or_else(|| ev.get("event").and_then(|k| k.as_str()))
                                 .or_else(|| ev.get("kind").and_then(|k| k.as_str()))
-                                .or_else(|| ev.as_object().and_then(|m| m.keys().next().map(String::as_str)))
                         })
-                        .or_else(|| val.get("record").and_then(|v| v.as_str()))
+                        .or(rec_name)
                         .or_else(|| val.get("kind").and_then(|v| v.as_str()))
                         .unwrap_or("event");
                     let seq = val
-                        .get("seq")
-                        .and_then(|v| v.as_u64())
+                        .get("event")
+                        .and_then(|ev| ev.get("seq"))
+                        .and_then(|s| s.as_u64())
+                        .or_else(|| val.get("seq").and_then(|v| v.as_u64()))
                         .unwrap_or((idx + 1) as u64);
                     let k_low = kind.to_ascii_lowercase();
-                    let (lane, sev) = if k_low.contains("fault") || k_low.contains("delay") {
+                    let (lane, sev) = if k_low == "power_cut"
+                        || k_low == "nested_power_cut"
+                        || k_low == "violation"
+                        || k_low == "violations"
+                    {
+                        ("nbd", "fail")
+                    } else if k_low == "oracle_result" {
+                        let passed = val.get("passed").and_then(|b| b.as_bool()).unwrap_or(true);
+                        ("prop", if passed { "ok" } else { "fail" })
+                    } else if k_low.contains("fault")
+                        || k_low.contains("delay")
+                        || k_low.contains("hang")
+                    {
                         ("nbd", "fault")
                     } else if k_low.contains("mock") {
                         ("mock", "fault")
-                    } else if k_low.contains("net") || k_low.contains("partition") {
+                    } else if k_low.contains("net")
+                        || k_low.contains("partition")
+                        || k_low.contains("rst")
+                    {
                         ("net", "fault")
-                    } else if k_low.contains("op") || k_low.contains("marker") || k_low.contains("attempt") {
+                    } else if k_low.contains("op")
+                        || k_low.contains("marker")
+                        || k_low.contains("attempt")
+                        || k_low.contains("workload_ack")
+                        || k_low.contains("receipt")
+                    {
                         ("client", "ok")
                     } else {
                         ("nbd", "ok")
@@ -250,7 +273,7 @@ button.copy:hover{background:#273b5e}
   <div id="cmd-list"></div>
 </section>
 <section id="check-panel" class="panel" style="display:none">
-  <h2>ICM check.md Preview</h2>
+  <h2>Verification Summary (check.md)</h2>
   <pre id="check-pre"></pre>
 </section>
 <script id="nemesis-data" type="application/json">"###;
@@ -311,13 +334,14 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
     panel.style.display = "block";
     const svg = document.getElementById("mv-svg");
     const branches = m.branches || [];
-    const colW = 140;
+    const colW = 164;
     const width = Math.max(760, branches.length * colW + 80);
     svg.setAttribute("viewBox", "0 0 " + width + " 260");
     const rootX = width / 2, rootY = 44;
+    const startX = (width - Math.max(0, branches.length - 1) * colW) / 2;
 
     branches.forEach((b, idx) => {
-      const bx = 70 + idx * colW;
+      const bx = startX + idx * colW;
       const by = 175;
       const color = b.status === "fail" ? "#ef4444" : b.status === "interesting" ? "#06b6d4" : b.status === "inconclusive" ? "#f59e0b" : "#22c55e";
       svg.appendChild(svgEl("path", {
@@ -325,9 +349,12 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
         fill: "none", stroke: color, "stroke-width": 2, opacity: 0.75
       }));
       const g = svgEl("g", { style: "cursor:pointer" });
-      g.appendChild(svgEl("rect", { x: bx - 58, y: by - 22, width: 116, height: 54, rx: 8, fill: "#0d1522", stroke: color, "stroke-width": 2 }));
-      const t1 = svgEl("text", { x: bx, y: by - 4, "text-anchor": "middle", fill: "#e5eefc", "font-size": 11, "font-family": "monospace" });
-      t1.textContent = b.label.slice(0, 15);
+      const title = svgEl("title");
+      title.textContent = "Branch #" + b.branch_id + " (" + b.label + "): " + b.fault_summary;
+      g.appendChild(title);
+      g.appendChild(svgEl("rect", { x: bx - 74, y: by - 22, width: 148, height: 54, rx: 8, fill: "#0d1522", stroke: color, "stroke-width": 2 }));
+      const t1 = svgEl("text", { x: bx, y: by - 4, "text-anchor": "middle", fill: "#e5eefc", "font-size": 10.5, "font-family": "monospace" });
+      t1.textContent = b.label.length > 21 ? b.label.slice(0, 20) + "\u2026" : b.label;
       const t2 = svgEl("text", { x: bx, y: by + 13, "text-anchor": "middle", fill: color, "font-size": 10, "font-family": "monospace" });
       t2.textContent = b.restore_wall_ms + "ms | +" + b.new_edges + "e";
       g.appendChild(t1); g.appendChild(t2);
@@ -364,7 +391,7 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
     const span = Math.max(1, evs.length - 1);
     evs.forEach((ev, idx) => {
       const li = Math.max(0, lanes.indexOf(ev.lane));
-      const x = 90 + (idx / span) * (w - 130);
+      const x = evs.length === 1 ? w / 2 : 100 + (idx / span) * (w - 160);
       const y = 26 + li * 38;
       const c = ev.severity === "fail" ? "#ef4444" : ev.severity === "fault" ? "#f59e0b" : "#38bdf8";
       const dot = svgEl("circle", { cx: x, cy: y, r: ev.severity === "ok" ? 3.5 : 5.5, fill: c });
@@ -372,6 +399,18 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
       title.textContent = "#" + ev.seq + " [" + ev.lane + "] " + ev.label;
       dot.appendChild(title);
       svg.appendChild(dot);
+      if (evs.length <= 16) {
+        const lbl = svgEl("text", {
+          x: x,
+          y: idx % 2 === 0 ? y - 10 : y + 16,
+          "text-anchor": "middle",
+          fill: "#9fb3d3",
+          "font-size": 9.5,
+          "font-family": "monospace"
+        });
+        lbl.textContent = ev.label.length > 20 ? ev.label.slice(0, 19) + "\u2026" : ev.label;
+        svg.appendChild(lbl);
+      }
     });
   }
 
@@ -404,9 +443,30 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
       row.appendChild(el("code", "", cmd));
       const btn = el("button", "copy", "Copy");
       btn.addEventListener("click", () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(cmd);
-        btn.textContent = "Copied";
-        setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+        const setLabel = (txt) => {
+          btn.textContent = txt;
+          setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+        };
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = cmd;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            setLabel(ok ? "Copied" : "Copy failed");
+          } catch (_) {
+            setLabel("Copy failed");
+          }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmd).then(() => setLabel("Copied")).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
+        }
       });
       row.appendChild(btn);
       list.appendChild(row);
@@ -488,5 +548,38 @@ mod tests {
         assert!(!html.contains("sk_live_topsecret_999"));
         assert!(!html.contains("</script><img"));
         assert!(html.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn load_report_input_parses_nested_nbd_events_and_fault_severities() {
+        let dir = std::env::temp_dir().join(format!(
+            "nemesis-report-trace-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = [
+            r#"{"record":"nbd_event","event":{"seq":11,"event":"write","op_seq":1}}"#,
+            r#"{"record":"nbd_event","event":{"seq":12,"event":"flush","committed_ops":1}}"#,
+            r#"{"record":"nbd_event","event":{"seq":13,"event":"fault_injected","cmd":"write"}}"#,
+            r#"{"record":"nbd_event","event":{"seq":14,"event":"op_marker","marker_id":"op:1"}}"#,
+            r#"{"record":"workload_ack","op_idx":1}"#,
+            r#"{"record":"power_cut","policy":"drop_all_unflushed"}"#,
+            r#"{"record":"oracle_result","passed":false}"#,
+        ]
+        .join("\n");
+        std::fs::write(dir.join("trace.jsonl"), trace).unwrap();
+
+        let loaded = load_report_input_from_dir(&dir, &Redactor::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.timeline.len(), 7);
+        assert_eq!((loaded.timeline[0].seq, loaded.timeline[0].label.as_str(), loaded.timeline[0].lane.as_str()), (11, "write", "nbd"));
+        assert_eq!((loaded.timeline[1].seq, loaded.timeline[1].label.as_str()), (12, "flush"));
+        assert_eq!((loaded.timeline[2].seq, loaded.timeline[2].label.as_str(), loaded.timeline[2].severity.as_str()), (13, "fault_injected", "fault"));
+        assert_eq!((loaded.timeline[3].seq, loaded.timeline[3].label.as_str(), loaded.timeline[3].lane.as_str()), (14, "op_marker", "client"));
+        assert_eq!((loaded.timeline[4].label.as_str(), loaded.timeline[4].lane.as_str()), ("workload_ack", "client"));
+        assert_eq!((loaded.timeline[5].label.as_str(), loaded.timeline[5].severity.as_str()), ("power_cut", "fail"));
+        assert_eq!((loaded.timeline[6].label.as_str(), loaded.timeline[6].lane.as_str(), loaded.timeline[6].severity.as_str()), ("oracle_result", "prop", "fail"));
     }
 }

@@ -83,8 +83,11 @@ pub(crate) use ledger::evaluate_http_recovery_candidate;
 pub(crate) use topology::{
     build_service_redactor, build_service_redactor_with_fuzz, classify_http_attempt,
     classify_webhook_attempt, clear_http_v05_live_chaos, drain_vm_properties, parse_method_path,
-    plan_transfers, query_ledger_snapshot, render_template, resolve_and_verify_service_disks,
-    send_http_via_vm, start_service_stack_with_mocks, HttpV05Evidence, ResolvedServiceDisks,
+    plan_transfers, query_ledger_snapshot, redact_byo_for_seed, redact_fuzz_for_seed,
+    redact_ledger_workload_for_seed, redact_service_for_seed, redact_webhook_for_seed,
+    render_template, resolve_and_verify_service_disks, sanitize_history_op_for_seed,
+    sanitize_transfer_attempt_for_seed, sanitize_webhook_attempt_for_seed, send_http_via_vm,
+    start_service_stack_with_mocks, GuestHttpResp, HttpV05Evidence, ResolvedServiceDisks,
 };
 pub(crate) use webhook::{
     evaluate_webhook_recovery_candidate, plan_webhook_events, query_webhook_observation,

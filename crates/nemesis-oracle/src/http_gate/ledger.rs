@@ -85,8 +85,12 @@ pub(super) async fn run_http_service_gate_inner(
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel)
         .enable_props_stream(&srv_dir);
+    if cfg.faults.vm_pause_ms.is_some() {
+        srv_vm_cfg = srv_vm_cfg.enable_qmp(&srv_dir);
+    }
     srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
+    srv_vm_cfg.vcpus = cfg.service.vcpus.clamp(1, 4);
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
     srv_vm_cfg.rtc_base = cfg.faults.rtc_base.clone();
@@ -1363,6 +1367,7 @@ pub(crate) async fn evaluate_http_recovery_candidate(
         .enable_props_stream(work_dir);
     vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
+    vm_cfg.vcpus = svc.vcpus.clamp(1, 4);
     vm_cfg.tools_disk = disks.tools_disk.clone();
     vm_cfg.container_disks = disks.container_disks.clone();
     vm_cfg.require_mount_ok = false;

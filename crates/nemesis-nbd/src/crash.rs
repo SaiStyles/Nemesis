@@ -307,6 +307,15 @@ pub fn apply_crash(
                 let keep_roll: u8 = rng.gen_range(0..100);
                 if keep_roll >= (*keep_prob_pct).min(100) {
                     OpCrashAction::Drop
+                } else if matches!(&op.payload, VolatilePayload::ZeroRanges(_))
+                    && total_sectors > 32_768
+                {
+                    // Guard against materializing huge index Vecs on multi-hundred-MiB trims.
+                    if rng.gen_bool(0.5) {
+                        OpCrashAction::KeepAll
+                    } else {
+                        OpCrashAction::Drop
+                    }
                 } else if total_sectors > 1 && rng.gen_range(0..100) < (*tear_prob_pct).min(100) {
                     let pattern: u8 = rng.gen_range(0..3);
                     let split = rng.gen_range(1..(total_sectors as u64)) as usize;
@@ -550,6 +559,9 @@ pub fn apply_crash(
 
         let action = normalize_action(raw_action, total_sectors);
 
+        let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
+        let base = crashed.base().clone();
+        let base_bytes = base.as_bytes();
         match &action {
             OpCrashAction::Drop => {
                 dropped += 1;
@@ -558,6 +570,12 @@ pub fn apply_crash(
                 kept += 1;
                 let seq = op.op_seq;
                 op.for_each_sector(|sec, buf| {
+                    if is_zero_op && crashed.get_sector(sec).is_none() {
+                        let off = (sec as usize) * SECTOR_SIZE;
+                        if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
+                            return;
+                        }
+                    }
                     crashed.apply_sector_if_newer(sec, buf, seq);
                 });
             }
@@ -565,6 +583,12 @@ pub fn apply_crash(
                 torn += 1;
                 for &i in indices {
                     if let Some((sec, buf)) = op.sector_at(i) {
+                        if is_zero_op && crashed.get_sector(sec).is_none() {
+                            let off = (sec as usize) * SECTOR_SIZE;
+                            if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
+                                continue;
+                            }
+                        }
                         crashed.apply_sector_if_newer(sec, buf, op.op_seq);
                     }
                 }

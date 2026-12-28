@@ -15,13 +15,25 @@ use std::path::Path;
 pub const COV_SHM_PATH: &str = "/run/nemesis/cov.shm";
 pub const COV_MAP_SIZE: usize = 65_536;
 
-/// Ensure `/run/nemesis/cov.shm` exists as a 64 KiB `0o666` file in RAM tmpfs.
+/// Ensure `/run/nemesis/cov.shm` exists atomically as a 64 KiB `0o666` file in RAM tmpfs
+/// so no instrumented target can ever observe a 0-byte/truncated SHM file and SIGBUS on mmap.
 pub fn ensure_cov_shm_file() {
     let _ = fs::create_dir_all(crate::props::RUN_NEMESIS_DIR);
     let path = Path::new(COV_SHM_PATH);
-    if !path.exists() {
+    let already_valid = fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= COV_MAP_SIZE as u64)
+        .unwrap_or(false);
+    if !already_valid {
+        let tmp_path = format!("{COV_SHM_PATH}.tmp");
         let zeros = vec![0u8; COV_MAP_SIZE];
-        let _ = fs::write(path, &zeros);
+        if fs::write(&tmp_path, &zeros).is_ok() {
+            if let Ok(c_tmp) = CString::new(tmp_path.as_bytes()) {
+                unsafe {
+                    libc::chmod(c_tmp.as_ptr(), 0o666);
+                }
+            }
+            let _ = fs::rename(&tmp_path, path);
+        }
     }
     if let Ok(c) = CString::new(COV_SHM_PATH.as_bytes()) {
         unsafe {

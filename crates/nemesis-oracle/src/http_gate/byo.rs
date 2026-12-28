@@ -321,6 +321,7 @@ pub(crate) async fn evaluate_byo_recovery_candidate(
         .enable_props_stream(work_dir);
     vm_cfg.fs_type = fs_type.as_str().to_string();
     vm_cfg.memory_mb = svc.memory_mb;
+    vm_cfg.vcpus = svc.vcpus.clamp(1, 4);
     vm_cfg.tools_disk = disks.tools_disk.clone();
     vm_cfg.container_disks = disks.container_disks.clone();
     vm_cfg.require_mount_ok = false;
@@ -697,8 +698,12 @@ pub(super) async fn run_byo_gate(
 
     let mut srv_vm_cfg = VmConfig::new(assets.clone(), srv_nbd_sock, &srv_dir, cfg.accel)
         .enable_props_stream(&srv_dir);
+    if cfg.faults.vm_pause_ms.is_some() {
+        srv_vm_cfg = srv_vm_cfg.enable_qmp(&srv_dir);
+    }
     srv_vm_cfg.fs_type = cfg.fs_type.as_str().to_string();
     srv_vm_cfg.memory_mb = cfg.service.memory_mb;
+    srv_vm_cfg.vcpus = cfg.service.vcpus.clamp(1, 4);
     srv_vm_cfg.tools_disk = resolved_disks.tools_disk.clone();
     srv_vm_cfg.container_disks = resolved_disks.container_disks.clone();
     srv_vm_cfg.rtc_base = cfg.faults.rtc_base.clone();
@@ -960,7 +965,7 @@ pub(super) async fn run_byo_gate(
             let real_text = format_byo_receipts(&receipts);
             let amb_text = format_byo_receipts(&ambiguous);
 
-            if byo.pre_crash_verify {
+            if byo.pre_crash_verify || !cfg.faults.power_cut {
                 let intact = srv_vm
                     .run_command_streaming(
                         exec_target.clone(),
@@ -999,16 +1004,26 @@ pub(super) async fn run_byo_gate(
                 } else if intact.exit_code != 0 {
                     let redactor = build_service_redactor(&cfg.service);
                     let detail = redactor.cap_outcome_reason(intact.stderr.trim());
-                    early_inconclusive = Some(format!(
-                        "PRE_CRASH_VERIFY_FAILED: verify_cmd exited {} on intact pre-crash state ({detail})",
-                        intact.exit_code
-                    ));
+                    if !cfg.faults.power_cut {
+                        live_violations.push(Violation {
+                            kind: ViolationKind::VerifyCmdFailed,
+                            message: format!(
+                                "live verify_cmd exited {} after live chaos ({detail})",
+                                intact.exit_code
+                            ),
+                        });
+                    } else {
+                        early_inconclusive = Some(format!(
+                            "PRE_CRASH_VERIFY_FAILED: verify_cmd exited {} on intact pre-crash state ({detail})",
+                            intact.exit_code
+                        ));
+                    }
                 } else {
                     live_canary_receipt_read = true;
                 }
             }
 
-            if early_inconclusive.is_none() {
+            if early_inconclusive.is_none() && live_violations.is_empty() {
                 // Zero-Boot CSPRNG Phantom-Receipt Canary: replace 1 real receipt at a random index
                 // with a shape-matched random ID (same count, never prints ID!) -> MUST exit 1..=125.
                 let phantom_text = build_phantom_receipt_content(&receipts);
@@ -1065,9 +1080,6 @@ pub(super) async fn run_byo_gate(
                 boot1_mock_dropped = dropped;
             }
         }
-        if live_enospc_fired {
-            let _ = srv_vm.release_disk().await;
-        }
         Ok(())
     }
     .await;
@@ -1115,6 +1127,11 @@ pub(super) async fn run_byo_gate(
             .any(|v| v.kind == ViolationKind::RecoveryHealthViolation)
         {
             "byo_oom_recovery"
+        } else if live_violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::VerifyCmdFailed)
+        {
+            "byo_live_verify"
         } else {
             "byo_properties"
         };
@@ -1442,7 +1459,9 @@ pub(super) async fn run_byo_gate(
     let mut window_overflowed = false;
     let mut anchored_window_captured = 0usize;
 
-    let selected_indices = if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
+    let selected_indices = if !cfg.faults.power_cut {
+        Vec::new()
+    } else if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
         let max_win = if rt.max_window_barriers == 0 {
             MAX_VERIFY_WINDOW_BARRIERS
         } else {
@@ -2382,7 +2401,19 @@ fn finalize_byo_failure(
                 exact_disk_byo_receipts,
                 exact_disk_byo_ambiguous,
                 exact_disk_mock_effects: if patch_name.is_some() {
-                    cut_effects.to_vec()
+                    cut_effects
+                        .iter()
+                        .map(|m| MockEffectRecord {
+                            mock: m.mock.clone(),
+                            effect_id: m
+                                .effect_id
+                                .as_deref()
+                                .map(|id| redactor.scrub_untrusted_output(id)),
+                            method: m.method.clone(),
+                            path: redactor.scrub_untrusted_output(&m.path),
+                            ..m.clone()
+                        })
+                        .collect()
                 } else {
                     Vec::new()
                 },

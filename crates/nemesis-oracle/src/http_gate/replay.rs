@@ -122,7 +122,7 @@ pub async fn replay_http_service_seed_with_sidecars(
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
                 seed.fs_type,
-                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                seed.faults.disk_eio || seed.faults.enospc || seed.faults.nbd_fault_schedule.is_some(),
                 seed.faults.base_seed,
                 tmp.path(),
                 snap,
@@ -150,7 +150,7 @@ pub async fn replay_http_service_seed_with_sidecars(
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
                 seed.fs_type,
-                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                seed.faults.disk_eio || seed.faults.enospc || seed.faults.nbd_fault_schedule.is_some(),
                 tmp.path(),
                 snap,
                 seed.exact_disk_fuzz_history.clone(),
@@ -172,7 +172,7 @@ pub async fn replay_http_service_seed_with_sidecars(
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
                 seed.fs_type,
-                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                seed.faults.disk_eio || seed.faults.enospc || seed.faults.nbd_fault_schedule.is_some(),
                 tmp.path(),
                 snap,
                 seed.exact_disk_webhook_attempts.clone(),
@@ -206,7 +206,7 @@ pub async fn replay_http_service_seed_with_sidecars(
                 seed.sqlite_integrity_check.as_deref(),
                 accel,
                 seed.fs_type,
-                seed.faults.disk_eio || seed.faults.nbd_fault_schedule.is_some(),
+                seed.faults.disk_eio || seed.faults.enospc || seed.faults.nbd_fault_schedule.is_some(),
                 tmp.path(),
                 snap,
                 seed.exact_disk_attempts.clone(),
@@ -294,14 +294,47 @@ pub async fn replay_http_service_seed_with_sidecars(
 
     let safe_jobs = cap_jobs_for_memory(2, service.memory_mb);
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
+    let expect_hunt_phase = seed.expected_failure.phase.starts_with("hunt_");
     let expect_live_net_chaos =
         seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
     let require_accel_parity = expect_barrier_phase
+        || expect_hunt_phase
         || expect_live_net_chaos
         || seed.faults.has_live_non_storage_chaos()
-        || seed.fuzz.is_some();
+        || seed.fuzz.is_some()
+        || seed.service.vcpus > 1;
+    // Refuse silent SMP-to-1-vCPU downgrade under TcgIcount (which forces `-smp 1`).
+    if service.vcpus > 1 && accel == VmAccel::TcgIcount {
+        let reason = format!(
+            "seed requires {} vCPU(s) but TcgIcount forces 1 vCPU; re-run on KVM or TcgFast (or use --exact-disk)",
+            service.vcpus
+        );
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason.clone()),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
+        return Ok(HttpReplayResult {
+            reproduced_failure: false,
+            kinds_match: false,
+            inconclusive: true,
+            inconclusive_reason: Some(reason),
+            wall_ms,
+            violations: Vec::new(),
+            trial_verdict: Some(tv),
+        });
+    }
     // Refuse cross-accelerator replay when KVM vs TCG changes topology, barrier sampling,
-    // concurrent multi-client fuzzing, or live chaos timing!
+    // concurrent multi-client fuzzing, multi-vCPU scheduling, or live chaos timing!
     if require_accel_parity && seed.accel.is_tcg() != accel.is_tcg() {
         let reason = format!(
             "seed failed at {} under {:?} but replay is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator or use --exact-disk",
@@ -660,12 +693,57 @@ pub async fn verify_fix_http_service_seed(
     }
 
     let expect_barrier_phase = seed.expected_failure.phase.starts_with("barrier_flush_");
+    let expect_hunt_phase = seed.expected_failure.phase.starts_with("hunt_");
     let expect_live_net_chaos =
         seed.expected_failure.phase == "live_network" && seed.faults.network_chaos;
     let require_accel_parity = expect_barrier_phase
+        || expect_hunt_phase
         || expect_live_net_chaos
         || seed.faults.has_live_non_storage_chaos()
-        || seed.fuzz.is_some();
+        || seed.fuzz.is_some()
+        || seed.service.vcpus > 1;
+    if service.vcpus > 1 && accel == VmAccel::TcgIcount {
+        let reason = format!(
+            "seed requires {} vCPU(s) but TcgIcount forces 1 vCPU; re-run verify-fix on KVM or TcgFast",
+            service.vcpus
+        );
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let (tv, _) = TrialVerdict::finalize(
+            service.name.clone(),
+            accel,
+            seed.fs_type,
+            wall_ms,
+            Some(seed.expected_failure.phase.clone()),
+            Vec::new(),
+            Some(reason),
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths {
+                bug_seed: Some(seed_path.display().to_string()),
+                seed_sha256: Some(seed_sha256.clone()),
+                config_sha256: effective_cfg_sha.clone(),
+                ..Default::default()
+            },
+            None,
+        );
+        return Ok(VerifyFixReport {
+            schema_version: SCHEMA_VERSION,
+            seed_kind: "http_service_seed".to_string(),
+            seed_sha256,
+            config_sha256: effective_cfg_sha,
+            candidate_artifact_sha256,
+            artifact_changed,
+            fix_verified: false,
+            original_kinds_match: false,
+            anchored_window_captured: 0,
+            anchored_window_evaluated: 0,
+            wall_ms,
+            expected_kinds: seed.expected_failure.violation_kinds,
+            observed_kinds: Vec::new(),
+            violations: Vec::new(),
+            trial_verdict: tv,
+        });
+    }
     if require_accel_parity && seed.accel.is_tcg() != accel.is_tcg() {
         let reason = format!(
             "seed failed at {} under {:?} but verify-fix is running under {:?} (KVM vs TCG topology/sampling mismatch); re-run on matching accelerator",

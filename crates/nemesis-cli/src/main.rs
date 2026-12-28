@@ -34,15 +34,15 @@ use std::sync::Arc;
 #[command(
     name = "nemesis",
     version,
-    about = "Open-Core Rootless Deterministic Crash-Consistency & Chaos-Replay Engine",
-    after_help = "Agent skill & playbooks (optional ICM workflow for coding agents & humans):\n  Run `nemesis skill` (or read ~/.nemesis-cache/skills/nemesis/SKILL.md)"
+    about = "Local-first, open-source chaos & crash-consistency engine in real Linux microVMs",
+    after_help = "Advanced & plumbing commands (all supported; run `nemesis <cmd> --help`):\n  cluster      Multi-node distributed chaos trial with Porcupine linearizability\n  doctor       Check host QEMU, /dev/kvm, guest assets, and binary compatibility\n  scan         Statically inspect a repo's persistence surface (`--json`)\n  run          Single low-level crash-consistency trial\n  campaign     Multi-seed randomized crash campaign\n  sweep        Exhaustive NBD-barrier CoW branching sweep\n  search       UCB1 guided NBD fault optimizer\n  inspect      Inspect a bug.seed and trace.jsonl barrier timeline\n  pack         Pack a Linux binary/adapter directory into an ext4 tools.img\n  oci-import   Rootlessly convert an OCI tarball into a cached EROFS image\n  skill        Print bundled coding-agent playbooks (`SKILL.md`)\n  net-smoke    3-node userspace L2 switch smoke test\n\nQuickstart:\n  nemesis demo         5-second crash-loss catch, <1s replay, fix proof & HTML report\n  nemesis doctor       Verify QEMU, /dev/kvm, and pinned guest assets"
 )]
 struct Cli {
     /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
     #[arg(long, global = true)]
     cache_dir: Option<PathBuf>,
 
-    /// Write a compact, redacted ICM verification verdict (`<= 6144 B`, Line-1 `pass` / `fail: ...`) atomically to this path
+    /// Write a compact, redacted verification verdict (`<= 6144 B`, Line-1 `pass` / `fail: ...`) atomically to this path
     #[arg(long, global = true)]
     check_out: Option<PathBuf>,
 
@@ -401,7 +401,26 @@ fn default_parallel_jobs() -> usize {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a 5-second zero-setup demo: catch a real power-cut bug, replay in <1s, prove the fix, and render report.html
+    #[command(display_order = 1)]
+    Demo {
+        /// Data filesystem (`ext4` or `xfs`)
+        #[arg(long, value_enum, default_value = "ext4")]
+        fs: FsArg,
+
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: AccelArg,
+
+        /// Output directory for `bug.seed`, `trace.jsonl`, and `demo-report.html`
+        #[arg(long, default_value = "nemesis-demo-out")]
+        out: PathBuf,
+
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Execute a single live crash-consistency trial
+    #[command(hide = true)]
     Run {
         #[arg(long, value_enum)]
         target: TargetArg,
@@ -565,6 +584,7 @@ enum Commands {
     },
 
     /// Run a flush-calibrated multi-seed randomized crash campaign across all 4 crash-amnesia policies
+    #[command(hide = true)]
     Campaign {
         #[arg(long, value_enum)]
         target: TargetArg,
@@ -636,6 +656,7 @@ enum Commands {
     },
 
     /// Exhaustive NBD-Barrier CoW Branching sweep (+ optional recursive Nested Crash During Recovery)
+    #[command(hide = true)]
     Sweep {
         #[arg(long, value_enum)]
         target: TargetArg,
@@ -731,6 +752,7 @@ enum Commands {
     },
 
     /// UCB1 Guided Fault Optimizer (`nemesis-search`) prioritizing high-risk barriers (>4 KiB in-place overwrites)
+    #[command(hide = true)]
     Search {
         #[arg(long, value_enum)]
         target: TargetArg,
@@ -817,9 +839,11 @@ enum Commands {
         json: bool,
     },
 
-    /// Deterministically replay a saved bug.seed, http_service_seed, or cluster.seed in <10s
+    /// Deterministically replay a local or `https://` bug.seed, http_service_seed, or cluster.seed in <1s
+    #[command(display_order = 5)]
     Replay {
-        seed_file: PathBuf,
+        /// Local seed path or `https://` URL to a `.seed` file (auto-fetches sibling `.cow.json` when present)
+        seed_file: String,
 
         /// Replay bit-identical crashed disk(s) directly from CoW patch sidecar (<2s, 100% deterministic)
         #[arg(long, alias = "exact-disks")]
@@ -857,7 +881,8 @@ enum Commands {
         json: bool,
     },
 
-    /// First-class anti-cheat fix verifier over 100% of the anchored causal barrier window (`exit 0` = verified, `2` = still buggy, `3` = inconclusive, `1` = harness/anti-cheat error)
+    /// Hash-locked anti-cheat fix verifier over 100% of the causal barrier window (`exit 0` = fixed, `2` = still buggy)
+    #[command(display_order = 6)]
     VerifyFix {
         seed_file: PathBuf,
 
@@ -925,15 +950,17 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect a bug.seed and optional chronological trace.jsonl NBD barrier timeline
+    /// Inspect a local or `https://` bug.seed and optional chronological trace.jsonl NBD barrier timeline
+    #[command(hide = true)]
     Inspect {
-        seed_file: PathBuf,
+        seed_file: String,
 
         #[arg(long)]
         trace: Option<PathBuf>,
     },
 
     /// Pack any Linux binary + adapter directory into a rootless, byte-reproducible read-only ext4 tools.img
+    #[command(hide = true)]
     Pack {
         src_dir: PathBuf,
 
@@ -945,6 +972,7 @@ enum Commands {
     },
 
     /// Rootlessly convert a `docker save` or `oci-archive` tarball (file or stdin) into a deterministic cached EROFS image
+    #[command(hide = true)]
     OciImport {
         /// Path to `.tar` OCI/Docker archive; omit or pass `-` to stream directly from stdin (`docker save app | nemesis oci-import`)
         input: Option<PathBuf>,
@@ -961,13 +989,18 @@ enum Commands {
         json: bool,
     },
 
-    /// Run a zero-config CI/PR verification gate from `nemesis.toml` (supports both `[service]` HTTP mode and `[target]` packs; auto-detects KVM vs TCG)
+    /// Run a crash-consistency and chaos verification gate from `nemesis.toml` (auto-detects KVM vs TCG)
+    #[command(display_order = 3)]
     Gate {
         #[arg(default_value = "nemesis.toml")]
         config_file: PathBuf,
 
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
+
+        /// Guest vCPU count override (`1..=4`, unlocks multi-core Go/Tokio concurrency on KVM)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+        vcpus: Option<u8>,
 
         /// Override the target filesystem (`ext4` or `xfs`) without editing `nemesis.toml`
         #[arg(long, value_enum)]
@@ -1036,6 +1069,7 @@ enum Commands {
     },
 
     /// Run a multi-node rootless distributed cluster chaos trial with Porcupine linearizability verification
+    #[command(hide = true)]
     Cluster {
         #[arg(long)]
         tools_img: PathBuf,
@@ -1058,6 +1092,10 @@ enum Commands {
 
         #[arg(long, default_value_t = 256)]
         server_memory_mb: u32,
+
+        /// Guest vCPU count per server node (`1..=4`, default 1)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+        vcpus: u8,
 
         /// Optional ext4 data disk image override (e.g. `.nemesis-cache/guest/base-ext4-256m.img` for etcd 64 MiB WAL)
         #[arg(long)]
@@ -1112,7 +1150,8 @@ enum Commands {
         json: bool,
     },
 
-    /// Autonomous Depth-1 Multiverse Chaos Hunt (Golden VM RAM Snapshot + 2-Run Calibration + Parallel Non-Fsync & Crash CoW Forks + Offline HTML DAG)
+    /// Adaptive CoW multiverse chaos hunt from a warm VM snapshot (emits replayable `bug.seed` + interactive HTML DAG)
+    #[command(display_order = 4)]
     Hunt {
         /// Optional `nemesis.toml` configuration (loads `[properties]`, `[multiverse]`, target name, and fs)
         #[arg(long)]
@@ -1130,6 +1169,10 @@ enum Commands {
         #[arg(long)]
         jobs: Option<usize>,
 
+        /// Guest vCPU count (`1..=4`, default 1 or `[service].vcpus`)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+        vcpus: Option<u8>,
+
         /// Deterministic base seed
         #[arg(long, default_value_t = 5050)]
         seed: u64,
@@ -1137,8 +1180,9 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
-        #[arg(long, value_enum, default_value = "ext4")]
-        fs: FsArg,
+        /// Filesystem override (`ext4` or `xfs`; defaults to `[service].fs` in nemesis.toml or `ext4`)
+        #[arg(long, value_enum)]
+        fs: Option<FsArg>,
 
         /// Treat unmet `sometimes` / `reachable` properties as hard `Fail` (exit 2)
         #[arg(long)]
@@ -1157,6 +1201,7 @@ enum Commands {
     },
 
     /// Generate a zero-CDN offline interactive HTML Multiverse DAG & Causal Swimlane report from any Nemesis output directory
+    #[command(display_order = 7)]
     Report {
         /// Nemesis output directory containing `verdict.json`, `trace.jsonl`, `multiverse.json`, or `properties.json`
         out_dir: PathBuf,
@@ -1167,6 +1212,7 @@ enum Commands {
     },
 
     /// Check host environment (QEMU, /dev/kvm vs TCG, pinned guest cache, VM snapshots, and optional ELF static/musl binary pre-flight)
+    #[command(hide = true)]
     Doctor {
         /// Optional Linux binary to inspect for musl/static compatibility before microVM boot
         #[arg(long)]
@@ -1177,6 +1223,7 @@ enum Commands {
     },
 
     /// Statically scan a repository's persistence surface (manifests, Dockerfiles, storage signals, sync sites, external env hints) in <200ms (`<= 2048 B` JSON)
+    #[command(hide = true)]
     Scan {
         /// Target repository directory to scan (positional or `--dir`, defaults to `.`)
         #[arg(value_name = "DIR")]
@@ -1191,14 +1238,16 @@ enum Commands {
         json: bool,
     },
 
-    /// Print the bundled ICM Agent Skill path and L0 router (`SKILL.md`) for coding agents and humans
+    /// Print the bundled coding-agent playbooks (`SKILL.md`) path and router
+    #[command(hide = true)]
     Skill {
         /// Print only the resolved file path to `SKILL.md`
         #[arg(long)]
         path: bool,
     },
 
-    /// Scaffold a scan-powered starter `nemesis.toml` (`[workload.byo]`), `.nemesis/scripts/`, and `.github/workflows/nemesis-gate.yml`
+    /// Scaffold a starter `nemesis.toml`, workload/verify scripts, and GitHub Actions workflow for your repo
+    #[command(display_order = 2)]
     Init {
         /// Force static-binary starter (`--http` kept as back-compat alias for binary mode)
         #[arg(long)]
@@ -1225,6 +1274,7 @@ enum Commands {
     },
 
     /// Boot a live 3-node rootless microVM cluster on `nemesis-net` and verify L2 switching, asymmetric partition, duplication, and dual-node power-cut reboot
+    #[command(hide = true)]
     NetSmoke {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
@@ -1847,6 +1897,268 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+const MAX_REMOTE_SEED_BYTES: u64 = 1024 * 1024; // 1 MiB (real Nemesis seeds are <5 KB)
+const MAX_REMOTE_SIDECAR_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB cap for .cow.json / history
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "::1" | "localhost")
+}
+
+/// Strictly parse a remote seed URL into `(scheme, parent_url, safe_filename, is_https)`,
+/// enforcing `https://` (or loopback-only `http://127.0.0.1` / `localhost` / `[::1]`) and
+/// deriving `parent_url` strictly within the path component so host-only URLs can never split
+/// inside `scheme://` to trigger arbitrary-host SSRF.
+fn parse_seed_url_parent_and_name(raw: &str) -> Result<(String, String, bool)> {
+    let clean_url = raw
+        .split('#')
+        .next()
+        .unwrap_or(raw)
+        .split('?')
+        .next()
+        .unwrap_or(raw);
+    let (scheme, after_scheme, is_https) = if let Some(rest) = clean_url.strip_prefix("https://") {
+        ("https://", rest, true)
+    } else if let Some(rest) = clean_url.strip_prefix("http://") {
+        ("http://", rest, false)
+    } else {
+        bail!("unsupported remote seed scheme (expected https://)");
+    };
+    let (authority, path_rest) = match after_scheme.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (after_scheme, ""),
+    };
+    anyhow::ensure!(
+        !authority.is_empty() && !authority.contains('@') && !authority.contains(char::is_whitespace),
+        "invalid remote seed URL authority"
+    );
+    if !is_https && !is_loopback_authority(authority) {
+        bail!(
+            "refusing insecure plaintext http:// seed URL (only https:// or local loopback http://127.0.0.1 is allowed)"
+        );
+    }
+    let parent_url = match path_rest.rsplit_once('/') {
+        Some((dir_part, _)) if !dir_part.is_empty() => format!("{scheme}{authority}/{dir_part}"),
+        _ => format!("{scheme}{authority}"),
+    };
+    let raw_name = path_rest.rsplit('/').next().unwrap_or("");
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_name = if is_safe_single_filename(&sanitized) {
+        sanitized
+    } else {
+        "remote.seed".to_string()
+    };
+    Ok((parent_url, safe_name, is_https))
+}
+
+fn strip_url_query_for_log(raw: &str) -> &str {
+    raw.split('#')
+        .next()
+        .unwrap_or(raw)
+        .split('?')
+        .next()
+        .unwrap_or(raw)
+}
+
+/// Download a remote URL into `dest` atomically with strict `curl` hardening (`--globoff`,
+/// protocol/redirect pinning, `--max-redirs`, `--`) and a streaming byte cap (`max_bytes`)
+/// enforced on piped stdout so chunked transfer-encoding responses can never fill disk or OOM.
+fn fetch_url_capped_atomic(url: &str, dest: &Path, is_https: bool, max_bytes: u64) -> Result<()> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let proto = if is_https { "=https" } else { "=http" };
+    let mut child = std::process::Command::new("curl")
+        .args([
+            "-fsSLg",
+            "--proto",
+            proto,
+            "--proto-redir",
+            proto,
+            "--max-redirs",
+            "5",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "--",
+        ])
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed spawning `curl` to download remote seed URL")?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("curl stdout pipe unavailable"))?;
+    let mut buf = Vec::new();
+    let read_res = stdout
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf);
+    if buf.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(
+            "remote download from {} exceeded maximum allowed size ({} bytes)",
+            strip_url_query_for_log(url),
+            max_bytes
+        );
+    }
+    let output = child.wait_with_output()?;
+    read_res?;
+    if !output.status.success() {
+        bail!(
+            "failed downloading {} (curl exited {})",
+            strip_url_query_for_log(url),
+            output.status
+        );
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dl"),
+        std::process::id()
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+    fs::write(&tmp_path, &buf)?;
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Resolve a local seed path OR fetch a validated `https://` (or loopback `http://`) `.seed` URL
+/// (plus optional sibling `.cow.json` / cluster history sidecar) into `<cache_dir>/downloads/`
+/// for 1-command URL replay/inspect.
+fn resolve_seed_arg_or_url(
+    raw: &str,
+    cache_dir: &Path,
+    require_sidecar: bool,
+    require_history: bool,
+) -> Result<PathBuf> {
+    if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+        return Ok(PathBuf::from(raw));
+    }
+    let (parent_url, safe_name, is_https) = parse_seed_url_parent_and_name(raw)?;
+    let dl_dir = cache_dir.join("downloads");
+    fs::create_dir_all(&dl_dir)?;
+    let url_hash = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(raw.as_bytes());
+        let mut hx = String::with_capacity(32);
+        for b in &d[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hx, "{b:02x}");
+        }
+        hx
+    };
+    let sub_dir = dl_dir.join(&url_hash);
+    fs::create_dir_all(&sub_dir)?;
+    let local_seed = sub_dir.join(&safe_name);
+    fetch_url_capped_atomic(raw, &local_seed, is_https, MAX_REMOTE_SEED_BYTES)?;
+
+    // If the downloaded seed references sibling sidecars (single-node/HTTP `.cow.json`,
+    // cluster `exact_disks_patch_file`, or `recorded_history_file`), fetch them cleanly!
+    if let Ok(text) = fs::read_to_string(&local_seed) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            let sidecar_specs: [(&str, bool); 3] = [
+                ("exact_disk_patch_file", require_sidecar),
+                ("exact_disks_patch_file", require_sidecar),
+                ("recorded_history_file", require_history),
+            ];
+            for (field, is_required) in sidecar_specs {
+                let Some(raw_rel) = val.get(field).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !is_safe_single_filename(raw_rel) || raw_rel == safe_name {
+                    if is_required {
+                        bail!(
+                            "remote seed contains unsafe or invalid `{field}` sidecar filename: {raw_rel:?}"
+                        );
+                    }
+                    continue;
+                }
+                let sidecar_url = format!("{parent_url}/{raw_rel}");
+                let local_sidecar = sub_dir.join(raw_rel);
+                match fetch_url_capped_atomic(
+                    &sidecar_url,
+                    &local_sidecar,
+                    is_https,
+                    MAX_REMOTE_SIDECAR_BYTES,
+                ) {
+                    Ok(()) => {}
+                    Err(e) if is_required => {
+                        let _ = fs::remove_file(&local_sidecar);
+                        return Err(e.context(format!(
+                            "failed downloading required `{field}` sidecar from {}",
+                            strip_url_query_for_log(&sidecar_url)
+                        )));
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&local_sidecar);
+                    }
+                }
+            }
+        }
+    }
+    Ok(local_seed)
+}
+
+fn quote_shell_arg_if_needed(s: &str) -> String {
+    if s.chars().any(char::is_whitespace) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn render_report_out_if_requested(
+    report_out: Option<&Path>,
+    work_out: &Path,
+    verdict: Option<&TrialVerdict>,
+    redactor: &Redactor,
+) -> Result<()> {
+    let Some(rpath) = report_out else {
+        return Ok(());
+    };
+    if let Some(tv) = verdict {
+        let _ = write_verdict_json_atomic(&work_out.join("verdict.json"), tv, redactor);
+    }
+    let html_in = nemesis_oracle::load_report_input_from_dir(work_out, redactor)?;
+    nemesis_oracle::write_html_report_atomic(rpath, &html_in, redactor)?;
+    Ok(())
+}
+
 async fn run_cli(cli: Cli) -> Result<ExitCode> {
     let cache_dir = cli.cache_dir.unwrap_or_else(resolve_default_cache_dir);
     let check_out = cli.check_out;
@@ -1854,6 +2166,228 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
     let default_redactor = Redactor::default();
 
     match cli.command {
+        Commands::Demo {
+            fs,
+            accel,
+            out,
+            json,
+        } => {
+            let demo_start = std::time::Instant::now();
+            let fs_type: FsType = fs.into();
+            let vm_accel: VmAccel = accel.into();
+            assets.validate()?;
+            // Check QEMU before creating `--out` so missing QEMU gives an actionable message
+            // instead of leaving behind an empty output directory.
+            if std::process::Command::new("qemu-system-x86_64")
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_err()
+            {
+                bail!(
+                    "`qemu-system-x86_64` not found on PATH — install QEMU first (e.g. `sudo apt-get install -y qemu-system-x86`) and verify with `nemesis doctor`"
+                );
+            }
+            let base_disk = load_base_disk_for_fs(&assets, fs_type)?;
+            fs::create_dir_all(&out)
+                .with_context(|| format!("failed creating demo output dir {}", out.display()))?;
+            for stale in [
+                "bug.seed",
+                "bug.seed.cow.json",
+                "trace.jsonl",
+                "verdict.json",
+                "check.md",
+                "multiverse.json",
+                "properties.json",
+                "report.html",
+                "demo-report.html",
+            ] {
+                let _ = fs::remove_file(out.join(stale));
+            }
+
+            let seed_path = out.join("bug.seed");
+            let cow_path = out.join("bug.seed.cow.json");
+            let trace_path = out.join("trace.jsonl");
+            let report_path = out.join("report.html");
+
+            let demo_wl = WorkloadSpec {
+                workload_seed: 2026,
+                total_ops: 8,
+                crash_after_op: 6,
+                value_bytes: 256,
+                trigger_writeback: true,
+            };
+            let demo_crash = CrashSpec {
+                seed: 2026,
+                policy: CrashPolicy::DropAllUnflushed,
+                accel: vm_accel,
+                freeze_before_flush: None,
+                fault_schedule: None,
+                nested_crash: None,
+                fill_disk_after_op: None,
+                fill_disk_leave_bytes: None,
+                release_disk_before_crash: false,
+                fs_type,
+                continue_after_fault: false,
+            };
+
+            // Step 1: Catch a real power-cut data-loss bug on built-in non-fsync KV target.
+            if !json {
+                println!(
+                    "=== Nemesis 5-Second Live MicroVM Demo (accel={vm_accel:?}, fs={}) ===",
+                    fs_type.as_str()
+                );
+                println!("1/4 Catching real power-cut data loss on un-fsynced KV store...");
+            }
+            let buggy_trial = run_trial(
+                &assets,
+                &base_disk,
+                TargetSpec::Kv {
+                    mode: KvSyncMode::NaiveNoFsync,
+                },
+                demo_wl.clone(),
+                demo_crash.clone(),
+            )
+            .await?;
+            buggy_trial.write_trace_jsonl(&trace_path)?;
+            if !buggy_trial.report.passed {
+                buggy_trial.write_bug_seed(&seed_path, true)?;
+            }
+            anyhow::ensure!(
+                !buggy_trial.report.passed && seed_path.is_file(),
+                "demo expected built-in kv-naive target to lose acknowledged writes on power cut"
+            );
+            let lost_keys = buggy_trial
+                .report
+                .acknowledged_count
+                .saturating_sub(buggy_trial.report.recovered_count);
+
+            // Step 2: Bit-identical <1s exact-disk replay from the saved bug.seed + .cow.json.
+            if !json {
+                println!(
+                    "    CAUGHT: {lost_keys}/{} acknowledged writes vanished after sudden power cut ({}ms)",
+                    buggy_trial.report.acknowledged_count, buggy_trial.report.total_wall_ms
+                );
+                println!("2/4 Replaying exact crashed disk from {}...", seed_path.display());
+            }
+            let replay_out = replay_seed(
+                &assets,
+                &base_disk,
+                &seed_path,
+                ReplayMode::ExactDisk,
+                Some(vm_accel),
+            )
+            .await?;
+            anyhow::ensure!(
+                replay_out.reproduced_failure
+                    && replay_out.exact_violation_kinds_match
+                    && replay_out.exact_digest_match
+                    && !replay_out.inconclusive,
+                "demo Step 2 exact-disk replay did not strictly match recorded failure (reproduced={}, kinds_match={}, digest_match={}, inconclusive={})",
+                replay_out.reproduced_failure,
+                replay_out.exact_violation_kinds_match,
+                replay_out.exact_digest_match,
+                replay_out.inconclusive
+            );
+
+            // Step 3: Prove the fsync-hardened target survives the exact same power cut.
+            if !json {
+                println!(
+                    "    REPRODUCED bit-identically in {}ms (reproduced_failure={})",
+                    replay_out.wall_ms, replay_out.reproduced_failure
+                );
+                println!("3/4 Proving fsync-hardened fix survives the exact same power cut...");
+            }
+            let fixed_trial = run_trial(
+                &assets,
+                &base_disk,
+                TargetSpec::Kv {
+                    mode: KvSyncMode::FullFsync,
+                },
+                demo_wl,
+                demo_crash,
+            )
+            .await?;
+            anyhow::ensure!(
+                fixed_trial.report.passed,
+                "demo expected built-in kv-full-fsync target to pass power-cut verification"
+            );
+
+            // Step 4: Save verdict.json (with populated ArtifactPaths for the Commands panel),
+            // check.md, and offline interactive report.html.
+            if let Some(mut tv) = buggy_trial.report.trial_verdict.clone() {
+                let seed_str = seed_path.display().to_string();
+                let seed_sha = compute_file_sha256(&seed_path).ok();
+                tv.artifacts.bug_seed = Some(seed_str.clone());
+                tv.artifacts.trace_jsonl = Some(trace_path.display().to_string());
+                if cow_path.is_file() {
+                    tv.artifacts.exact_disk_patch = Some(cow_path.display().to_string());
+                }
+                tv.artifacts.seed_sha256 = seed_sha.clone();
+                tv.artifacts.repro_cmd = Some(format!(
+                    "nemesis replay {} --exact-disk",
+                    quote_shell_arg_if_needed(&seed_str)
+                ));
+                tv.artifacts.verify_fix_cmd = Some(match seed_sha {
+                    Some(sha) => format!(
+                        "nemesis verify-fix {} --target kv-full-fsync --expect-seed-sha256 {sha}",
+                        quote_shell_arg_if_needed(&seed_str)
+                    ),
+                    None => format!(
+                        "nemesis verify-fix {} --target kv-full-fsync",
+                        quote_shell_arg_if_needed(&seed_str)
+                    ),
+                });
+                write_verdict_json_atomic(&out.join("verdict.json"), &tv, &default_redactor)?;
+                write_check_md_atomic(&out.join("check.md"), &tv, &default_redactor)?;
+            }
+            let html_input = nemesis_oracle::load_report_input_from_dir(&out, &default_redactor)?;
+            nemesis_oracle::write_html_report_atomic(&report_path, &html_input, &default_redactor)?;
+            if let Some(co) = check_out.as_deref() {
+                if let Some(tv) = fixed_trial.report.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(Some(co), tv, &default_redactor)?;
+                }
+            }
+            let total_ms = demo_start.elapsed().as_millis() as u64;
+            if json {
+                let payload = serde_json::json!({
+                    "demo": "ok",
+                    "accel": format!("{vm_accel:?}"),
+                    "fs": fs_type.as_str(),
+                    "buggy_acknowledged": buggy_trial.report.acknowledged_count,
+                    "buggy_recovered": buggy_trial.report.recovered_count,
+                    "buggy_lost": lost_keys,
+                    "buggy_wall_ms": buggy_trial.report.total_wall_ms,
+                    "replay_reproduced": replay_out.reproduced_failure,
+                    "replay_wall_ms": replay_out.wall_ms,
+                    "fixed_passed": fixed_trial.report.passed,
+                    "fixed_recovered": fixed_trial.report.recovered_count,
+                    "fixed_wall_ms": fixed_trial.report.total_wall_ms,
+                    "bug_seed": seed_path.display().to_string(),
+                    "report_html": report_path.display().to_string(),
+                    "total_wall_ms": total_ms,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let seed_q = quote_shell_arg_if_needed(&seed_path.display().to_string());
+                let rep_q = quote_shell_arg_if_needed(&report_path.display().to_string());
+                println!(
+                    "    VERIFIED FIX: {}/{} acknowledged writes survived reboot ({}ms)",
+                    fixed_trial.report.recovered_count,
+                    fixed_trial.report.acknowledged_count,
+                    fixed_trial.report.total_wall_ms
+                );
+                println!("4/4 Rendered interactive HTML report -> {}", report_path.display());
+                println!();
+                println!("Demo finished in {:.2}s. Next steps:", (total_ms as f64) / 1000.0);
+                println!("  Replay this bug anytime:  nemesis replay {seed_q} --exact-disk");
+                println!("  Open timeline report:     {rep_q}");
+                println!("  Test your own repo:       nemesis init --container   (or --binary ./my-app)");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Run {
             target,
             policy,
@@ -2542,7 +3076,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Replay {
-            seed_file,
+            seed_file: seed_arg,
             exact_disk,
             check_history,
             retries,
@@ -2553,6 +3087,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             sidecars,
             json,
         } => {
+            let seed_file =
+                resolve_seed_arg_or_url(&seed_arg, &cache_dir, exact_disk, check_history)?;
             let parsed_env_overrides = parse_env_overrides(&env_overrides)?;
             let parsed_sidecar_overrides = parse_sidecar_overrides(&sidecars, &cache_dir)?;
             if binary.is_some() && image.is_some() {
@@ -3541,7 +4077,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Inspect { seed_file, trace } => {
-            inspect_seed(&seed_file, trace.as_deref())?;
+            let resolved_seed = resolve_seed_arg_or_url(&seed_file, &cache_dir, false, false)?;
+            inspect_seed(&resolved_seed, trace.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -3620,6 +4157,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Gate {
             config_file,
             accel,
+            vcpus,
             fs,
             disk_eio,
             enospc,
@@ -3652,6 +4190,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
                 if let Some(tgt) = cfg_toml.target.as_mut() {
                     tgt.fs = ov;
+                }
+            }
+            if let Some(vc) = vcpus {
+                if let Some(svc) = cfg_toml.service.as_mut() {
+                    svc.vcpus = Some(vc);
+                } else if cfg_toml.target.is_some() {
+                    bail!("--vcpus is only supported for [service] manifests, not legacy [target] packs");
                 }
             }
             if disk_eio {
@@ -3704,10 +4249,23 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 "trace.jsonl",
                 "verdict.json",
                 "check.md",
+                "multiverse.json",
+                "properties.json",
+                "report.html",
             ] {
                 let p = work_out.join(stale);
                 if p.exists() {
                     let _ = fs::remove_file(&p);
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&work_out) {
+                for entry in entries.flatten() {
+                    let s = entry.file_name().to_string_lossy().into_owned();
+                    if s.starts_with("branch-")
+                        && (s.ends_with(".bug.seed") || s.ends_with(".bug.seed.cow.json"))
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
 
@@ -3731,6 +4289,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 anyhow::ensure!(
                     svc_toml.port.is_none_or(|p| p > 0),
                     "[service].port must be > 0"
+                );
+                anyhow::ensure!(
+                    svc_toml.vcpus.is_none_or(|v| (1..=4).contains(&v)),
+                    "[service].vcpus must be in 1..=4"
                 );
                 anyhow::ensure!(cfg_toml.workload.ops > 0, "[workload].ops must be >= 1");
                 anyhow::ensure!(
@@ -3907,6 +4469,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             }),
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
+                            vcpus: svc_toml.vcpus.unwrap_or(1).clamp(1, 4),
                             sidecars: resolved_sidecars,
                             mocks: resolved_mocks,
                             erofs_img: None,
@@ -3971,6 +4534,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             }),
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
+                            vcpus: svc_toml.vcpus.unwrap_or(1).clamp(1, 4),
                             sidecars: resolved_sidecars,
                             mocks: resolved_mocks,
                             erofs_img: None,
@@ -4040,6 +4604,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             }),
                             oneshot: svc_toml.oneshot,
                             memory_mb: mem_mb,
+                            vcpus: svc_toml.vcpus.unwrap_or(1).clamp(1, 4),
                             sidecars: resolved_sidecars,
                             mocks: resolved_mocks,
                             erofs_img: Some(merged.erofs_img),
@@ -4093,6 +4658,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         if let Some(tv) = res.trial_verdict.as_ref() {
                             emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
                         }
+                        render_report_out_if_requested(
+                            report_out.as_deref(),
+                            &work_out,
+                            res.trial_verdict.as_ref(),
+                            &svc_redactor,
+                        )?;
                         if json {
                             print_scrubbed_json(&res, &svc_redactor)?;
                         } else {
@@ -4112,6 +4683,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         if let Some(tv) = res.trial_verdict.as_ref() {
                             emit_check_md_if_requested(check_out.as_deref(), tv, &svc_redactor)?;
                         }
+                        render_report_out_if_requested(
+                            report_out.as_deref(),
+                            &work_out,
+                            res.trial_verdict.as_ref(),
+                            &svc_redactor,
+                        )?;
                         if let Some(md_path) = &markdown {
                             let reg_report = HttpGateReport {
                                 passed: false,
@@ -4340,6 +4917,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     if let Some(tv) = res.trial_verdict.as_ref() {
                         emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
                     }
+                    render_report_out_if_requested(
+                        report_out.as_deref(),
+                        &work_out,
+                        res.trial_verdict.as_ref(),
+                        &default_redactor,
+                    )?;
                     if let Some(md_path) = &markdown {
                         let md = dx::render_pack_gate_markdown(
                             &target_toml.name,
@@ -4374,6 +4957,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     if let Some(tv) = res.trial_verdict.as_ref() {
                         emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
                     }
+                    render_report_out_if_requested(
+                        report_out.as_deref(),
+                        &work_out,
+                        res.trial_verdict.as_ref(),
+                        &default_redactor,
+                    )?;
                     if let Some(md_path) = &markdown {
                         let md = dx::render_pack_gate_markdown(
                             &target_toml.name,
@@ -4438,6 +5027,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if let Some(tv) = summary.trial_verdict.as_ref() {
                     emit_check_md_if_requested(check_out.as_deref(), tv, &default_redactor)?;
                 }
+                render_report_out_if_requested(
+                    report_out.as_deref(),
+                    &work_out,
+                    summary.trial_verdict.as_ref(),
+                    &default_redactor,
+                )?;
                 let is_inconclusive = summary
                     .trial_verdict
                     .as_ref()
@@ -4549,6 +5144,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     trial.write_bug_seed(&seed_out, true)?;
                     trial.write_trace_jsonl(&work_out.join("trace.jsonl"))?;
                 }
+                render_report_out_if_requested(
+                    report_out.as_deref(),
+                    &work_out,
+                    trial.report.trial_verdict.as_ref(),
+                    &default_redactor,
+                )?;
                 if let Some(md_path) = &markdown {
                     let seed_s = if trial.report.passed || is_inconclusive {
                         None
@@ -4611,6 +5212,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             server_config,
             nodes,
             server_memory_mb,
+            vcpus,
             data_disk_img,
             ops,
             clients,
@@ -4655,6 +5257,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     client_node: 10,
                     server_memory_mb,
                     client_memory_mb: 192,
+                    server_vcpus: vcpus.clamp(1, 4),
                 },
                 target: ClusterTargetSpec {
                     name,
@@ -4749,6 +5352,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             target,
             branches,
             jobs,
+            vcpus,
             seed,
             accel,
             fs,
@@ -4760,13 +5364,15 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             assets.validate()?;
             let mut props = nemesis_oracle::PropertyConfig::default();
             let mut target_name = target.clone();
-            let mut fs_type: FsType = fs.into();
+            let fs_override: Option<FsType> = fs.map(Into::into);
+            let mut fs_type: FsType = fs_override.unwrap_or(FsType::Ext4);
             let mut ram_dir = None;
             let mut eff_branches = branches.unwrap_or(9);
             let mut eff_jobs = jobs.unwrap_or(4);
             let mut service_gate_opt: Option<HttpGateConfig> = None;
             let mut base_disk_override: Option<Arc<BaseDisk>> = None;
             let mut eff_mem_mb = 256u32;
+            let mut eff_vcpus = vcpus.unwrap_or(1).clamp(1, 4);
             let mut hunt_redactor = default_redactor.clone();
 
             if let Some(cfg_path) = config.as_deref() {
@@ -4795,6 +5401,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     if parsed.target.is_some() {
                         bail!("nemesis.toml cannot define both [service] and [target]");
                     }
+                    anyhow::ensure!(
+                        svc_toml.vcpus.is_none_or(|v| (1..=4).contains(&v)),
+                        "[service].vcpus must be in 1..=4"
+                    );
                     let workload_modes = usize::from(parsed.workload.webhook.is_some())
                         + usize::from(parsed.workload.byo.is_some())
                         + usize::from(parsed.workload.fuzz.is_some());
@@ -4938,6 +5548,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         }),
                                         oneshot: svc_toml.oneshot,
                                         memory_mb: mem_mb,
+                                        vcpus: vcpus.or(svc_toml.vcpus).unwrap_or(1).clamp(1, 4),
                                         sidecars: resolved_sidecars,
                                         mocks: resolved_mocks,
                                         erofs_img: None,
@@ -4993,6 +5604,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         }),
                                         oneshot: svc_toml.oneshot,
                                         memory_mb: mem_mb,
+                                        vcpus: vcpus.or(svc_toml.vcpus).unwrap_or(1).clamp(1, 4),
                                         sidecars: resolved_sidecars,
                                         mocks: resolved_mocks,
                                         erofs_img: None,
@@ -5072,6 +5684,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         }),
                                         oneshot: svc_toml.oneshot,
                                         memory_mb: mem_mb,
+                                        vcpus: vcpus.or(svc_toml.vcpus).unwrap_or(1).clamp(1, 4),
                                         sidecars: resolved_sidecars,
                                         mocks: resolved_mocks,
                                         erofs_img: Some(merged.erofs_img),
@@ -5093,8 +5706,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         };
 
                     target_name = service_spec.name.clone();
-                    fs_type = svc_toml.fs;
+                    fs_type = fs_override.unwrap_or(svc_toml.fs);
                     eff_mem_mb = service_spec.memory_mb;
+                    eff_vcpus = service_spec.vcpus;
                     hunt_redactor = build_http_service_redactor(&service_spec);
 
                     let svc_bd = if fs_type == FsType::Xfs {
@@ -5162,6 +5776,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 accel: accel.into(),
                 fs_type,
                 memory_mb: eff_mem_mb,
+                vcpus: eff_vcpus,
                 branches: eff_branches,
                 jobs: eff_jobs,
                 base_seed: seed,
@@ -5190,6 +5805,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 );
                 if let Some(hp) = &report.report_html_path {
                     println!("  Interactive HTML report: {hp}");
+                }
+                if let Some(sp) = &report.verdict.artifacts.bug_seed {
+                    println!("  Replayable bug.seed:     {sp}");
                 }
             }
             Ok(ExitCode::from(report.verdict.exit_code))
@@ -5614,6 +6232,67 @@ mod tests {
         let rep_cmd = Cli::try_parse_from(["nemesis", "report", "out_dir", "--out", "tl.html"])
             .expect("nemesis report should parse");
         assert!(matches!(rep_cmd.command, Commands::Report { .. }));
+
+        let demo_cmd = Cli::try_parse_from(["nemesis", "demo", "--fs", "xfs", "--out", "demo-out"])
+            .expect("nemesis demo should parse");
+        assert!(matches!(
+            demo_cmd.command,
+            Commands::Demo {
+                fs: FsArg::Xfs,
+                ..
+            }
+        ));
+
+        let url_replay = Cli::try_parse_from([
+            "nemesis",
+            "replay",
+            "https://example.com/seeds/bug.seed",
+            "--exact-disk",
+        ])
+        .expect("nemesis replay <url> should parse");
+        assert!(matches!(
+            url_replay.command,
+            Commands::Replay {
+                exact_disk: true,
+                ..
+            }
+        ));
+
+        let vcpu_gate = Cli::try_parse_from(["nemesis", "gate", "nemesis.toml", "--vcpus", "4"])
+            .expect("nemesis gate --vcpus 4 should parse");
+        assert!(matches!(
+            vcpu_gate.command,
+            Commands::Gate { vcpus: Some(4), .. }
+        ));
+
+        // URL parser security regression tests (no SSRF split inside scheme://, HTTPS-only remote).
+        let (parent, name, is_https) =
+            parse_seed_url_parent_and_name("https://example.com/a/b/bug.seed?token=secret#frag")
+                .expect("valid https seed URL");
+        assert_eq!(parent, "https://example.com/a/b");
+        assert_eq!(name, "bug.seed");
+        assert!(is_https);
+
+        let (host_parent, host_name, _) =
+            parse_seed_url_parent_and_name("https://example.com").expect("host-only https");
+        assert_eq!(host_parent, "https://example.com");
+        assert_eq!(host_name, "remote.seed");
+
+        assert!(
+            parse_seed_url_parent_and_name("http://attacker.example/bug.seed").is_err(),
+            "plaintext external http:// must be rejected"
+        );
+        assert!(
+            parse_seed_url_parent_and_name("http://127.0.0.1:18943/bug.seed").is_ok(),
+            "loopback http://127.0.0.1 is allowed for local testing"
+        );
+        let (_, dot_name, _) = parse_seed_url_parent_and_name("https://example.com/seeds/.")
+            .expect("dot basename should fallback safely");
+        assert_eq!(dot_name, "remote.seed");
+        assert!(!is_safe_single_filename("x[1-1000].cow.json"));
+        assert!(!is_safe_single_filename(".."));
+        assert!(!is_safe_single_filename("."));
+        assert!(is_safe_single_filename("bug.seed.cow.json"));
     }
 }
 

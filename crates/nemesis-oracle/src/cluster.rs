@@ -60,6 +60,14 @@ fn default_client_mem() -> u32 {
     128
 }
 
+fn default_server_vcpus() -> u8 {
+    1
+}
+
+fn is_default_server_vcpus(v: &u8) -> bool {
+    *v <= 1
+}
+
 fn default_op_timeout_ms() -> u64 {
     2_500
 }
@@ -81,6 +89,9 @@ pub struct ClusterTopologySpec {
     pub server_memory_mb: u32,
     #[serde(default = "default_client_mem")]
     pub client_memory_mb: u32,
+    /// Guest vCPU count per server node (`1..=4`, default `1`; unlocks multi-core KVM concurrency).
+    #[serde(default = "default_server_vcpus", skip_serializing_if = "is_default_server_vcpus")]
+    pub server_vcpus: u8,
 }
 
 impl Default for ClusterTopologySpec {
@@ -90,6 +101,7 @@ impl Default for ClusterTopologySpec {
             client_node: 10,
             server_memory_mb: 256,
             client_memory_mb: 128,
+            server_vcpus: 1,
         }
     }
 }
@@ -813,6 +825,11 @@ fn validate_topology(topo: &ClusterTopologySpec) -> Result<()> {
         !topo.server_nodes.is_empty(),
         "ClusterTopologySpec.server_nodes cannot be empty"
     );
+    anyhow::ensure!(
+        (1..=4).contains(&topo.server_vcpus),
+        "ClusterTopologySpec.server_vcpus must be in 1..=4 (got {})",
+        topo.server_vcpus
+    );
     let mut seen = BTreeSet::new();
     for &n in &topo.server_nodes {
         anyhow::ensure!(
@@ -968,6 +985,7 @@ async fn boot_server_node(
     accel: VmAccel,
     fs_type: FsType,
     memory_mb: u32,
+    vcpus: u8,
     require_mount_ok: bool,
 ) -> Result<LiveServerNode> {
     let dir = work_root.join(format!("n{node_id}-g{gen}"));
@@ -993,6 +1011,7 @@ async fn boot_server_node(
         .enable_qmp(&dir)
         .enable_props_stream(&dir);
     cfg.memory_mb = memory_mb;
+    cfg.vcpus = vcpus.clamp(1, 4);
     cfg.fs_type = fs_type.as_str().to_string();
     cfg.tools_disk = Some(tools_path);
     cfg.require_mount_ok = require_mount_ok;
@@ -1337,6 +1356,7 @@ pub async fn run_cluster_trial(
             cfg.accel,
             cfg.fs_type,
             cfg.topology.server_memory_mb,
+            cfg.topology.server_vcpus,
             true,
         ));
     }
@@ -1517,6 +1537,7 @@ pub async fn run_cluster_trial(
             cfg.accel,
             cfg.fs_type,
             cfg.topology.server_memory_mb,
+            cfg.topology.server_vcpus,
             &mut v05,
             &redactor,
         )
@@ -1599,6 +1620,7 @@ pub async fn run_cluster_trial(
             cfg.accel,
             cfg.fs_type,
             cfg.topology.server_memory_mb,
+            cfg.topology.server_vcpus,
             &mut v05,
             &redactor,
         )
@@ -2130,6 +2152,7 @@ async fn execute_cluster_fault_action(
     accel: VmAccel,
     fs_type: FsType,
     server_memory_mb: u32,
+    server_vcpus: u8,
     v05: &mut ClusterV05Counters,
     redactor: &Redactor,
 ) -> Result<()> {
@@ -2531,6 +2554,7 @@ async fn execute_cluster_fault_action(
                         accel,
                         fs_type,
                         server_memory_mb,
+                        server_vcpus,
                         false,
                     ));
                 }
@@ -2756,6 +2780,7 @@ pub async fn replay_cluster_seed(
                     accel,
                     seed.fs_type,
                     seed.topology.server_memory_mb,
+                    seed.topology.server_vcpus,
                     false,
                 ));
             }
