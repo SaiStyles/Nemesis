@@ -7,7 +7,7 @@ The prebuilt `nemesis-guest-core-*.tar.zst` archive redistributes unmodified
 upstream binaries extracted from pinned Alpine Linux v3.25.1 x86_64 packages
 (exact SHA-256 checksums and build steps are recorded in `scripts/build-guest.sh`):
 
-1. Linux kernel (`linux-virt 7.3.9-r0`, `vmlinuz-virt` and `.ko` modules)
+1. Linux kernel (`linux-virt 7.3.11-r0`, `vmlinuz-virt` and `.ko` modules)
    - License: GPL-2.0-only
    - Source: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
    - Alpine packaging: https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.25-stable/main/linux-virt

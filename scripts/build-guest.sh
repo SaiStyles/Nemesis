@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 100% Rootless, Hermetic, Byte-Reproducible, SHA-256 Pinned Guest Image Builder for Nemesis
 # Produces byte-identical artifacts across rebuilds and Linux distros:
-#   .nemesis-cache/guest/vmlinuz-virt        (Alpine Linux 7.3.9-0-virt kernel)
+#   .nemesis-cache/guest/vmlinuz-virt        (Alpine Linux 7.3.11-0-virt kernel)
 #   .nemesis-cache/guest/initramfs.cpio      (Normalized, reproducible Alpine 3.25.1 + 8 .ko + sqlite 3.54.1 + e2fsprogs + libstdc++/libgcc + static musl guest-agent)
 #   .nemesis-cache/guest/base-ext4-32m.img   (Deterministic 32 MiB ext4 built with pinned Alpine mke2fs 1.47.4, fixed timestamps/UUID/hash_seed)
 #   .nemesis-cache/guest/tools-duckdb.img    (Deterministic read-only ext4 disk with official upstream DuckDB v2.0.1 musl CLI, mounted at /mnt/tools via /dev/vdb)
@@ -20,7 +20,7 @@ ALPINE_BASE="https://dl-cdn.alpinelinux.org/alpine/v3.25"
 DUCKDB_URL="https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64-musl.tar.gz"
 DUCKDB_TAR="duckdb-cli-v2.0.1-linux-amd64-musl.tar.gz"
 DUCKDB_SHA256="a4b71ca703c143b1ee198a1d2d4c49778fc6660157098782acb94973a3ebcea1"
-KVER="7.3.9-0-virt"
+KVER="7.3.11-0-virt"
 
 # Fixed build-reproducibility epoch and ext4 seeds (guarantee identical SHA-256 across rebuilds & hosts)
 export SOURCE_DATE_EPOCH=1765929600
@@ -36,7 +36,7 @@ mkdir -p "$DL_DIR" "$OUT_DIR"
 # Pinned Alpine v3.25.1 artifacts + verified SHA-256 checksums
 ARTIFACTS=(
   "releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz|b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53"
-  "main/x86_64/linux-virt-7.3.9-r0.apk|e773b4a1143447d6df88c716e9e4cc54c96edba3c7eb622849bdb5d88dcc8310"
+  "main/x86_64/linux-virt-7.3.11-r0.apk|f74b08817b02fba8ec093c3c56f637b40bc6e059fc4543b404e67883f63654b6"
   "main/x86_64/sqlite-3.54.1-r1.apk|6f6d6fbb5ce1c86d2341937de4c87427afbc20b9c93bbed5e65372f4e9bad27b"
   "main/x86_64/readline-8.3.3-r1.apk|066658219a8e18f88abefff0dd71d44fabf30b65acb5ed28de03d56edc1d117a"
   "main/x86_64/libncursesw-6.6_p20261114-r0.apk|8b587a65d09ecbd5d83ad02bec88eaacf7c7420539bf4a8597b42c541216dceb"
@@ -121,7 +121,7 @@ extract_apk() {
     --exclude='.PKGINFO' --exclude='.SIGN.*' --exclude='.trigger'
 }
 
-extract_apk "$DL_DIR/linux-virt-7.3.9-r0.apk" "$CACHE_DIR/work-kernel"
+extract_apk "$DL_DIR/linux-virt-7.3.11-r0.apk" "$CACHE_DIR/work-kernel"
 cp "$CACHE_DIR/work-kernel/boot/vmlinuz-virt" "$OUT_DIR/vmlinuz-virt.tmp"
 mv "$OUT_DIR/vmlinuz-virt.tmp" "$OUT_DIR/vmlinuz-virt"
 
