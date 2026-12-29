@@ -259,6 +259,7 @@ pub enum ClusterFaultAction {
     },
     /// v0.5 Clock chaos: apply simultaneous asymmetric wall-clock offsets across cluster nodes.
     ClockSkew {
+        #[serde(deserialize_with = "de_u8_i64_map")]
         offsets_ms: BTreeMap<u8, i64>,
     },
     /// v0.5 CPU / process freeze-stall: pause `node` via guest cgroup v2 `cgroup.freeze` (`use_qmp = false`,
@@ -311,6 +312,63 @@ pub enum ClusterFaultAction {
 
 fn default_power_cut_flush_timeout_ms() -> u64 {
     5_000
+}
+
+fn de_u8_i64_map<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<u8, i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MapVisitor;
+    impl<'de> serde::de::Visitor<'de> for MapVisitor {
+        type Value = BTreeMap<u8, i64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of node IDs (u8 or decimal string) to i64 millisecond offsets")
+        }
+        fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum NodeKey {
+                Int(u8),
+                Str(String),
+            }
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = access.next_entry::<NodeKey, i64>()? {
+                let id = match k {
+                    NodeKey::Int(n) => n,
+                    NodeKey::Str(s) => {
+                        if s.is_empty()
+                            || !s.bytes().all(|b| b.is_ascii_digit())
+                            || (s.len() > 1 && s.starts_with('0'))
+                        {
+                            return Err(serde::de::Error::custom(format!(
+                                "invalid node ID key {s:?} (expected canonical decimal integer in 1..=254)"
+                            )));
+                        }
+                        s.parse::<u8>().map_err(|_| {
+                            serde::de::Error::custom(format!(
+                                "invalid node ID key {s:?} (expected 1..=254)"
+                            ))
+                        })?
+                    }
+                };
+                if !(1..=254).contains(&id) {
+                    return Err(serde::de::Error::custom(format!(
+                        "node ID {id} out of range (expected 1..=254)"
+                    )));
+                }
+                if out.insert(id, v).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate node ID key {id} in ClockSkew offsets_ms"
+                    )));
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(MapVisitor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +435,50 @@ pub struct ClusterSeed {
     pub recorded_history_file: Option<String>,
     #[serde(default, skip_serializing_if = "FsType::is_default")]
     pub fs_type: FsType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_sha256: Option<String>,
+}
+
+impl ClusterSeed {
+    pub fn compute_workload_sha256(&self) -> Result<String> {
+        let payload = serde_json::json!({
+            "topology": &self.topology,
+            "target_invariant": {
+                "name": &self.target.name,
+                "adapter": &self.target.adapter,
+                "server_config_json": &self.target.server_config_json,
+                "client_adapter": &self.target.client_adapter,
+                "cluster_settle_ms": self.target.cluster_settle_ms,
+                "run_pack_verify": self.target.run_pack_verify,
+            },
+            "workload": &self.workload,
+            "fault_schedule": &self.fault_schedule,
+            "accel": &self.accel,
+            "fs_type": &self.fs_type,
+            "base_disk_sha256": &self.base_disk_sha256,
+            "tools_sha256": &self.tools_sha256,
+            "expected_failure": &self.expected_failure,
+        });
+        let bytes = serde_json::to_vec(&payload)?;
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    }
+
+    pub fn verify_workload_integrity(&self) -> Result<()> {
+        if let Some(expected) = &self.workload_sha256 {
+            let actual = self.compute_workload_sha256()?;
+            anyhow::ensure!(
+                actual == *expected,
+                "WORKLOAD_HASH_MISMATCH: cluster_seed tampered (expected {expected}, got {actual})"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Sidecar holding exact post-crash `CowDiskPatch`es per server node (`cluster.seed.disks.json`).
@@ -2013,7 +2115,7 @@ pub async fn run_cluster_trial(
                 sanitized_target.server_config_json =
                     crate::redact::redact_json_string_secrets(&sanitized_target.server_config_json);
             }
-            let seed = ClusterSeed {
+            let mut seed = ClusterSeed {
                 schema_version: SCHEMA_VERSION,
                 kind: "cluster_seed".to_string(),
                 nemesis_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2029,7 +2131,9 @@ pub async fn run_cluster_trial(
                 exact_disks_patch_file: sidecar_name,
                 recorded_history_file: Some(hist_name),
                 fs_type: cfg.fs_type,
+                workload_sha256: None,
             };
+            seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
             std::fs::write(&seed_path, serde_json::to_string_pretty(&seed)?)?;
             saved_seed = Some(seed_path.display().to_string());
         }
@@ -2529,7 +2633,8 @@ async fn execute_cluster_fault_action(
             let mut futs = Vec::new();
             let mut ids = Vec::new();
             let mut allow_flags = Vec::new();
-            for &nid in nodes {
+            let unique_nodes: BTreeSet<u8> = nodes.iter().copied().collect();
+            for nid in unique_nodes {
                 if let Some(srv) = guard.servers.get_mut(&nid) {
                     if srv.vm.is_some() {
                         continue; // Already running.
@@ -2614,17 +2719,18 @@ pub async fn replay_cluster_seed(
         SCHEMA_VERSION
     );
     validate_topology(&seed.topology)?;
+    seed.verify_workload_integrity()?;
     let accel = accel_override.unwrap_or(seed.accel);
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let seed_dir = seed_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tools_path = ArtifactResolver::new(
+    let resolver = ArtifactResolver::new(
         cache_dir.map(Path::to_path_buf),
         Some(seed_dir.to_path_buf()),
-    )
-    .resolve_path(
+    );
+    let tools_path = resolver.resolve_path(
         &seed.target.tools_img,
         seed.tools_sha256.as_deref(),
         None,
@@ -2644,11 +2750,19 @@ pub async fn replay_cluster_seed(
         );
     }
     let effective_base_disk: Arc<BaseDisk> = match &seed.target.data_disk_img {
-        Some(p) => Arc::new(
-            BaseDisk::from_file(Path::new(p))
-                .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
-        ),
-        None => Arc::clone(base_disk),
+        Some(p) => {
+            let resolved = resolver.resolve_path(p, Some(&seed.base_disk_sha256), None);
+            Arc::new(
+                BaseDisk::from_file(&resolved)
+                    .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
+            )
+        }
+        None => Arc::new(crate::engine::select_base_disk_for_fs(
+            assets,
+            base_disk.as_ref(),
+            seed.fs_type,
+            Some(&seed.base_disk_sha256),
+        )?),
     };
     if !seed.base_disk_sha256.is_empty() && effective_base_disk.sha256() != seed.base_disk_sha256 {
         bail!(
@@ -2669,6 +2783,7 @@ pub async fn replay_cluster_seed(
             for attempt in 1..=max_tries {
                 let mut target = seed.target.clone();
                 target.tools_img = tools_path.display().to_string();
+                target.data_disk_img = None;
                 let cfg = ClusterTrialConfig {
                     topology: seed.topology.clone(),
                     target,
@@ -2680,7 +2795,7 @@ pub async fn replay_cluster_seed(
                     strict_properties: false,
                     out_dir: None,
                 };
-                let report = run_cluster_trial(assets, base_disk, &cfg).await?;
+                let report = run_cluster_trial(assets, &effective_base_disk, &cfg).await?;
                 if !report.passed && !report.violations.is_empty() {
                     let actual_kinds = report
                         .failure_signature
@@ -2879,6 +2994,207 @@ pub async fn replay_cluster_seed(
             })
         }
     }
+}
+
+/// Hash-locked `nemesis verify-fix` for legacy KV linearizability `cluster_seed`.
+pub async fn verify_fix_cluster_seed(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    seed_path: &Path,
+    cfg: &crate::verify_fix::VerifyFixConfig,
+    tools_img_override: Option<PathBuf>,
+) -> Result<crate::verify_fix::VerifyFixReport> {
+    let start = Instant::now();
+    let seed_sha256 = compute_file_sha256(seed_path)?;
+    if let Some(exp) = &cfg.expect_seed_sha256 {
+        anyhow::ensure!(
+            seed_sha256.eq_ignore_ascii_case(exp.trim()),
+            "SEED_SHA_MISMATCH: cluster_seed SHA-256 ({seed_sha256}) does not match --expect-seed-sha256 ({exp})"
+        );
+    }
+    let raw = std::fs::read_to_string(seed_path)
+        .with_context(|| format!("failed reading cluster seed {}", seed_path.display()))?;
+    let seed: ClusterSeed = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid cluster_seed JSON in {}", seed_path.display()))?;
+    anyhow::ensure!(
+        seed.kind == "cluster_seed",
+        "expected cluster_seed, got {:?}",
+        seed.kind
+    );
+    anyhow::ensure!(
+        (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version),
+        "unsupported cluster_seed schema_version {}",
+        seed.schema_version
+    );
+    validate_topology(&seed.topology)?;
+    seed.verify_workload_integrity()?;
+    anyhow::ensure!(
+        !cfg.allow_env_fix,
+        "--allow-env-fix is not supported for cluster_seed (rebuild the target tools_img instead)"
+    );
+
+    let accel = cfg.accel_override.unwrap_or(seed.accel);
+    anyhow::ensure!(
+        seed.accel.is_tcg() == accel.is_tcg(),
+        "ACCEL_PARITY_MISMATCH: cluster_seed was captured under {:?} and cannot be verified under {:?}",
+        seed.accel,
+        accel
+    );
+    anyhow::ensure!(
+        !(seed.topology.server_vcpus > 1 && accel == VmAccel::TcgIcount),
+        "ACCEL_PARITY_MISMATCH: multi-vCPU cluster_seed (vcpus={}) cannot be verified under single-vCPU TcgIcount",
+        seed.topology.server_vcpus
+    );
+
+    let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
+    let seed_dir = seed_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolver = ArtifactResolver::new(
+        cache_dir.map(Path::to_path_buf),
+        Some(seed_dir.to_path_buf()),
+    );
+    let candidate_tools = match &tools_img_override {
+        Some(p) => p.clone(),
+        None => resolver.resolve_path(&seed.target.tools_img, seed.tools_sha256.as_deref(), None),
+    };
+    if !candidate_tools.is_file() {
+        bail!(
+            "verify-fix cluster_seed references missing tools_img {}",
+            candidate_tools.display()
+        );
+    }
+    let candidate_sha = compute_file_sha256(&candidate_tools)?;
+    let artifact_changed = match (&seed.tools_sha256, &tools_img_override) {
+        (Some(orig), _) => orig != &candidate_sha,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+
+    let effective_base_disk: Arc<BaseDisk> = match &seed.target.data_disk_img {
+        Some(p) => {
+            let resolved = resolver.resolve_path(p, Some(&seed.base_disk_sha256), None);
+            Arc::new(
+                BaseDisk::from_file(&resolved)
+                    .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
+            )
+        }
+        None => Arc::new(crate::engine::select_base_disk_for_fs(
+            assets,
+            base_disk.as_ref(),
+            seed.fs_type,
+            Some(&seed.base_disk_sha256),
+        )?),
+    };
+    if !seed.base_disk_sha256.is_empty() && effective_base_disk.sha256() != seed.base_disk_sha256 {
+        bail!(
+            "base disk SHA-256 mismatch: cluster_seed expects {}, local disk is {}",
+            seed.base_disk_sha256,
+            effective_base_disk.sha256()
+        );
+    }
+
+    let mut target = seed.target.clone();
+    target.tools_img = candidate_tools.display().to_string();
+    target.data_disk_img = None;
+    let trial_cfg = ClusterTrialConfig {
+        topology: seed.topology.clone(),
+        target,
+        workload: seed.workload.clone(),
+        fault_schedule: seed.fault_schedule.clone(),
+        accel,
+        fs_type: seed.fs_type,
+        properties: PropertyConfig::default(),
+        strict_properties: false,
+        out_dir: None,
+    };
+
+    // Multi-attempt anti-flake loop for live distributed chaos (3 consecutive passes required).
+    let attempts = if accel.is_tcg() { 1 } else { 3 };
+    let mut last_report: Option<ClusterTrialReport> = None;
+    for _ in 0..attempts {
+        let rep = run_cluster_trial(assets, &effective_base_disk, &trial_cfg).await?;
+        let passed = rep.passed;
+        last_report = Some(rep);
+        if !passed {
+            break;
+        }
+    }
+    let report = last_report.expect("at least 1 verify-fix attempt");
+    let mut trial_verdict = report.trial_verdict.unwrap_or_else(|| {
+        let (tv, _) = TrialVerdict::finalize(
+            seed.target.name.clone(),
+            accel,
+            seed.fs_type,
+            start.elapsed().as_millis() as u64,
+            Some("verify_fix_cluster".to_string()),
+            report.violations.clone(),
+            None,
+            CoverageProof::default(),
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
+        tv
+    });
+
+    if trial_verdict.is_pass() && !artifact_changed {
+        let cov = trial_verdict.coverage.clone();
+        let (inc, _) = TrialVerdict::finalize(
+            seed.target.name.clone(),
+            accel,
+            seed.fs_type,
+            start.elapsed().as_millis() as u64,
+            Some("verify_fix_cluster".to_string()),
+            Vec::new(),
+            Some(
+                "candidate cluster tools_img is byte-identical to failing seed (refusing flaky PASS)"
+                    .to_string(),
+            ),
+            cov,
+            &CoverageRequirements::default(),
+            ArtifactPaths::default(),
+            None,
+        );
+        trial_verdict = inc;
+    }
+
+    let mut observed_kinds: Vec<ViolationKind> = report.violations.iter().map(|v| v.kind).collect();
+    observed_kinds.sort();
+    observed_kinds.dedup();
+    let original_kinds_match =
+        !observed_kinds.is_empty() && observed_kinds == seed.expected_failure.violation_kinds;
+    let fix_verified = trial_verdict.is_pass();
+
+    if let Some(out_dir) = &cfg.out_dir {
+        std::fs::create_dir_all(out_dir)?;
+        let redactor = Redactor::default();
+        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &trial_verdict, &redactor);
+        let _ = crate::verdict::write_check_md_atomic(
+            &out_dir.join("check.md"),
+            &trial_verdict,
+            &redactor,
+        );
+    }
+
+    Ok(crate::verify_fix::VerifyFixReport {
+        schema_version: SCHEMA_VERSION,
+        seed_kind: "cluster_seed".to_string(),
+        seed_sha256,
+        config_sha256: None,
+        candidate_artifact_sha256: Some(candidate_sha),
+        artifact_changed: Some(artifact_changed),
+        fix_verified,
+        original_kinds_match,
+        anchored_window_captured: 1,
+        anchored_window_evaluated: 1,
+        wall_ms: start.elapsed().as_millis() as u64,
+        expected_kinds: seed.expected_failure.violation_kinds,
+        observed_kinds,
+        violations: report.violations,
+        trial_verdict,
+    })
 }
 
 /// Zero-VM offline linearizability check on a saved `cluster-history.jsonl` (`<5ms`).

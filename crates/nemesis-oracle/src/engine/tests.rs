@@ -132,6 +132,8 @@ fn bug_seed_denies_unknown_fields_and_validates_invariants() {
         release_disk_before_crash: true,
         fs_type: FsType::Ext4,
         continue_after_fault: false,
+        clock_step_ms: None,
+        vm_pause_ms: None,
     };
     assert!(orphan_release.validate(&wl).is_err());
 

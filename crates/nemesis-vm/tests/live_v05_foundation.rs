@@ -65,6 +65,85 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
     assert!(ready.cgroup2_ready, "expected guest cgroup2_ready=true");
     assert!(ready.psi_enabled, "expected guest psi_enabled=true (psi=1)");
     assert!(ready.props_port_ready, "expected nemesis.props port ready");
+    assert!(ready.timens_supported, "expected guest timens_supported=true (CONFIG_TIME_NS=y)");
+    assert!(ready.ebpf_cov_ready, "expected guest ebpf_cov_ready=true (raw_syscalls/sys_exit eBPF)");
+
+    // 0a. Verify zero-recompile eBPF raw_syscalls/sys_exit captures real ENOENT (errno=2) from unmodified guest process!
+    let _ = root_vm.read_coverage(true).await.unwrap();
+    let _ = root_vm
+        .call(GuestRequest::Exec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat /nonexistent_ebpf_probe_file_xyz 2>/dev/null || true".into()],
+        })
+        .await
+        .unwrap();
+    let ebpf_cov = root_vm.read_coverage(true).await.unwrap();
+    assert!(
+        ebpf_cov.syscall_errnos.iter().any(|&(_, errno)| errno == 2),
+        "expected eBPF raw_syscalls/sys_exit to capture ENOENT (errno=2), got: {:?}",
+        ebpf_cov.syscall_errnos
+    );
+
+    // 0. Verify target-scoped CLONE_NEWTIME monotonic offset (+600s) + clean cgroup teardown (no EBUSY).
+    let base_mono_resp = root_vm
+        .call(GuestRequest::Exec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "awk '{print int($1)}' /proc/uptime".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    let base_uptime_s: i64 = match base_mono_resp {
+        GuestResponse::ExecResult { ok: true, stdout, .. } => stdout.trim().parse().unwrap(),
+        other => panic!("unexpected base uptime exec: {other:?}"),
+    };
+    let tn_svc = root_vm
+        .call(GuestRequest::ServiceStart {
+            name: Some("timens-test".into()),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "awk '{print int($1)}' /proc/uptime > /tmp/timens_uptime && exec sleep 30".into(),
+            ],
+            env: Default::default(),
+            ready_tcp: None,
+            ready_http_path: None,
+            ready_timeout_ms: 5_000,
+            monotonic_offset_ms: Some(600_000),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(tn_svc, GuestResponse::ServiceStarted { ok: true, .. }));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let tn_uptime_resp = root_vm
+        .call(GuestRequest::Exec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat /tmp/timens_uptime".into()],
+        })
+        .await
+        .unwrap();
+    let tn_uptime_s: i64 = match tn_uptime_resp {
+        GuestResponse::ExecResult { ok: true, stdout, .. } => stdout.trim().parse().unwrap(),
+        other => panic!("unexpected timens uptime read: {other:?}"),
+    };
+    assert!(
+        tn_uptime_s >= base_uptime_s + 595,
+        "expected CLONE_NEWTIME +600s offset in /proc/uptime (base={base_uptime_s}s, skewed={tn_uptime_s}s)"
+    );
+    let _ = root_vm.call(GuestRequest::ServiceStop).await.unwrap();
+    let cg_check = root_vm
+        .call(GuestRequest::Exec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "test ! -d /sys/fs/cgroup/target/timens-test".into()],
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(cg_check, GuestResponse::ExecResult { ok: true, .. }),
+        "expected /sys/fs/cgroup/target/timens-test removed cleanly after ServiceStop"
+    );
 
     // 1. Verify wall-clock jump (`clock_step` -30s).
     let clk = root_vm.clock_step(-30_000).await.unwrap();
@@ -104,6 +183,7 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
             ready_tcp: None,
             ready_http_path: None,
             ready_timeout_ms: 5_000,
+            monotonic_offset_ms: None,
         })
         .await
         .unwrap();
@@ -126,6 +206,11 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
 
     let mstats = root_vm.memory_stats(None).await.unwrap();
     assert!(mstats.current_bytes > 0, "expected non-zero target cgroup memory.current");
+    let jittered = root_vm
+        .process_jitter(Some("sleep-test".to_string()), 80, 42)
+        .await
+        .unwrap();
+    assert!(jittered >= 1, "expected process_jitter to perturb >=1 target TID");
     let _ = root_vm.call(GuestRequest::ServiceStop).await.unwrap();
 
     // 4. Write golden key to NBD disk, then freeze into Depth-1 VM RAM Snapshot!
@@ -176,6 +261,16 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
         fcfg.memory_mb = 256;
         let mut fvm = RunningVm::restore_from_snapshot(&snap, fcfg).await.unwrap();
         let restore_ms = fvm.boot_wall_ms();
+        let (bits_a, reseeded_a) = fvm.reseed_rng(vec![0xAA; 32]).await.unwrap();
+        assert_eq!(bits_a, 256);
+        assert!(reseeded_a);
+        let rng_a = fvm
+            .call(GuestRequest::Exec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "od -An -tx1 -N 16 /dev/urandom | tr -d ' \n'".into()],
+            })
+            .await
+            .unwrap();
         fvm.kv_put(KvSyncMode::FullFsync, "k_a", "val_a").await.unwrap();
         let r = fvm
             .call(GuestRequest::Exec {
@@ -187,7 +282,7 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
         let kv = fvm.kv_read_all().await.unwrap();
         fvm.shutdown_graceful().await.unwrap();
         fnbd.shutdown().await.unwrap();
-        (restore_ms, r, kv)
+        (restore_ms, r, kv, rng_a)
     };
 
     let fork_b = async {
@@ -207,6 +302,16 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
         fcfg.memory_mb = 256;
         let mut fvm = RunningVm::restore_from_snapshot(&snap, fcfg).await.unwrap();
         let restore_ms = fvm.boot_wall_ms();
+        let (bits_b, reseeded_b) = fvm.reseed_rng(vec![0xBB; 32]).await.unwrap();
+        assert_eq!(bits_b, 256);
+        assert!(reseeded_b);
+        let rng_b = fvm
+            .call(GuestRequest::Exec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "od -An -tx1 -N 16 /dev/urandom | tr -d ' \n'".into()],
+            })
+            .await
+            .unwrap();
         fvm.kv_put(KvSyncMode::FullFsync, "k_b", "val_b").await.unwrap();
         let r = fvm
             .call(GuestRequest::Exec {
@@ -218,11 +323,25 @@ async fn live_kvm_v05_cgroup2_props_clock_qmp_and_cow_multiverse_forks() {
         let kv = fvm.kv_read_all().await.unwrap();
         fvm.shutdown_graceful().await.unwrap();
         fnbd.shutdown().await.unwrap();
-        (restore_ms, r, kv)
+        (restore_ms, r, kv, rng_b)
     };
 
-    let ((ms_a, res_a, kv_a), (ms_b, res_b, kv_b)) = tokio::join!(fork_a, fork_b);
+    let ((ms_a, res_a, kv_a, rng_a), (ms_b, res_b, kv_b, rng_b)) = tokio::join!(fork_a, fork_b);
     eprintln!("[v0.5 live cow forks] fork_a={}ms fork_b={}ms", ms_a, ms_b);
+    let hex_a = match rng_a {
+        GuestResponse::ExecResult { ok: true, stdout, .. } => stdout,
+        other => panic!("unexpected fork A rng exec: {other:?}"),
+    };
+    let hex_b = match rng_b {
+        GuestResponse::ExecResult { ok: true, stdout, .. } => stdout,
+        other => panic!("unexpected fork B rng exec: {other:?}"),
+    };
+    assert_eq!(hex_a.len(), 32);
+    assert_eq!(hex_b.len(), 32);
+    assert_ne!(
+        hex_a, hex_b,
+        "CoW sibling forks MUST produce distinct /dev/urandom output after ReseedRng"
+    );
 
     match res_a {
         GuestResponse::ExecResult { ok: true, stdout, .. } => assert_eq!(stdout, "goldenA"),

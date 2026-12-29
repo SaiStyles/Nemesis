@@ -856,6 +856,12 @@ mod tests {
                     flags,
                     vfs_all_zero: vfs_zero,
                 }],
+                content_sha256: None,
+                page_hashes: Vec::new(),
+                all_zero: false,
+                hash_skipped: false,
+                read_error: None,
+                extents_truncated: false,
             }]
         };
         let mut nonzero_sec = [0u8; 512];

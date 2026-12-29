@@ -67,8 +67,13 @@ impl ManagedService {
         ready_tcp: Option<&str>,
         ready_http_path: Option<&str>,
         ready_timeout: Duration,
+        monotonic_offset_ms: Option<i64>,
     ) -> Result<(Self, u32, String), String> {
         let bin = resolve_service_program(program)?;
+        let active_timens = monotonic_offset_ms.filter(|&m| m != 0);
+        if let Some(offset_ms) = active_timens {
+            crate::validate_monotonic_offset_ms(offset_ms)?;
+        }
         static SVC_SEQ: AtomicUsize = AtomicUsize::new(1);
         let seq = SVC_SEQ.fetch_add(1, Ordering::Relaxed);
         let stderr_log = PathBuf::from(format!("/tmp/nemesis-svc-{seq}.log"));
@@ -78,9 +83,34 @@ impl ManagedService {
             .try_clone()
             .map_err(|e| format!("failed to clone service log fd: {e}"))?;
 
-        let mut cmd = Command::new(&bin);
-        cmd.args(args)
-            .env("NEMESIS_DATA", data_dir)
+        let cg_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("svc-{seq}"));
+        let cgroup_dir = crate::cgroup::ensure_target_cgroup(&cg_name).ok();
+
+        let mut cmd = if let Some(offset_ms) = active_timens {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("failed resolving guest-agent current_exe for timens: {e}"))?;
+            let cg_arg = cgroup_dir
+                .as_ref()
+                .map(|d| d.join("cgroup.procs").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "-".to_string());
+            let mut c = Command::new(exe);
+            c.arg("--timens-exec")
+                .arg(offset_ms.to_string())
+                .arg(cg_arg)
+                .arg("--")
+                .arg(&bin)
+                .args(args);
+            c
+        } else {
+            let mut c = Command::new(&bin);
+            c.args(args);
+            c
+        };
+        cmd.env("NEMESIS_DATA", data_dir)
             .env("NEMESIS_TOOLS", "/mnt/tools")
             .env("NEMESIS_ASSERTIONS_FILE", crate::props::PROPS_FILE_PATH)
             .env("NEMESIS_COV_SHM", crate::coverage::COV_SHM_PATH)
@@ -98,14 +128,14 @@ impl ManagedService {
             cmd.env(k, v);
         }
 
-        let cg_name = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("svc-{seq}"));
-        let cgroup_dir = crate::cgroup::ensure_target_cgroup(&cg_name).ok();
-
-        let mut child = match spawn_in_new_pgroup_in_cgroup(&mut cmd, cgroup_dir.as_deref()) {
+        // When using `--timens-exec`, keep the tiny helper in `/sys/fs/cgroup/agent/` (-1000)
+        // and let ONLY its forked target enter `cgroup_dir` (0).
+        let spawn_res = if active_timens.is_some() {
+            spawn_in_new_pgroup(&mut cmd)
+        } else {
+            spawn_in_new_pgroup_in_cgroup(&mut cmd, cgroup_dir.as_deref())
+        };
+        let mut child = match spawn_res {
             Ok(c) => c,
             Err(e) => {
                 if let Some(cg) = &cgroup_dir {
@@ -165,6 +195,10 @@ impl ManagedService {
                 }
                 if Instant::now() >= deadline {
                     let _ = kill_pgroup_and_reap(&mut child);
+                    if let Some(cg) = &cgroup_dir {
+                        crate::cgroup::kill_and_drain_target_cgroup(cg, Duration::from_millis(500));
+                        crate::cgroup::remove_target_cgroup(cg);
+                    }
                     let tail = read_log_tail(&stderr_log);
                     let _ = std::fs::remove_file(&stderr_log);
                     return Err(format!(
@@ -179,6 +213,10 @@ impl ManagedService {
             thread::sleep(Duration::from_millis(50));
             if let Ok(Some(status)) = child.try_wait() {
                 let _ = kill_pgroup_and_reap(&mut child);
+                if let Some(cg) = &cgroup_dir {
+                    crate::cgroup::kill_and_drain_target_cgroup(cg, Duration::from_millis(500));
+                    crate::cgroup::remove_target_cgroup(cg);
+                }
                 let tail = read_log_tail(&stderr_log);
                 let _ = std::fs::remove_file(&stderr_log);
                 return Err(format!(
@@ -215,6 +253,7 @@ impl ManagedService {
         }
         let _ = reap_with_deadline(&mut self.child, Duration::from_millis(800));
         if let Some(cg) = self.cgroup_dir.take() {
+            crate::cgroup::kill_and_drain_target_cgroup(&cg, Duration::from_millis(500));
             crate::cgroup::remove_target_cgroup(&cg);
         }
         let _ = std::fs::remove_file(&self.stderr_log);
@@ -455,13 +494,24 @@ pub(crate) fn single_http_request(
     req_buf.push_str("\r\n");
     req_buf.push_str(body);
 
+    let mut write_err: Option<(bool, String)> = None;
     if let Err(e) = stream.write_all(req_buf.as_bytes()).and_then(|()| stream.flush()) {
-        return SingleHttpResult {
-            status: None,
-            body: String::new(),
-            timed_out: is_timeout_err(&e),
-            error: Some(format!("HTTP write failed: {e}")),
-        };
+        // RFC 9110 §9.6 / RFC 9112 §9.6: servers checking `If-Match` / `Content-Length` on large
+        // (64–256 KiB) PUT bodies may reply early with `412`/`413`/`400` and close the socket,
+        // triggering `BrokenPipe`/`ConnectionReset` mid-write. Still drain any buffered response!
+        if matches!(
+            e.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        ) {
+            write_err = Some((false, format!("HTTP write failed: {e}")));
+        } else {
+            return SingleHttpResult {
+                status: None,
+                body: String::new(),
+                timed_out: is_timeout_err(&e),
+                error: Some(format!("HTTP write failed: {e}")),
+            };
+        }
     }
 
     // Read headers + body with strict deadline, overflow-checked lengths, and byte cap.
@@ -571,22 +621,40 @@ pub(crate) fn single_http_request(
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
+                // If the server already sent headers + full/closed response before RST, parse it;
+                // otherwise report the original write error (if any) or this read error.
+                if header_end.is_some()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                    )
+                {
+                    break;
+                }
+                let (timed_out, msg) = write_err
+                    .unwrap_or_else(|| (is_timeout_err(&e), format!("HTTP read failed: {e}")));
                 return SingleHttpResult {
                     status: None,
                     body: String::new(),
-                    timed_out: is_timeout_err(&e),
-                    error: Some(format!("HTTP read failed: {e}")),
+                    timed_out,
+                    error: Some(msg),
                 };
             }
         }
     }
 
     let Some(hend) = header_end else {
+        let (timed_out, msg) = write_err.unwrap_or_else(|| {
+            (
+                false,
+                "HTTP connection closed before headers completed".to_string(),
+            )
+        });
         return SingleHttpResult {
             status: None,
             body: String::new(),
-            timed_out: false,
-            error: Some("HTTP connection closed before headers completed".to_string()),
+            timed_out,
+            error: Some(msg),
         };
     };
 
@@ -746,7 +814,7 @@ pub fn execute_http_op(op_json: &str, timeout: Duration) -> GuestResponse {
         }
     };
     let conc = req.concurrent.clamp(1, 4);
-    let results: Vec<SingleHttpResult> = if conc == 1 {
+    let mut results: Vec<SingleHttpResult> = if conc == 1 {
         vec![single_http_request(
             &req.method,
             &req.url,
@@ -777,6 +845,19 @@ pub fn execute_http_op(op_json: &str, timeout: Duration) -> GuestResponse {
                 .collect()
         })
     };
+
+    // Cap per-attempt serialized response body relative to concurrency so `primary + attempts`
+    // can never exceed `MAX_RPC_LINE_BYTES` (16 MiB) even after double JSON escaping.
+    let per_attempt_cap = (3 * 1024 * 1024) / (conc + 1);
+    for r in &mut results {
+        if r.body.len() > per_attempt_cap {
+            let mut end = per_attempt_cap;
+            while end > 0 && !r.body.is_char_boundary(end) {
+                end -= 1;
+            }
+            r.body.truncate(end);
+        }
+    }
 
     let any_ok = results.iter().any(|r| r.status.is_some() && r.error.is_none());
     let all_timed_out = results.iter().all(|r| r.timed_out);

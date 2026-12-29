@@ -397,6 +397,8 @@ pub async fn run_campaign(
             release_disk_before_crash: false,
             fs_type: cfg.fs_type,
             continue_after_fault: false,
+            clock_step_ms: None,
+            vm_pause_ms: None,
         };
 
         let trial = run_trial(assets, base_disk, cfg.target.clone(), workload.clone(), crash).await?;
@@ -513,6 +515,8 @@ pub async fn run_campaign(
                             release_disk_before_crash: false,
                             fs_type: cfg.fs_type,
                             continue_after_fault: false,
+                            clock_step_ms: None,
+                            vm_pause_ms: None,
                         };
                         let branch_art = TrialArtifacts::assemble_from_outcome(
                             cfg.target.clone(),

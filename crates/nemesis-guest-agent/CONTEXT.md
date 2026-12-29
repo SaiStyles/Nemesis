@@ -1,10 +1,10 @@
 # nemesis-guest-agent — Context Contract (ICM)
 
 ## Purpose
-Minimal static `x86_64-unknown-linux-musl` guest control daemon (launched by PID-1 `/init`) running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over framed `nemesis-protocol` v10 NDJSON on the `nemesis.ctl` `virtio-serial` port.
+Minimal static `x86_64-unknown-linux-musl` guest control daemon (launched by PID-1 `/init`) running inside the QEMU `microvm` guest, controlled by `nemesis-vm` over framed `nemesis-protocol` v14 NDJSON on the `nemesis.ctl` `virtio-serial` port.
 
 ## Owned Interfaces
-- Implements `nemesis-protocol` v10 (`ReadyInfo` with `tools_mounted`, `data2_mounted`, `data2_mount_err`, `data2_write_cache`, `node_id`, `container_disks`, `--fs-type ext4|xfs`, `--block-name`, `--block-name2`, `--data2-mount-failed`, `--container-disks`, `--rpc-timeout-ms`).
+- Implements `nemesis-protocol` v14 (`ReadyInfo` with `tools_mounted`, `data2_mounted`, `data2_mount_err`, `data2_write_cache`, `node_id`, `container_disks`, `cgroup2_ready`, `props_port_ready`, `psi_enabled`; `CLONE_NEWTIME` monotonic offsets, `ReseedRng` via `RNDADDENTROPY`/`RNDRESEEDCRNG`, read-only eBPF `raw_syscalls/sys_exit` coverage, `ThreadJitter` `SCHED_IDLE`, and `FiemapScan.include_hashes` `pread(2)` SHA-256 + 4 KiB page hashing).
 - **Causal `OpMarker` + `MarkerFence`:** Handles `GuestRequest::OpMarker` with read-only inflight block-queue quiescing (polls BOTH reads and writes == 0 in `/sys/block/<dev>/inflight`, failing closed on sysfs error, never calling global `sync(2)`).
 - **Read-Only `FiemapScan` (`FS_IOC_FIEMAP`):** Handles `GuestRequest::FiemapScan` under `/mnt/data` using `openat(O_DIRECTORY|O_NOFOLLOW|O_NOATIME)` + `fdopendir`/`readdir` + `fm_flags = 0` (zero `FIEMAP_FLAG_SYNC` mutation, zero directory atime dirtying, symlink-safe) and read-only `pread(2)` VFS zero checks.
 - **Generalized `FsHealth` (ext4 + XFS) & Magic-Based `fsck`:** Handles `GuestRequest::FsHealth` via `/proc/mounts` + `/sys/fs/ext4/<dev>/errors_count` for ext4 and `XFS_IOC_FSCOUNTS` + case-insensitive `classify_xfs_klog` (`SYS_syslog(3)` with printk `<pri>[ts]` timestamp stripping) for XFS; dispatches read-only `e2fsck -f -n` (ext4) vs `xfs_repair -n` (XFS) by superblock magic after `O_EXCL` ownership check.

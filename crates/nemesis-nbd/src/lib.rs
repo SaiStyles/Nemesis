@@ -9,7 +9,7 @@ pub use crash::{
 };
 pub use server::{
     NbdErrKind, NbdFaultAction, NbdFaultCmd, NbdFaultMatcher, NbdFaultRule, NbdFaultSchedule,
-    NbdServerHandle, NbdServerOptions,
+    NbdServerHandle, NbdServerOptions, NbdTraceSeqReader,
 };
 pub use store::{
     BaseDisk, BlockStore, DurableSector, DurableSnapshot, LiveBlockState, NbdEventKind,

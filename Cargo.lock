@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -365,17 +365,18 @@ dependencies = [
 
 [[package]]
 name = "nemesis-guest-agent"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "libc",
  "nemesis-protocol",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "nemesis-nbd"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -390,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis-net"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -402,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis-oci"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -415,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis-oracle"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -435,14 +436,14 @@ dependencies = [
 
 [[package]]
 name = "nemesis-protocol"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nemesis-search"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "nemesis-nbd",
  "serde",
@@ -450,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis-vm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",

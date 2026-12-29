@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,37 @@ pub fn ensure_target_cgroup(name: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(&path)
         .map_err(|e| format!("failed creating target cgroup {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Atomically kill every remaining process inside `cgroup_dir` (`cgroup.kill` on Linux >= 5.14)
+/// and wait up to `timeout` for `cgroup.procs` to drain empty so subsequent `rmdir` and `umount`
+/// never race `EBUSY`.
+pub fn kill_and_drain_target_cgroup(cgroup_dir: &Path, timeout: Duration) {
+    let kill_file = cgroup_dir.join("cgroup.kill");
+    let _ = fs::write(&kill_file, b"1\n");
+    let procs_file = cgroup_dir.join("cgroup.procs");
+    let deadline = Instant::now() + timeout;
+    loop {
+        match fs::read_to_string(&procs_file) {
+            Ok(s) if s.trim().is_empty() => break,
+            Ok(s) => {
+                for line in s.lines() {
+                    if let Ok(pid) = line.trim().parse::<libc::pid_t>() {
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Move `pid` into `cgroup_dir/cgroup.procs`.
@@ -436,13 +467,15 @@ pub fn handle_memory_limit(
     collect_memory_stats(&dirs, last_high, last_max)
 }
 
-/// Unfreeze and clear CPU/memory limits on a single cgroup (called before `SIGTERM` in `stop_graceful`).
+/// Unfreeze and clear CPU/memory limits and any active `SCHED_IDLE` jitter on a single cgroup
+/// (called before `SIGTERM` in `stop_graceful`).
 pub fn reset_cgroup(dir: &Path) {
     let key = dir.to_string_lossy().into_owned();
     {
         let mut map = ACTIVE_FREEZE_GENS.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(&key);
     }
+    restore_jitter_for_cgroup(&key);
     let _ = write_cgroup_file(dir, "cgroup.freeze", "0");
     let _ = write_cgroup_file(dir, "cpu.max", "max 100000");
     let _ = write_cgroup_file(dir, "memory.high", "max");
@@ -452,6 +485,7 @@ pub fn reset_cgroup(dir: &Path) {
 
 /// Unfreeze and reset all target cgroups under `/sys/fs/cgroup/target`.
 pub fn reset_all_targets() {
+    restore_all_jitter();
     if let Ok(dirs) = resolve_target_cgroups(None) {
         for dir in &dirs {
             reset_cgroup(dir);
@@ -463,4 +497,353 @@ pub fn reset_all_targets() {
 pub fn remove_target_cgroup(dir: &Path) {
     reset_cgroup(dir);
     let _ = fs::remove_dir(dir);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelSchedParam {
+    sched_priority: libc::c_int,
+}
+
+#[derive(Clone)]
+struct JitterEntry {
+    cgroup_key: String,
+    starttime: u64,
+    orig_policy: libc::c_int,
+    orig_prio: libc::c_int,
+    deadline: Instant,
+}
+
+struct JitterState {
+    entries: BTreeMap<libc::pid_t, JitterEntry>,
+    worker_started: bool,
+}
+
+struct JitterController {
+    mu: Mutex<JitterState>,
+    cv: Condvar,
+}
+
+static JITTER_CTRL: OnceLock<JitterController> = OnceLock::new();
+
+fn jitter_ctrl() -> &'static JitterController {
+    JITTER_CTRL.get_or_init(|| JitterController {
+        mu: Mutex::new(JitterState {
+            entries: BTreeMap::new(),
+            worker_started: false,
+        }),
+        cv: Condvar::new(),
+    })
+}
+
+/// Read Linux `/proc/{tid}/stat` field 22 (`starttime`) for PID/TID recycling protection.
+fn read_tid_starttime(tid: libc::pid_t) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    // Field 3 (`state`) is index 0 after `) `, so field 22 (`starttime`) is index 19.
+    raw[rparen + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+}
+
+/// Verify `tid` still lives inside `/sys/fs/cgroup/target/...` (never `/sys/fs/cgroup/agent`).
+fn tid_in_target_cgroup(tid: libc::pid_t, expected_cgroup_suffix: Option<&str>) -> bool {
+    let Ok(raw) = fs::read_to_string(format!("/proc/{tid}/cgroup")) else {
+        return false;
+    };
+    for line in raw.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            let p = path.trim();
+            if p.starts_with("/target/") {
+                if let Some(want) = expected_cgroup_suffix {
+                    return p == want;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cgroup_dir_to_proc_suffix(cgroup_key: &str) -> Option<&str> {
+    cgroup_key.strip_prefix("/sys/fs/cgroup")
+}
+
+fn restore_single_tid(tid: libc::pid_t, entry: &JitterEntry) {
+    // Re-verify TID identity (starttime + target cgroup) so a recycled PID/agent thread
+    // is NEVER touched!
+    if read_tid_starttime(tid) != Some(entry.starttime) {
+        return;
+    }
+    if !tid_in_target_cgroup(tid, cgroup_dir_to_proc_suffix(&entry.cgroup_key)) {
+        return;
+    }
+    let param = KernelSchedParam {
+        sched_priority: entry.orig_prio,
+    };
+    unsafe {
+        let _ = libc::syscall(
+            libc::SYS_sched_setscheduler,
+            tid as libc::c_long,
+            entry.orig_policy as libc::c_long,
+            &param as *const KernelSchedParam,
+        );
+    }
+}
+
+fn restore_jitter_for_cgroup(cgroup_key: &str) {
+    let Some(ctrl) = JITTER_CTRL.get() else {
+        return;
+    };
+    let to_restore: Vec<(libc::pid_t, JitterEntry)> = {
+        let mut st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+        let tids: Vec<libc::pid_t> = st
+            .entries
+            .iter()
+            .filter(|(_, e)| e.cgroup_key == cgroup_key)
+            .map(|(&tid, _)| tid)
+            .collect();
+        tids.into_iter()
+            .filter_map(|t| st.entries.remove(&t).map(|e| (t, e)))
+            .collect()
+    };
+    for (tid, entry) in to_restore {
+        restore_single_tid(tid, &entry);
+    }
+}
+
+fn restore_all_jitter() {
+    let Some(ctrl) = JITTER_CTRL.get() else {
+        return;
+    };
+    let to_restore: Vec<(libc::pid_t, JitterEntry)> = {
+        let mut st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+        let drained: Vec<_> = st.entries.iter().map(|(&k, v)| (k, v.clone())).collect();
+        st.entries.clear();
+        drained
+    };
+    for (tid, entry) in to_restore {
+        restore_single_tid(tid, &entry);
+    }
+}
+
+fn ensure_jitter_watchdog_started(ctrl: &'static JitterController) -> Result<(), String> {
+    let mut st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+    if st.worker_started {
+        return Ok(());
+    }
+    thread::Builder::new()
+        .name("sched-jitter-wd".to_string())
+        .spawn(move || loop {
+            let mut expired: Vec<(libc::pid_t, JitterEntry)> = Vec::new();
+            {
+                let mut st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    let now = Instant::now();
+                    let next_deadline = st.entries.values().map(|e| e.deadline).min();
+                    match next_deadline {
+                        None => {
+                            st = ctrl.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        Some(dl) if dl <= now => {
+                            let due: Vec<libc::pid_t> = st
+                                .entries
+                                .iter()
+                                .filter(|(_, e)| e.deadline <= now)
+                                .map(|(&t, _)| t)
+                                .collect();
+                            for t in due {
+                                if let Some(e) = st.entries.remove(&t) {
+                                    expired.push((t, e));
+                                }
+                            }
+                            break;
+                        }
+                        Some(dl) => {
+                            let wait_dur = dl.saturating_duration_since(now);
+                            let (new_st, _) = ctrl
+                                .cv
+                                .wait_timeout(st, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            st = new_st;
+                        }
+                    }
+                }
+            }
+            for (tid, entry) in expired {
+                restore_single_tid(tid, &entry);
+            }
+        })
+        .map_err(|e| format!("failed spawning sched-jitter watchdog thread: {e}"))?;
+    st.worker_started = true;
+    Ok(())
+}
+
+/// Temporarily demote a deterministic subset of target cgroup thread IDs to `SCHED_IDLE`
+/// for `duration_ms` (clamped to `50..=5000ms`), tracked by a single Condvar-backed watchdog
+/// with `/proc/{tid}/stat` `starttime` + cgroup recycling protection and original policy restore.
+pub fn handle_process_jitter(target: Option<&str>, duration_ms: u64, seed: u64) -> GuestResponse {
+    let dirs = match resolve_target_cgroups(target) {
+        Ok(d) => d,
+        Err(error) => return GuestResponse::Error { ok: false, error },
+    };
+    let my_pid = unsafe { libc::getpid() };
+    let mut app_tids: Vec<(libc::pid_t, String)> = Vec::new();
+    let mut fallback_tids: Vec<(libc::pid_t, String)> = Vec::new();
+    for dir in &dirs {
+        let dir_key = dir.to_string_lossy().into_owned();
+        let Ok(procs) = fs::read_to_string(dir.join("cgroup.procs")) else {
+            continue;
+        };
+        for line in procs.lines() {
+            let Ok(pid) = line.trim().parse::<libc::pid_t>() else {
+                continue;
+            };
+            if pid <= 1 || pid == my_pid {
+                continue;
+            }
+            let is_mini_init = fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                == Some(-500);
+            let task_dir = format!("/proc/{pid}/task");
+            let Ok(entries) = fs::read_dir(&task_dir) else {
+                // Process already exited; never push dead/recyclable PIDs.
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Some(tid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<libc::pid_t>().ok())
+                {
+                    if tid > 1 && tid != my_pid {
+                        if is_mini_init {
+                            fallback_tids.push((tid, dir_key.clone()));
+                        } else {
+                            app_tids.push((tid, dir_key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut all_tids = if !app_tids.is_empty() {
+        app_tids
+    } else {
+        fallback_tids
+    };
+    all_tids.sort_by_key(|(tid, _)| *tid);
+    all_tids.dedup_by_key(|(tid, _)| *tid);
+    if all_tids.is_empty() {
+        return GuestResponse::ProcessJitterResult {
+            ok: true,
+            tids_perturbed: 0,
+        };
+    }
+
+    let ctrl = jitter_ctrl();
+    if let Err(error) = ensure_jitter_watchdog_started(ctrl) {
+        return GuestResponse::Error { ok: false, error };
+    }
+
+    // Deterministic xorshift64 selection: perturb ~half of TIDs (at least 1, capped at 16).
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    if state == 0 {
+        state = 1;
+    }
+    let want = (all_tids.len().div_ceil(2)).clamp(1, 16);
+    let mut selected: Vec<(libc::pid_t, String)> = Vec::with_capacity(want);
+    for _ in 0..want {
+        if all_tids.is_empty() {
+            break;
+        }
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let idx = (state as usize) % all_tids.len();
+        selected.push(all_tids.swap_remove(idx));
+    }
+
+    let cap_ms = duration_ms.clamp(50, 5_000);
+    let deadline = Instant::now() + Duration::from_millis(cap_ms);
+    let idle_param = KernelSchedParam { sched_priority: 0 };
+    let mut newly_tracked: Vec<(libc::pid_t, JitterEntry)> = Vec::with_capacity(selected.len());
+
+    // Capture existing original policies if a TID is already under an overlapping jitter window.
+    let existing_orig: BTreeMap<libc::pid_t, (u64, libc::c_int, libc::c_int)> = {
+        let st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+        st.entries
+            .iter()
+            .map(|(&t, e)| (t, (e.starttime, e.orig_policy, e.orig_prio)))
+            .collect()
+    };
+
+    for (tid, cgroup_key) in selected {
+        let Some(starttime) = read_tid_starttime(tid) else {
+            continue;
+        };
+        if !tid_in_target_cgroup(tid, cgroup_dir_to_proc_suffix(&cgroup_key)) {
+            continue;
+        }
+        let (orig_policy, orig_prio) = match existing_orig.get(&tid) {
+            Some(&(st_prev, pol, prio)) if st_prev == starttime => (pol, prio),
+            _ => {
+                let pol = unsafe {
+                    libc::syscall(libc::SYS_sched_getscheduler, tid as libc::c_long) as libc::c_int
+                };
+                if pol < 0 {
+                    continue;
+                }
+                let mut cur_param = KernelSchedParam { sched_priority: 0 };
+                let gp = unsafe {
+                    libc::syscall(
+                        libc::SYS_sched_getparam,
+                        tid as libc::c_long,
+                        &mut cur_param as *mut KernelSchedParam,
+                    )
+                };
+                if gp != 0 {
+                    continue;
+                }
+                (pol, cur_param.sched_priority)
+            }
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_setscheduler,
+                tid as libc::c_long,
+                libc::SCHED_IDLE as libc::c_long,
+                &idle_param as *const KernelSchedParam,
+            )
+        };
+        if rc == 0 {
+            newly_tracked.push((
+                tid,
+                JitterEntry {
+                    cgroup_key,
+                    starttime,
+                    orig_policy,
+                    orig_prio,
+                    deadline,
+                },
+            ));
+        }
+    }
+
+    let count = newly_tracked.len();
+    if count > 0 {
+        let mut st = ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
+        for (tid, entry) in newly_tracked {
+            st.entries.insert(tid, entry);
+        }
+        ctrl.cv.notify_all();
+    }
+
+    GuestResponse::ProcessJitterResult {
+        ok: true,
+        tids_perturbed: count,
+    }
 }

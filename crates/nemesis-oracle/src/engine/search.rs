@@ -154,6 +154,8 @@ pub async fn run_guided_search(
             release_disk_before_crash: false,
             fs_type: cfg.fs_type,
             continue_after_fault: cfg.continue_after_fault,
+            clock_step_ms: None,
+            vm_pause_ms: None,
         },
         base_disk_sha256: base_disk.sha256().to_string(),
     });
@@ -988,6 +990,8 @@ pub async fn run_guided_search(
                             release_disk_before_crash: false,
                             fs_type: cfg.fs_type,
                             continue_after_fault: false,
+                            clock_step_ms: None,
+                            vm_pause_ms: None,
                         };
                         let cut_trace = truncate_trace_at_seq(&base_trace, cut.trace_seq_cut);
                         let art = TrialArtifacts::assemble_from_outcome(
@@ -1048,6 +1052,8 @@ pub async fn run_guided_search(
                     release_disk_before_crash: false,
                     fs_type: cfg.fs_type,
                     continue_after_fault: cfg.continue_after_fault,
+                    clock_step_ms: None,
+                    vm_pause_ms: None,
                 };
                 let trial = match run_trial(
                     assets,
@@ -1145,6 +1151,8 @@ pub async fn run_guided_search(
                     release_disk_before_crash: *release_before_crash,
                     fs_type: cfg.fs_type,
                     continue_after_fault: cfg.continue_after_fault,
+                    clock_step_ms: None,
+                    vm_pause_ms: None,
                 };
                 let trial = match run_trial(
                     assets,

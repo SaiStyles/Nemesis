@@ -42,7 +42,7 @@ pub async fn run_trial(
     // 2. Boot microVM (cancellable if freeze_before_flush fires during mount;
     //    if live fault_schedule is active, allow mount error ONLY if an NBD fault actually fired!)
     let require_clean_mount = crash.fault_schedule.is_none();
-    let cfg = make_vm_config(
+    let mut cfg = make_vm_config(
         assets,
         &target,
         nbd_sock,
@@ -51,6 +51,9 @@ pub async fn run_trial(
         crash.fs_type,
         require_clean_mount,
     );
+    if crash.vm_pause_ms.is_some() {
+        cfg = cfg.enable_qmp(tmp.path());
+    }
     let boot_start = Instant::now();
     let mut vm_opt = RunningVm::boot_cancellable(cfg, nbd.wait_until_frozen()).await?;
     let boot1_ms = boot_start.elapsed().as_millis() as u64;
@@ -283,10 +286,38 @@ pub async fn run_trial(
         }
 
         if !fault_aborted {
+            let chaos_op = (cut_at / 2).max(1);
             for (idx_zero, (k, v)) in ops.iter().enumerate() {
                 let op_idx = (idx_zero as u64) + 1;
                 if op_idx > cut_at || nbd.is_frozen() {
                     break;
+                }
+                if op_idx == chaos_op {
+                    if let Some(delta_ms) = crash.clock_step_ms {
+                        let clk_res = tokio::select! {
+                            biased;
+                            _ = nbd.wait_until_frozen() => None,
+                            r = vm.clock_step(delta_ms) => Some(r),
+                        };
+                        if let Some(Err(e)) = clk_res {
+                            if !nbd.is_frozen() {
+                                let _ = vm.kill_hard().await;
+                                let _ = nbd.shutdown().await;
+                                return Err(e).context("Boot-1 clock_step failed");
+                            }
+                        }
+                        if nbd.is_frozen() {
+                            break;
+                        }
+                    }
+                    if let Some(pause_ms) = crash.vm_pause_ms.filter(|&m| m > 0) {
+                        let dur = pause_ms.min(3_000);
+                        if !nbd.is_frozen() {
+                            vm.qmp_stop().await.context("Boot-1 qmp_stop failed")?;
+                            tokio::time::sleep(std::time::Duration::from_millis(dur)).await;
+                            vm.qmp_cont().await.context("Boot-1 qmp_cont failed")?;
+                        }
+                    }
                 }
                 emit_op_marker(
                     &mut vm,

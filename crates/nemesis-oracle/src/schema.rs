@@ -387,6 +387,12 @@ pub struct CrashSpec {
     /// (treating the failed op as ambiguous instead of aborting the trial immediately).
     #[serde(default, skip_serializing_if = "is_false")]
     pub continue_after_fault: bool,
+    /// Optional guest `CLOCK_REALTIME` step (ms) injected mid-workload during Boot-1 (v0.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_step_ms: Option<i64>,
+    /// Optional hypervisor QMP stop/cont VM pause duration (ms) mid-workload during Boot-1 (v0.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_pause_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

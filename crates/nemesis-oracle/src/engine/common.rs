@@ -64,7 +64,7 @@ pub fn resolve_confined_rel_path(base_dir: &Path, rel: &str) -> Result<PathBuf> 
     Ok(joined)
 }
 
-pub(super) fn validate_workload_spec(workload: &WorkloadSpec) -> Result<()> {
+pub(crate) fn validate_workload_spec(workload: &WorkloadSpec) -> Result<()> {
     anyhow::ensure!(
         workload.total_ops <= MAX_WORKLOAD_OPS,
         "workload total_ops {} exceeds maximum allowed ({MAX_WORKLOAD_OPS})",
@@ -76,6 +76,76 @@ pub(super) fn validate_workload_spec(workload: &WorkloadSpec) -> Result<()> {
         workload.value_bytes
     );
     Ok(())
+}
+
+/// Read a UTF-8 text file with a strict upper byte cap so untrusted/multi-GB files or device
+/// nodes (`/dev/zero`) can never OOM the host process.
+pub fn read_file_capped(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read as _;
+    let f = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+    let mut buf = Vec::new();
+    let n = f
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {}", path.display()))?;
+    if (n as u64) > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("file {} is not valid UTF-8", path.display()))
+}
+
+/// Atomically write `bytes` to `path` using a unique `O_CREAT | O_EXCL | 0o600` sibling temp file
+/// (preventing symlink clobbering & concurrent in-process temp collisions) and cleaning up on error.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    for _ in 0..32 {
+        let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let rnd = OsRng.next_u64() as u32;
+        let tmp = parent.join(format!(
+            ".{fname}.tmp.{}.{seq}.{rnd:08x}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("failed writing {}", tmp.display()));
+                }
+                drop(f);
+                if let Err(e) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e).with_context(|| {
+                        format!("failed renaming {} -> {}", tmp.display(), path.display())
+                    });
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed creating {}", tmp.display()));
+            }
+        }
+    }
+    bail!("failed to create unique temp file next to {}", path.display())
 }
 
 /// RAII temporary directory guard guaranteeing atomic `0o700` creation and zero leaked `/tmp/nemesis-*` dirs.

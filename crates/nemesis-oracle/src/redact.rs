@@ -22,6 +22,16 @@ impl Redactor {
         Self::default()
     }
 
+    /// Merge all tainted secret literals from `other` into `self`.
+    pub fn merge_from(&mut self, other: &Redactor) {
+        for lit in &other.tainted {
+            if !self.tainted.contains(lit) {
+                self.tainted.push(lit.clone());
+            }
+        }
+        self.tainted.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    }
+
     /// Build a `Redactor` pre-populated with any sensitive values found in the given env/header/arg collections.
     pub fn from_maps<'a, I>(maps: I) -> Self
     where

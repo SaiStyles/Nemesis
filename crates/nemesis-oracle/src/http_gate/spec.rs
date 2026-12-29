@@ -153,6 +153,9 @@ pub struct HttpServiceSpec {
     /// the app container after Boot-1 startup, before workload traffic begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_cmd: Option<Vec<String>>,
+    /// Optional target-scoped Linux `CLONE_NEWTIME` monotonic/boottime clock offset (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_offset_ms: Option<i64>,
 }
 
 impl HttpServiceSpec {
@@ -362,6 +365,15 @@ pub struct HttpFaultsSpec {
     /// Pre-commit slow-disk NBD latency (ms) injected on writes/flushes during workload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow_disk_ms: Option<u64>,
+    /// 0-RAM-snapshot mid-recovery double-crash (Crash #2 during Recovery VM #1).
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub recovery_crash: bool,
+    /// When `recovery_crash = true`, apply `TornWrite4K` (falling back to `DropAllUnflushed`) on Crash #2.
+    #[serde(default, skip_serializing_if = "is_false_http")]
+    pub recovery_crash_torn: bool,
+    /// Per-TID `SCHED_IDLE` jitter duration (ms) applied to target cgroup threads mid-workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_jitter_ms: Option<u64>,
 }
 
 pub(super) fn default_enospc_leave_bytes() -> u64 {
@@ -397,6 +409,9 @@ impl Default for HttpFaultsSpec {
             oom_headroom_mb: None,
             oom_group: false,
             slow_disk_ms: None,
+            recovery_crash: false,
+            recovery_crash_torn: false,
+            thread_jitter_ms: None,
         }
     }
 }
@@ -411,6 +426,7 @@ impl HttpFaultsSpec {
             || self.memory_pressure_pct.is_some()
             || self.oom_kill
             || self.slow_disk_ms.is_some()
+            || self.thread_jitter_ms.is_some()
     }
 }
 
@@ -632,6 +648,14 @@ impl HttpServiceSeed {
                 obj.insert(
                     "vcpus".to_string(),
                     serde_json::Value::from(self.service.vcpus.clamp(1, 4)),
+                );
+            }
+        }
+        if let Some(off) = self.service.monotonic_offset_ms.filter(|&m| m != 0) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "monotonic_offset_ms".to_string(),
+                    serde_json::Value::from(off),
                 );
             }
         }

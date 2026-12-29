@@ -3,38 +3,197 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
 pub const SECTOR_SIZE: usize = 512;
 const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
+static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
+
+#[derive(Debug)]
+enum DiskBacking {
+    Owned(Vec<u8>),
+    /// 100% safe read-only `pread(2)` file backing: shares clean reclaimable kernel page cache
+    /// across processes with 0 MiB anonymous host heap, zero `unsafe`, zero Rust aliasing UB,
+    /// and zero uncatchable `SIGBUS`!
+    File {
+        file: File,
+        len: usize,
+    },
+}
+
+impl DiskBacking {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) {
+        match self {
+            Self::Owned(v) => {
+                let start = offset as usize;
+                dst.copy_from_slice(&v[start..start + dst.len()]);
+            }
+            Self::File { file, .. } => {
+                let mut pos = 0usize;
+                while pos < dst.len() {
+                    match file.read_at(&mut dst[pos..], offset + pos as u64) {
+                        Ok(0) => panic!(
+                            "unexpected EOF reading base disk at offset {} (requested {} bytes)",
+                            offset + pos as u64,
+                            dst.len() - pos
+                        ),
+                        Ok(n) => pos += n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => panic!(
+                            "I/O error reading base disk at offset {}: {e}",
+                            offset + pos as u64
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Immutable base disk image shared across CoW snapshots.
 #[derive(Debug, Clone)]
 pub struct BaseDisk {
-    bytes: Arc<Vec<u8>>,
+    backing: Arc<DiskBacking>,
+    written_bitmap: Arc<Vec<u64>>,
     sha256: String,
 }
 
 impl BaseDisk {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)
-            .with_context(|| format!("failed to read base disk {}", path.display()))?;
-        Self::from_bytes(bytes)
+        let mut file = File::open(path)
+            .with_context(|| format!("failed to open base disk {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat base disk {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("base disk path is not a regular file: {}", path.display());
+        }
+        let file_len_u64 = meta.len();
+        let file_len = usize::try_from(file_len_u64).with_context(|| {
+            format!(
+                "base disk {} size ({file_len_u64} bytes) exceeds platform usize",
+                path.display()
+            )
+        })?;
+        if file_len == 0
+            || !file_len.is_multiple_of(SECTOR_SIZE)
+            || file_len > isize::MAX as usize
+        {
+            bail!(
+                "base disk size ({file_len} bytes) must be a non-zero multiple of {SECTOR_SIZE} bytes"
+            );
+        }
+
+        // Single streaming pass over a 64 KiB buffer: computes SHA-256 AND precomputes the
+        // non-zero sector bitmap (`written_bitmap`, ~80 KiB for a 320 MiB image) with zero
+        // anonymous heap copy and EINTR retry!
+        let total_secs = file_len / SECTOR_SIZE;
+        let mut written_bitmap = vec![0u64; total_secs.div_ceil(64)];
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65_536];
+        let mut carry = [0u8; SECTOR_SIZE];
+        let mut carry_len = 0usize;
+        let mut sec_idx = 0usize;
+        let mut total_read = 0usize;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed reading base disk {}", path.display())
+                    });
+                }
+            };
+            hasher.update(&buf[..n]);
+            total_read = total_read.saturating_add(n);
+            let mut slice = &buf[..n];
+            if carry_len > 0 {
+                let need = SECTOR_SIZE - carry_len;
+                let take = need.min(slice.len());
+                carry[carry_len..carry_len + take].copy_from_slice(&slice[..take]);
+                carry_len += take;
+                slice = &slice[take..];
+                if carry_len == SECTOR_SIZE {
+                    if sec_idx < total_secs && carry.iter().any(|&b| b != 0) {
+                        written_bitmap[sec_idx / 64] |= 1u64 << (sec_idx % 64);
+                    }
+                    sec_idx += 1;
+                    carry_len = 0;
+                }
+            }
+            while slice.len() >= SECTOR_SIZE {
+                let (sec_bytes, rest) = slice.split_at(SECTOR_SIZE);
+                if sec_idx < total_secs && sec_bytes.iter().any(|&b| b != 0) {
+                    written_bitmap[sec_idx / 64] |= 1u64 << (sec_idx % 64);
+                }
+                sec_idx += 1;
+                slice = rest;
+            }
+            if !slice.is_empty() {
+                carry[..slice.len()].copy_from_slice(slice);
+                carry_len = slice.len();
+            }
+        }
+        if total_read != file_len || carry_len != 0 {
+            bail!(
+                "base disk {} changed size during read (expected {file_len}B, read {total_read}B)",
+                path.display()
+            );
+        }
+        let digest = hasher.finalize();
+        let mut sha256 = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha256, "{b:02x}");
+        }
+
+        Ok(Self {
+            backing: Arc::new(DiskBacking::File {
+                file,
+                len: file_len,
+            }),
+            written_bitmap: Arc::new(written_bitmap),
+            sha256,
+        })
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(SECTOR_SIZE) {
+        if bytes.is_empty()
+            || !bytes.len().is_multiple_of(SECTOR_SIZE)
+            || bytes.len() > isize::MAX as usize
+        {
             bail!(
                 "base disk size ({} bytes) must be a non-zero multiple of {} bytes",
                 bytes.len(),
                 SECTOR_SIZE
             );
         }
+        let total_secs = bytes.len() / SECTOR_SIZE;
+        let mut written_bitmap = vec![0u64; total_secs.div_ceil(64)];
+        for sec in 0..total_secs {
+            let off = sec * SECTOR_SIZE;
+            if bytes[off..off + SECTOR_SIZE].iter().any(|&b| b != 0) {
+                written_bitmap[sec / 64] |= 1u64 << (sec % 64);
+            }
+        }
         let sha256 = sha256_hex(&bytes);
         Ok(Self {
-            bytes: Arc::new(bytes),
+            backing: Arc::new(DiskBacking::Owned(bytes)),
+            written_bitmap: Arc::new(written_bitmap),
             sha256,
         })
     }
@@ -44,15 +203,28 @@ impl BaseDisk {
     }
 
     pub fn size_bytes(&self) -> u64 {
-        self.bytes.len() as u64
+        self.backing.len() as u64
     }
 
     pub fn num_sectors(&self) -> u64 {
-        (self.bytes.len() / SECTOR_SIZE) as u64
+        (self.backing.len() / SECTOR_SIZE) as u64
     }
 
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+
+    #[inline]
+    pub fn sector_is_zero(&self, sector: u64) -> bool {
+        let s = sector as usize;
+        let word_idx = s / 64;
+        self.written_bitmap
+            .get(word_idx)
+            .is_none_or(|&w| (w & (1u64 << (s % 64))) == 0)
+    }
+
+    pub(crate) fn written_bitmap(&self) -> &[u64] {
+        &self.written_bitmap
     }
 
     #[inline]
@@ -62,14 +234,62 @@ impl BaseDisk {
             "sector {sector} out of bounds (num_sectors={})",
             self.num_sectors()
         );
-        let start = (sector as usize) * SECTOR_SIZE;
+        if self.sector_is_zero(sector) {
+            return ZERO_SECTOR;
+        }
         let mut buf = [0u8; SECTOR_SIZE];
-        buf.copy_from_slice(&self.bytes[start..start + SECTOR_SIZE]);
+        self.backing
+            .read_exact_at(sector * (SECTOR_SIZE as u64), &mut buf);
         buf
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+    /// Stream sectors `[start_sec, end_sec)` into `hasher` without allocating a full disk copy.
+    pub(crate) fn hash_sector_range(&self, start_sec: u64, end_sec: u64, hasher: &mut Sha256) {
+        let mut cur = start_sec;
+        let mut buf = [0u8; 65_536];
+        let secs_per_chunk = (buf.len() / SECTOR_SIZE) as u64;
+        while cur < end_sec {
+            let chunk_secs = (end_sec - cur).min(secs_per_chunk);
+            let byte_len = (chunk_secs as usize) * SECTOR_SIZE;
+            // Fast path: if every sector in this chunk is zero in `written_bitmap`, hash ZERO_CHUNK
+            // with zero pread syscalls!
+            let all_zero = (cur..cur + chunk_secs).all(|s| self.sector_is_zero(s));
+            if all_zero {
+                hasher.update(&ZERO_CHUNK[..byte_len]);
+            } else {
+                self.backing
+                    .read_exact_at(cur * (SECTOR_SIZE as u64), &mut buf[..byte_len]);
+                hasher.update(&buf[..byte_len]);
+            }
+            cur += chunk_secs;
+        }
+    }
+
+    /// Materialize the full base disk bytes (only used by `DurableSnapshot::materialize`).
+    pub(crate) fn materialize_all(&self) -> Vec<u8> {
+        match self.backing.as_ref() {
+            DiskBacking::Owned(v) => v.clone(),
+            DiskBacking::File { len, .. } => {
+                let mut out = vec![0u8; *len];
+                let total = self.num_sectors();
+                let mut sec = 0u64;
+                while sec < total {
+                    if self.sector_is_zero(sec) {
+                        sec += 1;
+                        continue;
+                    }
+                    let start = sec;
+                    while sec < total && !self.sector_is_zero(sec) && (sec - start) < 128 {
+                        sec += 1;
+                    }
+                    let byte_start = (start as usize) * SECTOR_SIZE;
+                    let byte_end = (sec as usize) * SECTOR_SIZE;
+                    self.backing
+                        .read_exact_at(byte_start as u64, &mut out[byte_start..byte_end]);
+                }
+                out
+            }
+        }
     }
 }
 
@@ -239,30 +459,26 @@ impl DurableSnapshot {
     pub fn disk_sha256(&self) -> String {
         let mut hasher = Sha256::new();
         let total = self.base.num_sectors();
-        let base_bytes = self.base.as_bytes();
         let mut cursor = 0u64;
         for (sector, dur) in self.iter_sectors() {
             if sector >= total {
                 break;
             }
             if sector > cursor {
-                let start = (cursor as usize) * SECTOR_SIZE;
-                let end = (sector as usize) * SECTOR_SIZE;
-                hasher.update(&base_bytes[start..end]);
+                self.base.hash_sector_range(cursor, sector, &mut hasher);
             }
             hasher.update(dur.data);
             cursor = sector + 1;
         }
         if cursor < total {
-            let start = (cursor as usize) * SECTOR_SIZE;
-            hasher.update(&base_bytes[start..]);
+            self.base.hash_sector_range(cursor, total, &mut hasher);
         }
         hex_encode(&hasher.finalize())
     }
 
     /// Materialize the full raw disk bytes.
     pub fn materialize(&self) -> Vec<u8> {
-        let mut out = self.base.as_bytes().to_vec();
+        let mut out = self.base.materialize_all();
         let total = self.base.num_sectors();
         for (sector, dur) in self.iter_sectors() {
             if sector < total {
@@ -596,15 +812,7 @@ pub struct BlockStore {
 
 fn build_written_bitmap(durable: &DurableSnapshot) -> Vec<u64> {
     let total_secs = durable.base().num_sectors() as usize;
-    let words = total_secs.div_ceil(64);
-    let mut bm = vec![0u64; words];
-    let base_bytes = durable.base().as_bytes();
-    for sec in 0..total_secs {
-        let off = sec * SECTOR_SIZE;
-        if base_bytes[off..off + SECTOR_SIZE].iter().any(|&b| b != 0) {
-            bm[sec / 64] |= 1u64 << (sec % 64);
-        }
-    }
+    let mut bm = durable.base().written_bitmap().to_vec();
     for (sec, _) in durable.iter_sectors() {
         let s = sec as usize;
         if s < total_secs {
@@ -1159,11 +1367,9 @@ impl BlockStore {
         let seq = self.op_seq;
 
         let base = self.durable.base().clone();
-        let base_bytes = base.as_bytes();
         for i in 0..count {
             let sec = start_sec + i;
-            let off = (sec as usize) * SECTOR_SIZE;
-            let base_is_zero = base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0);
+            let base_is_zero = base.sector_is_zero(sec);
             if fua {
                 if !base_is_zero || self.durable.get_sector(sec).is_some() {
                     self.durable.apply_sector_if_newer(sec, ZERO_SECTOR, seq);
@@ -1265,7 +1471,6 @@ impl BlockStore {
             return;
         }
         let base = self.durable.base().clone();
-        let base_bytes = base.as_bytes();
         let mut evicted_count = 0usize;
         for op in &self.volatile {
             if self.volatile_bytes <= max_bytes
@@ -1278,11 +1483,11 @@ impl BlockStore {
             let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
             op.for_each_sector(|sec, buf| {
                 let mut skip_durable = false;
-                if is_zero_op && self.durable.get_sector(sec).is_none() {
-                    let off = (sec as usize) * SECTOR_SIZE;
-                    if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
-                        skip_durable = true;
-                    }
+                if is_zero_op
+                    && self.durable.get_sector(sec).is_none()
+                    && base.sector_is_zero(sec)
+                {
+                    skip_durable = true;
                 }
                 if !skip_durable {
                     self.durable.apply_sector_if_newer(sec, buf, seq);
@@ -1343,16 +1548,15 @@ impl BlockStore {
         let mut committed_sectors = 0usize;
 
         let base = self.durable.base().clone();
-        let base_bytes = base.as_bytes();
         for op in self.volatile.drain(..) {
             let seq = op.op_seq;
             let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
             op.for_each_sector(|sec, buf| {
-                if is_zero_op && self.durable.get_sector(sec).is_none() {
-                    let off = (sec as usize) * SECTOR_SIZE;
-                    if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
-                        return;
-                    }
+                if is_zero_op
+                    && self.durable.get_sector(sec).is_none()
+                    && base.sector_is_zero(sec)
+                {
+                    return;
                 }
                 if self.durable.apply_sector_if_newer(sec, buf, seq) {
                     committed_sectors += 1;

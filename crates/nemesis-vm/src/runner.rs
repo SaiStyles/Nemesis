@@ -27,8 +27,44 @@ use tokio::time::timeout_at;
 use tracing::debug;
 
 const MAX_UNIX_SOCK_LEN: usize = 104;
-const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DIAG_LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Defense-in-depth superblock validation so an untrusted seed can NEVER attach an arbitrary host
+/// file (e.g. `/etc/passwd`, `~/.ssh/id_rsa`) to QEMU as a raw `virtio-blk` device.
+fn validate_ext4_image_magic(path: &Path) -> Result<()> {
+    let mut f = File::open(path)
+        .with_context(|| format!("failed opening tools_disk image {}", path.display()))?;
+    f.seek(SeekFrom::Start(1024 + 56))
+        .with_context(|| format!("tools_disk {} too small to be a valid ext4 image", path.display()))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .with_context(|| format!("tools_disk {} too small to read ext4 superblock magic", path.display()))?;
+    if u16::from_le_bytes(magic) != 0xEF53 {
+        bail!(
+            "refusing to attach non-ext4 file {} as tools_disk (invalid ext4 superblock magic)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_erofs_image_magic(path: &Path) -> Result<()> {
+    let mut f = File::open(path)
+        .with_context(|| format!("failed opening container_disk image {}", path.display()))?;
+    f.seek(SeekFrom::Start(1024))
+        .with_context(|| format!("container_disk {} too small to be a valid EROFS image", path.display()))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .with_context(|| format!("container_disk {} too small to read EROFS superblock magic", path.display()))?;
+    if u32::from_le_bytes(magic) != 0xE0F5_E1E2 {
+        bail!(
+            "refusing to attach non-EROFS file {} as container_disk (invalid EROFS superblock magic)",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 async fn read_line_capped<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -587,6 +623,7 @@ impl RunningVm {
                     tools_path.display()
                 );
             }
+            validate_ext4_image_magic(tools_path)?;
         }
         if cfg.container_disks.len() > 4 {
             bail!(
@@ -601,6 +638,7 @@ impl RunningVm {
                     cpath.display()
                 );
             }
+            validate_erofs_image_magic(cpath)?;
         }
         if let Some(net) = &cfg.net {
             if !(1..=254).contains(&net.node_id) {
@@ -1798,19 +1836,50 @@ impl RunningVm {
         ready_http_path: Option<String>,
         ready_timeout_ms: u64,
     ) -> Result<(u32, String)> {
+        self.service_start_with_options(
+            None,
+            program,
+            args,
+            env,
+            ready_tcp,
+            ready_http_path,
+            ready_timeout_ms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn service_start_with_options(
+        &mut self,
+        name: Option<String>,
+        program: &str,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        ready_tcp: Option<String>,
+        ready_http_path: Option<String>,
+        ready_timeout_ms: u64,
+        monotonic_offset_ms: Option<i64>,
+    ) -> Result<(u32, String)> {
+        if monotonic_offset_ms.is_some_and(|m| m != 0) && !self.ready.timens_supported {
+            bail!(
+                "monotonic_offset_ms requested for service {program:?}, but guest image does not support CLONE_NEWTIME (rebuild guest assets via ./scripts/build-guest.sh)"
+            );
+        }
         let host_timeout = self
             .rpc_timeout
             .max(Duration::from_millis(ready_timeout_ms.saturating_add(5_000)));
         let resp = self
             .call_with_timeout(
                 GuestRequest::ServiceStart {
-                    name: None,
+                    name,
                     program: program.to_string(),
                     args,
                     env,
                     ready_tcp,
                     ready_http_path,
                     ready_timeout_ms,
+                    monotonic_offset_ms,
                 },
                 host_timeout,
             )
@@ -1828,6 +1897,11 @@ impl RunningVm {
 
     pub async fn container_start(&mut self, spec: ContainerSpec) -> Result<(u32, String)> {
         let name = spec.name.clone();
+        if spec.monotonic_offset_ms.is_some_and(|m| m != 0) && !self.ready.timens_supported {
+            bail!(
+                "monotonic_offset_ms requested for container {name:?}, but guest image does not support CLONE_NEWTIME (rebuild guest assets via ./scripts/build-guest.sh)"
+            );
+        }
         let host_timeout = self
             .rpc_timeout
             .max(Duration::from_millis(spec.ready_timeout_ms.saturating_add(12_000)));
@@ -1921,13 +1995,30 @@ impl RunningVm {
         max_files: usize,
         probe_unwritten_zeros: bool,
     ) -> Result<(Vec<FileExtentMap>, bool)> {
-        let resp = self
-            .call(GuestRequest::FiemapScan {
-                rel_path: rel_path.map(str::to_string),
-                max_files,
-                probe_unwritten_zeros,
-            })
-            .await?;
+        self.fiemap_scan_with_hashes(rel_path, max_files, probe_unwritten_zeros, false)
+            .await
+    }
+
+    pub async fn fiemap_scan_with_hashes(
+        &mut self,
+        rel_path: Option<&str>,
+        max_files: usize,
+        probe_unwritten_zeros: bool,
+        include_hashes: bool,
+    ) -> Result<(Vec<FileExtentMap>, bool)> {
+        let req = GuestRequest::FiemapScan {
+            rel_path: rel_path.map(str::to_string),
+            max_files,
+            probe_unwritten_zeros,
+            include_hashes,
+        };
+        let resp = if include_hashes {
+            let floor = Duration::from_secs(if self.accel.is_tcg() { 120 } else { 45 });
+            let timeout = self.rpc_timeout.max(floor);
+            self.call_with_timeout(req, timeout).await?
+        } else {
+            self.call(req).await?
+        };
         match resp {
             GuestResponse::FiemapResult {
                 ok: true,
@@ -2006,6 +2097,49 @@ impl RunningVm {
     where
         F: FnMut(u64, CmdStreamEventKind),
     {
+        self.run_command_streaming_async(
+            target,
+            argv,
+            env,
+            receipt_content,
+            ambiguous_content,
+            watch_receipt_read,
+            capture_effects_out,
+            stream_markers,
+            strip_tools_lib_path,
+            marker_fault_actions,
+            timeout_ms,
+            move |seq, event| {
+                on_event(seq, event);
+                async {}
+            },
+        )
+        .await
+    }
+
+    /// Async-callback variant of [`Self::run_command_streaming`]: awaits `on_event(seq, event)`
+    /// BEFORE transmitting `CmdMarkerAck`, enabling synchronous multi-node cluster fault injection
+    /// (e.g. `ClockStep`, `SetPartition`, `PowerCut`) on `NEMESIS_MARKER_SYNC` boundaries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_command_streaming_async<F, Fut>(
+        &mut self,
+        target: CommandExecTarget,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        receipt_content: Option<String>,
+        ambiguous_content: Option<String>,
+        watch_receipt_read: bool,
+        capture_effects_out: bool,
+        stream_markers: bool,
+        strip_tools_lib_path: bool,
+        marker_fault_actions: Vec<GuestMarkerAction>,
+        timeout_ms: u64,
+        mut on_event: F,
+    ) -> Result<RunCommandOutcome>
+    where
+        F: FnMut(u64, CmdStreamEventKind) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         if self.vcpu_paused {
             bail!("refusing RunCommand while vCPU is QMP-paused (call qmp_cont first)");
         }
@@ -2079,7 +2213,7 @@ impl RunningVm {
                                 | CmdStreamEventKind::Receipt { .. }
                                 | CmdStreamEventKind::Ambiguous { .. }
                         );
-                        on_event(seq, event);
+                        on_event(seq, event).await;
                         if need_ack {
                             let ack = RpcRequest {
                                 id: 0,
@@ -2434,6 +2568,42 @@ impl RunningVm {
             }),
             GuestResponse::Error { error, .. } => bail!("read_coverage failed: {error}"),
             other => bail!("unexpected read_coverage response: {other:?}"),
+        }
+    }
+
+    pub async fn reseed_rng(&mut self, seed_bytes: Vec<u8>) -> Result<(u32, bool)> {
+        let resp = self.call(GuestRequest::ReseedRng { seed_bytes }).await?;
+        match resp {
+            GuestResponse::RngReseeded {
+                ok: true,
+                entropy_added_bits,
+                crng_reseeded,
+            } => Ok((entropy_added_bits, crng_reseeded)),
+            GuestResponse::Error { error, .. } => bail!("reseed_rng failed: {error}"),
+            other => bail!("unexpected reseed_rng response: {other:?}"),
+        }
+    }
+
+    pub async fn process_jitter(
+        &mut self,
+        target: Option<String>,
+        duration_ms: u64,
+        seed: u64,
+    ) -> Result<usize> {
+        let resp = self
+            .call(GuestRequest::ProcessJitter {
+                target,
+                duration_ms,
+                seed,
+            })
+            .await?;
+        match resp {
+            GuestResponse::ProcessJitterResult {
+                ok: true,
+                tids_perturbed,
+            } => Ok(tids_perturbed),
+            GuestResponse::Error { error, .. } => bail!("process_jitter failed: {error}"),
+            other => bail!("unexpected process_jitter response: {other:?}"),
         }
     }
 
@@ -3100,7 +3270,7 @@ fn build_qemu_command(
             cmd.arg("-accel").arg("tcg,thread=single");
             cmd.arg("-icount").arg("shift=2,align=off,sleep=on");
             cmd.arg("-rtc").arg("base=2026-01-01T00:00:00,clock=vm");
-            cmd.arg("-cpu").arg("max,rdrand=off");
+            cmd.arg("-cpu").arg("max,rdrand=off,rdseed=off");
         }
     }
     let smp_str = cfg.effective_vcpus().to_string();

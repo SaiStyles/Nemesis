@@ -202,8 +202,11 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 # Rootless guest cgroup v2 isolation (0 host sudo, 0 virtio slots, 0 new .ko modules):
 # - Move PID-1 & nemesis-guest-agent into /sys/fs/cgroup/agent with oom_score_adj=-1000
 # - Enable +cpu +memory +pids on BOTH root and /sys/fs/cgroup/target (never place PIDs in target/ directly!)
+# - Mount tracefs (/sys/kernel/tracing) for read-only zero-recompile eBPF raw_syscalls/sys_exit coverage!
 mkdir -p /sys/fs/cgroup /run/nemesis
 chmod 1777 /run/nemesis 2>/dev/null || true
+mkdir -p /sys/kernel/tracing 2>/dev/null || true
+mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || true
 if mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
   mkdir -p /sys/fs/cgroup/agent /sys/fs/cgroup/target
   echo $$ > /sys/fs/cgroup/agent/cgroup.procs 2>/dev/null || true

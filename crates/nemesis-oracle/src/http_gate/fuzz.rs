@@ -14,11 +14,47 @@
 use super::*;
 use crate::http_stateful::{
     classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
-    HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
+    insert_header_ci, set_default_header_ci, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
 };
-use crate::linearizability::{HistoryOp, KvOp, OpOutcome};
+use crate::linearizability::{HistoryOp, KvOp, KvOutput, OpOutcome};
 use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
+
+type FuzzHistoryEntry = (HistoryOp, u64, u64, bool);
+
+fn slice_fuzz_history_for_barrier(
+    entries: &[FuzzHistoryEntry],
+    cut_seq: u64,
+) -> (Vec<HistoryOp>, usize) {
+    let mut cut_hist = Vec::with_capacity(entries.len());
+    let mut committed_writes = 0usize;
+    for (h, s, e, _) in entries {
+        if *e <= cut_seq {
+            if matches!(
+                (&h.op, &h.outcome),
+                (KvOp::Write { .. }, OpOutcome::Ok { output: KvOutput::WriteOk })
+                    | (
+                        KvOp::Cas { .. },
+                        OpOutcome::Ok {
+                            output: KvOutput::CasResult { swapped: true }
+                        }
+                    )
+            ) {
+                committed_writes += 1;
+            }
+            cut_hist.push(h.clone());
+        } else if *s <= cut_seq {
+            let mut copy = h.clone();
+            if matches!(copy.outcome, OpOutcome::Ok { .. }) {
+                copy.outcome = OpOutcome::Indeterminate {
+                    reason: "in-flight at interior barrier cut".to_string(),
+                };
+            }
+            cut_hist.push(copy);
+        }
+    }
+    (cut_hist, committed_writes)
+}
 
 pub(super) async fn run_http_fuzz_gate(
     assets: &GuestAssets,
@@ -31,6 +67,7 @@ pub(super) async fn run_http_fuzz_gate(
     if cfg.fs_type == FsType::Xfs {
         assets.validate_xfs()?;
     }
+    fuzz.validate()?;
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
     let resolved_disks = resolve_and_verify_service_disks(&cfg.service, &resolver, true)?;
@@ -176,7 +213,9 @@ pub(super) async fn run_http_fuzz_gate(
     };
 
     let mut v05_ev = HttpV05Evidence::new(&cfg.properties);
-    let mut history: Vec<HistoryOp> = Vec::with_capacity(plan.len() + fuzz.key_space);
+    let mut history_entries: Vec<FuzzHistoryEntry> =
+        Vec::with_capacity(plan.len() + fuzz.key_space);
+    let mut post_init_trace_seq = 0u64;
     let mut writes_before_workload = 0u64;
     let mut writes_after_workload = 0u64;
     let mut writes_before_enospc_fill: Option<u64> = None;
@@ -197,6 +236,7 @@ pub(super) async fn run_http_fuzz_gate(
         .await?;
 
         let _ = srv_vm.trigger_writeback().await;
+        post_init_trace_seq = srv_nbd.with_store(|st| st.trace_seq());
         writes_before_workload = srv_nbd.writes_seen();
         if cfg.faults.power_cut {
             srv_nbd.set_barrier_recording(true);
@@ -208,17 +248,29 @@ pub(super) async fn run_http_fuzz_gate(
             .unwrap_or(plan.len() / 2)
             .min(plan.len().saturating_sub(1));
         if let Some(cli_mux) = client_mux_opt.as_ref() {
+            // Stamp `fuzz:0` before Wave 1 so anchored Flush/Read EIO rules (`after_marker = "fuzz:0"`)
+            // fire reliably during concurrent multi-client execution!
+            stamp_http_marker(
+                &mut srv_vm,
+                &srv_nbd,
+                "fuzz:0",
+                Some(0),
+                MarkerFence::QuiesceInflight,
+            )
+            .await;
+
             // TRUE CONCURRENT MULTI-CLIENT EXECUTION: split into pre-chaos (`0..midpoint`) and
             // post-chaos (`midpoint..plan.len()`) parallel waves so midpoint chaos (`disk_eio`,
             // `enospc`, `cgroup.freeze`, `oom_kill`, `clock_step`, `slow_disk`) is guaranteed to
             // overlap phase-2 workers with zero polling race and immediate panic propagation!
             let workers = fuzz.concurrency.clamp(1, 8);
-            let hist_shared: Arc<StdMutex<Vec<HistoryOp>>> =
+            let hist_shared: Arc<StdMutex<Vec<FuzzHistoryEntry>>> =
                 Arc::new(StdMutex::new(Vec::with_capacity(plan.len())));
+            let trace_reader = srv_nbd.trace_seq_reader();
             let base_headers: BTreeMap<String, String> = {
                 let mut h = cfg.service.headers.clone();
                 for (k, v) in &fuzz.headers {
-                    h.insert(k.clone(), v.clone());
+                    insert_header_ci(&mut h, k, v.clone());
                 }
                 h
             };
@@ -230,6 +282,7 @@ pub(super) async fn run_http_fuzz_gate(
                 for wid in 0..workers {
                     let q = Arc::clone(&queue);
                     let hs = Arc::clone(&hist_shared);
+                    let tr = trace_reader.clone();
                     let cmux = Arc::clone(cli_mux);
                     let burl = base_url.clone();
                     let bheaders = base_headers.clone();
@@ -242,9 +295,19 @@ pub(super) async fn run_http_fuzz_gate(
                             let url = format!("{burl}{}", op.path);
                             let mut headers = bheaders.clone();
                             if let Some(etag) = &op.if_match {
-                                headers.insert("If-Match".to_string(), etag.clone());
+                                insert_header_ci(&mut headers, "If-Match", etag.clone());
+                            }
+                            if let Some(ct) = &op.content_type {
+                                insert_header_ci(&mut headers, "Content-Type", ct.clone());
+                            } else if op.body.as_ref().is_some_and(|b| !b.is_empty()) {
+                                set_default_header_ci(
+                                    &mut headers,
+                                    "Content-Type",
+                                    "application/octet-stream".to_string(),
+                                );
                             }
                             let body = op.body.as_deref().unwrap_or("");
+                            let is_mp = body.len() > 4096;
                             let op_json = serde_json::json!({
                                 "method": op.method,
                                 "url": url,
@@ -253,9 +316,11 @@ pub(super) async fn run_http_fuzz_gate(
                                 "concurrent": 1,
                             })
                             .to_string();
+                            let seq_start = tr.trace_seq();
                             let inv = start.elapsed().as_nanos() as u64;
                             let out = cmux.client_op(wid as u8, "@http", &op_json, 4_000).await;
                             let ret = start.elapsed().as_nanos() as u64;
+                            let seq_end = tr.trace_seq();
                             let outcome = match out {
                                 Ok(o) => {
                                     if let Ok(resp) =
@@ -286,15 +351,20 @@ pub(super) async fn run_http_fuzz_gate(
                                     reason: format!("client_op err: {e:#}"),
                                 },
                             };
-                            hs.lock().unwrap_or_else(|e| e.into_inner()).push(HistoryOp {
-                                op_id: op.op_id,
-                                client_id: (wid + 1) as u8,
-                                target_node: 1,
-                                invoke_ns: inv,
-                                return_ns: ret,
-                                op: op.kv_op,
-                                outcome,
-                            });
+                            hs.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                HistoryOp {
+                                    op_id: op.op_id,
+                                    client_id: (wid + 1) as u8,
+                                    target_node: 1,
+                                    invoke_ns: inv,
+                                    return_ns: ret,
+                                    op: op.kv_op,
+                                    outcome,
+                                },
+                                seq_start,
+                                seq_end,
+                                is_mp,
+                            ));
                         }
                         Ok(())
                     });
@@ -310,14 +380,16 @@ pub(super) async fn run_http_fuzz_gate(
                 res.context("concurrent fuzz wave-1 worker panicked")??;
             }
 
-            stamp_http_marker(
-                &mut srv_vm,
-                &srv_nbd,
-                &format!("fuzz:{midpoint}"),
-                Some(midpoint as u64),
-                MarkerFence::QuiesceInflight,
-            )
-            .await;
+            if midpoint > 0 {
+                stamp_http_marker(
+                    &mut srv_vm,
+                    &srv_nbd,
+                    &format!("fuzz:{midpoint}"),
+                    Some(midpoint as u64),
+                    MarkerFence::QuiesceInflight,
+                )
+                .await;
+            }
             if cfg.faults.has_live_non_storage_chaos() {
                 inject_http_v05_live_chaos(
                     &mut srv_vm,
@@ -351,7 +423,8 @@ pub(super) async fn run_http_fuzz_gate(
                 MarkerFence::QuiesceInflight,
             )
             .await;
-            history = std::mem::take(&mut *hist_shared.lock().unwrap_or_else(|e| e.into_inner()));
+            history_entries =
+                std::mem::take(&mut *hist_shared.lock().unwrap_or_else(|e| e.into_inner()));
         } else {
             // 1-VM TCG fallback: drive plan sequentially with midpoint chaos & ENOSPC injection.
             for (idx, op) in plan.iter().enumerate() {
@@ -388,17 +461,29 @@ pub(super) async fn run_http_fuzz_gate(
                 let url = format!("{base_url}{}", op.path);
                 let mut headers = cfg.service.headers.clone();
                 for (k, v) in &fuzz.headers {
-                    headers.insert(k.clone(), v.clone());
+                    insert_header_ci(&mut headers, k, v.clone());
                 }
                 if let Some(etag) = &op.if_match {
-                    headers.insert("If-Match".to_string(), etag.clone());
+                    insert_header_ci(&mut headers, "If-Match", etag.clone());
+                }
+                if let Some(ct) = &op.content_type {
+                    insert_header_ci(&mut headers, "Content-Type", ct.clone());
+                } else if op.body.as_ref().is_some_and(|b| !b.is_empty()) {
+                    set_default_header_ci(
+                        &mut headers,
+                        "Content-Type",
+                        "application/octet-stream".to_string(),
+                    );
                 }
                 let body = op.body.as_deref().unwrap_or("");
+                let is_mp = body.len() > 4096;
+                let seq_start = srv_nbd.with_store(|st| st.trace_seq());
                 let inv = start.elapsed().as_nanos() as u64;
                 let (_, resp) =
                     send_http_via_vm(&mut srv_vm, &op.method, &url, &headers, body, 1, 4_000)
                         .await?;
                 let ret = start.elapsed().as_nanos() as u64;
+                let seq_end = srv_nbd.with_store(|st| st.trace_seq());
                 let outcome = if let Some(att) = resp.and_then(|r| r.attempts.into_iter().next()) {
                     classify_http_stateful_outcome(
                         &op.kv_op,
@@ -412,15 +497,20 @@ pub(super) async fn run_http_fuzz_gate(
                         reason: "no HTTP response from fuzz target".to_string(),
                     }
                 };
-                history.push(HistoryOp {
-                    op_id: op.op_id,
-                    client_id: op.client_id,
-                    target_node: 1,
-                    invoke_ns: inv,
-                    return_ns: ret,
-                    op: op.kv_op.clone(),
-                    outcome,
-                });
+                history_entries.push((
+                    HistoryOp {
+                        op_id: op.op_id,
+                        client_id: op.client_id,
+                        target_node: 1,
+                        invoke_ns: inv,
+                        return_ns: ret,
+                        op: op.kv_op.clone(),
+                        outcome,
+                    },
+                    seq_start,
+                    seq_end,
+                    is_mp,
+                ));
                 stamp_http_marker(
                     &mut srv_vm,
                     &srv_nbd,
@@ -485,10 +575,39 @@ pub(super) async fn run_http_fuzz_gate(
     } else {
         writes_after_workload.saturating_sub(writes_before_workload)
     };
-    let live_committed = history
+    let history: Vec<HistoryOp> = history_entries.iter().map(|(h, _, _, _)| h.clone()).collect();
+    let live_writes_committed = history_entries
         .iter()
-        .filter(|h| matches!(h.outcome, OpOutcome::Ok { .. }))
+        .filter(|(h, _, _, _)| {
+            matches!(
+                (&h.op, &h.outcome),
+                (KvOp::Write { .. }, OpOutcome::Ok { output: KvOutput::WriteOk })
+                    | (
+                        KvOp::Cas { .. },
+                        OpOutcome::Ok {
+                            output: KvOutput::CasResult { swapped: true }
+                        }
+                    )
+            )
+        })
         .count();
+    let live_multipage_writes_committed = history_entries
+        .iter()
+        .filter(|(h, _, _, is_mp)| {
+            *is_mp
+                && matches!(
+                    (&h.op, &h.outcome),
+                    (KvOp::Write { .. }, OpOutcome::Ok { output: KvOutput::WriteOk })
+                        | (
+                            KvOp::Cas { .. },
+                            OpOutcome::Ok {
+                                output: KvOutput::CasResult { swapped: true }
+                            }
+                        )
+                )
+        })
+        .count();
+    let live_committed = live_writes_committed;
 
     let (_, fuzz_v, fuzz_budget) = evaluate_http_stateful_history(&history);
     live_violations.extend(fuzz_v);
@@ -498,31 +617,176 @@ pub(super) async fn run_http_fuzz_gate(
     live_violations.extend(boot1_prop_eval.violations);
 
     let pre_crash_history = history.clone();
+    let mut failing_history = pre_crash_history.clone();
     let mut crash_states_evaluated = 0usize;
     let mut crash_states_failed = 0usize;
     let mut failing_patch: Option<CowDiskPatch> = None;
     let mut failing_phase = "fuzz_live".to_string();
+    let mut failing_barrier_flush: Option<u64> = None;
+    let mut failing_barrier_anchor: Option<BarrierAnchor> = None;
     let mut failing_policy_torn_4k = false;
     let want_torn = cfg.faults.torn_4k || replay_target.is_some_and(|rt| rt.require_torn_4k);
     let mut total_volatile_ops_torn = 0usize;
     let mut window_multipage_ops = 0usize;
+    let mut fua_writes_in_window = 0u64;
+    let mut anchored_window_captured = 0usize;
+    let mut anchored_window_evaluated = 0usize;
 
-    if live_violations.is_empty() && cfg.faults.power_cut && live_committed > 0 {
+    struct FuzzCrashCandidate {
+        phase_label: String,
+        flush_num: Option<u64>,
+        barrier_anchor: Option<BarrierAnchor>,
+        is_torn: bool,
+        snap: DurableSnapshot,
+        cut_history: Vec<HistoryOp>,
+        torn_cnt: usize,
+    }
+
+    if live_violations.is_empty() && cfg.faults.power_cut && live_writes_committed > 0 {
         let allow_pre_fs_err = live_faults_injected > 0 || live_enospc_fired;
-        let mut candidates: Vec<(String, bool, DurableSnapshot, usize)> = Vec::new();
+        let mut candidates: Vec<FuzzCrashCandidate> = Vec::new();
+        let mut seen_disks: BTreeSet<(String, usize)> = BTreeSet::new();
+
+        // Evaluate interior `PreFlushBarrier`s with exact NBD `trace_seq` causal history slicing
+        // so mid-workload `DropAllUnflushed` and `TornWrite4K` (HeadOnly/TailOnly) cuts exercise
+        // multi-page WAL/data writes with zero false positives!
+        let post_init_barriers: Vec<_> = srv_store
+            .barriers()
+            .iter()
+            .filter(|b| {
+                b.trace_seq_before_flush > post_init_trace_seq
+                    && !b.volatile_before_flush.is_empty()
+            })
+            .collect();
+        let is_verify_fix = replay_target.is_some_and(|rt| rt.verify_fix_mode);
+        let selected_barriers = if let Some(rt) = replay_target.filter(|r| r.verify_fix_mode) {
+            let max_win = if rt.max_window_barriers == 0 {
+                MAX_VERIFY_WINDOW_BARRIERS
+            } else {
+                rt.max_window_barriers
+            };
+            let (win, _over) = match_barrier_window(
+                &post_init_barriers,
+                rt.barrier_anchor.as_ref(),
+                None,
+                rt.barrier_flush,
+                max_win,
+            );
+            anchored_window_captured = win.len();
+            win
+        } else {
+            let max_b = if cfg.accel.is_tcg() { 2usize } else { 8usize };
+            let mut sel = select_evenly_spaced(post_init_barriers.len(), max_b);
+            if let Some(tf) = replay_target.and_then(|rt| rt.barrier_flush) {
+                for (pos, b) in post_init_barriers.iter().enumerate() {
+                    if b.flush_epoch_after == tf && !sel.contains(&pos) {
+                        sel.push(pos);
+                    }
+                }
+                sel.sort_unstable();
+            }
+            sel
+        };
+
+        for &pos in &selected_barriers {
+            let bar = post_init_barriers[pos];
+            let bar_mp = bar
+                .volatile_before_flush
+                .iter()
+                .filter(|op| op.len > 4096)
+                .count();
+            window_multipage_ops = window_multipage_ops.saturating_add(bar_mp);
+            if bar.is_fua {
+                fua_writes_in_window = fua_writes_in_window.saturating_add(1);
+            }
+            if is_verify_fix {
+                anchored_window_evaluated += 1;
+            }
+            let (cut_hist, cut_writes) =
+                slice_fuzz_history_for_barrier(&history_entries, bar.trace_seq_before_flush);
+            if cut_writes == 0 {
+                continue;
+            }
+            let feat = analyze_barrier(bar);
+            let anchor = Some(BarrierAnchor {
+                op_marker_id: bar.op_marker_id.clone(),
+                barrier_class: Some(feat.class.as_str().to_string()),
+                extent_hash: Some(format!("{:016x}", feat.extent_hash)),
+            });
+            let drop_cut = apply_crash(
+                &bar.durable_before_flush,
+                &bar.volatile_before_flush,
+                &CrashPolicy::DropAllUnflushed,
+                cfg.faults.base_seed ^ (bar.flush_epoch_after << 16),
+            );
+            if seen_disks.insert((drop_cut.post_crash_disk_sha256, cut_hist.len())) {
+                candidates.push(FuzzCrashCandidate {
+                    phase_label: format!("barrier_flush_{}", bar.flush_epoch_after),
+                    flush_num: Some(bar.flush_epoch_after),
+                    barrier_anchor: anchor.clone(),
+                    is_torn: false,
+                    snap: drop_cut.snapshot,
+                    cut_history: cut_hist.clone(),
+                    torn_cnt: 0,
+                });
+            }
+            if want_torn && !cfg.accel.is_tcg() {
+                for (pat_idx, pat) in [Tear4kPattern::HeadOnly, Tear4kPattern::TailOnly]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let cut = apply_crash(
+                        &bar.durable_before_flush,
+                        &bar.volatile_before_flush,
+                        &CrashPolicy::TornWrite4K {
+                            keep_prob_pct: 100,
+                            tear_prob_pct: 100,
+                            pattern: pat,
+                        },
+                        cfg.faults.base_seed
+                            ^ (bar.flush_epoch_after << 16)
+                            ^ ((pat_idx as u64) + 1),
+                    );
+                    if cut.volatile_ops_torn > 0
+                        && seen_disks.insert((cut.post_crash_disk_sha256, cut_hist.len()))
+                    {
+                        candidates.push(FuzzCrashCandidate {
+                            phase_label: format!(
+                                "barrier_flush_{}_torn_{pat_idx}",
+                                bar.flush_epoch_after
+                            ),
+                            flush_num: Some(bar.flush_epoch_after),
+                            barrier_anchor: anchor.clone(),
+                            is_torn: true,
+                            snap: cut.snapshot,
+                            cut_history: cut_hist.clone(),
+                            torn_cnt: cut.volatile_ops_torn,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Always include the trailing post-workload cut (+ trailing TornWrite4K if armed).
         let drop_cut = apply_crash(
             srv_store.durable_snapshot(),
             srv_store.volatile_ops(),
             &CrashPolicy::DropAllUnflushed,
             cfg.faults.base_seed,
         );
-        candidates.push(("fuzz_post_crash".to_string(), false, drop_cut.snapshot, 0));
+        if seen_disks.insert((drop_cut.post_crash_disk_sha256, pre_crash_history.len())) {
+            candidates.push(FuzzCrashCandidate {
+                phase_label: "fuzz_post_crash".to_string(),
+                flush_num: None,
+                barrier_anchor: None,
+                is_torn: false,
+                snap: drop_cut.snapshot,
+                cut_history: pre_crash_history.clone(),
+                torn_cnt: 0,
+            });
+        }
 
         if want_torn {
-            // Evaluate TornWrite4K on the trailing volatile buffer (after all ops in
-            // `pre_crash_history` completed) so Porcupine compares strictly consistent history
-            // with zero false positives on crash-safe fsyncing DBs, while matching `hunt.rs`
-            // `PowerCutTorn4k` seeds 1:1.
             let trailing_mp = srv_store
                 .volatile_ops()
                 .iter()
@@ -543,22 +807,42 @@ pub(super) async fn run_http_fuzz_gate(
                     },
                     cfg.faults.base_seed ^ ((pat_idx as u64) + 1),
                 );
-                if cut.volatile_ops_torn > 0 {
-                    candidates.push((
-                        format!("fuzz_torn4k_trailing_{pat_idx}"),
-                        true,
-                        cut.snapshot,
-                        cut.volatile_ops_torn,
-                    ));
+                if cut.volatile_ops_torn > 0
+                    && seen_disks.insert((cut.post_crash_disk_sha256, pre_crash_history.len()))
+                {
+                    candidates.push(FuzzCrashCandidate {
+                        phase_label: format!("fuzz_torn4k_trailing_{pat_idx}"),
+                        flush_num: None,
+                        barrier_anchor: None,
+                        is_torn: true,
+                        snap: cut.snapshot,
+                        cut_history: pre_crash_history.clone(),
+                        torn_cnt: cut.volatile_ops_torn,
+                    });
                 }
             }
         }
 
-        for (c_idx, (phase_label, is_torn, snap_cand, torn_cnt)) in
-            candidates.into_iter().enumerate()
-        {
+        for (c_idx, cand) in candidates.into_iter().enumerate() {
             crash_states_evaluated += 1;
-            total_volatile_ops_torn = total_volatile_ops_torn.saturating_add(torn_cnt);
+            total_volatile_ops_torn = total_volatile_ops_torn.saturating_add(cand.torn_cnt);
+            let snap_eval = if cfg.faults.recovery_crash {
+                let rec1_dir = work_root.join(format!("rec1_{c_idx}"));
+                apply_http_recovery_crash_stage2(
+                    assets,
+                    &cfg.service,
+                    &resolved_disks,
+                    cfg.accel,
+                    cfg.fs_type,
+                    &rec1_dir,
+                    cand.snap,
+                    cfg.faults.base_seed ^ (c_idx as u64),
+                    cfg.faults.recovery_crash_torn,
+                )
+                .await?
+            } else {
+                cand.snap
+            };
             let rec_dir = work_root.join(format!("rec_{c_idx}"));
             std::fs::create_dir_all(&rec_dir)?;
             let (rec_viols, rec_budget, rec_props) = evaluate_fuzz_recovery_candidate(
@@ -571,9 +855,9 @@ pub(super) async fn run_http_fuzz_gate(
                 cfg.fs_type,
                 allow_pre_fs_err,
                 &rec_dir,
-                snap_cand.clone(),
-                pre_crash_history.clone(),
-                &phase_label,
+                snap_eval.clone(),
+                cand.cut_history.clone(),
+                &cand.phase_label,
             )
             .await?;
             v05_ev.properties.merge(&rec_props);
@@ -581,9 +865,16 @@ pub(super) async fn run_http_fuzz_gate(
             live_budget_exceeded |= rec_budget;
             if !live_violations.is_empty() {
                 crash_states_failed += 1;
-                failing_phase = phase_label;
-                failing_policy_torn_4k = is_torn;
-                failing_patch = CowDiskPatch::from_snapshot(&snap_cand).ok();
+                failing_phase = cand.phase_label;
+                failing_barrier_flush = cand.flush_num;
+                failing_barrier_anchor = cand.barrier_anchor;
+                failing_policy_torn_4k = cand.is_torn;
+                failing_history = cand.cut_history;
+                failing_patch = if snap_eval.dirty_sector_count() <= 150_000 {
+                    CowDiskPatch::from_snapshot(&snap_eval).ok()
+                } else {
+                    None
+                };
                 break;
             }
         }
@@ -606,15 +897,15 @@ pub(super) async fn run_http_fuzz_gate(
             &tools_sha256,
             live_violations,
             &failing_phase,
-            None,
-            None,
+            failing_barrier_flush,
+            failing_barrier_anchor,
             failing_policy_torn_4k,
             false,
             failing_patch,
             None,
             &[],
             &[],
-            &pre_crash_history,
+            &failing_history,
             plan.len(),
             live_committed,
             nbd_writes_delta,
@@ -633,6 +924,20 @@ pub(super) async fn run_http_fuzz_gate(
         );
     }
 
+    let explicit_inconclusive = if live_writes_committed == 0 {
+        Some(format!(
+            "0/{} live fuzz writes committed (only reads/404s/412s) — refusing vacuous PASS",
+            plan.len()
+        ))
+    } else if fuzz.is_multipage_profile() && live_multipage_writes_committed == 0 {
+        Some(format!(
+            "0 multi-page (>4 KiB) fuzz writes committed under payload_profile={:?} — refusing vacuous PASS",
+            fuzz.payload_profile
+        ))
+    } else {
+        None
+    };
+
     Ok(finalize_http_non_failure(
         cfg,
         "fuzz_complete",
@@ -650,11 +955,11 @@ pub(super) async fn run_http_fuzz_gate(
         replay_target.is_some_and(|rt| rt.require_torn_4k) && cfg.faults.power_cut,
         total_volatile_ops_torn,
         Some(window_multipage_ops),
-        0,
-        0,
-        0,
+        fua_writes_in_window,
+        anchored_window_captured,
+        anchored_window_evaluated,
         live_budget_exceeded,
-        None,
+        explicit_inconclusive,
         &v05_ev,
         replay_target,
         start,
@@ -763,7 +1068,7 @@ pub(crate) async fn evaluate_fuzz_recovery_candidate(
         let t0 = Instant::now();
         let mut headers = svc.headers.clone();
         for (k, v) in &fuzz.headers {
-            headers.insert(k.clone(), v.clone());
+            insert_header_ci(&mut headers, k, v.clone());
         }
         for k_idx in 1..=fuzz.key_space.clamp(1, 64) {
             let key = format!("k{k_idx:02}");

@@ -205,7 +205,7 @@ pub(super) fn sanitize_vol_prefix(name: &str) -> String {
     s
 }
 
-pub(super) fn build_container_volume_mounts(svc_name: &str, data_mounts: &[String]) -> Vec<ContainerVolumeMount> {
+pub(crate) fn build_container_volume_mounts(svc_name: &str, data_mounts: &[String]) -> Vec<ContainerVolumeMount> {
     let prefix = sanitize_vol_prefix(svc_name);
     let mut mounts = Vec::new();
     let mut has_mnt_data = false;
@@ -367,6 +367,20 @@ pub(crate) fn resolve_and_verify_service_disks(
 
 pub(crate) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
     build_service_redactor_with_fuzz(svc, None)
+}
+
+pub(crate) fn build_service_redactor_full(
+    svc: &HttpServiceSpec,
+    fuzz: Option<&crate::http_stateful::HttpStatefulFuzzSpec>,
+    byo: Option<&ByoWorkloadSpec>,
+) -> Redactor {
+    let mut r = build_service_redactor_with_fuzz(svc, fuzz);
+    if let Some(b) = byo {
+        r.ingest_kv_map(&b.env);
+        r.ingest_args(&b.workload_cmd);
+        r.ingest_args(&b.verify_cmd);
+    }
+    r
 }
 
 pub(crate) fn build_service_redactor_with_fuzz(
@@ -562,14 +576,33 @@ pub(crate) fn sanitize_history_op_for_seed(
     c
 }
 
-pub(super) fn has_redacted_request_fields(
+pub(crate) fn has_redacted_request_fields(
     svc: &HttpServiceSpec,
     wl: &HttpLedgerWorkloadSpec,
     wh: Option<&HttpWebhookWorkloadSpec>,
     byo: Option<&ByoWorkloadSpec>,
     fuzz: Option<&crate::http_stateful::HttpStatefulFuzzSpec>,
 ) -> bool {
-    if svc.headers.values().any(|v| v.contains("<REDACTED>")) {
+    if svc.headers.values().any(|v| v.contains("<REDACTED>"))
+        || svc.program.contains("<REDACTED>")
+        || svc.args.iter().any(|a| a.contains("<REDACTED>"))
+        || svc
+            .setup_cmd
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|a| a.contains("<REDACTED>")))
+        || svc
+            .ready_cmd
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|a| a.contains("<REDACTED>")))
+        || svc.sidecars.iter().any(|sc| {
+            sc.program.contains("<REDACTED>")
+                || sc.args.iter().any(|a| a.contains("<REDACTED>"))
+                || sc
+                    .ready_cmd
+                    .as_ref()
+                    .is_some_and(|c| c.iter().any(|a| a.contains("<REDACTED>")))
+        })
+    {
         return true;
     }
     if let Some(f) = fuzz {
@@ -672,6 +705,7 @@ pub(super) async fn start_service_stack(
                 ready_cmd: sc.ready_cmd.clone(),
                 ready_timeout_ms: ready_ms,
                 idle_init: false,
+                monotonic_offset_ms: None,
             };
             vm.container_start(spec)
                 .await
@@ -694,6 +728,12 @@ pub(super) async fn start_service_stack(
     let app_ready_ms = svc.ready_timeout_ms.unwrap_or(default_app_ms);
 
     if svc.oneshot {
+        if disks.app_slot.is_none() && svc.monotonic_offset_ms.is_some_and(|m| m != 0) {
+            bail!(
+                "monotonic_offset_ms is not supported for non-container oneshot service {:?} (use an OCI container image or a daemon service)",
+                svc.name
+            );
+        }
         // Oneshot CLI / embedded DB target:
         // - For OCI containers, start PID-1 `idle_init` so overlayfs + `/mnt/data` bind mounts
         //   remain live for `RunCommand` (`setns`) even on distroless/scratch images!
@@ -714,6 +754,7 @@ pub(super) async fn start_service_stack(
                 ready_cmd: None,
                 ready_timeout_ms: app_ready_ms,
                 idle_init: true,
+                monotonic_offset_ms: svc.monotonic_offset_ms,
             };
             vm.container_start(spec)
                 .await
@@ -751,16 +792,19 @@ pub(super) async fn start_service_stack(
                 ready_cmd: svc.ready_cmd.clone(),
                 ready_timeout_ms: app_ready_ms,
                 idle_init: false,
+                monotonic_offset_ms: svc.monotonic_offset_ms,
             };
             vm.container_start(spec).await
         } else {
-            vm.service_start(
+            vm.service_start_with_options(
+                Some(svc.name.clone()),
                 &svc.program,
                 svc.args.clone(),
                 svc.env.clone(),
                 ready_addr.clone(),
                 ready_http_path,
                 app_ready_ms,
+                svc.monotonic_offset_ms,
             )
             .await
         };
@@ -1260,6 +1304,10 @@ pub(super) async fn inject_http_v05_live_chaos(
             ev.memory_high_events = ev.memory_high_events.max(ms.high_events);
             ev.memory_oom_kills = ev.memory_oom_kills.max(ms.oom_kill_events);
         }
+        if let Some(jitter_ms) = faults.thread_jitter_ms.filter(|&m| m > 0) {
+            let dur = jitter_ms.min(3_000);
+            let _ = srv_vm.process_jitter(None, dur, faults.base_seed).await?;
+        }
         if let Some(freeze_ms) = faults.cpu_freeze_ms.filter(|&m| m > 0) {
             let dur = freeze_ms.min(15_000);
             // Non-blocking freeze with guest auto-thaw watchdog = `dur` so the immediately following
@@ -1331,5 +1379,111 @@ pub(super) async fn stamp_http_marker(
         true
     };
     srv_nbd.set_op_marker(Some(marker_id.to_string()), op_index, quiesced);
+}
+
+/// Shared 0-RAM-snapshot Mid-Recovery Double-Crash (Stage 2) for HTTP/BYO/Fuzz/Webhook services.
+///
+/// Boots Recovery VM #1 on `crash1_snap` with NBD barrier recording enabled so filesystem journal
+/// replay and application WAL recovery execute, then cuts Crash #2 at a captured recovery
+/// `PreFlushBarrier` (or trailing recovery writes). If Crash #1 already broke mount/fs_health or
+/// service startup, returns `crash1_snap` unmodified so the final recovery oracle reports Crash #1
+/// cleanly; harness/QEMU boot failures propagate as `Err`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_http_recovery_crash_stage2(
+    assets: &GuestAssets,
+    svc: &HttpServiceSpec,
+    rd: &ResolvedServiceDisks,
+    accel: VmAccel,
+    fs_type: FsType,
+    rec1_dir: &Path,
+    crash1_snap: DurableSnapshot,
+    seed: u64,
+    torn_recovery: bool,
+) -> Result<DurableSnapshot> {
+    std::fs::create_dir_all(rec1_dir)?;
+    let sock = rec1_dir.join("nbd.sock");
+    let rec1_nbd = NbdServerHandle::start(
+        sock.clone(),
+        BlockStore::from_durable_snapshot(crash1_snap.clone().normalize_for_reboot())
+            .with_barrier_recording(true),
+        NbdServerOptions::default(),
+    )
+    .await?;
+    let mut rcfg = VmConfig::new(assets.clone(), sock, rec1_dir, accel);
+    rcfg.fs_type = fs_type.as_str().to_string();
+    rcfg.memory_mb = svc.memory_mb;
+    rcfg.vcpus = svc.vcpus.clamp(1, 4);
+    rcfg.tools_disk = rd.tools_disk.clone();
+    rcfg.container_disks = rd.container_disks.clone();
+    rcfg.require_mount_ok = false;
+
+    let mut rec1_vm = match RunningVm::boot(rcfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = rec1_nbd.shutdown().await;
+            return Err(e).context("recovery_crash stage-1 VM harness failed to boot");
+        }
+    };
+    let ready = rec1_vm.ready_info().clone();
+    if !ready.mount_ok || ready.fs_health.degraded_reason(0).is_some() {
+        let _ = rec1_vm.kill_hard().await;
+        let _ = rec1_nbd.shutdown().await;
+        return Ok(crash1_snap);
+    }
+    if start_service_stack_with_mocks(&mut rec1_vm, svc, rd, accel, false, false, &[])
+        .await
+        .is_err()
+    {
+        let _ = rec1_vm.kill_hard().await;
+        let _ = rec1_nbd.shutdown().await;
+        return Ok(crash1_snap);
+    }
+    let _ = rec1_vm.trigger_writeback().await;
+    rec1_nbd.freeze();
+    let _ = rec1_vm.kill_hard().await;
+    let rec1_store = rec1_nbd.shutdown().await?;
+
+    let policy2 = if torn_recovery {
+        CrashPolicy::TornWrite4K {
+            keep_prob_pct: 100,
+            tear_prob_pct: 100,
+            pattern: Tear4kPattern::HeadOnly,
+        }
+    } else {
+        CrashPolicy::DropAllUnflushed
+    };
+    let seed2 = seed.wrapping_mul(0x9e37_79b9).wrapping_add(2);
+    let rec_barriers: Vec<&nemesis_nbd::PreFlushBarrier> = rec1_store
+        .barriers()
+        .iter()
+        .filter(|b| !b.volatile_before_flush.is_empty())
+        .collect();
+    let cut_with_fallback = |dur: &DurableSnapshot, vol: &[nemesis_nbd::VolatileOp]| {
+        let out = apply_crash(dur, vol, &policy2, seed2);
+        if torn_recovery && out.volatile_ops_torn == 0 {
+            apply_crash(dur, vol, &CrashPolicy::DropAllUnflushed, seed2)
+        } else {
+            out
+        }
+    };
+    let crash2_out = if !rec_barriers.is_empty() {
+        let chosen = if torn_recovery {
+            let mp: Vec<_> = rec_barriers
+                .iter()
+                .copied()
+                .filter(|b| b.volatile_before_flush.iter().any(|op| op.len > 4096))
+                .collect();
+            let pool = if !mp.is_empty() { &mp } else { &rec_barriers };
+            pool[(seed2 as usize) % pool.len()]
+        } else {
+            rec_barriers[(seed2 as usize) % rec_barriers.len()]
+        };
+        cut_with_fallback(&chosen.durable_before_flush, &chosen.volatile_before_flush)
+    } else if !rec1_store.volatile_ops().is_empty() {
+        cut_with_fallback(rec1_store.durable_snapshot(), rec1_store.volatile_ops())
+    } else {
+        return Ok(rec1_store.durable_snapshot().clone());
+    };
+    Ok(crash2_out.snapshot)
 }
 

@@ -549,7 +549,7 @@ pub(super) async fn run_webhook_http_gate(
                 attempt_seq += 1;
             }
 
-            if do_enospc {
+            if do_enospc && cfg.faults.enospc_release_before_crash {
                 srv_vm
                     .release_disk()
                     .await
@@ -1099,7 +1099,7 @@ pub(super) async fn run_webhook_http_gate(
     let mut join_set = JoinSet::new();
     let disks_arc = Arc::new(resolved_disks);
 
-    for (idx, cand) in candidates.into_iter().enumerate() {
+    for (idx, mut cand) in candidates.into_iter().enumerate() {
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let assets_c = assets.clone();
         let svc_c = cfg.service.clone();
@@ -1108,16 +1108,38 @@ pub(super) async fn run_webhook_http_gate(
         let sq_check_c = cfg.sqlite_integrity_check.clone();
         let accel_c = cfg.accel;
         let fs_type_c = cfg.fs_type;
-        let allow_pre_err = live_faults_injected > 0;
+        let allow_pre_err = live_faults_injected > 0 || cfg.faults.enospc;
+        let do_rec_crash = cfg.faults.recovery_crash;
+        let do_rec_torn = cfg.faults.recovery_crash_torn;
+        let rec_seed = cfg.faults.base_seed ^ (idx as u64);
         let retry_c = if cand.do_post_crash_retry {
             last_committed_evt.clone()
         } else {
             None
         };
+        let rec1_dir = work_root.join(format!("rec1-{idx}"));
         let work_dir = work_root.join(format!("rec-{idx}"));
 
         join_set.spawn(async move {
             let _permit = permit;
+            if do_rec_crash {
+                match apply_http_recovery_crash_stage2(
+                    &assets_c,
+                    &svc_c,
+                    &disks_c,
+                    accel_c,
+                    fs_type_c,
+                    &rec1_dir,
+                    cand.snapshot.clone(),
+                    rec_seed,
+                    do_rec_torn,
+                )
+                .await
+                {
+                    Ok(snap2) => cand.snapshot = snap2,
+                    Err(e) => return (idx, cand, retry_c.map(|e| e.event_id), Err(e)),
+                }
+            }
             let res = evaluate_webhook_recovery_candidate(
                 &assets_c,
                 &svc_c,

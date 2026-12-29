@@ -75,6 +75,8 @@ struct ExecLaunchPayload {
     capture_effects_out: bool,
     #[serde(default)]
     meta_file: String,
+    #[serde(default)]
+    expect_time_ns: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -139,6 +141,7 @@ pub struct ManagedContainer {
     supp_gids: Vec<u32>,
     env: BTreeMap<String, String>,
     stderr_log: PathBuf,
+    has_time_ns: bool,
     stopped: bool,
 }
 
@@ -313,6 +316,7 @@ impl ManagedContainer {
             supp_gids: hs.supp_gids,
             env: hs.env,
             stderr_log,
+            has_time_ns: spec.monotonic_offset_ms.is_some_and(|m| m != 0),
             stopped: false,
         };
 
@@ -484,6 +488,7 @@ impl ManagedContainer {
             watch_receipt_read: false,
             capture_effects_out: false,
             meta_file: String::new(),
+            expect_time_ns: self.has_time_ns,
         };
         let payload_json =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
@@ -621,6 +626,7 @@ impl ManagedContainer {
             watch_receipt_read,
             capture_effects_out,
             meta_file: meta_file.to_string_lossy().into_owned(),
+            expect_time_ns: self.has_time_ns,
         };
         let payload_json =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize exec payload: {e}"))?;
@@ -849,7 +855,52 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
         }
     };
 
+    let ctr_time_path = format!("/proc/{}/ns/time", payload.init_pid);
+    let time_ns = match File::open(&ctr_time_path) {
+        Ok(f) => {
+            let ctr_id = match f.metadata() {
+                Ok(m) => (m.dev(), m.ino()),
+                Err(e) => {
+                    report_fd_err(&format!("fstat {ctr_time_path} failed: {e}"));
+                    close_fds(status_fd, meta_fd, root_fd);
+                    return 1;
+                }
+            };
+            let self_id = match fs::metadata("/proc/self/ns/time") {
+                Ok(m) => (m.dev(), m.ino()),
+                Err(e) => {
+                    report_fd_err(&format!("stat /proc/self/ns/time failed: {e}"));
+                    close_fds(status_fd, meta_fd, root_fd);
+                    return 1;
+                }
+            };
+            if ctr_id != self_id {
+                Some(f)
+            } else if payload.expect_time_ns {
+                report_fd_err("container expected isolated CLONE_NEWTIME namespace but shares host time namespace");
+                close_fds(status_fd, meta_fd, root_fd);
+                return 1;
+            } else {
+                None
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound && !payload.expect_time_ns => None,
+        Err(e) => {
+            report_fd_err(&format!("open {ctr_time_path} failed: {e}"));
+            close_fds(status_fd, meta_fd, root_fd);
+            return 1;
+        }
+    };
+
     unsafe {
+        if let Some(ref tns) = time_ns {
+            if libc::setns(tns.as_raw_fd(), crate::CLONE_NEWTIME) != 0 {
+                let msg = format!("setns(CLONE_NEWTIME) failed: {}", io::Error::last_os_error());
+                report_fd_err(&msg);
+                close_fds(status_fd, meta_fd, root_fd);
+                return 1;
+            }
+        }
         if libc::setns(mnt_ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
             let msg = format!("setns(CLONE_NEWNS) failed: {}", io::Error::last_os_error());
             report_fd_err(&msg);
@@ -863,6 +914,7 @@ pub fn run_exec_cli(payload_path: Option<&str>) -> i32 {
             return 1;
         }
     }
+    drop(time_ns);
     drop(mnt_ns);
     drop(pid_ns);
 
@@ -1289,6 +1341,9 @@ fn run_container_supervisor_single_threaded(payload: SupervisorLaunchPayload) ->
                     "unshare(CLONE_NEWNS|CLONE_NEWPID) failed: {}",
                     io::Error::last_os_error()
                 ));
+            }
+            if let Some(offset_ms) = spec.monotonic_offset_ms.filter(|&m| m != 0) {
+                crate::apply_timens_offset_for_children(offset_ms)?;
             }
             // Isolate mount propagation so all mounts die atomically when this namespace exits.
             if libc::mount(

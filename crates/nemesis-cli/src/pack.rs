@@ -1,9 +1,9 @@
 use anyhow::{bail, Context, Result};
 use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
 use nemesis_oracle::{
-    compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, FsType, HttpEndpointsSpec,
-    HttpFaultsSpec, HttpSidecarSpec, HttpStatefulFuzzSpec, HttpWebhookWorkloadSpec,
-    MultiverseConfig, PropertyConfig,
+    compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, ClusterByoScheduledFault,
+    FsType, HttpEndpointsSpec, HttpFaultsSpec, HttpSidecarSpec, HttpStatefulFuzzSpec,
+    HttpWebhookWorkloadSpec, MultiverseConfig, PropertyConfig,
 };
 use nemesis_vm::{MockCallMatcher, MockFaultSpec, MockRuleSpec, MockServerSpec};
 use serde::{Deserialize, Serialize};
@@ -58,12 +58,16 @@ pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
 
 #[derive(Debug, Deserialize)]
 pub struct NemesisToml {
-    /// Legacy GenericPack target (`[target]`). Mutually exclusive with `[service]`.
+    /// Legacy GenericPack target (`[target]`). Mutually exclusive with `[service]` and `[cluster]`.
     #[serde(default)]
     pub target: Option<TomlTarget>,
-    /// Zero-Adapter HTTP Service target (`[service]`). Mutually exclusive with `[target]`.
+    /// Zero-Adapter HTTP Service target (`[service]`). Mutually exclusive with `[target]` and `[cluster]`.
     #[serde(default)]
     pub service: Option<TomlService>,
+    /// Zero-Adapter Multi-Node BYO & OCI Cluster (`[cluster]` + `[[cluster.nodes]]`).
+    /// Mutually exclusive with `[service]` and `[target]`.
+    #[serde(default)]
+    pub cluster: Option<TomlCluster>,
     #[serde(default)]
     pub workload: TomlWorkload,
     #[serde(default)]
@@ -138,6 +142,204 @@ pub struct TomlService {
     /// Data filesystem type (`ext4` default, or `xfs`).
     #[serde(default)]
     pub fs: FsType,
+    /// Optional target-scoped Linux `CLONE_NEWTIME` monotonic/boottime clock offset (ms).
+    #[serde(default)]
+    pub monotonic_offset_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TomlCluster {
+    pub name: String,
+    #[serde(default)]
+    pub nodes: Vec<TomlClusterNode>,
+    /// Optional explicit client node ID (1..=254, distinct from server nodes; auto-selected if omitted).
+    #[serde(default)]
+    pub client_node: Option<u8>,
+    /// Client microVM RAM in MiB (default 192, or 384 when `client_image` is set).
+    #[serde(default)]
+    pub client_memory_mb: Option<u32>,
+    /// Optional OCI image for the client microVM (for running python/go/curl BYO test harnesses).
+    #[serde(default)]
+    pub client_image: Option<String>,
+    #[serde(default)]
+    pub client_working_dir: Option<String>,
+    #[serde(default)]
+    pub client_user: Option<String>,
+    /// Default per-node server RAM in MiB (overridable per `[[cluster.nodes]]`).
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    /// Default per-node guest vCPUs `1..=4` (overridable per `[[cluster.nodes]]`).
+    #[serde(default)]
+    pub vcpus: Option<u8>,
+    /// Milliseconds to wait after all nodes report ready before starting `workload_cmd` (default 2000).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
+    /// Data filesystem type (`ext4` default, or `xfs`).
+    #[serde(default)]
+    pub fs: FsType,
+    /// Optional data disk size (`"32m"` default or `"256m"`, or explicit path to a base disk image).
+    #[serde(default)]
+    pub data_disk_size: Option<String>,
+    /// Optional built-in cluster fault preset (`split-brain`, `clock-spike-360s`, `power-cut-leader`, etc.).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Deterministic PRNG seed for `nemesis-net` and fault schedule (default 42).
+    #[serde(default)]
+    pub net_seed: Option<u64>,
+    /// Explicit scheduled faults (`[[cluster.faults]]`). Cannot be combined with `preset`.
+    #[serde(default)]
+    pub faults: Vec<ClusterByoScheduledFault>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TomlClusterNode {
+    /// Starting node ID (`1..=254`; IP is `10.77.0.<id>`). Auto-assigned sequentially if omitted.
+    #[serde(default)]
+    pub id: Option<u8>,
+    /// Optional homogeneous replica count (`1..=16`): expands into `count` consecutive node IDs!
+    #[serde(default)]
+    pub count: Option<u8>,
+    /// Optional node label (defaults to `node<id>` or `<name>-<id>` when `count > 1`).
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub binary: Option<String>,
+    #[serde(default)]
+    pub pack_dir: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub data_mounts: Vec<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub health: Option<String>,
+    #[serde(default)]
+    pub ready_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub vcpus: Option<u8>,
+    #[serde(default)]
+    pub size_mb: Option<u64>,
+    /// Optional target-scoped Linux `CLONE_NEWTIME` monotonic/boottime clock offset (ms).
+    #[serde(default)]
+    pub monotonic_offset_ms: Option<i64>,
+    #[serde(default)]
+    pub mocks: Vec<TomlMockServer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpandedTomlClusterNode {
+    pub id: u8,
+    pub name: String,
+    pub binary: Option<String>,
+    pub pack_dir: Option<String>,
+    pub image: Option<String>,
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub working_dir: Option<String>,
+    pub user: Option<String>,
+    pub data_mounts: Vec<String>,
+    pub port: Option<u16>,
+    pub health: Option<String>,
+    pub ready_cmd: Option<Vec<String>>,
+    pub ready_timeout_ms: Option<u64>,
+    pub memory_mb: Option<u32>,
+    pub vcpus: Option<u8>,
+    pub size_mb: Option<u64>,
+    pub monotonic_offset_ms: Option<i64>,
+    pub mocks: Vec<TomlMockServer>,
+}
+
+/// Expand `[[cluster.nodes]]` entries (supporting optional `count = N` homogeneous shorthand)
+/// into concrete per-node specifications with validated unique IDs (`1..=254`) and names.
+pub fn expand_toml_cluster_nodes(cluster: &TomlCluster) -> Result<Vec<ExpandedTomlClusterNode>> {
+    if cluster.nodes.is_empty() {
+        bail!("[cluster] must define at least one [[cluster.nodes]] entry");
+    }
+    let mut out = Vec::new();
+    let mut used_ids = BTreeSet::new();
+    let mut used_names = BTreeSet::new();
+
+    for raw in &cluster.nodes {
+        let count = raw.count.unwrap_or(1);
+        if count == 0 || count > 16 {
+            bail!("[[cluster.nodes]].count must be in 1..=16 (got {count})");
+        }
+        let start_id = match raw.id {
+            Some(id) => id,
+            None => (1u8..=254)
+                .find(|&cand| {
+                    (0..count).all(|off| {
+                        cand.checked_add(off)
+                            .is_some_and(|v| (1..=254).contains(&v) && !used_ids.contains(&v))
+                    })
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no contiguous range of {count} free node IDs in 1..=254")
+                })?,
+        };
+        for offset in 0..count {
+            let id = start_id
+                .checked_add(offset)
+                .ok_or_else(|| anyhow::anyhow!("[[cluster.nodes]] id overflowed u8"))?;
+            if id == 0 || id == 255 {
+                bail!("invalid [[cluster.nodes]] id {id}: must be in 1..=254");
+            }
+            if !used_ids.insert(id) {
+                bail!("duplicate [[cluster.nodes]] id {id}");
+            }
+            let name = match &raw.name {
+                Some(base) if count > 1 => format!("{base}-{id}"),
+                Some(base) => base.clone(),
+                None => format!("node{id}"),
+            };
+            validate_target_name(&name)?;
+            if !used_names.insert(name.clone()) {
+                bail!("duplicate [[cluster.nodes]] name {name:?}");
+            }
+            out.push(ExpandedTomlClusterNode {
+                id,
+                name,
+                binary: raw.binary.clone(),
+                pack_dir: raw.pack_dir.clone(),
+                image: raw.image.clone(),
+                program: raw.program.clone(),
+                args: raw.args.clone(),
+                env: raw.env.clone(),
+                working_dir: raw.working_dir.clone(),
+                user: raw.user.clone(),
+                data_mounts: raw.data_mounts.clone(),
+                port: raw.port,
+                health: raw.health.clone(),
+                ready_cmd: raw.ready_cmd.clone(),
+                ready_timeout_ms: raw.ready_timeout_ms,
+                memory_mb: raw.memory_mb.or(cluster.memory_mb),
+                vcpus: raw.vcpus.or(cluster.vcpus),
+                size_mb: raw.size_mb,
+                monotonic_offset_ms: raw.monotonic_offset_ms,
+                mocks: raw.mocks.clone(),
+            });
+        }
+    }
+    if out.len() > 16 {
+        bail!("[[cluster.nodes]] total expanded node count ({}) exceeds maximum 16", out.len());
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -704,7 +906,68 @@ impl NemesisToml {
                         map.insert("vcpus".to_string(), serde_json::Value::from(vc.clamp(1, 4)));
                     }
                 }
+                if let Some(off) = s.monotonic_offset_ms.filter(|&m| m != 0) {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert(
+                            "monotonic_offset_ms".to_string(),
+                            serde_json::Value::from(off),
+                        );
+                    }
+                }
                 Some(obj)
+            }
+            None => None,
+        };
+        let cluster_inv = match self.cluster.as_ref() {
+            Some(c) => {
+                let expanded = expand_toml_cluster_nodes(c)?;
+                let mut nodes_json = Vec::with_capacity(expanded.len());
+                for n in &expanded {
+                    let mut env_keys: Vec<&str> = n.env.keys().map(String::as_str).collect();
+                    env_keys.sort_unstable();
+                    let mut mounts = n.data_mounts.clone();
+                    mounts.sort();
+                    let mut expanded_mocks: Vec<MockServerSpec> =
+                        Vec::with_capacity(n.mocks.len());
+                    for m in &n.mocks {
+                        expanded_mocks.push(expand_toml_mock_server(m)?);
+                    }
+                    expanded_mocks.sort_by(|a, b| a.name.cmp(&b.name));
+                    nodes_json.push(serde_json::json!({
+                        "id": n.id,
+                        "name": &n.name,
+                        "program": &n.program,
+                        "args": &n.args,
+                        "env_keys": env_keys,
+                        "working_dir": &n.working_dir,
+                        "user": &n.user,
+                        "data_mounts": mounts,
+                        "port": n.port,
+                        "health": &n.health,
+                        "ready_cmd": &n.ready_cmd,
+                        "ready_timeout_ms": n.ready_timeout_ms,
+                        "memory_mb": n.memory_mb,
+                        "vcpus": n.vcpus.unwrap_or(1).clamp(1, 4),
+                        "monotonic_offset_ms": n.monotonic_offset_ms.filter(|&m| m != 0),
+                        "mocks": expanded_mocks,
+                    }));
+                }
+                Some(serde_json::json!({
+                    "name": &c.name,
+                    "client_node": c.client_node,
+                    "client_memory_mb": c.client_memory_mb,
+                    "client_image": &c.client_image,
+                    "client_working_dir": &c.client_working_dir,
+                    "client_user": &c.client_user,
+                    "memory_mb": c.memory_mb,
+                    "fs": c.fs,
+                    "settle_ms": c.settle_ms,
+                    "data_disk_size": &c.data_disk_size,
+                    "preset": &c.preset,
+                    "net_seed": c.net_seed,
+                    "faults": &c.faults,
+                    "nodes": nodes_json,
+                }))
             }
             None => None,
         };
@@ -717,14 +980,32 @@ impl NemesisToml {
                 "fs": t.fs,
             })
         });
+        let mut workload_val = serde_json::to_value(&self.workload)?;
+        // Match `[service].headers`: hash only sorted `[workload.fuzz].headers` keys so secret
+        // rotation does not break `verify-fix --config` while keeping `payload_profile` locked.
+        if let Some(fuzz_obj) = workload_val
+            .get_mut("fuzz")
+            .and_then(|v| v.as_object_mut())
+        {
+            if let Some(hdrs) = fuzz_obj.remove("headers").and_then(|v| v.as_object().cloned()) {
+                let mut keys: Vec<String> = hdrs.keys().cloned().collect();
+                keys.sort_unstable();
+                fuzz_obj.insert("header_keys".to_string(), serde_json::to_value(keys)?);
+            }
+        }
         let mut canonical = serde_json::json!({
             "service": svc_inv,
             "target": target_inv,
-            "workload": &self.workload,
+            "workload": workload_val,
             "sweep": &self.sweep,
             "faults": &self.faults,
             "oracle": &self.oracle,
         });
+        if let Some(ci) = cluster_inv {
+            if let Some(map) = canonical.as_object_mut() {
+                map.insert("cluster".to_string(), ci);
+            }
+        }
         if !self.properties.expect.is_empty()
             || self.properties.on_unmet_sometimes != nemesis_oracle::PropertySeverity::Inconclusive
         {

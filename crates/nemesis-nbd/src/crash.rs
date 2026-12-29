@@ -561,7 +561,6 @@ pub fn apply_crash(
 
         let is_zero_op = matches!(op.payload, VolatilePayload::ZeroRanges(_));
         let base = crashed.base().clone();
-        let base_bytes = base.as_bytes();
         match &action {
             OpCrashAction::Drop => {
                 dropped += 1;
@@ -570,11 +569,8 @@ pub fn apply_crash(
                 kept += 1;
                 let seq = op.op_seq;
                 op.for_each_sector(|sec, buf| {
-                    if is_zero_op && crashed.get_sector(sec).is_none() {
-                        let off = (sec as usize) * SECTOR_SIZE;
-                        if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
-                            return;
-                        }
+                    if is_zero_op && crashed.get_sector(sec).is_none() && base.sector_is_zero(sec) {
+                        return;
                     }
                     crashed.apply_sector_if_newer(sec, buf, seq);
                 });
@@ -583,11 +579,8 @@ pub fn apply_crash(
                 torn += 1;
                 for &i in indices {
                     if let Some((sec, buf)) = op.sector_at(i) {
-                        if is_zero_op && crashed.get_sector(sec).is_none() {
-                            let off = (sec as usize) * SECTOR_SIZE;
-                            if base_bytes[off..off + SECTOR_SIZE].iter().all(|&b| b == 0) {
-                                continue;
-                            }
+                        if is_zero_op && crashed.get_sector(sec).is_none() && base.sector_is_zero(sec) {
+                            continue;
                         }
                         crashed.apply_sector_if_newer(sec, buf, op.op_seq);
                     }

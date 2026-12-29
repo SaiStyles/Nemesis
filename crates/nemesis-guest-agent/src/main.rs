@@ -1166,8 +1166,12 @@ fn quiesce_block_inflight(block_name: &str) -> bool {
 }
 
 fn check_fd_range_all_zero(fd: libc::c_int, start: u64, end: u64) -> Option<bool> {
+    const MAX_ZERO_PROBE_BYTES: u64 = 16 * 1024 * 1024;
     if end <= start {
         return Some(true);
+    }
+    if end.saturating_sub(start) > MAX_ZERO_PROBE_BYTES {
+        return None;
     }
     let mut buf = [0u8; 4096];
     let mut pos = start;
@@ -1182,6 +1186,9 @@ fn check_fd_range_all_zero(fd: libc::c_int, start: u64, end: u64) -> Option<bool
             )
         };
         if n < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
             return None;
         }
         if n == 0 {
@@ -1195,13 +1202,144 @@ fn check_fd_range_all_zero(fd: libc::c_int, start: u64, end: u64) -> Option<bool
     Some(true)
 }
 
-fn open_noatime_readonly(dir_fd: libc::c_int, name: &std::ffi::CStr, extra_flags: libc::c_int) -> libc::c_int {
-    let base = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | extra_flags;
+fn open_noatime_readonly(
+    dir_fd: libc::c_int,
+    name: &std::ffi::CStr,
+    extra_flags: libc::c_int,
+) -> libc::c_int {
+    let base = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | extra_flags;
     let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), base | libc::O_NOATIME) };
     if fd >= 0 {
         return fd;
     }
-    unsafe { libc::openat(dir_fd, name.as_ptr(), base) }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        return unsafe { libc::openat(dir_fd, name.as_ptr(), base) };
+    }
+    -1
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct FileHashOutcome {
+    content_sha256: Option<String>,
+    page_hashes: Vec<String>,
+    all_zero: bool,
+    hash_skipped: bool,
+    read_error: Option<String>,
+}
+
+/// Read-only `pread(2)` content & 4 KiB page SHA-256 hasher (zero file-offset or atime mutation).
+/// Caps each file at 16 MiB, total scan at 64 MiB, and per-page hashes at 256 pages (1 MiB).
+fn read_file_hashes_from_fd(
+    fd: libc::c_int,
+    size_bytes: u64,
+    total_budget: &mut usize,
+) -> FileHashOutcome {
+    use sha2::{Digest, Sha256};
+    const MAX_HASH_BYTES_PER_FILE: u64 = 16 * 1024 * 1024;
+    const MAX_PAGE_HASHES_PER_FILE: usize = 256;
+    const PAGE_SIZE: usize = 4096;
+
+    if size_bytes == 0 {
+        let empty = Sha256::digest([]);
+        return FileHashOutcome {
+            content_sha256: Some(hex_encode_bytes(&empty)),
+            page_hashes: Vec::new(),
+            all_zero: false,
+            hash_skipped: false,
+            read_error: None,
+        };
+    }
+    if size_bytes > MAX_HASH_BYTES_PER_FILE || (size_bytes as usize) > *total_budget {
+        return FileHashOutcome {
+            content_sha256: None,
+            page_hashes: Vec::new(),
+            all_zero: false,
+            hash_skipped: true,
+            read_error: None,
+        };
+    }
+
+    let mut full = Sha256::new();
+    let mut page_hashes = Vec::new();
+    let mut any_nonzero = false;
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut off: u64 = 0;
+
+    while off < size_bytes {
+        let want = ((size_bytes - off) as usize).min(PAGE_SIZE);
+        let mut filled = 0usize;
+        while filled < want {
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    buf[filled..want].as_mut_ptr() as *mut libc::c_void,
+                    want - filled,
+                    (off + filled as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return FileHashOutcome {
+                    content_sha256: None,
+                    page_hashes: Vec::new(),
+                    all_zero: false,
+                    hash_skipped: false,
+                    read_error: Some(format!("pread error at offset {off}: {err}")),
+                };
+            }
+            if n == 0 {
+                break;
+            }
+            filled += n as usize;
+        }
+        if filled == 0 {
+            break;
+        }
+        let slice = &buf[..filled];
+        full.update(slice);
+        if !any_nonzero && slice.iter().any(|&b| b != 0) {
+            any_nonzero = true;
+        }
+        if page_hashes.len() < MAX_PAGE_HASHES_PER_FILE {
+            let pd = Sha256::digest(slice);
+            page_hashes.push(hex_encode_bytes(&pd[..8]));
+        }
+        *total_budget = total_budget.saturating_sub(filled);
+        off = off.saturating_add(filled as u64);
+    }
+
+    // If the file shrank concurrently between `fstat` and `pread`, never report a false
+    // `all_zero = true` or a prefix hash paired with a stale `size_bytes`.
+    if off < size_bytes {
+        return FileHashOutcome {
+            content_sha256: None,
+            page_hashes: Vec::new(),
+            all_zero: false,
+            hash_skipped: true,
+            read_error: None,
+        };
+    }
+
+    let digest = full.finalize();
+    FileHashOutcome {
+        content_sha256: Some(hex_encode_bytes(&digest)),
+        page_hashes,
+        all_zero: off > 0 && !any_nonzero,
+        hash_skipped: false,
+        read_error: None,
+    }
 }
 
 fn scan_fd_fiemap(
@@ -1209,9 +1347,12 @@ fn scan_fd_fiemap(
     size_bytes: u64,
     rel_path: String,
     probe_unwritten_zeros: bool,
+    include_hashes: bool,
+    hash_budget: &mut usize,
 ) -> FileExtentMap {
     let mut extents = Vec::new();
     let mut next_start: u64 = 0;
+    let mut hit_last = true;
     const MAX_EXTENTS_PER_FILE: usize = 256;
     while extents.len() < MAX_EXTENTS_PER_FILE {
         let mut batch = FiemapBatchRaw {
@@ -1234,7 +1375,7 @@ fn scan_fd_fiemap(
         if mapped == 0 {
             break;
         }
-        let mut hit_last = false;
+        hit_last = false;
         let mut advanced_end = next_start;
         for raw in &batch.extents[..mapped] {
             let vfs_all_zero = if probe_unwritten_zeros
@@ -1270,52 +1411,84 @@ fn scan_fd_fiemap(
         }
         next_start = advanced_end;
     }
+    let extents_truncated = extents.len() >= MAX_EXTENTS_PER_FILE && !hit_last;
+
+    let hash = if include_hashes {
+        read_file_hashes_from_fd(fd, size_bytes, hash_budget)
+    } else {
+        FileHashOutcome {
+            content_sha256: None,
+            page_hashes: Vec::new(),
+            all_zero: false,
+            hash_skipped: false,
+            read_error: None,
+        }
+    };
 
     FileExtentMap {
         rel_path,
         size_bytes,
         extents,
+        content_sha256: hash.content_sha256,
+        page_hashes: hash.page_hashes,
+        all_zero: hash.all_zero,
+        hash_skipped: hash.hash_skipped,
+        read_error: hash.read_error,
+        extents_truncated,
     }
 }
 
-fn scan_file_fiemap(
-    path: &Path,
-    rel_path: String,
-    probe_unwritten_zeros: bool,
-) -> Option<FileExtentMap> {
-    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    let fd = open_noatime_readonly(libc::AT_FDCWD, &c_path, 0);
-    if fd < 0 {
+/// Safely walk a validated relative path component-by-component starting from `data_dir` using
+/// `openat(O_NOFOLLOW | O_NONBLOCK)` so intermediate symlinks can NEVER escape `/mnt/data`.
+fn open_confined_under_data_dir(
+    data_dir: &Path,
+    components: &[&std::ffi::OsStr],
+) -> Option<(libc::c_int, libc::stat)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_root = std::ffi::CString::new(data_dir.as_os_str().as_bytes()).ok()?;
+    let mut cur_fd = open_noatime_readonly(libc::AT_FDCWD, &c_root, libc::O_DIRECTORY);
+    if cur_fd < 0 {
         return None;
+    }
+    for (idx, comp) in components.iter().enumerate() {
+        let Ok(c_comp) = std::ffi::CString::new(comp.as_bytes()) else {
+            unsafe { libc::close(cur_fd) };
+            return None;
+        };
+        let is_last = idx + 1 == components.len();
+        let extra = if is_last { 0 } else { libc::O_DIRECTORY };
+        let next_fd = open_noatime_readonly(cur_fd, &c_comp, extra);
+        unsafe { libc::close(cur_fd) };
+        if next_fd < 0 {
+            return None;
+        }
+        cur_fd = next_fd;
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &mut st) };
-    if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        unsafe {
-            libc::close(fd);
-        }
+    if unsafe { libc::fstat(cur_fd, &mut st) } != 0 {
+        unsafe { libc::close(cur_fd) };
         return None;
     }
-    let map = scan_fd_fiemap(fd, st.st_size.max(0) as u64, rel_path, probe_unwritten_zeros);
-    unsafe {
-        libc::close(fd);
-    }
-    Some(map)
+    Some((cur_fd, st))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_fiemap_dir_fd(
     dir_fd: libc::c_int,
     rel_prefix: &str,
     max_files: usize,
     probe_unwritten_zeros: bool,
+    include_hashes: bool,
+    hash_budget: &mut usize,
     out: &mut Vec<FileExtentMap>,
     truncated: &mut bool,
     depth: usize,
 ) {
-    if depth > 16 || out.len() >= max_files {
-        if out.len() >= max_files {
-            *truncated = true;
-        }
+    if depth > 16 {
+        *truncated = true;
+        return;
+    }
+    if out.len() >= max_files {
         return;
     }
     // `fdopendir` takes ownership of `dup_fd`, so duplicate `dir_fd` first.
@@ -1349,10 +1522,6 @@ fn collect_fiemap_dir_fd(
     names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
     for cname in names {
-        if out.len() >= max_files {
-            *truncated = true;
-            return;
-        }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
         if rc != 0 {
@@ -1369,6 +1538,36 @@ fn collect_fiemap_dir_fd(
             format!("{rel_prefix}/{name_str}")
         };
         if mode == libc::S_IFDIR {
+            if out.len() >= max_files {
+                // Only set truncated if there is actually a regular file inside, or bail if cap reached.
+                let child_fd = open_noatime_readonly(dir_fd, &cname, libc::O_DIRECTORY);
+                if child_fd >= 0 {
+                    // Check cheaply if directory is non-empty; conservative mark truncated only if non-empty.
+                    let mut probe_out = Vec::new();
+                    let mut dummy_budget = 0usize;
+                    collect_fiemap_dir_fd(
+                        child_fd,
+                        &rel,
+                        1,
+                        false,
+                        false,
+                        &mut dummy_budget,
+                        &mut probe_out,
+                        truncated,
+                        depth + 1,
+                    );
+                    if !probe_out.is_empty() {
+                        *truncated = true;
+                    }
+                    unsafe {
+                        libc::close(child_fd);
+                    }
+                }
+                if *truncated {
+                    return;
+                }
+                continue;
+            }
             let child_fd = open_noatime_readonly(dir_fd, &cname, libc::O_DIRECTORY);
             if child_fd >= 0 {
                 collect_fiemap_dir_fd(
@@ -1376,6 +1575,8 @@ fn collect_fiemap_dir_fd(
                     &rel,
                     max_files,
                     probe_unwritten_zeros,
+                    include_hashes,
+                    hash_budget,
                     out,
                     truncated,
                     depth + 1,
@@ -1385,6 +1586,10 @@ fn collect_fiemap_dir_fd(
                 }
             }
         } else if mode == libc::S_IFREG {
+            if out.len() >= max_files {
+                *truncated = true;
+                return;
+            }
             let file_fd = open_noatime_readonly(dir_fd, &cname, 0);
             if file_fd >= 0 {
                 let mut fst: libc::stat = unsafe { std::mem::zeroed() };
@@ -1396,6 +1601,8 @@ fn collect_fiemap_dir_fd(
                         fst.st_size.max(0) as u64,
                         rel,
                         probe_unwritten_zeros,
+                        include_hashes,
+                        hash_budget,
                     ));
                 }
                 unsafe {
@@ -1406,11 +1613,14 @@ fn collect_fiemap_dir_fd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_fiemap_dir(
     root: &Path,
     dir: &Path,
     max_files: usize,
     probe_unwritten_zeros: bool,
+    include_hashes: bool,
+    hash_budget: &mut usize,
     out: &mut Vec<FileExtentMap>,
     truncated: &mut bool,
     depth: usize,
@@ -1431,6 +1641,8 @@ fn collect_fiemap_dir(
         &rel_prefix,
         max_files,
         probe_unwritten_zeros,
+        include_hashes,
+        hash_budget,
         out,
         truncated,
         depth,
@@ -1445,13 +1657,16 @@ fn handle_fiemap_scan(
     rel_path: Option<&str>,
     max_files: usize,
     probe_unwritten_zeros: bool,
+    include_hashes: bool,
 ) -> GuestResponse {
+    const MAX_HASH_BYTES_TOTAL: usize = 64 * 1024 * 1024;
     let cap = max_files.clamp(1, 512);
     let mut files = Vec::new();
     let mut truncated = false;
+    let mut hash_budget = MAX_HASH_BYTES_TOTAL;
     if let Some(rel) = rel_path {
-        let trimmed = rel.trim_start_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") {
+        let trimmed = rel.trim_matches('/');
+        if trimmed.is_empty() {
             return GuestResponse::FiemapResult {
                 ok: false,
                 files: Vec::new(),
@@ -1459,22 +1674,62 @@ fn handle_fiemap_scan(
                 error: Some(format!("invalid fiemap rel_path: {rel:?}")),
             };
         }
-        let target = data_dir.join(trimmed);
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_dir() {
-                collect_fiemap_dir(
-                    data_dir,
-                    &target,
+        let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+        for c in Path::new(trimmed).components() {
+            match c {
+                std::path::Component::Normal(s) => comps.push(s),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return GuestResponse::FiemapResult {
+                        ok: false,
+                        files: Vec::new(),
+                        truncated: false,
+                        error: Some(format!("invalid fiemap rel_path: {rel:?}")),
+                    };
+                }
+            }
+        }
+        if comps.is_empty() {
+            return GuestResponse::FiemapResult {
+                ok: false,
+                files: Vec::new(),
+                truncated: false,
+                error: Some(format!("invalid fiemap rel_path: {rel:?}")),
+            };
+        }
+        let normalized_rel = comps
+            .iter()
+            .map(|c| c.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if let Some((fd, st)) = open_confined_under_data_dir(data_dir, &comps) {
+            let mode = st.st_mode & libc::S_IFMT;
+            if mode == libc::S_IFDIR {
+                collect_fiemap_dir_fd(
+                    fd,
+                    &normalized_rel,
                     cap,
                     probe_unwritten_zeros,
+                    include_hashes,
+                    &mut hash_budget,
                     &mut files,
                     &mut truncated,
                     0,
                 );
-            } else if meta.file_type().is_file() {
-                if let Some(m) = scan_file_fiemap(&target, trimmed.to_string(), probe_unwritten_zeros) {
-                    files.push(m);
-                }
+            } else if mode == libc::S_IFREG {
+                files.push(scan_fd_fiemap(
+                    fd,
+                    st.st_size.max(0) as u64,
+                    normalized_rel,
+                    probe_unwritten_zeros,
+                    include_hashes,
+                    &mut hash_budget,
+                ));
+            }
+            unsafe {
+                libc::close(fd);
             }
         }
     } else {
@@ -1483,6 +1738,8 @@ fn handle_fiemap_scan(
             data_dir,
             cap,
             probe_unwritten_zeros,
+            include_hashes,
+            &mut hash_budget,
             &mut files,
             &mut truncated,
             0,
@@ -3188,9 +3445,134 @@ fn main() {
             let payload_path = all_args.get(2).map(String::as_str);
             std::process::exit(container::run_exec_cli(payload_path));
         }
+        if first == "--timens-exec" {
+            std::process::exit(run_timens_exec_cli(&all_args[2..]));
+        }
     }
     let exit_code = run_agent();
     std::process::exit(exit_code);
+}
+
+pub(crate) const CLONE_NEWTIME: libc::c_int = 0x0000_0080;
+const MAX_MONOTONIC_OFFSET_MS: i64 = 315_360_000_000; // ~10 years
+
+/// Synchronously validate `monotonic_offset_ms` bounds and negative underflow against live
+/// `CLOCK_MONOTONIC` BEFORE spawning a child process.
+pub(crate) fn validate_monotonic_offset_ms(offset_ms: i64) -> Result<(), String> {
+    if offset_ms == 0 {
+        return Ok(());
+    }
+    if !(-MAX_MONOTONIC_OFFSET_MS..=MAX_MONOTONIC_OFFSET_MS).contains(&offset_ms) {
+        return Err(format!(
+            "monotonic_offset_ms={offset_ms} out of bounds (expected -{MAX_MONOTONIC_OFFSET_MS}..={MAX_MONOTONIC_OFFSET_MS})"
+        ));
+    }
+    if !Path::new("/proc/self/ns/time").exists() {
+        return Err("guest kernel lacks Linux time namespace support (/proc/self/ns/time missing)".to_string());
+    }
+    if offset_ms < 0 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            let now_ms = (ts.tv_sec as i128) * 1000 + (ts.tv_nsec as i128) / 1_000_000;
+            if now_ms + (offset_ms as i128) < 0 {
+                return Err(format!(
+                    "monotonic_offset_ms={offset_ms} would underflow CLOCK_MONOTONIC (uptime={now_ms}ms); use a non-negative offset on sibling nodes instead"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unshare a fresh Linux time namespace (`CLONE_NEWTIME`) for future child processes and configure
+/// both `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` offsets via `/proc/self/timens_offsets`.
+/// Calling process stays on the host monotonic clock so guest-agent timeouts never desync.
+pub(crate) fn apply_timens_offset_for_children(offset_ms: i64) -> Result<(), String> {
+    if offset_ms == 0 {
+        return Ok(());
+    }
+    validate_monotonic_offset_ms(offset_ms)?;
+    if unsafe { libc::unshare(CLONE_NEWTIME) } != 0 {
+        return Err(format!(
+            "unshare(CLONE_NEWTIME) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let sec = offset_ms.div_euclid(1000);
+    let nsec = offset_ms.rem_euclid(1000) * 1_000_000;
+    let body = format!("monotonic {sec} {nsec}\nboottime {sec} {nsec}\n");
+    fs::write("/proc/self/timens_offsets", body.as_bytes()).map_err(|e| {
+        format!("write /proc/self/timens_offsets (offset_ms={offset_ms}, sec={sec}, nsec={nsec}) failed: {e}")
+    })
+}
+
+fn run_timens_exec_cli(args: &[String]) -> i32 {
+    // Format: `--timens-exec <offset_ms> <cgroup_procs_or_dash> -- <program> [args...]`
+    if args.len() < 4 || args[2] != "--" {
+        eprintln!("usage: --timens-exec <offset_ms> <cgroup_procs|-> -- <program> [args...]");
+        return 126;
+    }
+    let offset_ms: i64 = match args[0].parse() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid --timens-exec offset {:?}: {e}", args[0]);
+            return 126;
+        }
+    };
+    let cgroup_procs_cstr: Option<Vec<u8>> = if args[1] == "-" || args[1].is_empty() {
+        None
+    } else {
+        let mut b = args[1].as_bytes().to_vec();
+        b.push(0);
+        Some(b)
+    };
+    if let Err(e) = apply_timens_offset_for_children(offset_ms) {
+        eprintln!("--timens-exec setup failed: {e}");
+        return 126;
+    }
+    // Keep `--timens-exec` protected in `/sys/fs/cgroup/agent` at `oom_score_adj=-1000`, and
+    // ignore SIGTERM/SIGINT on the wrapper itself so `kill(-pgid, SIGTERM)` delivers exactly ONE
+    // SIGTERM directly to the forked target child (which resets SIG_DFL in pre_exec) — zero
+    // signal-loss race and zero duplicate SIGTERM!
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+    }
+    let mut cmd = Command::new(&args[3]);
+    cmd.args(&args[4..])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            if let Some(ref p) = cgroup_procs_cstr {
+                cgroup::enter_self_cgroup_raw(p);
+            }
+            cgroup::set_self_oom_score_adj_raw(b"0\n");
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("--timens-exec failed to spawn {:?}: {e}", args[3]);
+            return 127;
+        }
+    };
+    match child.wait() {
+        Ok(st) => {
+            use std::os::unix::process::ExitStatusExt as _;
+            st.code()
+                .unwrap_or_else(|| st.signal().map(|s| 128 + s).unwrap_or(1))
+        }
+        Err(_) => 1,
+    }
 }
 
 fn run_agent() -> i32 {
@@ -3248,6 +3630,7 @@ fn run_agent() -> i32 {
     }
     let data2_write_cache = block_name2.as_deref().map(read_write_cache);
 
+    let ebpf_cov_ready = coverage::init_ebpf_syscall_coverage();
     let ready = RpcResponse {
         id: 0,
         payload: GuestResponse::Ready(ReadyInfo {
@@ -3267,6 +3650,8 @@ fn run_agent() -> i32 {
             cgroup2_ready,
             props_port_ready: props_fwd.is_port_ready(),
             psi_enabled,
+            timens_supported: Path::new("/proc/self/ns/time").exists(),
+            ebpf_cov_ready,
             uptime_ms: start.elapsed().as_millis() as u64,
         }),
     };
@@ -3951,6 +4336,7 @@ fn run_agent() -> i32 {
                 ready_tcp,
                 ready_http_path,
                 ready_timeout_ms,
+                monotonic_offset_ms,
             } => {
                 if !mounted {
                     GuestResponse::Error {
@@ -3971,6 +4357,7 @@ fn run_agent() -> i32 {
                         ready_tcp.as_deref(),
                         ready_http_path.as_deref(),
                         ready_to,
+                        monotonic_offset_ms,
                     ) {
                         Ok((svc, pid, info)) => {
                             services.push(svc);
@@ -4099,6 +4486,7 @@ fn run_agent() -> i32 {
                 rel_path,
                 max_files,
                 probe_unwritten_zeros,
+                include_hashes,
             } => {
                 if !mounted {
                     GuestResponse::FiemapResult {
@@ -4113,6 +4501,7 @@ fn run_agent() -> i32 {
                         rel_path.as_deref(),
                         max_files,
                         probe_unwritten_zeros,
+                        include_hashes,
                     )
                 }
             }
@@ -4289,7 +4678,14 @@ fn run_agent() -> i32 {
             GuestRequest::MemoryStats { target } => cgroup::handle_memory_stats(target.as_deref()),
             GuestRequest::DrainProperties { reset } => props_fwd.drain(reset),
             GuestRequest::ReadCoverage { reset } => coverage::handle_read_coverage(reset),
+            GuestRequest::ReseedRng { seed_bytes } => handle_reseed_rng(&seed_bytes),
+            GuestRequest::ProcessJitter {
+                target,
+                duration_ms,
+                seed,
+            } => cgroup::handle_process_jitter(target.as_deref(), duration_ms, seed),
             GuestRequest::Shutdown => {
+                coverage::shutdown_ebpf_syscall_coverage();
                 cgroup::reset_all_targets();
                 props_fwd.stop();
                 let _ = mock_mgr.stop();
@@ -4341,11 +4737,84 @@ fn run_agent() -> i32 {
     }
 
     // Ensure all child sessions, services, mock servers, and client pool workers tear down cleanly even on EOF/error.
+    coverage::shutdown_ebpf_syscall_coverage();
     cgroup::reset_all_targets();
     props_fwd.stop();
     let _ = mock_mgr.stop();
     client_pool.shutdown_all(true);
     if clean_shutdown { 0 } else { 1 }
+}
+
+/// Linux `RNDADDENTROPY` (`_IOW('R', 0x03, int[2])`) and `RNDRESEEDCRNG` (`_IO('R', 0x07)`).
+const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+const RNDRESEEDCRNG: libc::c_ulong = 0x0000_5207;
+
+/// Mix `seed_bytes` into the guest kernel entropy pool and force an immediate CRNG + vDSO
+/// `getrandom` generation bump so `MAP_PRIVATE` CoW sibling VM forks never share cloned PRNG state.
+fn handle_reseed_rng(seed_bytes: &[u8]) -> GuestResponse {
+    if seed_bytes.is_empty() || seed_bytes.len() > 1024 {
+        return GuestResponse::Error {
+            ok: false,
+            error: format!(
+                "ReseedRng seed_bytes length ({}) must be in 1..=1024",
+                seed_bytes.len()
+            ),
+        };
+    }
+    let file = match OpenOptions::new().read(true).write(true).open("/dev/urandom") {
+        Ok(f) => f,
+        Err(e) => {
+            return GuestResponse::Error {
+                ok: false,
+                error: format!("failed opening /dev/urandom for ReseedRng: {e}"),
+            };
+        }
+    };
+    let entropy_bits = (seed_bytes.len() as u32).saturating_mul(8);
+    // `struct rand_pool_info { int entropy_count; int buf_size; __u32 buf[]; }`
+    // Use `Vec<u32>` so alignment is strictly >= align_of::<libc::c_int>().
+    let word_count = 2 + seed_bytes.len().div_ceil(4);
+    let mut words = vec![0u32; word_count];
+    words[0] = entropy_bits;
+    words[1] = seed_bytes.len() as u32;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            seed_bytes.as_ptr(),
+            words.as_mut_ptr().add(2) as *mut u8,
+            seed_bytes.len(),
+        );
+    }
+    let fd = file.as_raw_fd();
+    let rc_add = unsafe { libc::ioctl(fd, RNDADDENTROPY as _, words.as_ptr()) };
+    if rc_add != 0 {
+        return GuestResponse::Error {
+            ok: false,
+            error: format!(
+                "ioctl(RNDADDENTROPY) failed on /dev/urandom: {}",
+                io::Error::last_os_error()
+            ),
+        };
+    }
+    let rc_reseed = unsafe { libc::ioctl(fd, RNDRESEEDCRNG as _, 0 as libc::c_ulong) };
+    let crng_reseeded = if rc_reseed == 0 {
+        true
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENODATA) {
+            // Early boot without virtio-rng (<256 init bits yet): entropy was credited cleanly.
+            false
+        } else {
+            return GuestResponse::Error {
+                ok: false,
+                error: format!("ioctl(RNDRESEEDCRNG) failed on /dev/urandom: {err}"),
+            };
+        }
+    };
+    GuestResponse::RngReseeded {
+        ok: true,
+        entropy_added_bits: entropy_bits,
+        crng_reseeded,
+    }
 }
 
 const MIN_CLOCK_UNIX_SEC: i64 = 946_684_800; // 2000-01-01T00:00:00Z

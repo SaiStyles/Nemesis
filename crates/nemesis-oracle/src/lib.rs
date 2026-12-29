@@ -1,5 +1,7 @@
 pub mod artifacts;
 pub mod cluster;
+pub mod cluster_byo;
+pub mod diff;
 pub mod engine;
 pub mod http_gate;
 pub mod http_stateful;
@@ -22,16 +24,28 @@ pub use artifacts::{
 };
 pub use cluster::{
     check_cluster_history_file, preset_cluster_schedule, replay_cluster_seed, run_cluster_trial,
-    ClusterDisksSidecar, ClusterFailureSignature, ClusterFaultAction, ClusterFaultSchedule,
-    ClusterReplayMode, ClusterReplayResult, ClusterRunDigest, ClusterSeed, ClusterTargetSpec,
-    ClusterTopologySpec, ClusterTrialConfig, ClusterTrialReport, ClusterWorkloadSpec, FaultTrigger,
-    ScheduledFault,
+    verify_fix_cluster_seed, ClusterDisksSidecar, ClusterFailureSignature, ClusterFaultAction,
+    ClusterFaultSchedule, ClusterReplayMode, ClusterReplayResult, ClusterRunDigest, ClusterSeed,
+    ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig, ClusterTrialReport,
+    ClusterWorkloadSpec, FaultTrigger, ScheduledFault,
+};
+pub use cluster_byo::{
+    preset_cluster_byo_schedule, render_node_template, replay_cluster_byo_seed,
+    run_cluster_byo_gate, verify_fix_cluster_byo_seed, ClusterByoConfig, ClusterByoFaultSchedule,
+    ClusterByoFaultTrigger, ClusterByoReport, ClusterByoRunDigest, ClusterByoScheduledFault,
+    ClusterByoSeed, ClusterNodeSpec,
+};
+pub use diff::{
+    build_seed_redactor_for_file, build_seed_redactor_from_value, format_disk_diff_human,
+    run_seed_diff, write_diff_json_atomic, ClusterNodeDiskSummary, DiffOptions, DiskDiffReport,
+    FileDiffEntry,
 };
 pub use engine::{
-    replay_seed, replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep,
-    run_campaign, run_guided_search, run_trial, select_base_disk_for_fs, validate_target_assets,
-    CampaignConfig, CampaignSummary, GuidedSearchConfig, GuidedSearchReport, ReplayMode,
-    ReplayResult, SearchMode, SweepConfig, TrialArtifacts,
+    read_file_capped, replay_seed, replay_seed_with_overrides, resolve_confined_rel_path,
+    run_barrier_sweep, run_campaign, run_guided_search, run_trial, select_base_disk_for_fs,
+    validate_target_assets, write_bytes_atomic, CampaignConfig, CampaignSummary,
+    GuidedSearchConfig, GuidedSearchReport, ReplayMode, ReplayResult, SearchMode, SweepConfig,
+    TrialArtifacts,
 };
 pub use http_gate::{
     cap_jobs_for_memory, replay_http_service_seed, replay_http_service_seed_with_sidecars,

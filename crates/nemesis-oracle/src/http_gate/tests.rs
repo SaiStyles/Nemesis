@@ -150,6 +150,7 @@ fn sqlite_path_translation_uses_longest_prefix_with_slash_boundary() {
         ready_timeout_ms: None,
         headers: BTreeMap::new(),
         setup_cmd: None,
+        monotonic_offset_ms: None,
     };
     // Must NOT match `/app/data` and produce `vol-app-0/2/events.db`!
     assert_eq!(
@@ -292,6 +293,7 @@ fn byo_causal_target_and_sealed_canary_and_scripts_hash_lock() {
             ready_timeout_ms: None,
             headers: BTreeMap::new(),
             setup_cmd: None,
+            monotonic_offset_ms: None,
         },
         workload: HttpLedgerWorkloadSpec::default(),
         webhook: None,

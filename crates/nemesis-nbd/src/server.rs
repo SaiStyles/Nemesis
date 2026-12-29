@@ -435,6 +435,20 @@ struct NbdSharedState {
     rule_states: Vec<RuleRuntime>,
 }
 
+/// Lightweight `Weak`-backed reader for `BlockStore::trace_seq()` that can be cloned into
+/// concurrent Tokio worker tasks without ever blocking `Arc::try_unwrap` during `shutdown()`.
+#[derive(Clone, Default)]
+pub struct NbdTraceSeqReader(std::sync::Weak<Mutex<NbdSharedState>>);
+
+impl NbdTraceSeqReader {
+    pub fn trace_seq(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).store.trace_seq())
+            .unwrap_or(0)
+    }
+}
+
 pub struct NbdServerHandle {
     socket_path: PathBuf,
     socket_cleaned: bool,
@@ -778,6 +792,17 @@ impl NbdServerHandle {
         let arc = self.state.as_ref().expect("NBD state already taken");
         let guard = arc.lock().unwrap();
         f(&guard.store)
+    }
+
+    /// Return a lightweight `Weak`-backed reader for `BlockStore::trace_seq()` that can be cloned
+    /// into concurrent Tokio tasks without ever holding a strong reference across `shutdown()`.
+    pub fn trace_seq_reader(&self) -> NbdTraceSeqReader {
+        let weak = self
+            .state
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        NbdTraceSeqReader(weak)
     }
 
     /// Execute a mutable closure against the live `BlockStore` under the internal mutex.

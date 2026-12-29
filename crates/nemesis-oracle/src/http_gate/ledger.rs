@@ -467,7 +467,7 @@ pub(super) async fn run_http_service_gate_inner(
                 attempt_seq += 1;
             }
 
-            if do_enospc {
+            if do_enospc && cfg.faults.enospc_release_before_crash {
                 srv_vm
                     .release_disk()
                     .await
@@ -1056,7 +1056,7 @@ pub(super) async fn run_http_service_gate_inner(
     let mut join_set = JoinSet::new();
     let disks_arc = Arc::new(resolved_disks);
 
-    for (idx, cand) in candidates.into_iter().enumerate() {
+    for (idx, mut cand) in candidates.into_iter().enumerate() {
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let assets_c = assets.clone();
         let svc_c = cfg.service.clone();
@@ -1066,7 +1066,10 @@ pub(super) async fn run_http_service_gate_inner(
         let sq_check_c = cfg.sqlite_integrity_check.clone();
         let accel_c = cfg.accel;
         let fs_type_c = cfg.fs_type;
-        let allow_pre_err = live_faults_injected > 0;
+        let allow_pre_err = live_faults_injected > 0 || cfg.faults.enospc;
+        let do_rec_crash = cfg.faults.recovery_crash;
+        let do_rec_torn = cfg.faults.recovery_crash_torn;
+        let rec_seed = cfg.faults.base_seed ^ (idx as u64);
         let retry_tx_c = if cand.do_post_crash_retry {
             last_committed_tx.as_ref().map(|pt| PlannedTransfer {
                 key: pt.key.clone(),
@@ -1077,10 +1080,29 @@ pub(super) async fn run_http_service_gate_inner(
         } else {
             None
         };
+        let rec1_dir = work_root.join(format!("rec1-{idx}"));
         let work_dir = work_root.join(format!("rec-{idx}"));
 
         join_set.spawn(async move {
             let _permit = permit;
+            if do_rec_crash {
+                match apply_http_recovery_crash_stage2(
+                    &assets_c,
+                    &svc_c,
+                    &disks_c,
+                    accel_c,
+                    fs_type_c,
+                    &rec1_dir,
+                    cand.snapshot.clone(),
+                    rec_seed,
+                    do_rec_torn,
+                )
+                .await
+                {
+                    Ok(snap2) => cand.snapshot = snap2,
+                    Err(e) => return (idx, cand, retry_tx_c.map(|t| t.key), Err(e)),
+                }
+            }
             let res = evaluate_http_recovery_candidate(
                 &assets_c,
                 &svc_c,
@@ -1890,8 +1912,16 @@ pub(super) fn finalize_http_failure(
             } else {
                 serde_json::to_string(&seed)?
             };
-            // If fuzz history pushes `bug.seed` past 5120 B, soundly retain only mutating/ambiguous
-            // ops (dropping pure Read / Cas(swapped=false) only relaxes Porcupine constraints — 0 FP!).
+            // If fuzz history pushes `bug.seed` past 5120 B, first compact per-key quiescent prefix
+            // history (preserving full multi-page `--exact-disk` replayability!), then soundly drop
+            // pure Read / Cas(swapped=false) ops if still over cap.
+            if encoded.len() > 5120 && !seed.exact_disk_fuzz_history.is_empty() {
+                seed.exact_disk_fuzz_history =
+                    crate::http_stateful::compact_fuzz_history_for_seed(
+                        &seed.exact_disk_fuzz_history,
+                    );
+                encoded = serde_json::to_string(&seed)?;
+            }
             if encoded.len() > 5120 && !seed.exact_disk_fuzz_history.is_empty() {
                 seed.exact_disk_fuzz_history.retain(|h| {
                     use crate::linearizability::{KvOp, KvOutput, OpOutcome};

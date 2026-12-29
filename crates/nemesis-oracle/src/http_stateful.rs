@@ -10,6 +10,7 @@ use crate::linearizability::{
     check_linearizability, HistoryOp, KvOp, KvOutput, LinearizabilityVerdict, OpOutcome,
 };
 use crate::oracle::{Violation, ViolationKind};
+use anyhow::{bail, Result};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,13 @@ pub struct HttpStatefulFuzzSpec {
     pub path_template: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional payload size/framing profile:
+    /// - `None` / `"small"`: compact ~30 B self-verifying payloads (default, backward compatible)
+    /// - `"mixed"`: deterministic mix of 32 B, 4 KiB, 16 KiB, and 64 KiB multi-page payloads
+    /// - `"large"`: multi-page 4 KiB, 64 KiB, and 256 KiB payloads (exercises multi-extent 4K tears)
+    /// - `"multipart"`: MIME `multipart/form-data` framed multi-page (4 KiB..64 KiB) payloads
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_profile: Option<String>,
 }
 
 impl Default for HttpStatefulFuzzSpec {
@@ -64,8 +72,110 @@ impl Default for HttpStatefulFuzzSpec {
             seed: default_fuzz_seed(),
             path_template: default_item_path(),
             headers: BTreeMap::new(),
+            payload_profile: None,
         }
     }
+}
+
+impl HttpStatefulFuzzSpec {
+    /// Strictly validate `payload_profile` so typos or wrong casing never silently fall back
+    /// to ~30 B payloads.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(raw) = self.payload_profile.as_deref() {
+            match raw {
+                "small" | "mixed" | "large" | "multipart" => {}
+                other => bail!(
+                    "invalid [workload.fuzz].payload_profile={other:?}: expected \"small\", \"mixed\", \"large\", or \"multipart\""
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_multipage_profile(&self) -> bool {
+        matches!(
+            self.payload_profile.as_deref(),
+            Some("mixed" | "large" | "multipart")
+        )
+    }
+}
+
+/// Insert an HTTP header replacing any existing entry matching `key` case-insensitively
+/// so `BTreeMap` never emits duplicate `Content-Type` or `If-Match` headers on the wire.
+pub fn insert_header_ci(map: &mut BTreeMap<String, String>, key: &str, val: String) {
+    map.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    map.insert(key.to_string(), val);
+}
+
+/// Insert an HTTP header only if no case-insensitive match already exists in `map`.
+pub fn set_default_header_ci(map: &mut BTreeMap<String, String>, key: &str, val: String) {
+    if !map.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+        map.insert(key.to_string(), val);
+    }
+}
+
+/// Compact a fuzz history for `<5 KB` `bug.seed` serialization by pruning per-key prefix ops
+/// that completed strictly BEFORE that key's last quiescent (non-overlapping) committed
+/// `Write` or `Delete`, while keeping all later & concurrent ops intact (0-FP sound!).
+pub fn compact_fuzz_history_for_seed(history: &[HistoryOp]) -> Vec<HistoryOp> {
+    let mut last_quiescent_commit_ns: BTreeMap<&str, u64> = BTreeMap::new();
+    for h in history {
+        let key = match &h.op {
+            KvOp::Write { key, .. }
+            | KvOp::Read { key }
+            | KvOp::Cas { key, .. }
+            | KvOp::Delete { key } => key.as_str(),
+        };
+        let is_state_reset = matches!(
+            (&h.op, &h.outcome),
+            (KvOp::Write { .. }, OpOutcome::Ok { output: KvOutput::WriteOk })
+                | (
+                    KvOp::Delete { .. },
+                    OpOutcome::Ok {
+                        output: KvOutput::DeleteOk
+                    }
+                )
+        );
+        if !is_state_reset {
+            continue;
+        }
+        // Check no other op on the same key overlaps `[h.invoke_ns, h.return_ns]`.
+        let overlaps = history.iter().any(|other| {
+            if other.op_id == h.op_id {
+                return false;
+            }
+            let ok = match &other.op {
+                KvOp::Write { key, .. }
+                | KvOp::Read { key }
+                | KvOp::Cas { key, .. }
+                | KvOp::Delete { key } => key.as_str(),
+            };
+            ok == key && other.invoke_ns <= h.return_ns && other.return_ns >= h.invoke_ns
+        });
+        if !overlaps {
+            let entry = last_quiescent_commit_ns.entry(key).or_insert(0);
+            if h.invoke_ns > *entry {
+                *entry = h.invoke_ns;
+            }
+        }
+    }
+
+    history
+        .iter()
+        .filter(|h| {
+            let key = match &h.op {
+                KvOp::Write { key, .. }
+                | KvOp::Read { key }
+                | KvOp::Cas { key, .. }
+                | KvOp::Delete { key } => key.as_str(),
+            };
+            match last_quiescent_commit_ns.get(key) {
+                Some(&cutoff_invoke_ns) => h.return_ns >= cutoff_invoke_ns,
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,19 +187,42 @@ pub struct PlannedHttpFuzzOp {
     pub path: String,
     pub body: Option<String>,
     pub if_match: Option<String>,
+    pub content_type: Option<String>,
     pub kv_op: KvOp,
 }
 
+fn select_payload_size_and_multipart(profile: Option<&str>, rng: &mut ChaCha8Rng) -> (usize, bool) {
+    match profile.map(str::trim).unwrap_or("small") {
+        "mixed" => {
+            const SIZES: [usize; 4] = [32, 4_096, 16_384, 65_536];
+            (SIZES[rng.gen_range(0..SIZES.len())], false)
+        }
+        "large" => {
+            const SIZES: [usize; 3] = [4_096, 65_536, 262_144];
+            (SIZES[rng.gen_range(0..SIZES.len())], false)
+        }
+        "multipart" => {
+            const SIZES: [usize; 3] = [4_096, 16_384, 65_536];
+            (SIZES[rng.gen_range(0..SIZES.len())], true)
+        }
+        _ => (0, false),
+    }
+}
+
 /// Generate a deterministic concurrent workload of `PUT`/`GET`/`CAS` (`If-Match`)/`DELETE` ops
-/// over `spec.key_space` keys with self-verifying SHA-256 value payloads (`v<op_id>:<sha8>`).
+/// over `spec.key_space` keys with self-verifying SHA-256 value payloads (supporting small,
+/// multi-page 4 KiB..256 KiB, and multipart payloads while keeping Porcupine/seed tokens compact).
 pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHttpFuzzOp> {
     let mut rng = ChaCha8Rng::seed_from_u64(spec.seed ^ 0x5333_F022);
     let key_space = spec.key_space.clamp(1, 64);
     let concurrency = spec.concurrency.clamp(1, 8);
     let is_s3 = spec.driver.eq_ignore_ascii_case("s3");
 
-    let mut last_val_by_key: BTreeMap<String, String> = BTreeMap::new();
-    let mut prev_val_by_key: BTreeMap<String, String> = BTreeMap::new();
+    // Store full raw bodies so `If-Match` ETags hash the exact bytes sent to the server,
+    // while `KvOp` stores compact self-verifying canonical tokens (~48 B) so `<5 KB` seeds &
+    // Porcupine stay tiny even for 256 KiB payloads!
+    let mut last_raw_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut prev_raw_by_key: BTreeMap<String, String> = BTreeMap::new();
     let mut plan = Vec::with_capacity(spec.ops);
 
     for i in 0..spec.ops {
@@ -100,12 +233,26 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
         let path = spec.path_template.replace("{{key}}", &key);
 
         let roll = rng.gen_range(0..100u8);
-        if roll < 35 || ((65..85).contains(&roll) && !last_val_by_key.contains_key(&key)) {
+        if roll < 35 || ((65..85).contains(&roll) && !last_raw_by_key.contains_key(&key)) {
             // PUT write with self-verifying payload digest (also used when CAS hits an uninitialized
             // key so we never send a headerless PUT modeled as `Cas(expected=None)`!).
-            let val = make_verifiable_value(op_id, &key);
-            if let Some(prev) = last_val_by_key.insert(key.clone(), val.clone()) {
-                prev_val_by_key.insert(key.clone(), prev);
+            let (target_sz, is_mp) =
+                select_payload_size_and_multipart(spec.payload_profile.as_deref(), &mut rng);
+            let (raw_val, tok, content_type) = if is_mp {
+                let (mp_body, ct, inner) = make_verifiable_multipart_value(op_id, &key, target_sz);
+                let t = canonical_token_from_verified(&inner);
+                (mp_body, t, Some(ct))
+            } else if target_sz > 64 {
+                let v = make_verifiable_value_sized(op_id, &key, target_sz);
+                let t = canonical_token_from_verified(&v);
+                (v, t, None)
+            } else {
+                let v = make_verifiable_value(op_id, &key);
+                let t = canonical_token_from_verified(&v);
+                (v, t, None)
+            };
+            if let Some(prev) = last_raw_by_key.insert(key.clone(), raw_val.clone()) {
+                prev_raw_by_key.insert(key.clone(), prev);
             }
             plan.push(PlannedHttpFuzzOp {
                 op_id,
@@ -113,9 +260,10 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
                 key: key.clone(),
                 method: "PUT".to_string(),
                 path,
-                body: Some(val.clone()),
+                body: Some(raw_val),
                 if_match: None,
-                kv_op: KvOp::Write { key, value: val },
+                content_type,
+                kv_op: KvOp::Write { key, value: tok },
             });
         } else if roll < 65 {
             // GET read
@@ -127,6 +275,7 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
                 path,
                 body: None,
                 if_match: None,
+                content_type: None,
                 kv_op: KvOp::Read { key },
             });
         } else if roll < 85 {
@@ -134,22 +283,39 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
             // On ~35% of CAS ops, deliberately supply a stale value/ETag so servers that ignore
             // `If-Match` fail Porcupine linearizability (`exit 2`), while RFC-compliant servers
             // reject with `412 Precondition Failed` (`swapped = false`, 0% false positives!).
-            let cur_val = last_val_by_key.get(&key).cloned().unwrap();
+            let cur_raw = last_raw_by_key.get(&key).cloned().unwrap();
             let use_stale = rng.gen_range(0..100u8) < 35;
-            let expected_val = if use_stale {
-                prev_val_by_key
+            let expected_raw = if use_stale {
+                prev_raw_by_key
                     .get(&key)
-                    .filter(|&p| p != &cur_val)
+                    .filter(|&p| p != &cur_raw)
                     .cloned()
                     .unwrap_or_else(|| make_verifiable_value(0, &format!("stale-{key}")))
             } else {
-                cur_val
+                cur_raw
             };
-            let next_val = make_verifiable_value(op_id, &key);
-            let etag = compute_etag(&expected_val, is_s3);
+            let (target_sz, is_mp) =
+                select_payload_size_and_multipart(spec.payload_profile.as_deref(), &mut rng);
+            let (next_raw, next_tok, content_type) = if is_mp {
+                let (mp_body, ct, inner) = make_verifiable_multipart_value(op_id, &key, target_sz);
+                let t = canonical_token_from_verified(&inner);
+                (mp_body, t, Some(ct))
+            } else if target_sz > 64 {
+                let v = make_verifiable_value_sized(op_id, &key, target_sz);
+                let t = canonical_token_from_verified(&v);
+                (v, t, None)
+            } else {
+                let v = make_verifiable_value(op_id, &key);
+                let t = canonical_token_from_verified(&v);
+                (v, t, None)
+            };
+            let etag = compute_etag(&expected_raw, is_s3);
+            let expected_tok = extract_multipart_payload(expected_raw.trim())
+                .map(canonical_token_from_verified)
+                .unwrap_or_else(|| canonical_token_from_verified(&expected_raw));
             if !use_stale {
-                if let Some(prev) = last_val_by_key.insert(key.clone(), next_val.clone()) {
-                    prev_val_by_key.insert(key.clone(), prev);
+                if let Some(prev) = last_raw_by_key.insert(key.clone(), next_raw.clone()) {
+                    prev_raw_by_key.insert(key.clone(), prev);
                 }
             }
             plan.push(PlannedHttpFuzzOp {
@@ -158,18 +324,19 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
                 key: key.clone(),
                 method: "PUT".to_string(),
                 path,
-                body: Some(next_val.clone()),
+                body: Some(next_raw),
                 if_match: Some(etag),
+                content_type,
                 kv_op: KvOp::Cas {
                     key,
-                    expected: Some(expected_val),
-                    new_value: next_val,
+                    expected: Some(expected_tok),
+                    new_value: next_tok,
                 },
             });
         } else {
             // DELETE
-            if let Some(prev) = last_val_by_key.remove(&key) {
-                prev_val_by_key.insert(key.clone(), prev);
+            if let Some(prev) = last_raw_by_key.remove(&key) {
+                prev_raw_by_key.insert(key.clone(), prev);
             }
             plan.push(PlannedHttpFuzzOp {
                 op_id,
@@ -179,6 +346,7 @@ pub fn generate_http_stateful_plan(spec: &HttpStatefulFuzzSpec) -> Vec<PlannedHt
                 path,
                 body: None,
                 if_match: None,
+                content_type: None,
                 kv_op: KvOp::Delete { key },
             });
         }
@@ -275,11 +443,122 @@ pub fn make_verifiable_value(op_id: u64, key: &str) -> String {
     format!("{tag}:{h}")
 }
 
-pub fn verify_value_integrity(val: &str) -> bool {
-    let Some((tag, hex)) = val.rsplit_once(':') else {
+/// Construct a deterministic multi-page (`target_bytes` up to 512 KiB) self-verifying ASCII payload
+/// whose every 512-byte sector has unique sector-indexed content and whose trailing `:sha16` covers
+/// the entire payload so ANY 4 KiB tear, truncation, or 1-bit flip fails `verify_value_integrity`.
+pub fn make_verifiable_value_sized(op_id: u64, key: &str, target_bytes: usize) -> String {
+    let clamped = target_bytes.clamp(128, 512 * 1024);
+    let prefix = format!("nemesis-op-{op_id}-{key}-sz{clamped}:");
+    // Reserve 17 bytes for trailing `:<16-hex-sha>`.
+    let want_body_len = clamped.saturating_sub(17);
+    let mut body = String::with_capacity(clamped);
+    body.push_str(&prefix);
+    let mut sector_idx = 0u64;
+    while body.len() < want_body_len {
+        let tag = format!("[s{sector_idx:04}:o{op_id}:{key}]");
+        let rem = want_body_len - body.len();
+        if tag.len() <= rem {
+            body.push_str(&tag);
+        } else {
+            body.push_str(&tag[..rem]);
+            break;
+        }
+        // Fill remaining bytes up to next 512B boundary with deterministic printable chars.
+        let pad_target = ((body.len() / 512) + 1) * 512;
+        let fill_end = pad_target.min(want_body_len);
+        let fill_ch = (b'a' + (((op_id.wrapping_add(sector_idx)) % 26) as u8)) as char;
+        while body.len() < fill_end {
+            body.push(fill_ch);
+        }
+        sector_idx += 1;
+    }
+    let h = short_sha256(&body);
+    body.push(':');
+    body.push_str(&h);
+    body
+}
+
+/// Construct a strictly RFC 2046 §5.1.1 / RFC 7578 valid `multipart/form-data` payload,
+/// returning `(raw_multipart_body, content_type, inner_verifiable_payload)`.
+/// Works with 0% false positives on BOTH raw object stores (S3/MinIO/KV) AND multipart-parsing
+/// servers (Go `mime/multipart`, Rust `multer`, Python `python-multipart`)!
+pub fn make_verifiable_multipart_value(
+    op_id: u64,
+    key: &str,
+    target_bytes: usize,
+) -> (String, String, String) {
+    let boundary = format!("nemesis-mp-b{op_id}-{key}");
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let inner = make_verifiable_value_sized(op_id, key, target_bytes.clamp(1024, 256 * 1024));
+    let raw = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"payload\"; filename=\"{key}.bin\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n{inner}\r\n--{boundary}--\r\n"
+    );
+    (raw, content_type, inner)
+}
+
+/// Extract the verified `payload` part from an RFC-valid Nemesis `multipart/form-data` body
+/// (for raw object stores that store and return the raw multipart body verbatim).
+fn extract_multipart_payload(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with("--nemesis-mp-b") {
+        return None;
+    }
+    let first_crlf = trimmed.find("\r\n")?;
+    let open_delim = &trimmed[..first_crlf];
+    let close_delim = format!("\r\n{open_delim}--");
+    if !trimmed.ends_with(&close_delim) {
+        return None;
+    }
+    let payload_hdr = "Content-Type: application/octet-stream\r\n\r\n";
+    let hdr_pos = trimmed.find(payload_hdr)?;
+    let inner_start = hdr_pos + payload_hdr.len();
+    let inner_end = trimmed.len() - close_delim.len();
+    if inner_start >= inner_end {
+        return None;
+    }
+    Some(&trimmed[inner_start..inner_end])
+}
+
+const CANONICAL_TOK_PREFIX: &str = "nemesis-tok:";
+
+/// Compress a verified multi-page value (`> 128 B`) into a compact (~48 B) self-verifying
+/// canonical token for `HistoryOp` / Porcupine / `<5 KB` `bug.seed`. Small values stay verbatim.
+fn canonical_token_from_verified(raw: &str) -> String {
+    if raw.len() <= 128 {
+        return raw.to_string();
+    }
+    let digest = short_sha256(raw);
+    let payload = format!("len={}:{digest}", raw.len());
+    let mac = short_sha256(&format!("tok:{payload}"));
+    format!("{CANONICAL_TOK_PREFIX}{payload}:{mac}")
+}
+
+/// Verify a raw HTTP response body (rejecting spoofed `nemesis-tok:` strings!).
+fn verify_raw_value_integrity(val: &str) -> bool {
+    if val.starts_with(CANONICAL_TOK_PREFIX) {
+        return false;
+    }
+    let Some((prefix, hex)) = val.rsplit_once(':') else {
         return false;
     };
-    short_sha256(tag) == hex
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    short_sha256(prefix) == hex
+}
+
+pub fn verify_value_integrity(val: &str) -> bool {
+    if let Some(rest) = val.strip_prefix(CANONICAL_TOK_PREFIX) {
+        let Some((payload, mac)) = rest.rsplit_once(':') else {
+            return false;
+        };
+        return mac.len() == 16 && short_sha256(&format!("tok:{payload}")) == mac;
+    }
+    if let Some(inner) = extract_multipart_payload(val.trim()) {
+        return verify_raw_value_integrity(inner);
+    }
+    verify_raw_value_integrity(val)
 }
 
 fn short_sha256(s: &str) -> String {
@@ -293,6 +572,8 @@ fn short_sha256(s: &str) -> String {
 }
 
 /// Strictly 0-FP HTTP status -> `OpOutcome` classifier for `@http-stateful` / S3 ETag CAS.
+/// Verifies full multi-page & multipart payload integrity on `GET` and normalizes verified >128 B
+/// payloads into compact canonical tokens so Porcupine and `<5 KB` `bug.seed` stay compact.
 pub fn classify_http_stateful_outcome(
     kv_op: &KvOp,
     status: Option<u16>,
@@ -306,11 +587,39 @@ pub fn classify_http_stateful_outcome(
         };
     }
     match (kv_op, status) {
-        (KvOp::Read { .. }, Some(200..=299)) => OpOutcome::Ok {
-            output: KvOutput::ReadVal {
-                value: Some(body.trim().to_string()),
-            },
-        },
+        (KvOp::Read { .. }, Some(200..=299)) => {
+            let trimmed = body.trim();
+            let normalized = if trimmed.is_empty() {
+                // Nemesis never writes empty values; a 0-byte 200 OK body (e.g. O_TRUNC crash)
+                // is deterministic corruption even if Porcupine hits BudgetExceeded.
+                "CORRUPT:len=0:".to_string()
+            } else if let Some(inner) = extract_multipart_payload(trimmed) {
+                if verify_raw_value_integrity(inner) {
+                    canonical_token_from_verified(inner)
+                } else {
+                    let mut end = inner.len().min(60);
+                    while end > 0 && !inner.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("CORRUPT:mp_len={}:{}", inner.len(), &inner[..end])
+                }
+            } else if verify_raw_value_integrity(trimmed) {
+                canonical_token_from_verified(trimmed)
+            } else {
+                // Preserve a compact corrupted marker so `evaluate_http_stateful_history` always
+                // flags `CorruptedWriteValue` without embedding 256 KiB of garbage in `bug.seed`.
+                let mut end = trimmed.len().min(60);
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("CORRUPT:len={}:{}", trimmed.len(), &trimmed[..end])
+            };
+            OpOutcome::Ok {
+                output: KvOutput::ReadVal {
+                    value: Some(normalized),
+                },
+            }
+        }
         (KvOp::Read { .. }, Some(404)) => OpOutcome::Ok {
             output: KvOutput::ReadVal { value: None },
         },
@@ -348,7 +657,7 @@ pub fn evaluate_http_stateful_history(
             output: KvOutput::ReadVal { value: Some(v) },
         } = &h.outcome
         {
-            if !v.is_empty() && !verify_value_integrity(v) {
+            if !verify_value_integrity(v) {
                 violations.push(Violation {
                     kind: ViolationKind::CorruptedWriteValue,
                     message: format!(
@@ -552,5 +861,160 @@ mod tests {
             stale_cas > 0,
             "expected deliberate stale If-Match CAS ops across seeds 1..=20 to catch ignore_if_match servers"
         );
+    }
+
+    #[test]
+    fn multipage_and_multipart_payloads_verify_catch_1bit_tear_and_block_token_spoofing() {
+        for profile in ["mixed", "large", "multipart"] {
+            let spec = HttpStatefulFuzzSpec {
+                driver: "s3".into(),
+                ops: 24,
+                concurrency: 4,
+                key_space: 3,
+                seed: 777,
+                payload_profile: Some(profile.into()),
+                ..Default::default()
+            };
+            spec.validate().unwrap();
+            let plan = generate_http_stateful_plan(&spec);
+            let mut saw_multipage = false;
+            for op in &plan {
+                if let Some(body) = &op.body {
+                    assert!(verify_value_integrity(body));
+                    if body.len() >= 4096 {
+                        saw_multipage = true;
+                        // Compact token in KvOp stays tiny (< 64 B) for <5 KB bug.seed!
+                        if let KvOp::Write { value, .. } | KvOp::Cas { new_value: value, .. } =
+                            &op.kv_op
+                        {
+                            assert!(value.len() <= 64, "token too large: {}", value.len());
+                            assert!(verify_value_integrity(value));
+                            // Valid HTTP GET returns full body -> normalizes to exact same token!
+                            let ok_out = classify_http_stateful_outcome(
+                                &KvOp::Read {
+                                    key: op.key.clone(),
+                                },
+                                Some(200),
+                                body,
+                                false,
+                                None,
+                            );
+                            assert_eq!(
+                                ok_out,
+                                OpOutcome::Ok {
+                                    output: KvOutput::ReadVal {
+                                        value: Some(value.clone())
+                                    }
+                                }
+                            );
+                            // For multipart: BOTH raw multipart body AND extracted inner payload
+                            // normalize to the exact same canonical token (0 FP on both store types!),
+                            // AND raw body ends strictly with RFC 2046 `--{boundary}--\r\n`!
+                            if profile == "multipart" {
+                                assert!(
+                                    body.ends_with("--\r\n"),
+                                    "multipart body must end cleanly with RFC 2046 close-delimiter + CRLF"
+                                );
+                                let inner = extract_multipart_payload(body.trim()).unwrap();
+                                let parsed_out = classify_http_stateful_outcome(
+                                    &KvOp::Read {
+                                        key: op.key.clone(),
+                                    },
+                                    Some(200),
+                                    inner,
+                                    false,
+                                    None,
+                                );
+                                assert_eq!(parsed_out, ok_out);
+                            }
+                            // 1-bit corruption in middle of 4K+ payload MUST fail verification!
+                            let mut torn = body.clone().into_bytes();
+                            torn[2048] ^= 0x01;
+                            let torn_str = String::from_utf8_lossy(&torn);
+                            let bad_out = classify_http_stateful_outcome(
+                                &KvOp::Read {
+                                    key: op.key.clone(),
+                                },
+                                Some(200),
+                                &torn_str,
+                                false,
+                                None,
+                            );
+                            if let OpOutcome::Ok {
+                                output: KvOutput::ReadVal { value: Some(v) },
+                            } = bad_out
+                            {
+                                assert!(
+                                    !verify_value_integrity(&v),
+                                    "1-bit torn payload must fail integrity check"
+                                );
+                            } else {
+                                panic!("expected ReadVal for torn response");
+                            }
+                            // Spoofing canonical token over HTTP MUST be rejected as corrupt!
+                            let spoof_out = classify_http_stateful_outcome(
+                                &KvOp::Read {
+                                    key: op.key.clone(),
+                                },
+                                Some(200),
+                                value,
+                                false,
+                                None,
+                            );
+                            if let OpOutcome::Ok {
+                                output: KvOutput::ReadVal { value: Some(v) },
+                            } = spoof_out
+                            {
+                                assert!(
+                                    !verify_value_integrity(&v),
+                                    "server echoing nemesis-tok: must be rejected as corrupt"
+                                );
+                            } else {
+                                panic!("expected ReadVal for spoof response");
+                            }
+                        }
+                    }
+                    if profile == "multipart" {
+                        assert!(
+                            op.content_type
+                                .as_deref()
+                                .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary=")),
+                            "multipart profile must set multipart Content-Type"
+                        );
+                    }
+                }
+            }
+            assert!(
+                saw_multipage,
+                "profile {profile:?} must generate >=4 KiB payloads"
+            );
+        }
+        // Invalid payload_profile must fail validation (never silently downgrade).
+        let bad = HttpStatefulFuzzSpec {
+            payload_profile: Some("Large".into()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+
+        // 0-byte O_TRUNC 200 OK must raise CorruptedWriteValue directly!
+        let trunc = vec![HistoryOp {
+            op_id: 99,
+            client_id: 1,
+            target_node: 1,
+            invoke_ns: 1,
+            return_ns: 2,
+            op: KvOp::Read { key: "k01".into() },
+            outcome: classify_http_stateful_outcome(
+                &KvOp::Read { key: "k01".into() },
+                Some(200),
+                "",
+                false,
+                None,
+            ),
+        }];
+        let (_, trunc_v, _) = evaluate_http_stateful_history(&trunc);
+        assert!(trunc_v
+            .iter()
+            .any(|v| v.kind == ViolationKind::CorruptedWriteValue));
     }
 }

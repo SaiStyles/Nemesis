@@ -35,7 +35,7 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
 5. **Live non-`fsync` chaos, Depth-1 CoW multiverse hunt & properties (v0.5):**
    - Probe clock/scheduler/OOM/slow-disk bugs directly via CLI overrides (keeping `config_sha256` locked):
      `nemesis gate nemesis.toml --clock-step -30000 --cpu-freeze-ms 250 --cpu-throttle-pct 25 --mem-pressure-pct 80 --slow-disk-ms 60 --report-out "$RUN_DIR/report.html"`
-   - Add `--oom-kill` (with optional `--oom-headroom-mb 4`) to test Linux cgroup v2 OOMKill + automatic restart recovery on persistent `/mnt/data`.
+   - Add `--oom-kill` (and optionally set `oom_headroom_mb = 4` under `[faults]` in `nemesis.toml`) to test Linux cgroup v2 OOMKill + automatic restart recovery on persistent `/mnt/data`.
    - Run an adaptive coverage-guided Depth-1 CoW multiverse sweep directly against any `[service]` config:
      `nemesis hunt --config nemesis.toml --branches 9 --jobs 4 --out "$RUN_DIR-hunt"` (emits `multiverse.json`, `properties.json`, `verdict.json`, `check.md`, and offline interactive `hunt.html`).
    - Emit zero-dep property assertions (`always` / `always_or_unreachable` / `sometimes` / `reachable` / `unreachable`) to `$NEMESIS_ASSERTIONS_FILE` via `sdk/{rust,go,python,ts,c}/` — evaluated across both Boot-1 and Boot-2 crash-recovery VMs.

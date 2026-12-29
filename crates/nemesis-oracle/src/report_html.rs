@@ -10,13 +10,19 @@
 //!   `\u0026`, `\u2028`, `\u2029`) so guest output can NEVER break out of `<script>`.
 //! - 100% `textContent` / SVG DOM creation — ZERO `innerHTML` usage on any dynamic field.
 
+use crate::diff::DiskDiffReport;
+use crate::engine::{read_file_capped, resolve_confined_rel_path, write_bytes_atomic};
 use crate::multiverse::MultiverseTreeSummary;
 use crate::properties::PropertyLedger;
 use crate::redact::Redactor;
 use crate::verdict::TrialVerdict;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use std::io::BufRead as _;
 use std::path::Path;
+
+const MAX_REPORT_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REPORT_TRACE_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineEvent {
@@ -34,6 +40,8 @@ pub struct HtmlReportInput {
     pub properties: Option<PropertyLedger>,
     pub timeline: Vec<TimelineEvent>,
     pub check_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_diff: Option<DiskDiffReport>,
 }
 
 /// Safely encode any `Serialize` value for inline `<script type="application/json">` embedding,
@@ -66,55 +74,84 @@ pub fn render_interactive_html_report(input: &HtmlReportInput, redactor: &Redact
     Ok(html)
 }
 
+fn read_confined_if_present(out_dir: &Path, filename: &str) -> Result<Option<String>> {
+    let raw = out_dir.join(filename);
+    if !raw.exists() && std::fs::symlink_metadata(&raw).is_err() {
+        return Ok(None);
+    }
+    let confined = resolve_confined_rel_path(out_dir, filename)?;
+    if !confined.is_file() {
+        return Ok(None);
+    }
+    let txt = read_file_capped(&confined, MAX_REPORT_ARTIFACT_BYTES)?;
+    Ok(Some(txt))
+}
+
 /// Load existing artifacts from a Nemesis output directory (`verdict.json`, `multiverse.json`,
-/// `properties.json`, `trace.jsonl`, `check.md`) and build an [`HtmlReportInput`].
+/// `properties.json`, `diff.json`, `trace.jsonl`, `check.md`) and build an [`HtmlReportInput`].
+/// Strictly confines every read to `out_dir` (blocking symlink escapes) and caps file sizes.
 pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result<HtmlReportInput> {
-    let verdict: Option<TrialVerdict> = {
-        let p = out_dir.join("verdict.json");
-        if p.is_file() {
-            let txt = std::fs::read_to_string(&p)
-                .with_context(|| format!("failed reading {}", p.display()))?;
-            serde_json::from_str(&txt).ok()
-        } else {
-            None
-        }
+    if !out_dir.is_dir() {
+        bail!("report directory does not exist or is not a directory: {}", out_dir.display());
+    }
+    let verdict: Option<TrialVerdict> = match read_confined_if_present(out_dir, "verdict.json")? {
+        Some(txt) => Some(
+            serde_json::from_str(&txt)
+                .with_context(|| format!("invalid JSON in {}/verdict.json", out_dir.display()))?,
+        ),
+        None => None,
     };
-    let multiverse: Option<MultiverseTreeSummary> = {
-        let p = out_dir.join("multiverse.json");
-        if p.is_file() {
-            std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            None
-        }
+    let multiverse: Option<MultiverseTreeSummary> =
+        match read_confined_if_present(out_dir, "multiverse.json")? {
+            Some(txt) => Some(
+                serde_json::from_str(&txt).with_context(|| {
+                    format!("invalid JSON in {}/multiverse.json", out_dir.display())
+                })?,
+            ),
+            None => None,
+        };
+    let properties: Option<PropertyLedger> =
+        match read_confined_if_present(out_dir, "properties.json")? {
+            Some(txt) => Some(
+                serde_json::from_str(&txt).with_context(|| {
+                    format!("invalid JSON in {}/properties.json", out_dir.display())
+                })?,
+            ),
+            None => multiverse.as_ref().map(|m| m.aggregate_properties.clone()),
+        };
+    let check_md = match read_confined_if_present(out_dir, "check.md")? {
+        Some(txt) => Some(redactor.scrub_untrusted_output(&txt)),
+        None => verdict.as_ref().map(|v| v.render_check_md(redactor)),
     };
-    let properties: Option<PropertyLedger> = {
-        let p = out_dir.join("properties.json");
-        if p.is_file() {
-            std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            multiverse.as_ref().map(|m| m.aggregate_properties.clone())
-        }
-    };
-    let check_md = {
-        let p = out_dir.join("check.md");
-        if p.is_file() {
-            std::fs::read_to_string(&p)
-                .ok()
-                .map(|s| redactor.scrub_untrusted_output(&s))
-        } else {
-            verdict.as_ref().map(|v| v.render_check_md(redactor))
-        }
+    let disk_diff: Option<DiskDiffReport> = match read_confined_if_present(out_dir, "diff.json")? {
+        Some(txt) => Some(
+            serde_json::from_str(&txt)
+                .with_context(|| format!("invalid JSON in {}/diff.json", out_dir.display()))?,
+        ),
+        None => None,
     };
 
     let mut timeline = Vec::new();
-    let trace_p = out_dir.join("trace.jsonl");
-    if trace_p.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&trace_p) {
-            for (idx, line) in raw.lines().take(500).enumerate() {
+    let trace_raw = out_dir.join("trace.jsonl");
+    if trace_raw.exists() || std::fs::symlink_metadata(&trace_raw).is_ok() {
+        let trace_p = resolve_confined_rel_path(out_dir, "trace.jsonl")?;
+        if trace_p.is_file() {
+            let f = std::fs::File::open(&trace_p)
+                .with_context(|| format!("failed opening {}", trace_p.display()))?;
+            let mut reader = std::io::BufReader::new(f);
+            let mut buf = Vec::new();
+            for idx in 0..500usize {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() > MAX_REPORT_TRACE_LINE_BYTES {
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
                     let rec_name = val.get("record").and_then(|v| v.as_str());
                     let kind = val
@@ -176,13 +213,37 @@ pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result
         }
     }
 
+    if verdict.is_none()
+        && multiverse.is_none()
+        && properties.is_none()
+        && disk_diff.is_none()
+        && check_md.is_none()
+        && timeline.is_empty()
+    {
+        bail!(
+            "no Nemesis report artifacts (verdict.json, multiverse.json, diff.json, trace.jsonl, check.md) found in {}",
+            out_dir.display()
+        );
+    }
+
     let title = verdict
         .as_ref()
-        .map(|v| format!("Nemesis Report — {}", v.target))
+        .map(|v| format!("Nemesis Report — {}", redactor.scrub_untrusted_output(&v.target)))
         .or_else(|| {
-            multiverse
-                .as_ref()
-                .map(|m| format!("Nemesis Multiverse Hunt — {}", m.target))
+            multiverse.as_ref().map(|m| {
+                format!(
+                    "Nemesis Multiverse Hunt — {}",
+                    redactor.scrub_untrusted_output(&m.target)
+                )
+            })
+        })
+        .or_else(|| {
+            disk_diff.as_ref().map(|d| {
+                format!(
+                    "Nemesis Forensic Disk Diff — {}",
+                    redactor.scrub_untrusted_output(&d.target)
+                )
+            })
         })
         .unwrap_or_else(|| "Nemesis Interactive Report".to_string());
 
@@ -193,6 +254,7 @@ pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result
         properties,
         timeline,
         check_md,
+        disk_diff,
     })
 }
 
@@ -201,18 +263,8 @@ pub fn write_html_report_atomic(
     input: &HtmlReportInput,
     redactor: &Redactor,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let html = render_interactive_html_report(input, redactor)?;
-    let tmp = path.with_extension(format!("html.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, html.as_bytes())
-        .with_context(|| format!("failed writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed renaming {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    write_bytes_atomic(path, html.as_bytes())
 }
 
 const HTML_TEMPLATE_HEAD: &str = r###"<!doctype html>
@@ -220,7 +272,7 @@ const HTML_TEMPLATE_HEAD: &str = r###"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <title>Nemesis Interactive Report</title>
 <style>
 :root{--bg:#0b0f17;--card:#121926;--border:#233047;--fg:#e5eefc;--muted:#8aa0c2;--pass:#22c55e;--fail:#ef4444;--warn:#f59e0b;--cyan:#06b6d4;--accent:#38bdf8;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}
@@ -268,6 +320,13 @@ button.copy:hover{background:#273b5e}
   <h2>Antithesis-Style Property Assertions</h2>
   <table><thead><tr><th>Property ID</th><th>Kind</th><th>Pass</th><th>Fail</th><th>Hits</th><th>Min Guidance</th><th>Witness / Location</th></tr></thead><tbody id="prop-body"></tbody></table>
 </section>
+<section id="diff-panel" class="panel" style="display:none">
+  <h2>Forensic Clean-vs-Crashed Disk &amp; Extent Diff</h2>
+  <div id="diff-summary" class="detail-box" style="margin-top:0;margin-bottom:12px"></div>
+  <table><thead><tr><th>Category</th><th>File Path</th><th id="diff-col-clean">Clean (Size / SHA)</th><th id="diff-col-crashed">Crashed (Size / SHA)</th><th>Dirty Sec / 4K Pages</th><th>Diagnosis</th></tr></thead><tbody id="diff-body"></tbody></table>
+  <div id="diff-nodes" style="margin-top:12px"></div>
+  <ul id="diff-notes" style="margin:12px 0 0;padding-left:18px;color:var(--muted);font:12px var(--mono);display:none"></ul>
+</section>
 <section id="cmd-panel" class="panel" style="display:none">
   <h2>Reproduce &amp; Verify-Fix Commands</h2>
   <div id="cmd-list"></div>
@@ -300,7 +359,31 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
   document.getElementById("title").textContent = data.title || "Nemesis Report";
   const v = data.verdict;
   const badge = document.getElementById("status-badge");
-  const status = (v && v.status) ? v.status : (data.multiverse && data.multiverse.failed_branches > 0 ? "fail" : "pass");
+  const countDiffAnomalies = (dd) => {
+    if (!dd) return 0;
+    const extra = dd.baseline_kind === "base_disk_only" ? 0 : (dd.extra_uncleaned_files || []).length;
+    return (dd.missing_files || []).length
+      + (dd.all_zero_files || []).length
+      + (dd.truncated_or_shrunk_files || []).length
+      + (dd.modified_or_corrupted_files || []).length
+      + extra;
+  };
+  let status = "pass";
+  if (v && v.status) {
+    status = v.status;
+  } else if (data.multiverse) {
+    status = data.multiverse.failed_branches > 0 ? "fail" : "pass";
+  } else if (data.disk_diff) {
+    const dd = data.disk_diff;
+    const anom = countDiffAnomalies(dd);
+    if (!dd.crashed_mount_ok || dd.crashed_fs_degraded || anom > 0) {
+      status = "fail";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      status = "inconclusive";
+    } else {
+      status = "pass";
+    }
+  }
   badge.textContent = status;
   badge.className = "badge " + (status === "pass" ? "pass" : status === "fail" ? "fail" : "inconclusive");
 
@@ -322,6 +405,14 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
     if (v.coverage.cpu_freezes_verified) addStat("CPU Freezes", v.coverage.cpu_freezes_verified);
     if (v.coverage.memory_oom_kills) addStat("OOM Kills", v.coverage.memory_oom_kills);
     if (v.coverage.nbd_delays_injected) addStat("Slow Disk Ops", v.coverage.nbd_delays_injected);
+  } else if (!data.multiverse && data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("subtitle").textContent =
+      "seed=" + dd.seed_kind + " | baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type + " | wall=" + dd.wall_ms + "ms";
+    addStat("Mount OK", dd.crashed_mount_ok ? "yes" : "FAILED");
+    addStat("Dirty Sectors", dd.dirty_sectors_total || 0);
+    addStat("Anomalies", countDiffAnomalies(dd));
+    addStat("Identical Files", dd.identical_file_count || 0);
   }
   if (data.multiverse) {
     const m = data.multiverse;
@@ -433,6 +524,92 @@ const HTML_TEMPLATE_TAIL: &str = r###"</script>
     }
   }
 
+  if (data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("diff-panel").style.display = "block";
+    if (dd.baseline_kind === "cluster_nodes") {
+      document.getElementById("diff-col-clean").textContent = "Reference Node (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Peer Node (Size / SHA)";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      document.getElementById("diff-col-clean").textContent = "Base Disk (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Crashed Disk (Size / SHA)";
+    }
+    const sumEl = document.getElementById("diff-summary");
+    sumEl.textContent = "baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type +
+      " | mount_ok=" + dd.crashed_mount_ok +
+      (dd.crashed_mount_err ? " (mount_err: " + dd.crashed_mount_err + ")" : "") +
+      " | dirty_sectors=" + dd.dirty_sectors_total +
+      " (file_extents=" + dd.dirty_sectors_attributed_to_files +
+      ", metadata/journal=" + dd.dirty_sectors_unattributed_metadata + ")" +
+      " | files: clean=" + dd.clean_file_count + ", crashed=" + dd.crashed_file_count +
+      ", identical=" + dd.identical_file_count +
+      (dd.crashed_fs_degraded ? " | FS_DEGRADED: " + dd.crashed_fs_degraded : "");
+    const tbody = document.getElementById("diff-body");
+    const fmtSide = (sz, sha) => (sz === null || sz === undefined) ? "absent" : (sz + "B / " + (sha || "-"));
+    const addRows = (cat, rows) => {
+      for (const r of (rows || [])) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", cat));
+        tr.appendChild(el("td", "", r.rel_path));
+        tr.appendChild(el("td", "", fmtSide(r.clean_size, r.clean_sha256_prefix)));
+        tr.appendChild(el("td", "", fmtSide(r.crashed_size, r.crashed_sha256_prefix)));
+        const pages = (r.differing_4k_pages && r.differing_4k_pages.length > 0)
+          ? " | p[" + r.differing_4k_pages.slice(0, 8).join(",") + (r.differing_4k_pages.length > 8 ? ",..." : "") + "]"
+          : "";
+        const unwr = r.unwritten_extents_crashed ? " | u=" + r.unwritten_extents_crashed : "";
+        tr.appendChild(el("td", "", (r.dirty_sectors_in_extents || 0) + "s" + unwr + pages));
+        tr.appendChild(el("td", "", r.diagnosis || ""));
+        tbody.appendChild(tr);
+      }
+    };
+    addRows("MISSING", dd.missing_files);
+    addRows("ALL-ZERO", dd.all_zero_files);
+    addRows("TRUNCATED", dd.truncated_or_shrunk_files);
+    addRows("MODIFIED", dd.modified_or_corrupted_files);
+    addRows(dd.baseline_kind === "base_disk_only" ? "INVENTORY" : "EXTRA", dd.extra_uncleaned_files);
+    if (tbody.children.length === 0) {
+      const tr = el("tr");
+      const msg = !dd.crashed_mount_ok
+        ? "Crashed filesystem failed to mount" + (dd.crashed_mount_err ? ": " + dd.crashed_mount_err : ".")
+        : "No file-level divergences detected under /mnt/data.";
+      const td = el("td", "", msg);
+      td.setAttribute("colspan", "6");
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    if (dd.node_diffs && dd.node_diffs.length > 0) {
+      const ndBox = document.getElementById("diff-nodes");
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Node", "Mount OK", "Files", "All-Zero", "Dirty Sectors", "FS Health"]) {
+        hr.appendChild(el("th", "", h));
+      }
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const nb = el("tbody");
+      for (const nd of dd.node_diffs) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", "node-" + nd.node_id));
+        tr.appendChild(el("td", "", String(nd.mount_ok)));
+        tr.appendChild(el("td", "", nd.file_count));
+        tr.appendChild(el("td", "", nd.all_zero_file_count));
+        tr.appendChild(el("td", "", nd.dirty_sectors_total + " (" + nd.dirty_sectors_attributed + " file)"));
+        tr.appendChild(el("td", "", nd.fs_degraded || nd.mount_err || "ok"));
+        nb.appendChild(tr);
+      }
+      tbl.appendChild(nb);
+      ndBox.appendChild(tbl);
+    }
+    if (dd.notes && dd.notes.length > 0) {
+      const notesEl = document.getElementById("diff-notes");
+      notesEl.style.display = "block";
+      for (const note of dd.notes) {
+        notesEl.appendChild(el("li", "", note));
+      }
+    }
+  }
+
   if (v && v.artifacts && (v.artifacts.repro_cmd || v.artifacts.verify_fix_cmd)) {
     document.getElementById("cmd-panel").style.display = "block";
     const list = document.getElementById("cmd-list");
@@ -534,6 +711,41 @@ mod tests {
                 severity: "fault".into(),
             }],
             check_md: Some("pass\n".into()),
+            disk_diff: Some(DiskDiffReport {
+                schema_version: 3,
+                seed_kind: "bug_seed".into(),
+                target: "kv-naive".into(),
+                fs_type: crate::schema::FsType::Ext4,
+                baseline_kind: "clean_workload".into(),
+                crashed_mount_ok: true,
+                crashed_mount_err: None,
+                crashed_fs_degraded: None,
+                dirty_sectors_total: 8,
+                dirty_sectors_attributed_to_files: 4,
+                dirty_sectors_unattributed_metadata: 4,
+                clean_file_count: 1,
+                crashed_file_count: 0,
+                identical_file_count: 0,
+                missing_files: vec![crate::diff::FileDiffEntry {
+                    rel_path: "kv/</script><img src=x onerror=alert(1)>sk_live_topsecret_999".into(),
+                    clean_size: Some(64),
+                    crashed_size: None,
+                    clean_sha256_prefix: Some("abcd1234".into()),
+                    crashed_sha256_prefix: None,
+                    all_zero_crashed: false,
+                    unwritten_extents_crashed: 0,
+                    dirty_sectors_in_extents: 0,
+                    differing_4k_pages: vec![],
+                    diagnosis: "missing parent-dir fsync".into(),
+                }],
+                all_zero_files: vec![],
+                truncated_or_shrunk_files: vec![],
+                modified_or_corrupted_files: vec![],
+                extra_uncleaned_files: vec![],
+                node_diffs: vec![],
+                notes: vec![],
+                wall_ms: 42,
+            }),
         };
 
         let html = render_interactive_html_report(&input, &redactor).unwrap();
@@ -581,5 +793,22 @@ mod tests {
         assert_eq!((loaded.timeline[4].label.as_str(), loaded.timeline[4].lane.as_str()), ("workload_ack", "client"));
         assert_eq!((loaded.timeline[5].label.as_str(), loaded.timeline[5].severity.as_str()), ("power_cut", "fail"));
         assert_eq!((loaded.timeline[6].label.as_str(), loaded.timeline[6].lane.as_str(), loaded.timeline[6].severity.as_str()), ("oracle_result", "prop", "fail"));
+    }
+
+    #[test]
+    fn load_report_input_blocks_symlink_escape_and_empty_dirs() {
+        let tmp = crate::engine::TempDirGuard::new("rep-sec").unwrap();
+        let art_dir = tmp.path().join("art");
+        let outside = tmp.path().join("secret.txt");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(&outside, "SUPER_SECRET_CONTENT").unwrap();
+
+        // Empty directory must error cleanly rather than emitting a blank PASS report.
+        assert!(load_report_input_from_dir(&art_dir, &Redactor::new()).is_err());
+        assert!(load_report_input_from_dir(&tmp.path().join("missing"), &Redactor::new()).is_err());
+
+        // Symlinked check.md pointing outside art_dir MUST be rejected.
+        std::os::unix::fs::symlink(&outside, art_dir.join("check.md")).unwrap();
+        assert!(load_report_input_from_dir(&art_dir, &Redactor::new()).is_err());
     }
 }

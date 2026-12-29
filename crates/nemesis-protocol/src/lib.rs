@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Monotonic control-channel wire version asserted strictly at VM boot.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Linux `FS_IOC_FIEMAP` extent flags mirrored for cross-crate host/guest forensics.
 pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
@@ -115,6 +115,24 @@ pub struct FileExtentMap {
     pub rel_path: String,
     pub size_bytes: u64,
     pub extents: Vec<FileExtent>,
+    /// Optional full logical SHA-256 hex digest (populated only when `FiemapScan.include_hashes = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    /// Optional 16-hex SHA-256 prefix per 4 KiB logical page (capped at 256 pages = 1 MiB).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_hashes: Vec<String>,
+    /// True when `include_hashes = true`, `size_bytes > 0`, and every logical byte read is `0x00`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_zero: bool,
+    /// True when `include_hashes = true` but hashing was skipped (file > per-file cap, scan budget exhausted, or concurrent truncation).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hash_skipped: bool,
+    /// Non-empty when `pread(2)` returned an I/O error (`EIO`/`EUCLEAN`/etc.) while hashing this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
+    /// True when `FS_IOC_FIEMAP` stopped at the per-file extent cap (256) before reaching `FIEMAP_EXTENT_LAST`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extents_truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +262,10 @@ pub enum GuestRequest {
         ready_http_path: Option<String>,
         #[serde(default = "default_service_ready_timeout_ms")]
         ready_timeout_ms: u64,
+        /// Optional target-scoped Linux `CLONE_NEWTIME` monotonic/boottime clock offset (ms).
+        /// Applied strictly to the target process tree (never `nemesis-guest-agent`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monotonic_offset_ms: Option<i64>,
     },
     /// Start an OCI container from an attached read-only EROFS block disk (`nemesis-c0..c3`)
     /// inside an isolated `CLONE_NEWNS | CLONE_NEWPID` overlayfs + bind-mounted NBD `/mnt/data` sandbox.
@@ -276,7 +298,7 @@ pub enum GuestRequest {
         #[serde(default)]
         fence: MarkerFence,
     },
-    /// Read-only `FS_IOC_FIEMAP` scan (`fm_flags = 0`) over `/mnt/data` for extent attribution & search.
+    /// Read-only `FS_IOC_FIEMAP` scan (`fm_flags = 0`) over `/mnt/data` for extent attribution, search & forensic diffing.
     FiemapScan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rel_path: Option<String>,
@@ -284,6 +306,9 @@ pub enum GuestRequest {
         max_files: usize,
         #[serde(default)]
         probe_unwritten_zeros: bool,
+        /// When true, also compute read-only `pread(2)` full SHA-256 + 4 KiB page hashes + all-zero flag.
+        #[serde(default)]
+        include_hashes: bool,
     },
     /// Allocate `/mnt/data/.nemesis-enospc-filler` leaving `leave_bytes` free on the data filesystem
     /// to inject true Linux `-ENOSPC` without triggering read-only remounts.
@@ -395,10 +420,24 @@ pub enum GuestRequest {
         #[serde(default)]
         reset: bool,
     },
-    /// Read live SanCov shared-memory bitmap (`/run/nemesis/cov.shm`) and optional tracefs errno transitions.
+    /// Read live SanCov shared-memory bitmap (`/run/nemesis/cov.shm`) and zero-recompile eBPF
+    /// `raw_syscalls/sys_exit` errno transitions.
     ReadCoverage {
         #[serde(default)]
         reset: bool,
+    },
+    /// Mix deterministic seed bytes into the guest kernel CRNG (`RNDADDENTROPY` + `RNDRESEEDCRNG`)
+    /// so `MAP_PRIVATE` CoW sibling VM forks never wake with cloned kernel/vDSO `getrandom` state.
+    ReseedRng {
+        seed_bytes: Vec<u8>,
+    },
+    /// Temporarily demote a deterministic subset of target cgroup thread IDs to `SCHED_IDLE`
+    /// for `duration_ms` (and restore them to `SCHED_OTHER`) to perturb multi-thread interleavings.
+    ProcessJitter {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        duration_ms: u64,
+        seed: u64,
     },
     Shutdown,
 }
@@ -477,6 +516,10 @@ pub struct ContainerSpec {
     /// mounts alive on signal wait without launching `argv` (supports distroless/scratch images).
     #[serde(default)]
     pub idle_init: bool,
+    /// Optional target-scoped Linux `CLONE_NEWTIME` monotonic/boottime clock offset (ms).
+    /// Applied strictly to the container process tree (never `nemesis-guest-agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_offset_ms: Option<i64>,
 }
 
 /// Execution target for [`GuestRequest::RunCommand`].
@@ -695,6 +738,12 @@ pub struct ReadyInfo {
     pub props_port_ready: bool,
     #[serde(default)]
     pub psi_enabled: bool,
+    /// True when the guest kernel supports Linux time namespaces (`CONFIG_TIME_NS` / `/proc/self/ns/time`).
+    #[serde(default)]
+    pub timens_supported: bool,
+    /// True when the read-only eBPF `raw_syscalls/sys_exit` coverage probe attached cleanly.
+    #[serde(default)]
+    pub ebpf_cov_ready: bool,
     pub uptime_ms: u64,
 }
 
@@ -912,9 +961,19 @@ pub enum GuestResponse {
         shm_present: bool,
         /// Non-zero `(edge_idx, hit_count)` entries from `/run/nemesis/cov.shm`.
         non_zero_edges: Vec<(u16, u8)>,
-        /// Optional `(syscall_nr, neg_errno)` pairs observed via guest `tracefs`.
+        /// Optional `(syscall_nr, errno)` pairs (positive Linux errno `1..=255`) observed via
+        /// guest eBPF `raw_syscalls/sys_exit`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         syscall_errnos: Vec<(u32, i32)>,
+    },
+    RngReseeded {
+        ok: bool,
+        entropy_added_bits: u32,
+        crng_reseeded: bool,
+    },
+    ProcessJitterResult {
+        ok: bool,
+        tids_perturbed: usize,
     },
     Bye {
         ok: bool,

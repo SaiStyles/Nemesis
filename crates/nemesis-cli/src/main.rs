@@ -9,18 +9,23 @@ use nemesis_nbd::{
     BaseDisk, CrashPolicy, NbdErrKind, NbdEventKind, NbdFaultRule, NbdFaultSchedule, Tear4kPattern,
 };
 use nemesis_oracle::{
-    cap_jobs_for_memory, check_cluster_history_file, compute_file_sha256, preset_cluster_schedule,
-    replay_cluster_seed, replay_http_service_seed, replay_http_service_seed_with_sidecars,
-    replay_seed, replay_seed_with_overrides, resolve_confined_rel_path, run_barrier_sweep,
-    run_campaign, run_cluster_trial, run_guided_search, run_http_service_gate, run_trial,
-    shrink_crash, verify_fix_bug_seed, verify_fix_http_service_seed, write_check_md_atomic,
-    write_verdict_json_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterFaultSchedule,
+    build_seed_redactor_for_file, build_seed_redactor_from_value, cap_jobs_for_memory,
+    check_cluster_history_file, compute_file_sha256, format_disk_diff_human,
+    preset_cluster_byo_schedule, preset_cluster_schedule, read_file_capped,
+    replay_cluster_byo_seed, replay_cluster_seed, replay_http_service_seed,
+    replay_http_service_seed_with_sidecars, replay_seed, replay_seed_with_overrides,
+    resolve_confined_rel_path, run_barrier_sweep, run_campaign, run_cluster_byo_gate,
+    run_cluster_trial, run_guided_search, run_http_service_gate, run_seed_diff, run_trial,
+    shrink_crash, verify_fix_bug_seed, verify_fix_cluster_byo_seed, verify_fix_cluster_seed,
+    verify_fix_http_service_seed, write_check_md_atomic, write_diff_json_atomic,
+    write_verdict_json_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterByoConfig,
+    ClusterByoFaultSchedule, ClusterByoSeed, ClusterFaultSchedule, ClusterNodeSpec,
     ClusterReplayMode, ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig,
-    ClusterWorkloadSpec, CoverageProof, CoverageRequirements, CrashSpec, FsType,
-    GuidedSearchConfig, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec, HttpServiceSeed,
-    HttpServiceSpec, NestedCrashSpec, Redactor, ReplayMode, SearchMode, SweepConfig, TargetSpec,
-    TraceRecord, TrialVerdict, VerifyFixConfig, WorkloadSpec, MAX_VERIFY_WINDOW_BARRIERS,
-    MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
+    ClusterWorkloadSpec, CoverageProof, CoverageRequirements, CrashSpec, DiffOptions, FsType,
+    GuidedSearchConfig, HistoryOp, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec,
+    HttpServiceSeed, HttpServiceSpec, NestedCrashSpec, Redactor, ReplayMode, SearchMode,
+    SweepConfig, TargetSpec, TraceRecord, TrialVerdict, VerifyFixConfig, WorkloadSpec,
+    MAX_VERIFY_WINDOW_BARRIERS, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use nemesis_vm::{GuestAssets, KvSyncMode, VmAccel};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +40,7 @@ use std::sync::Arc;
     name = "nemesis",
     version,
     about = "Local-first, open-source chaos & crash-consistency engine in real Linux microVMs",
-    after_help = "Advanced & plumbing commands (all supported; run `nemesis <cmd> --help`):\n  cluster      Multi-node distributed chaos trial with Porcupine linearizability\n  doctor       Check host QEMU, /dev/kvm, guest assets, and binary compatibility\n  scan         Statically inspect a repo's persistence surface (`--json`)\n  run          Single low-level crash-consistency trial\n  campaign     Multi-seed randomized crash campaign\n  sweep        Exhaustive NBD-barrier CoW branching sweep\n  search       UCB1 guided NBD fault optimizer\n  inspect      Inspect a bug.seed and trace.jsonl barrier timeline\n  pack         Pack a Linux binary/adapter directory into an ext4 tools.img\n  oci-import   Rootlessly convert an OCI tarball into a cached EROFS image\n  skill        Print bundled coding-agent playbooks (`SKILL.md`)\n  net-smoke    3-node userspace L2 switch smoke test\n\nQuickstart:\n  nemesis demo         5-second crash-loss catch, <1s replay, fix proof & HTML report\n  nemesis doctor       Verify QEMU, /dev/kvm, and pinned guest assets"
+    after_help = "Advanced & plumbing commands (all supported; run `nemesis <cmd> --help`):\n  cluster      Multi-node distributed chaos trial with Porcupine linearizability\n  doctor       Check host QEMU, /dev/kvm, guest assets, and binary compatibility\n  scan         Statically inspect a repo's persistence surface (`--json`)\n  run          Single low-level crash-consistency trial\n  campaign     Multi-seed randomized crash campaign\n  sweep        Exhaustive NBD-barrier CoW branching sweep\n  search       UCB1 guided NBD fault optimizer\n  inspect      Inspect any bug.seed, http_service_seed, or cluster.seed (+ `--trace`)\n  pack         Pack a Linux binary/adapter directory into an ext4 tools.img\n  oci-import   Rootlessly convert an OCI tarball into a cached EROFS image\n  skill        Print bundled coding-agent playbooks (`SKILL.md`)\n  net-smoke    3-node userspace L2 switch smoke test\n\nQuickstart:\n  nemesis demo         5-second crash-loss catch, <1s replay, fix proof & HTML report\n  nemesis doctor       Verify QEMU, /dev/kvm, and pinned guest assets"
 )]
 struct Cli {
     /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
@@ -411,7 +416,7 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         accel: AccelArg,
 
-        /// Output directory for `bug.seed`, `trace.jsonl`, and `demo-report.html`
+        /// Output directory for `bug.seed`, `diff.json`, `trace.jsonl`, and `report.html`
         #[arg(long, default_value = "nemesis-demo-out")]
         out: PathBuf,
 
@@ -950,13 +955,15 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect a local or `https://` bug.seed and optional chronological trace.jsonl NBD barrier timeline
+    /// Inspect a local or `https://` bug.seed, http_service_seed, or cluster.seed and optional chronological trace timeline
     #[command(hide = true)]
     Inspect {
-        seed_file: String,
+        /// Seed file path or `https://` URL (works before or after `--trace`)
+        seed_file: Option<String>,
 
-        #[arg(long)]
-        trace: Option<PathBuf>,
+        /// Print chronological fault/operation/NBD barrier timeline (auto-discovers sibling trace.jsonl or history when omitted, or pass `--trace=<PATH>` / `--trace <PATH>`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        trace: Option<String>,
     },
 
     /// Pack any Linux binary + adapter directory into a rootless, byte-reproducible read-only ext4 tools.img
@@ -1200,8 +1207,34 @@ enum Commands {
         json: bool,
     },
 
-    /// Generate a zero-CDN offline interactive HTML Multiverse DAG & Causal Swimlane report from any Nemesis output directory
+    /// Compare clean vs crashed `/mnt/data` files, SHA-256 digests, 4 KiB pages, and FIEMAP extents for any seed
     #[command(display_order = 7)]
+    Diff {
+        /// Local seed path or `https://` URL (`bug.seed`, `http_service_seed`, `cluster.seed`, or `cluster_byo_seed`)
+        seed_file: String,
+
+        /// QEMU acceleration override (`auto`, `kvm`, `tcg`, `tcg-fast`, `seed`)
+        #[arg(long, value_enum, default_value = "auto")]
+        accel: ReplayAccelArg,
+
+        /// Skip clean baseline run and inspect only the crashed disk against empty base disk
+        #[arg(long)]
+        crashed_only: bool,
+
+        /// Optional directory to write redacted `diff.json` (and update `report.html` if artifacts exist)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+
+        /// Optional explicit output path for an offline HTML report containing the disk diff panel
+        #[arg(long)]
+        report_out: Option<PathBuf>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Generate a zero-CDN offline interactive HTML Multiverse DAG & Causal Swimlane report from any Nemesis output directory
+    #[command(display_order = 8)]
     Report {
         /// Nemesis output directory containing `verdict.json`, `trace.jsonl`, `multiverse.json`, or `properties.json`
         out_dir: PathBuf,
@@ -1445,15 +1478,187 @@ fn validate_common_args(
     Ok(())
 }
 
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+fn write_stdout_ignore_broken_pipe(text: &str) -> Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    match handle.write_all(text.as_bytes()).and_then(|()| handle.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+const MAX_INSPECT_SEED_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_INSPECT_TRACE_LINE_BYTES: usize = 64 * 1024;
+const MAX_INSPECT_TRACE_LINES: usize = 500;
+
+fn truncate_preview(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn resolve_inspect_args(
+    seed_file: Option<String>,
+    trace: Option<String>,
+) -> Result<(String, Option<String>)> {
+    match (seed_file, trace) {
+        (Some(sf), tr) => Ok((sf, tr)),
+        // Support `nemesis inspect --trace <seed_file>` where Clap consumed <seed_file> as --trace's optional value.
+        (None, Some(tr)) if !tr.is_empty() => Ok((tr, Some(String::new()))),
+        _ => bail!(
+            "missing <SEED_FILE>: usage `nemesis inspect <SEED_FILE> [--trace[=<PATH>]]`"
+        ),
+    }
+}
+
+fn print_generic_trace_jsonl(
+    w: &mut impl std::io::Write,
+    tf: &Path,
+    redactor: &Redactor,
+) -> Result<()> {
+    use std::io::BufRead as _;
+    writeln!(w, "\n=== Chronological Trace Timeline ({}) ===", tf.display())?;
+    let f = fs::File::open(tf)
+        .with_context(|| format!("failed reading trace file {}", tf.display()))?;
+    let mut reader = std::io::BufReader::new(f);
+    let mut shown = 0usize;
+    let mut truncated_more = false;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("failed reading trace file {}", tf.display()))?;
+        if n == 0 {
+            break;
+        }
+        let line_str = String::from_utf8_lossy(&buf[..buf.len().min(MAX_INSPECT_TRACE_LINE_BYTES)]);
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if shown >= MAX_INSPECT_TRACE_LINES {
+            truncated_more = true;
+            break;
+        }
+        if let Ok(mut scrubbed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            redactor.scrub_json_value(&mut scrubbed);
+            let rec = scrubbed
+                .get("record")
+                .or_else(|| scrubbed.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("event");
+            let seq = scrubbed
+                .get("event")
+                .and_then(|ev| ev.get("seq"))
+                .and_then(|s| s.as_u64())
+                .or_else(|| scrubbed.get("seq").and_then(|s| s.as_u64()));
+            let sub = scrubbed
+                .get("event")
+                .and_then(|ev| {
+                    ev.get("event")
+                        .or_else(|| ev.get("kind"))
+                        .and_then(|k| k.as_str())
+                })
+                .unwrap_or("");
+            let compact = serde_json::to_string(&scrubbed).unwrap_or_default();
+            let preview = truncate_preview(&redactor.scrub_untrusted_output(&compact), 200);
+            let seq_tag = seq.map(|s| format!("#{s:<4}")).unwrap_or_else(|| "     ".into());
+            let raw_label = if sub.is_empty() {
+                rec.to_string()
+            } else {
+                format!("{rec}:{sub}")
+            };
+            let label = truncate_preview(&redactor.scrub_untrusted_output(&raw_label), 32);
+            writeln!(w, "  [{seq_tag} {label:<18}] {preview}")?;
+            shown += 1;
+        } else {
+            let safe = truncate_preview(&redactor.scrub_untrusted_output(trimmed), 200);
+            writeln!(w, "  [RAW  ] {safe}")?;
+            shown += 1;
+        }
+    }
+    if truncated_more {
+        writeln!(
+            w,
+            "  ... (additional trace lines beyond {MAX_INSPECT_TRACE_LINES} omitted)"
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns `(want_trace, is_explicit_path, resolved_trace_path)`.
+/// Auto-discovered sibling `trace.jsonl` is strictly confined to `seed_dir` via
+/// [`resolve_confined_rel_path`] so symlinks inside untrusted artifact directories cannot escape.
+fn resolve_explicit_or_sibling_trace(
+    seed_file: &Path,
+    trace_arg: Option<&Path>,
+) -> Result<(bool, bool, Option<PathBuf>)> {
+    let Some(tf) = trace_arg else {
+        return Ok((false, false, None));
+    };
+    if !tf.as_os_str().is_empty() {
+        return Ok((true, true, Some(tf.to_path_buf())));
+    }
+    let seed_dir = seed_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let raw_sib = seed_dir.join("trace.jsonl");
+    if raw_sib.exists() || fs::symlink_metadata(&raw_sib).is_ok() {
+        let confined = resolve_confined_rel_path(seed_dir, "trace.jsonl")?;
+        return Ok((true, false, confined.is_file().then_some(confined)));
+    }
+    Ok((true, false, None))
+}
+
 fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
-    let raw = fs::read_to_string(seed_file)?;
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let res = inspect_seed_to_writer(&mut out, seed_file, trace_file)
+        .and_then(|()| out.flush().map_err(anyhow::Error::from));
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if is_broken_pipe(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn inspect_seed_to_writer(
+    w: &mut impl std::io::Write,
+    seed_file: &Path,
+    trace_file: Option<&Path>,
+) -> Result<()> {
+    use std::io::BufRead as _;
+    let raw = read_file_capped(seed_file, MAX_INSPECT_SEED_BYTES)?;
     let size_bytes = raw.len();
     let val: serde_json::Value = serde_json::from_str(&raw)?;
+    let redactor = build_seed_redactor_from_value(&val, &Redactor::new());
+    let scrub_dbg = |s: String| redactor.scrub_untrusted_output(&s);
+    let seed_dir = seed_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (want_trace, is_explicit_trace, resolved_trace) =
+        resolve_explicit_or_sibling_trace(seed_file, trace_file)?;
     match val.get("kind").and_then(|k| k.as_str()) {
         Some("http_service_seed") => {
-            if trace_file.is_some() {
-                bail!("--trace is only supported for single-node bug.seed files, not http_service_seed");
-            }
             let seed: HttpServiceSeed = serde_json::from_value(val)?;
             if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version) {
                 bail!(
@@ -1463,87 +1668,119 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     SCHEMA_VERSION
                 );
             }
-            println!(
+            writeln!(
+                w,
                 "=== Nemesis HTTP Service Seed ({size_bytes} bytes, schema v{}) ===",
                 seed.schema_version
-            );
-            println!(
+            )?;
+            writeln!(
+                w,
                 "Service:          {} (program={}, port={:?}, oneshot={}, mem={}MiB)",
-                seed.service.name,
-                seed.service.program,
+                redactor.scrub_untrusted_output(&seed.service.name),
+                redactor.scrub_untrusted_output(&seed.service.program),
                 seed.service.port,
                 seed.service.oneshot,
                 seed.service.memory_mb
-            );
+            )?;
             if let Some(erofs) = &seed.service.erofs_img {
-                println!(
-                    "Container EROFS:  {} (mounts={:?})",
-                    erofs, seed.service.data_mounts
-                );
+                writeln!(
+                    w,
+                    "Container EROFS:  {} (mounts={})",
+                    redactor.scrub_untrusted_output(erofs),
+                    scrub_dbg(format!("{:?}", seed.service.data_mounts))
+                )?;
             } else {
-                println!("Tools Image:      {}", seed.service.tools_img);
+                writeln!(
+                    w,
+                    "Tools Image:      {}",
+                    redactor.scrub_untrusted_output(&seed.service.tools_img)
+                )?;
             }
             if !seed.service.sidecars.is_empty() {
-                let sc_names: Vec<&str> = seed
+                let sc_names: Vec<String> = seed
                     .service
                     .sidecars
                     .iter()
-                    .map(|s| s.name.as_str())
+                    .map(|s| redactor.scrub_untrusted_output(&s.name))
                     .collect();
-                println!("Sidecars:         {:?}", sc_names);
+                writeln!(w, "Sidecars:         {:?}", sc_names)?;
             }
             if let Some(byo) = &seed.byo {
-                println!(
-                    "BYO Workload:     exec_in={:?} workload_cmd={:?} verify_cmd={:?}",
-                    byo.exec_in, byo.workload_cmd, byo.verify_cmd
-                );
+                writeln!(
+                    w,
+                    "BYO Workload:     exec_in={} workload_cmd={} verify_cmd={}",
+                    scrub_dbg(format!("{:?}", byo.exec_in)),
+                    scrub_dbg(format!("{:?}", byo.workload_cmd)),
+                    scrub_dbg(format!("{:?}", byo.verify_cmd))
+                )?;
                 if let Some(ssha) = &seed.byo_scripts_sha256 {
-                    println!("BYO Scripts SHA:  {ssha}");
+                    writeln!(w, "BYO Scripts SHA:  {ssha}")?;
                 }
             } else if let Some(fuzz) = &seed.fuzz {
-                println!(
-                    "Fuzz Workload:    driver={:?} ops={} concurrency={} key_space={} path={:?} seed={}",
-                    fuzz.driver, fuzz.ops, fuzz.concurrency, fuzz.key_space, fuzz.path_template, fuzz.seed
-                );
+                writeln!(
+                    w,
+                    "Fuzz Workload:    driver={:?} ops={} concurrency={} key_space={} path={} profile={:?} seed={}",
+                    fuzz.driver,
+                    fuzz.ops,
+                    fuzz.concurrency,
+                    fuzz.key_space,
+                    scrub_dbg(format!("{:?}", fuzz.path_template)),
+                    fuzz.payload_profile,
+                    fuzz.seed
+                )?;
             } else if let Some(wh) = &seed.webhook {
-                println!(
-                    "Webhook Workload: ops={} mutate={:?} list={:?} match_field={:?}",
-                    seed.workload.ops, wh.mutate, wh.list, wh.match_field
-                );
+                writeln!(
+                    w,
+                    "Webhook Workload: ops={} mutate={} list={} match_field={}",
+                    seed.workload.ops,
+                    scrub_dbg(format!("{:?}", wh.mutate)),
+                    scrub_dbg(format!("{:?}", wh.list)),
+                    scrub_dbg(format!("{:?}", wh.match_field))
+                )?;
             } else {
-                println!(
+                writeln!(
+                    w,
                     "Workload:         ops={} accounts={} initial_balance={} seed={}",
                     seed.workload.ops,
                     seed.workload.accounts.len(),
                     seed.workload.initial_balance,
                     seed.workload.workload_seed
-                );
+                )?;
             }
-            println!(
-                "Faults:           power_cut={} network_chaos={} torn_4k={} enospc={} branches={} base_seed={}",
+            writeln!(
+                w,
+                "Faults:           power_cut={} network_chaos={} torn_4k={} recovery_crash={} enospc={} disk_eio={} branches={} base_seed={}",
                 seed.faults.power_cut,
                 seed.faults.network_chaos,
                 seed.faults.torn_4k,
+                seed.faults.recovery_crash,
                 seed.faults.enospc,
+                seed.faults.disk_eio,
                 seed.faults.branches_per_barrier,
                 seed.faults.base_seed
-            );
-            println!(
+            )?;
+            writeln!(
+                w,
                 "Expected Failure: {:?} (phase={}, barrier_flush={:?})",
                 seed.expected_failure.violation_kinds,
-                seed.expected_failure.phase,
+                redactor.scrub_untrusted_output(&seed.expected_failure.phase),
                 seed.expected_failure.failing_barrier_flush
-            );
-            println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
-            println!("Base Disk SHA:    {}", seed.base_disk_sha256);
+            )?;
+            writeln!(w, "Failure Digest:   {}", seed.expected_failure.digest_sha256)?;
+            writeln!(w, "Base Disk SHA:    {}", seed.base_disk_sha256)?;
             if !seed.needs_env.is_empty() {
-                println!(
+                writeln!(
+                    w,
                     "Needs Env:        {:?} (supply via `--env KEY=VAL` on live replay)",
                     seed.needs_env
-                );
+                )?;
             }
             if let Some(rk) = &seed.post_crash_replay_key {
-                println!("Post-Crash Retry: {rk}");
+                writeln!(
+                    w,
+                    "Post-Crash Retry: {}",
+                    redactor.scrub_untrusted_output(rk)
+                )?;
             }
             if let Some(cow) = &seed.exact_disk_patch_file {
                 let n_att = if !seed.exact_disk_byo_receipts.is_empty() {
@@ -1555,14 +1792,182 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 } else {
                     seed.exact_disk_attempts.len()
                 };
-                println!("Exact Disk Patch: {cow} ({n_att} attempts/receipts)");
+                writeln!(
+                    w,
+                    "Exact Disk Patch: {} ({n_att} attempts/receipts)",
+                    redactor.scrub_untrusted_output(cow)
+                )?;
+            }
+            if want_trace {
+                writeln!(w, "\n=== HTTP Service Causal Trace ===")?;
+                if let Some(anc) = &seed.expected_failure.barrier_anchor {
+                    writeln!(
+                        w,
+                        "  [ANCHOR  ] marker={} class={:?} extent_hash={:?}",
+                        scrub_dbg(format!("{:?}", anc.op_marker_id)),
+                        anc.barrier_class,
+                        anc.extent_hash
+                    )?;
+                }
+                if let Some(ms) = seed.faults.clock_step_ms {
+                    writeln!(w, "  [CHAOS   ] clock_step_ms={ms:+}")?;
+                }
+                if let Some(ms) = seed.faults.cpu_freeze_ms {
+                    writeln!(w, "  [CHAOS   ] cpu_freeze_ms={ms}")?;
+                }
+                if let Some(ms) = seed.faults.vm_pause_ms {
+                    writeln!(w, "  [CHAOS   ] vm_pause_ms={ms}")?;
+                }
+                if let Some(pct) = seed.faults.cpu_throttle_pct {
+                    writeln!(w, "  [CHAOS   ] cpu_throttle_pct={pct}%")?;
+                }
+                if let Some(ms) = seed.faults.thread_jitter_ms {
+                    writeln!(w, "  [CHAOS   ] thread_jitter_ms={ms}")?;
+                }
+                if let Some(pct) = seed.faults.memory_pressure_pct {
+                    writeln!(w, "  [CHAOS   ] memory_pressure_pct={pct}%")?;
+                }
+                if seed.faults.oom_kill {
+                    writeln!(
+                        w,
+                        "  [CHAOS   ] oom_kill=true headroom_mb={:?} oom_group={}",
+                        seed.faults.oom_headroom_mb, seed.faults.oom_group
+                    )?;
+                }
+                if let Some(ms) = seed.faults.slow_disk_ms {
+                    writeln!(w, "  [CHAOS   ] slow_disk_ms={ms}")?;
+                }
+                if seed.faults.recovery_crash {
+                    writeln!(
+                        w,
+                        "  [CHAOS   ] recovery_crash=true torn_recovery={}",
+                        seed.faults.recovery_crash_torn
+                    )?;
+                }
+                if let Some(sched) = &seed.faults.nbd_fault_schedule {
+                    for (idx, rule) in sched.rules.iter().enumerate() {
+                        writeln!(
+                            w,
+                            "  [NBD RULE] #{idx} matcher={} action={:?} err={:?} count={} label={}",
+                            scrub_dbg(format!("{:?}", rule.matcher)),
+                            rule.action,
+                            rule.error,
+                            rule.count,
+                            scrub_dbg(format!("{:?}", rule.label))
+                        )?;
+                    }
+                }
+                if !seed.exact_disk_attempts.is_empty() {
+                    writeln!(
+                        w,
+                        "  Recorded Ledger Attempts ({}):",
+                        seed.exact_disk_attempts.len()
+                    )?;
+                    for a in &seed.exact_disk_attempts {
+                        writeln!(
+                            w,
+                            "    [TX #{:<3}] key={} {}->{} amt={} outcome={}",
+                            a.attempt_id,
+                            redactor.scrub_untrusted_output(&a.idempotency_key),
+                            redactor.scrub_untrusted_output(&a.from_account),
+                            redactor.scrub_untrusted_output(&a.to_account),
+                            a.amount,
+                            scrub_dbg(format!("{:?}", a.outcome))
+                        )?;
+                    }
+                }
+                if !seed.exact_disk_webhook_attempts.is_empty() {
+                    writeln!(
+                        w,
+                        "  Recorded Webhook Attempts ({}):",
+                        seed.exact_disk_webhook_attempts.len()
+                    )?;
+                    for a in &seed.exact_disk_webhook_attempts {
+                        writeln!(
+                            w,
+                            "    [WH #{:<3}] event={} seq={} outcome={}",
+                            a.attempt_id,
+                            redactor.scrub_untrusted_output(&a.event_id),
+                            a.seq,
+                            scrub_dbg(format!("{:?}", a.outcome))
+                        )?;
+                    }
+                }
+                if !seed.exact_disk_fuzz_history.is_empty() {
+                    writeln!(
+                        w,
+                        "  Recorded Fuzz Operations ({}):",
+                        seed.exact_disk_fuzz_history.len()
+                    )?;
+                    for h in &seed.exact_disk_fuzz_history {
+                        writeln!(
+                            w,
+                            "    [OP #{:<3}] client={} [{}, {}] {} -> {}",
+                            h.op_id,
+                            h.client_id,
+                            h.invoke_ns,
+                            h.return_ns,
+                            scrub_dbg(format!("{:?}", h.op)),
+                            scrub_dbg(format!("{:?}", h.outcome))
+                        )?;
+                    }
+                }
+                if !seed.exact_disk_byo_receipts.is_empty()
+                    || !seed.exact_disk_byo_ambiguous.is_empty()
+                {
+                    writeln!(
+                        w,
+                        "  Recorded BYO Receipts ({} committed, {} ambiguous):",
+                        seed.exact_disk_byo_receipts.len(),
+                        seed.exact_disk_byo_ambiguous.len()
+                    )?;
+                    for r in &seed.exact_disk_byo_receipts {
+                        writeln!(
+                            w,
+                            "    [RCPT #{:<2}] id={} trace=[{}..={}]",
+                            r.op_ordinal,
+                            redactor.scrub_untrusted_output(&r.id),
+                            r.trace_before,
+                            r.trace_seq
+                        )?;
+                    }
+                    for a in &seed.exact_disk_byo_ambiguous {
+                        writeln!(
+                            w,
+                            "    [AMBG #{:<2}] id={} trace=[{}..={}]",
+                            a.op_ordinal,
+                            redactor.scrub_untrusted_output(&a.id),
+                            a.trace_before,
+                            a.trace_seq
+                        )?;
+                    }
+                }
+                if !seed.exact_disk_mock_effects.is_empty() {
+                    writeln!(
+                        w,
+                        "  Recorded Mock Side Effects ({}):",
+                        seed.exact_disk_mock_effects.len()
+                    )?;
+                    for m in &seed.exact_disk_mock_effects {
+                        writeln!(
+                            w,
+                            "    [MOCK #{:<2}] mock={} {} {} committed={} fault={}",
+                            m.seq,
+                            redactor.scrub_untrusted_output(&m.mock),
+                            redactor.scrub_untrusted_output(&m.method),
+                            redactor.scrub_untrusted_output(&m.path),
+                            m.committed,
+                            m.fault_fired
+                        )?;
+                    }
+                }
+                if let Some(tf) = resolved_trace.as_deref() {
+                    print_generic_trace_jsonl(w, tf, &redactor)?;
+                }
             }
             return Ok(());
         }
         Some("cluster_seed") => {
-            if trace_file.is_some() {
-                bail!("--trace is only supported for single-node bug.seed files, not cluster_seed");
-            }
             let seed: ClusterSeed = serde_json::from_value(val)?;
             if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version) {
                 bail!(
@@ -1572,16 +1977,27 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     SCHEMA_VERSION
                 );
             }
-            println!(
+            writeln!(
+                w,
                 "=== Nemesis Cluster Seed ({size_bytes} bytes, schema v{}) ===",
                 seed.schema_version
-            );
-            println!(
-                "Target:           {} (nodes={:?}, client={}, accel={:?})",
-                seed.target.name, seed.topology.server_nodes, seed.topology.client_node, seed.accel
-            );
-            println!("Tools Image:      {}", seed.target.tools_img);
-            println!(
+            )?;
+            writeln!(
+                w,
+                "Target:           {} (nodes={:?}, client={}, accel={:?}, fs={:?})",
+                redactor.scrub_untrusted_output(&seed.target.name),
+                seed.topology.server_nodes,
+                seed.topology.client_node,
+                seed.accel,
+                seed.fs_type
+            )?;
+            writeln!(
+                w,
+                "Tools Image:      {}",
+                redactor.scrub_untrusted_output(&seed.target.tools_img)
+            )?;
+            writeln!(
+                w,
                 "Workload:         seed={} ops={} clients={} keys={} write_pct={} cas_pct={}",
                 seed.workload.workload_seed,
                 seed.workload.total_ops,
@@ -1589,38 +2005,289 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 seed.workload.key_space,
                 seed.workload.write_pct,
                 seed.workload.cas_pct
-            );
-            println!(
+            )?;
+            writeln!(
+                w,
                 "Fault Schedule:   net_seed={} faults={}",
                 seed.fault_schedule.net_seed,
                 seed.fault_schedule.faults.len()
-            );
-            println!(
-                "Expected Failure: {:?} (key={:?}, witness_ops={:?})",
+            )?;
+            writeln!(
+                w,
+                "Expected Failure: {:?} (key={}, witness_ops={:?})",
                 seed.expected_failure.violation_kinds,
-                seed.expected_failure.offending_key,
+                scrub_dbg(format!("{:?}", seed.expected_failure.offending_key)),
                 seed.expected_failure.witness_op_ids
-            );
-            println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
-            println!(
+            )?;
+            writeln!(w, "Failure Digest:   {}", seed.expected_failure.digest_sha256)?;
+            writeln!(
+                w,
                 "Summary:          attempted={} ok={} indet={} err={} wall={}ms",
                 seed.summary.ops_attempted,
                 seed.summary.ops_ok,
                 seed.summary.ops_indeterminate,
                 seed.summary.ops_err,
                 seed.summary.total_wall_ms
-            );
-            println!("Base Disk SHA:    {}", seed.base_disk_sha256);
+            )?;
+            writeln!(w, "Base Disk SHA:    {}", seed.base_disk_sha256)?;
             if let Some(hist) = &seed.recorded_history_file {
-                println!("History File:     {hist}");
+                writeln!(
+                    w,
+                    "History File:     {}",
+                    redactor.scrub_untrusted_output(hist)
+                )?;
             }
             if let Some(disks) = &seed.exact_disks_patch_file {
-                println!("Exact Disks:      {disks}");
+                writeln!(
+                    w,
+                    "Exact Disks:      {}",
+                    redactor.scrub_untrusted_output(disks)
+                )?;
+            }
+            if want_trace {
+                writeln!(w, "\n=== Cluster Fault & Operation Timeline ===")?;
+                for (idx, sf) in seed.fault_schedule.faults.iter().enumerate() {
+                    writeln!(
+                        w,
+                        "  [FAULT #{idx:<2}] trigger={} -> action={}",
+                        scrub_dbg(format!("{:?}", sf.trigger)),
+                        scrub_dbg(format!("{:?}", sf.action))
+                    )?;
+                }
+                // For cluster_seed, prefer explicit `--trace=<PATH>`, otherwise `recorded_history_file`
+                // (propagating confinement errors), falling back to sibling `trace.jsonl`.
+                let hist_path = if is_explicit_trace {
+                    resolved_trace.clone()
+                } else if let Some(rel) = seed.recorded_history_file.as_deref() {
+                    let confined = resolve_confined_rel_path(seed_dir, rel)?;
+                    if confined.is_file() {
+                        Some(confined)
+                    } else {
+                        resolved_trace.clone()
+                    }
+                } else {
+                    resolved_trace.clone()
+                };
+                if let Some(hp) = hist_path {
+                    let f = fs::File::open(&hp)
+                        .with_context(|| format!("failed reading {}", hp.display()))?;
+                    let mut reader = std::io::BufReader::new(f);
+                    let mut ops: Vec<HistoryOp> = Vec::new();
+                    let mut raw_fallback_lines: Vec<String> = Vec::new();
+                    let mut more_ops = false;
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        let n = reader
+                            .read_until(b'\n', &mut buf)
+                            .with_context(|| format!("failed reading {}", hp.display()))?;
+                        if n == 0 {
+                            break;
+                        }
+                        let line_s = String::from_utf8_lossy(
+                            &buf[..buf.len().min(MAX_INSPECT_TRACE_LINE_BYTES)],
+                        );
+                        let trimmed = line_s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(op) = serde_json::from_str::<HistoryOp>(trimmed) {
+                            if ops.len() < 200 {
+                                ops.push(op);
+                            } else {
+                                more_ops = true;
+                                break;
+                            }
+                        } else if raw_fallback_lines.len() < MAX_INSPECT_TRACE_LINES {
+                            raw_fallback_lines.push(trimmed.to_string());
+                        }
+                    }
+                    if !ops.is_empty() {
+                        let witness: BTreeSet<u64> = seed
+                            .expected_failure
+                            .witness_op_ids
+                            .iter()
+                            .copied()
+                            .collect();
+                        writeln!(
+                            w,
+                            "\n  Recorded Cluster History ({}{} ops from {}):",
+                            ops.len(),
+                            if more_ops { "+" } else { "" },
+                            hp.display()
+                        )?;
+                        for op in &ops {
+                            let mark = if witness.contains(&op.op_id) {
+                                " *WITNESS*"
+                            } else {
+                                ""
+                            };
+                            writeln!(
+                                w,
+                                "    [OP #{:<3}] c={} n={} [{}, {}] {} -> {}{mark}",
+                                op.op_id,
+                                op.client_id,
+                                op.target_node,
+                                op.invoke_ns,
+                                op.return_ns,
+                                scrub_dbg(format!("{:?}", op.op)),
+                                scrub_dbg(format!("{:?}", op.outcome))
+                            )?;
+                        }
+                        if more_ops {
+                            writeln!(w, "    ... (additional ops beyond 200 omitted)")?;
+                        }
+                    } else if !raw_fallback_lines.is_empty() {
+                        writeln!(
+                            w,
+                            "\n=== Chronological Trace Timeline ({}) ===",
+                            hp.display()
+                        )?;
+                        for ln in &raw_fallback_lines {
+                            let safe = truncate_preview(&redactor.scrub_untrusted_output(ln), 200);
+                            writeln!(w, "  [EVENT ] {safe}")?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Some("cluster_byo_seed") => {
+            let seed: ClusterByoSeed = serde_json::from_value(val)?;
+            if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&seed.schema_version) {
+                bail!(
+                    "unsupported cluster_byo_seed schema_version {} (supported {}..={})",
+                    seed.schema_version,
+                    MIN_SUPPORTED_SCHEMA_VERSION,
+                    SCHEMA_VERSION
+                );
+            }
+            let node_summary: Vec<String> = seed
+                .nodes
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} (id={}, ip=10.77.0.{})",
+                        redactor.scrub_untrusted_output(&n.name),
+                        n.id,
+                        n.id
+                    )
+                })
+                .collect();
+            writeln!(
+                w,
+                "=== Nemesis Cluster BYO Seed ({size_bytes} bytes, schema v{}) ===",
+                seed.schema_version
+            )?;
+            writeln!(
+                w,
+                "Cluster:          {} (client={}, accel={:?}, fs={:?})",
+                redactor.scrub_untrusted_output(&seed.name),
+                seed.client_node,
+                seed.accel,
+                seed.fs_type
+            )?;
+            writeln!(w, "Nodes ({}):       {}", seed.nodes.len(), node_summary.join(", "))?;
+            writeln!(
+                w,
+                "BYO Workload:     workload={} verify={}",
+                scrub_dbg(format!("{:?}", seed.byo.workload_cmd)),
+                scrub_dbg(format!("{:?}", seed.byo.verify_cmd))
+            )?;
+            writeln!(
+                w,
+                "Fault Schedule:   net_seed={} faults={}",
+                seed.fault_schedule.net_seed,
+                seed.fault_schedule.faults.len()
+            )?;
+            writeln!(
+                w,
+                "Expected Failure: {:?} (digest={})",
+                seed.expected_failure.violation_kinds, seed.expected_failure.digest_sha256
+            )?;
+            writeln!(
+                w,
+                "Summary:          receipts={} ambiguous={} markers={} faults_executed={} wall={}ms",
+                seed.summary.receipts_captured,
+                seed.summary.ambiguous_captured,
+                seed.summary.markers_seen,
+                seed.summary.faults_executed,
+                seed.summary.total_wall_ms
+            )?;
+            writeln!(w, "Base Disk SHA:    {}", seed.base_disk_sha256)?;
+            if let Some(disks) = &seed.exact_disks_patch_file {
+                writeln!(
+                    w,
+                    "Exact Disks:      {}",
+                    redactor.scrub_untrusted_output(disks)
+                )?;
+            }
+            if !seed.needs_env.is_empty() {
+                writeln!(w, "Needs Env:        {:?}", seed.needs_env)?;
+            }
+            if want_trace {
+                writeln!(w, "\n=== Cluster BYO Fault & Receipt Timeline ===")?;
+                for n in &seed.nodes {
+                    writeln!(
+                        w,
+                        "  [NODE #{:<2}] name={} ip=10.77.0.{} port={:?} monotonic_offset_ms={:?}",
+                        n.id,
+                        redactor.scrub_untrusted_output(&n.name),
+                        n.id,
+                        n.port,
+                        n.monotonic_offset_ms
+                    )?;
+                }
+                for (idx, sf) in seed.fault_schedule.faults.iter().enumerate() {
+                    writeln!(
+                        w,
+                        "  [FAULT #{idx:<2}] trigger={} -> action={}",
+                        scrub_dbg(format!("{:?}", sf.trigger)),
+                        scrub_dbg(format!("{:?}", sf.action))
+                    )?;
+                }
+                if !seed.exact_disk_byo_receipts.is_empty()
+                    || !seed.exact_disk_byo_ambiguous.is_empty()
+                {
+                    writeln!(
+                        w,
+                        "  Recorded BYO Receipts ({} committed, {} ambiguous):",
+                        seed.exact_disk_byo_receipts.len(),
+                        seed.exact_disk_byo_ambiguous.len()
+                    )?;
+                    for r in &seed.exact_disk_byo_receipts {
+                        writeln!(
+                            w,
+                            "    [RCPT #{:<2}] id={} trace=[{}..={}]",
+                            r.op_ordinal,
+                            redactor.scrub_untrusted_output(&r.id),
+                            r.trace_before,
+                            r.trace_seq
+                        )?;
+                    }
+                    for a in &seed.exact_disk_byo_ambiguous {
+                        writeln!(
+                            w,
+                            "    [AMBG #{:<2}] id={} trace=[{}..={}]",
+                            a.op_ordinal,
+                            redactor.scrub_untrusted_output(&a.id),
+                            a.trace_before,
+                            a.trace_seq
+                        )?;
+                    }
+                }
+                if let Some(tf) = resolved_trace.as_deref() {
+                    print_generic_trace_jsonl(w, tf, &redactor)?;
+                }
             }
             return Ok(());
         }
         Some(other) => {
-            bail!("unsupported seed kind {other:?} in {}", seed_file.display());
+            bail!(
+                "unsupported seed kind {:?} in {}",
+                redactor.scrub_untrusted_output(other),
+                seed_file.display()
+            );
         }
         None => {}
     }
@@ -1628,54 +2295,72 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
     let seed: BugSeed = serde_json::from_value(val)?;
     seed.validate()?;
 
-    println!("=== Nemesis Bug Seed ({size_bytes} bytes, schema v{}) ===", seed.schema_version);
-    println!("Target:           {:?}", seed.target);
-    println!(
+    writeln!(
+        w,
+        "=== Nemesis Bug Seed ({size_bytes} bytes, schema v{}) ===",
+        seed.schema_version
+    )?;
+    writeln!(w, "Target:           {}", scrub_dbg(format!("{:?}", seed.target)))?;
+    writeln!(
+        w,
         "Workload:         seed={} ops={} crash_after={} value_bytes={} writeback={}",
         seed.workload.workload_seed,
         seed.workload.total_ops,
         seed.workload.crash_after_op,
         seed.workload.value_bytes,
         seed.workload.trigger_writeback
-    );
-    println!(
+    )?;
+    writeln!(
+        w,
         "Acknowledged:     total={} (workload_ops={}, in_flight_op={:?}, bootstrap_completed={})",
         seed.acknowledged_count, seed.acked_op_count, seed.in_flight_op, seed.bootstrap_completed
-    );
-    println!(
-        "Crash:            seed={} accel={:?} freeze_before_flush={:?}",
-        seed.crash.seed, seed.crash.accel, seed.crash.freeze_before_flush
-    );
-    println!("Crash Policy:     {:?}", seed.crash.policy);
+    )?;
+    writeln!(
+        w,
+        "Crash:            seed={} accel={:?} fs={:?} freeze_before_flush={:?}",
+        seed.crash.seed, seed.crash.accel, seed.crash.fs_type, seed.crash.freeze_before_flush
+    )?;
+    writeln!(w, "Crash Policy:     {:?}", seed.crash.policy)?;
+    if let Some(ms) = seed.crash.clock_step_ms {
+        writeln!(w, "Clock Step:       {ms:+}ms")?;
+    }
+    if let Some(ms) = seed.crash.vm_pause_ms {
+        writeln!(w, "VM Pause:         {ms}ms")?;
+    }
     if let Some(fs) = &seed.crash.fault_schedule {
-        println!(
-            "Fault Schedule:   fail_write_at={:?} fail_flush_at={:?} error={:?} sticky={}",
-            fs.fail_write_at, fs.fail_flush_at, fs.error, fs.sticky
-        );
+        writeln!(
+            w,
+            "Fault Schedule:   fail_read_at={:?} fail_write_at={:?} fail_flush_at={:?} error={:?} sticky={} rules={}",
+            fs.fail_read_at, fs.fail_write_at, fs.fail_flush_at, fs.error, fs.sticky, fs.rules.len()
+        )?;
     }
     if let Some(op) = seed.crash.fill_disk_after_op {
-        println!(
+        writeln!(
+            w,
             "FillDisk ENOSPC:  after_op={op} leave_bytes={} release_before_crash={}",
             seed.crash.fill_disk_leave_bytes.unwrap_or(4096),
             seed.crash.release_disk_before_crash
-        );
+        )?;
     }
     if let Some(nc) = &seed.crash.nested_crash {
-        println!(
+        writeln!(
+            w,
             "Nested Crash #2:  recovery_flush={} seed={} run_ckpt={} policy={:?}",
             nc.recovery_flush, nc.seed, nc.run_recovery_checkpoint, nc.policy
-        );
+        )?;
     }
-    println!(
+    writeln!(
+        w,
         "Violations:       {:?} (missing={} mismatched={} integrity_ok={} mount_ok={})",
         seed.expected_failure.violation_kinds,
         seed.expected_failure.missing_key_count,
         seed.expected_failure.mismatched_key_count,
         seed.expected_failure.integrity_ok,
         seed.expected_failure.mount_ok
-    );
-    println!("Failure Digest:   {}", seed.expected_failure.digest_sha256);
-    println!(
+    )?;
+    writeln!(w, "Failure Digest:   {}", seed.expected_failure.digest_sha256)?;
+    writeln!(
+        w,
         "NBD Summary:      writes={} fua={} flushes={} faults_injected={} volatile_total={} kept={} dropped={} torn={}",
         seed.nbd_summary.writes,
         seed.nbd_summary.fua_writes,
@@ -1685,42 +2370,76 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
         seed.nbd_summary.volatile_ops_kept,
         seed.nbd_summary.volatile_ops_dropped,
         seed.nbd_summary.volatile_ops_torn
-    );
-    println!("Base Disk SHA:    {}", seed.nbd_summary.base_disk_sha256);
-    println!("Post-Crash SHA:   {}", seed.nbd_summary.post_crash_disk_sha256);
+    )?;
+    writeln!(w, "Base Disk SHA:    {}", seed.nbd_summary.base_disk_sha256)?;
+    writeln!(w, "Post-Crash SHA:   {}", seed.nbd_summary.post_crash_disk_sha256)?;
     if let Some(cow) = &seed.exact_disk_patch_file {
-        println!("Exact Disk Patch: {cow}");
+        writeln!(
+            w,
+            "Exact Disk Patch: {}",
+            redactor.scrub_untrusted_output(cow)
+        )?;
     }
     if !seed.highlighted_decisions.is_empty() {
-        println!("Highlighted Faulted Volatile Writes:");
+        writeln!(w, "Highlighted Faulted Volatile Writes:")?;
         for d in &seed.highlighted_decisions {
-            println!(
+            writeln!(
+                w,
                 "  op_seq={:<4} epoch={:<3} off=0x{:08x} len={:<6} ({} sectors) -> {:?}",
                 d.op_seq, d.flush_epoch, d.offset, d.len, d.total_sectors, d.action
-            );
+            )?;
         }
     }
 
-    if let Some(tf) = trace_file {
-        println!("\n=== Chronological NBD Barrier Timeline ({}) ===", tf.display());
-        let content = fs::read_to_string(tf)?;
+    if let Some(tf) = resolved_trace.as_deref() {
+        writeln!(w, "\n=== Chronological NBD Barrier Timeline ({}) ===", tf.display())?;
+        let f = fs::File::open(tf)
+            .with_context(|| format!("failed reading trace file {}", tf.display()))?;
+        let mut reader = std::io::BufReader::new(f);
         let mut flush_count = 0u64;
         let mut ops_since_flush = 0u64;
         let mut bytes_since_flush = 0u64;
-        for line in content.lines() {
-            if line.trim().is_empty() {
+        let mut shown = 0usize;
+        let mut truncated_more = false;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("failed reading trace file {}", tf.display()))?;
+            if n == 0 {
+                break;
+            }
+            let line_s =
+                String::from_utf8_lossy(&buf[..buf.len().min(MAX_INSPECT_TRACE_LINE_BYTES)]);
+            let trimmed = line_s.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let rec: TraceRecord = serde_json::from_str(line)?;
+            if shown >= MAX_INSPECT_TRACE_LINES {
+                truncated_more = true;
+                break;
+            }
+            let Ok(rec) = serde_json::from_str::<TraceRecord>(trimmed) else {
+                writeln!(
+                    w,
+                    "  [RAW     ] {}",
+                    truncate_preview(&redactor.scrub_untrusted_output(trimmed), 200)
+                )?;
+                shown += 1;
+                continue;
+            };
             match rec {
                 TraceRecord::TargetReady {
                     bootstrap_completed,
                     nbd_flush_epoch,
                     ..
                 } => {
-                    println!(
+                    writeln!(
+                        w,
                         "  [READY   ] bootstrap_completed={bootstrap_completed} flush_epoch={nbd_flush_epoch}"
-                    );
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::WorkloadAck {
                     op_index,
@@ -1729,18 +2448,23 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     nbd_pending_volatile,
                     ..
                 } => {
-                    println!(
-                        "  [ACK #{op_index:<3}] key={key} flush_epoch={nbd_flush_epoch} pending_volatile={nbd_pending_volatile}"
-                    );
+                    writeln!(
+                        w,
+                        "  [ACK #{op_index:<3}] key={} flush_epoch={nbd_flush_epoch} pending_volatile={nbd_pending_volatile}",
+                        redactor.scrub_untrusted_output(&key)
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::Writeback {
                     files_flushed,
                     nbd_pending_volatile,
                     ..
                 } => {
-                    println!(
+                    writeln!(
+                        w,
                         "  [WRBACK  ] files={files_flushed} pending_volatile={nbd_pending_volatile}"
-                    );
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::FillDisk {
                     after_op,
@@ -1749,47 +2473,59 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     avail_bytes,
                     ..
                 } => {
-                    println!(
+                    writeln!(
+                        w,
                         "  [FILLDISK] after_op={after_op} leave={leave_bytes}B allocated={allocated_bytes}B avail={avail_bytes}B"
-                    );
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::ReleaseDisk { avail_bytes, .. } => {
-                    println!("  [RELDISK ] avail={avail_bytes}B");
+                    writeln!(w, "  [RELDISK ] avail={avail_bytes}B")?;
+                    shown += 1;
                 }
                 TraceRecord::OpMarker {
                     marker_id,
                     op_index,
                     quiesced,
                 } => {
-                    println!(
-                        "  [MARKER  ] id={marker_id} op_index={op_index:?} quiesced={quiesced}"
-                    );
+                    writeln!(
+                        w,
+                        "  [MARKER  ] id={} op_index={op_index:?} quiesced={quiesced}",
+                        redactor.scrub_untrusted_output(&marker_id)
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::FiemapForensics {
                     fs_type,
                     quirk_detected,
                     detail,
                 } => {
-                    println!(
-                        "  [FIEMAP  ] fs={fs_type:?} quirk={quirk_detected} detail={detail}"
-                    );
+                    writeln!(
+                        w,
+                        "  [FIEMAP  ] fs={fs_type:?} quirk={quirk_detected} detail={}",
+                        redactor.scrub_untrusted_output(&detail)
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::NbdEvent { event } => match event.kind {
                     NbdEventKind::Write { len, fua, .. } => {
                         ops_since_flush += 1;
                         bytes_since_flush += len as u64;
                         if fua {
-                            println!("  [NBD FUA ] write len={len}");
+                            writeln!(w, "  [NBD FUA ] write len={len}")?;
+                            shown += 1;
                         }
                     }
                     NbdEventKind::WriteZeroes { len, fua, .. } => {
                         ops_since_flush += 1;
                         bytes_since_flush += len as u64;
-                        println!("  [NBD ZERO] len={len} fua={fua}");
+                        writeln!(w, "  [NBD ZERO] len={len} fua={fua}")?;
+                        shown += 1;
                     }
                     NbdEventKind::Trim { len, fua, .. } => {
                         ops_since_flush += 1;
-                        println!("  [NBD TRIM] len={len} fua={fua}");
+                        writeln!(w, "  [NBD TRIM] len={len} fua={fua}")?;
+                        shown += 1;
                     }
                     NbdEventKind::Flush {
                         flush_epoch,
@@ -1797,11 +2533,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         committed_sectors,
                     } => {
                         flush_count += 1;
-                        println!(
+                        writeln!(
+                            w,
                             "  [FLUSH #{flush_epoch:<2}] committed_ops={committed_ops} sectors={committed_sectors} (since_prev: {ops_since_flush} ops, {bytes_since_flush} B)"
-                        );
+                        )?;
                         ops_since_flush = 0;
                         bytes_since_flush = 0;
+                        shown += 1;
                     }
                     NbdEventKind::Read { .. } => {}
                     NbdEventKind::OpMarker {
@@ -1809,9 +2547,12 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         op_index,
                         quiesced,
                     } => {
-                        println!(
-                            "  [NBD MRK ] id={marker_id} op_index={op_index:?} quiesced={quiesced}"
-                        );
+                        writeln!(
+                            w,
+                            "  [NBD MRK ] id={} op_index={op_index:?} quiesced={quiesced}",
+                            redactor.scrub_untrusted_output(&marker_id)
+                        )?;
+                        shown += 1;
                     }
                     NbdEventKind::FaultInjected {
                         cmd,
@@ -1823,9 +2564,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         label,
                         marker_id,
                     } => {
-                        println!(
-                            "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky} rule={rule_index:?} label={label:?} marker={marker_id:?}"
-                        );
+                        writeln!(
+                            w,
+                            "  [NBD FAULT] cmd={cmd} off=0x{offset:08x} len={len} errno={error_code} sticky={sticky} rule={rule_index:?} label={} marker={}",
+                            scrub_dbg(format!("{label:?}")),
+                            scrub_dbg(format!("{marker_id:?}"))
+                        )?;
+                        shown += 1;
                     }
                     NbdEventKind::FaultDelayed {
                         cmd,
@@ -1837,9 +2582,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                         label,
                         marker_id,
                     } => {
-                        println!(
-                            "  [NBD DELAY] kind={kind} cmd={cmd} off=0x{offset:08x} len={len} delay_ms={delay_ms} rule={rule_index:?} label={label:?} marker={marker_id:?}"
-                        );
+                        writeln!(
+                            w,
+                            "  [NBD DELAY] kind={kind} cmd={cmd} off=0x{offset:08x} len={len} delay_ms={delay_ms} rule={rule_index:?} label={} marker={}",
+                            scrub_dbg(format!("{label:?}")),
+                            scrub_dbg(format!("{marker_id:?}"))
+                        )?;
+                        shown += 1;
                     }
                 },
                 TraceRecord::PowerCut {
@@ -1851,13 +2600,16 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     ..
                 } => {
                     if ops_since_flush > 0 {
-                        println!(
+                        writeln!(
+                            w,
                             "  [UNFLUSH ] trailing_ops={ops_since_flush} trailing_bytes={bytes_since_flush} B"
-                        );
+                        )?;
                     }
-                    println!(
+                    writeln!(
+                        w,
                         "  [POWERCUT] acked_ops={acked_ops} barrier_cut={frozen_by_barrier} unflushed={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn} total_flushes={flush_count}"
-                    );
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::NestedPowerCut {
                     recovery_flush_target,
@@ -1867,9 +2619,11 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     volatile_ops_torn,
                     ..
                 } => {
-                    println!(
+                    writeln!(
+                        w,
                         "  [NESTED#2] recovery_flush={recovery_flush_target} barrier_cut={frozen_by_barrier} unflushed={volatile_ops_total} dropped={volatile_ops_dropped} torn={volatile_ops_torn}"
-                    );
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::OracleResult {
                     passed,
@@ -1879,10 +2633,13 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                     integrity_output,
                     ..
                 } => {
-                    println!(
-                        "  [ORACLE  ] passed={passed} ack={acknowledged_count} recovered={recovered_count} missing={} integrity={integrity_output:?}",
-                        missing_keys.len()
-                    );
+                    writeln!(
+                        w,
+                        "  [ORACLE  ] passed={passed} ack={acknowledged_count} recovered={recovered_count} missing={} integrity={}",
+                        missing_keys.len(),
+                        scrub_dbg(format!("{integrity_output:?}"))
+                    )?;
+                    shown += 1;
                 }
                 TraceRecord::Header { schema_version, .. } => {
                     if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&schema_version) {
@@ -1893,6 +2650,18 @@ fn inspect_seed(seed_file: &Path, trace_file: Option<&Path>) -> Result<()> {
                 }
             }
         }
+        if truncated_more {
+            writeln!(
+                w,
+                "  ... (additional trace records beyond {MAX_INSPECT_TRACE_LINES} omitted)"
+            )?;
+        }
+    } else if want_trace {
+        writeln!(
+            w,
+            "\n(no sibling trace.jsonl found alongside {}; pass --trace=<PATH> to inspect an explicit trace file)",
+            seed_file.display()
+        )?;
     }
     Ok(())
 }
@@ -1990,23 +2759,26 @@ fn fetch_url_capped_atomic(url: &str, dest: &Path, is_https: bool, max_bytes: u6
     use std::io::Read as _;
     use std::process::Stdio;
     let proto = if is_https { "=https" } else { "=http" };
-    let mut child = std::process::Command::new("curl")
-        .args([
-            "-fsSLg",
-            "--proto",
-            proto,
-            "--proto-redir",
-            proto,
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--",
-        ])
+    // Never follow HTTP redirects on loopback plaintext `http://` URLs so a local endpoint cannot
+    // 302-redirect curl to a non-loopback plaintext host (e.g. cloud metadata 169.254.169.254).
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        if is_https { "-fsSLg" } else { "-fsSg" },
+        "--proto",
+        proto,
+        "--proto-redir",
+        proto,
+        "--max-redirs",
+        if is_https { "5" } else { "0" },
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "30",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--",
+    ]);
+    let mut child = cmd
         .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2195,6 +2967,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             for stale in [
                 "bug.seed",
                 "bug.seed.cow.json",
+                "diff.json",
                 "trace.jsonl",
                 "verdict.json",
                 "check.md",
@@ -2230,6 +3003,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 release_disk_before_crash: false,
                 fs_type,
                 continue_after_fault: false,
+                clock_step_ms: None,
+                vm_pause_ms: None,
             };
 
             // Step 1: Catch a real power-cut data-loss bug on built-in non-fsync KV target.
@@ -2342,6 +3117,24 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 write_verdict_json_atomic(&out.join("verdict.json"), &tv, &default_redactor)?;
                 write_check_md_atomic(&out.join("check.md"), &tv, &default_redactor)?;
             }
+            let mut demo_diff_written: Option<String> = None;
+            if let Ok(diff_rep) = run_seed_diff(
+                &assets,
+                &base_disk,
+                &seed_path,
+                &DiffOptions {
+                    accel_override: Some(vm_accel),
+                    crashed_only: false,
+                },
+                &default_redactor,
+            )
+            .await
+            {
+                let dp = out.join("diff.json");
+                if write_diff_json_atomic(&dp, &diff_rep, &default_redactor).is_ok() {
+                    demo_diff_written = Some(dp.display().to_string());
+                }
+            }
             let html_input = nemesis_oracle::load_report_input_from_dir(&out, &default_redactor)?;
             nemesis_oracle::write_html_report_atomic(&report_path, &html_input, &default_redactor)?;
             if let Some(co) = check_out.as_deref() {
@@ -2365,6 +3158,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     "fixed_recovered": fixed_trial.report.recovered_count,
                     "fixed_wall_ms": fixed_trial.report.total_wall_ms,
                     "bug_seed": seed_path.display().to_string(),
+                    "diff_json": demo_diff_written,
                     "report_html": report_path.display().to_string(),
                     "total_wall_ms": total_ms,
                 });
@@ -2382,6 +3176,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 println!();
                 println!("Demo finished in {:.2}s. Next steps:", (total_ms as f64) / 1000.0);
                 println!("  Replay this bug anytime:  nemesis replay {seed_q} --exact-disk");
+                println!("  Diff crashed disk:        nemesis diff {seed_q}");
                 println!("  Open timeline report:     {rep_q}");
                 println!("  Test your own repo:       nemesis init --container   (or --binary ./my-app)");
             }
@@ -2543,6 +3338,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 fill_disk_leave_bytes: fill_disk_after_op.map(|_| fill_disk_leave_bytes),
                 release_disk_before_crash,
                 continue_after_fault,
+                clock_step_ms: None,
+                vm_pause_ms: None,
             };
 
             let mut trial = run_trial(&assets, &base_disk, target_spec, workload, crash).await?;
@@ -3199,6 +3996,86 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             assets.validate()?;
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
 
+            if kind_tag.as_deref() == Some("cluster_byo_seed") {
+                let mut replay_redactor = Redactor::new();
+                replay_redactor.ingest_raw_cli_env(&env_overrides);
+                if let Ok(seed_preview) = serde_json::from_str::<ClusterByoSeed>(&raw_seed) {
+                    for n in &seed_preview.nodes {
+                        replay_redactor.ingest_kv_map(&n.env);
+                        replay_redactor.ingest_args(&n.args);
+                        if let Some(rc) = &n.ready_cmd {
+                            replay_redactor.ingest_args(rc);
+                        }
+                        for m in &n.mocks {
+                            for r in &m.rules {
+                                replay_redactor.ingest_kv_map(&r.headers);
+                                replay_redactor.ingest_kv_map(&r.response_headers);
+                                replay_redactor.ingest_kv_map(&r.json_match);
+                            }
+                        }
+                    }
+                    replay_redactor.ingest_kv_map(&seed_preview.byo.env);
+                    replay_redactor.ingest_args(&seed_preview.byo.workload_cmd);
+                    replay_redactor.ingest_args(&seed_preview.byo.verify_cmd);
+                }
+                let parsed_replay_env: BTreeMap<String, String> =
+                    parse_env_overrides(&env_overrides)?.into_iter().collect();
+                replay_redactor.ingest_kv_map(&parsed_replay_env);
+                let mode = if exact_disk {
+                    ClusterReplayMode::ExactDisks
+                } else {
+                    ClusterReplayMode::LiveEndToEnd
+                };
+                let res = replay_cluster_byo_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    mode,
+                    accel.to_override(),
+                    retries,
+                    &parsed_replay_env,
+                )
+                .await?;
+                if let Some(tv) = res.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &replay_redactor)?;
+                }
+                if json {
+                    print_scrubbed_json(&res, &replay_redactor)?;
+                } else {
+                    let tag = if res.inconclusive {
+                        "INCONCLUSIVE"
+                    } else if res.reproduced_failure && res.kinds_match {
+                        "REPRODUCED"
+                    } else {
+                        "REPLAY MISMATCH"
+                    };
+                    println!(
+                        "[{tag}] kind=cluster_byo_seed wall={}ms attempts={} kinds_match={} inconclusive={}",
+                        res.wall_ms, res.attempts_run, res.kinds_match, res.inconclusive
+                    );
+                    if let Some(reason) = &res.inconclusive_reason {
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            replay_redactor.scrub_untrusted_output(reason)
+                        );
+                    }
+                    for v in &res.violations {
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            replay_redactor.scrub_untrusted_output(&v.message)
+                        );
+                    }
+                }
+                if res.inconclusive {
+                    return Ok(ExitCode::from(3));
+                }
+                if !res.reproduced_failure || !res.kinds_match {
+                    bail!("cluster BYO replay did not reproduce recorded failure kinds");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             if kind_tag.as_deref() == Some("cluster_seed") {
                 let mode = if exact_disk {
                     ClusterReplayMode::ExactDisks
@@ -3652,7 +4529,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     None
                 }
             });
-            let (expected_config_sha256, byo_scripts_dir_opt, expected_byo_scripts_sha256) =
+            let (expected_config_sha256, byo_scripts_dir_opt, expected_byo_scripts_sha256, parsed_cfg_opt) =
                 if let Some(cfg_p) = &config_path_opt {
                     let raw_cfg = match fs::read_to_string(cfg_p) {
                         Ok(s) => s,
@@ -3713,9 +4590,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     } else {
                         (None, None)
                     };
-                    (cfg_sha, sdir_opt, ssha_opt)
+                    (
+                        cfg_sha,
+                        sdir_opt,
+                        ssha_opt,
+                        Some((cfg_parent.to_path_buf(), parsed_cfg)),
+                    )
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 };
 
             assets.validate()?;
@@ -3910,11 +4792,434 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     let _ = fs::remove_dir_all(d);
                 }
                 res
+            } else if kind_tag.as_deref() == Some("cluster_byo_seed") {
+                if tools_img.is_some() || target.is_some() || !sidecars.is_empty() {
+                    return fail_harness(
+                        "--tools-img/--target/--sidecar are not supported for cluster_byo_seed; use --binary, --pack-dir, --image, or --config nemesis.toml".to_string(),
+                        &verify_redactor,
+                    );
+                }
+                if usize::from(binary.is_some())
+                    + usize::from(pack_dir.is_some())
+                    + usize::from(image.is_some())
+                    > 1
+                {
+                    return fail_harness(
+                        "--binary, --pack-dir, and --image are mutually exclusive on cluster_byo_seed verify-fix".to_string(),
+                        &verify_redactor,
+                    );
+                }
+                let parsed_seed: ClusterByoSeed = match serde_json::from_str(&raw_seed) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return fail_harness(
+                            format!("invalid cluster_byo_seed: {e}"),
+                            &verify_redactor,
+                        );
+                    }
+                };
+                for n in &parsed_seed.nodes {
+                    verify_redactor.ingest_kv_map(&n.env);
+                    verify_redactor.ingest_args(&n.args);
+                    if let Some(rc) = &n.ready_cmd {
+                        verify_redactor.ingest_args(rc);
+                    }
+                    for m in &n.mocks {
+                        for r in &m.rules {
+                            verify_redactor.ingest_kv_map(&r.headers);
+                            verify_redactor.ingest_kv_map(&r.response_headers);
+                            verify_redactor.ingest_kv_map(&r.json_match);
+                        }
+                    }
+                }
+                verify_redactor.ingest_kv_map(&parsed_seed.byo.env);
+                verify_redactor.ingest_args(&parsed_seed.byo.workload_cmd);
+                verify_redactor.ingest_args(&parsed_seed.byo.verify_cmd);
+
+                if !allow_env_fix {
+                    for (k, _) in &parsed_env {
+                        if !parsed_seed.needs_env.iter().any(|nk| nk == k) {
+                            return fail_harness(
+                                format!(
+                                    "illegal --env {k}=... on verify-fix: key {k:?} is not in seed.needs_env ({:?}); pass --allow-env-fix explicitly if changing env vars is the intended fix",
+                                    parsed_seed.needs_env
+                                ),
+                                &verify_redactor,
+                            );
+                        }
+                    }
+                }
+
+                let mut tmp_override_dir: Option<PathBuf> = None;
+                let nodes_override = if let Some(bin_path) = &binary {
+                    if !parsed_seed.nodes.iter().any(|n| n.erofs_img.is_none()) {
+                        return fail_harness(
+                            "--binary requires at least one non-OCI node in cluster_byo_seed (recorded cluster uses OCI container images; use --image)".to_string(),
+                            &verify_redactor,
+                        );
+                    }
+                    if let Err(e) = dx::assert_binary_microvm_compatible(bin_path) {
+                        return fail_harness(format!("{e:#}"), &verify_redactor);
+                    }
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-cbyo-bin")?;
+                    let tools_out = tmp_dir.join("override-node.tools.img");
+                    let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                        &cache_dir,
+                        Some(bin_path),
+                        None,
+                        None,
+                        &tools_out,
+                        None,
+                    )?;
+                    tmp_override_dir = Some(tmp_dir);
+                    let mut nodes = parsed_seed.nodes.clone();
+                    for n in &mut nodes {
+                        if n.erofs_img.is_none() {
+                            n.tools_img = tp.to_string_lossy().into_owned();
+                            n.tools_sha256 = Some(sha.clone());
+                            n.program = "bin/app".to_string();
+                        }
+                    }
+                    Some(nodes)
+                } else if let Some(pdir) = &pack_dir {
+                    if !parsed_seed.nodes.iter().any(|n| n.erofs_img.is_none()) {
+                        return fail_harness(
+                            "--pack-dir requires at least one non-OCI node in cluster_byo_seed (recorded cluster uses OCI container images; use --image)".to_string(),
+                            &verify_redactor,
+                        );
+                    }
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-cbyo-pack")?;
+                    let tools_out = tmp_dir.join("override-node.tools.img");
+                    let (_, sha, _, _) = pack::build_service_and_scripts_pack(
+                        &cache_dir,
+                        None,
+                        Some(pdir),
+                        None,
+                        &tools_out,
+                        None,
+                    )?;
+                    tmp_override_dir = Some(tmp_dir);
+                    let mut nodes = parsed_seed.nodes.clone();
+                    for n in &mut nodes {
+                        if n.erofs_img.is_none() {
+                            n.tools_img = tools_out.to_string_lossy().into_owned();
+                            n.tools_sha256 = Some(sha.clone());
+                        }
+                    }
+                    Some(nodes)
+                } else if let Some(img_path) = &image {
+                    if !parsed_seed.nodes.iter().any(|n| n.erofs_img.is_some()) {
+                        return fail_harness(
+                            "--image requires at least one OCI container node in cluster_byo_seed (recorded cluster uses binary/pack tools_img; use --binary or --pack-dir)".to_string(),
+                            &verify_redactor,
+                        );
+                    }
+                    let img_spec = img_path.to_string_lossy();
+                    let imported = match pack::resolve_oci_spec(&cache_dir, None, &img_spec) {
+                        Ok(imp) => imp,
+                        Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                    };
+                    let mut nodes = parsed_seed.nodes.clone();
+                    for n in &mut nodes {
+                        if n.erofs_img.is_some() {
+                            let mut merged_env = BTreeMap::new();
+                            for kv in &imported.meta.env {
+                                if let Some((k, v)) = kv.split_once('=') {
+                                    merged_env.insert(k.to_string(), v.to_string());
+                                }
+                            }
+                            for (k, v) in &n.env {
+                                merged_env.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                            let (program, args) = if !imported.meta.entrypoint.is_empty()
+                                || !imported.meta.cmd.is_empty()
+                            {
+                                let mut full = imported.meta.entrypoint.clone();
+                                full.extend(imported.meta.cmd.iter().cloned());
+                                (full[0].clone(), full[1..].to_vec())
+                            } else {
+                                (n.program.clone(), n.args.clone())
+                            };
+                            let wd_override = if imported.meta.working_dir.trim().is_empty() {
+                                Some(n.working_dir.as_str())
+                            } else {
+                                Some(imported.meta.working_dir.as_str())
+                            };
+                            let user_override = if imported.meta.user.trim().is_empty() {
+                                Some(n.user.as_str())
+                            } else {
+                                Some(imported.meta.user.as_str())
+                            };
+                            let merged = match pack::merge_oci_container_config_opts(
+                                &imported,
+                                Some(&program),
+                                &args,
+                                &merged_env,
+                                wd_override,
+                                user_override,
+                                &n.data_mounts,
+                                false,
+                            ) {
+                                Ok(m) => m,
+                                Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                            };
+                            n.erofs_img = Some(merged.erofs_img);
+                            n.erofs_sha256 = Some(merged.erofs_sha256);
+                            n.program = merged.program;
+                            n.args = merged.args;
+                            n.env = merged.env;
+                            n.working_dir = merged.working_dir;
+                            n.user = merged.user;
+                            n.data_mounts = merged.data_mounts;
+                        }
+                    }
+                    Some(nodes)
+                } else if parsed_seed.config_sha256.is_some()
+                    && parsed_seed.config_sha256 == expected_config_sha256
+                {
+                    // Auto-repack candidate node artifacts from `--config nemesis.toml` once the
+                    // canonical invariant config hash has been verified identical. Because
+                    // `build_service_and_scripts_pack` is bit-for-bit reproducible, unchanged
+                    // artifacts keep the exact same SHA-256 and still fail anti-cheat if unmodified.
+                    if let Some((cfg_parent, cfg_toml_v)) = parsed_cfg_opt.as_ref() {
+                        if let Some(cl_toml) = cfg_toml_v.cluster.as_ref() {
+                            let expanded = match pack::expand_toml_cluster_nodes(cl_toml) {
+                                Ok(v) => v,
+                                Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                            };
+                            let tmp_dir = pack::create_private_temp_dir("verify-fix-cbyo-cfg")?;
+                            let mut pack_cache: BTreeMap<String, (String, String)> =
+                                BTreeMap::new();
+                            let mut nodes = parsed_seed.nodes.clone();
+                            for n in &mut nodes {
+                                let Some(en) = expanded.iter().find(|e| e.id == n.id) else {
+                                    continue;
+                                };
+                                match (&en.binary, &en.pack_dir, &en.image) {
+                                    (Some(bin_rel), None, None) => {
+                                        let bin_host = match resolve_confined_rel_path(cfg_parent, bin_rel) {
+                                            Ok(p) => p,
+                                            Err(e) => {
+                                                let _ = fs::remove_dir_all(&tmp_dir);
+                                                return fail_harness(format!("{e:#}"), &verify_redactor);
+                                            }
+                                        };
+                                        if let Err(e) = dx::assert_binary_microvm_compatible(&bin_host) {
+                                            let _ = fs::remove_dir_all(&tmp_dir);
+                                            return fail_harness(format!("{e:#}"), &verify_redactor);
+                                        }
+                                        let ckey = format!("bin:{}", bin_host.display());
+                                        let (tp, sha) = if let Some(cached) = pack_cache.get(&ckey) {
+                                            cached.clone()
+                                        } else {
+                                            let out_img = tmp_dir.join(format!("node-{}.tools.img", en.name));
+                                            let (tp, sha, _, _) = match pack::build_service_and_scripts_pack(
+                                                &cache_dir,
+                                                Some(&bin_host),
+                                                None,
+                                                None,
+                                                &out_img,
+                                                en.size_mb,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                                    return fail_harness(format!("{e:#}"), &verify_redactor);
+                                                }
+                                            };
+                                            let pair = (tp.to_string_lossy().into_owned(), sha);
+                                            pack_cache.insert(ckey, pair.clone());
+                                            pair
+                                        };
+                                        n.tools_img = tp;
+                                        n.tools_sha256 = Some(sha);
+                                        n.program = "bin/app".to_string();
+                                    }
+                                    (None, Some(dir_rel), None) => {
+                                        let pack_src = match resolve_confined_rel_path(cfg_parent, dir_rel) {
+                                            Ok(p) => p,
+                                            Err(e) => {
+                                                let _ = fs::remove_dir_all(&tmp_dir);
+                                                return fail_harness(format!("{e:#}"), &verify_redactor);
+                                            }
+                                        };
+                                        let ckey = format!("pack:{}", pack_src.display());
+                                        let (tp, sha) = if let Some(cached) = pack_cache.get(&ckey) {
+                                            cached.clone()
+                                        } else {
+                                            let out_img = tmp_dir.join(format!("node-{}.tools.img", en.name));
+                                            let (tp, sha, _, _) = match pack::build_service_and_scripts_pack(
+                                                &cache_dir,
+                                                None,
+                                                Some(&pack_src),
+                                                None,
+                                                &out_img,
+                                                en.size_mb,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                                    return fail_harness(format!("{e:#}"), &verify_redactor);
+                                                }
+                                            };
+                                            let pair = (tp.to_string_lossy().into_owned(), sha);
+                                            pack_cache.insert(ckey, pair.clone());
+                                            pair
+                                        };
+                                        n.tools_img = tp;
+                                        n.tools_sha256 = Some(sha);
+                                    }
+                                    (None, None, Some(img_spec)) => {
+                                        let imported = match pack::resolve_oci_spec(
+                                            &cache_dir,
+                                            Some(cfg_parent),
+                                            img_spec,
+                                        ) {
+                                            Ok(imp) => imp,
+                                            Err(e) => {
+                                                let _ = fs::remove_dir_all(&tmp_dir);
+                                                return fail_harness(format!("{e:#}"), &verify_redactor);
+                                            }
+                                        };
+                                        let merged = match pack::merge_oci_container_config_opts(
+                                            &imported,
+                                            en.program.as_deref(),
+                                            &en.args,
+                                            &n.env,
+                                            en.working_dir.as_deref(),
+                                            en.user.as_deref(),
+                                            &en.data_mounts,
+                                            false,
+                                        ) {
+                                            Ok(m) => m,
+                                            Err(e) => {
+                                                let _ = fs::remove_dir_all(&tmp_dir);
+                                                return fail_harness(format!("{e:#}"), &verify_redactor);
+                                            }
+                                        };
+                                        n.erofs_img = Some(merged.erofs_img);
+                                        n.erofs_sha256 = Some(merged.erofs_sha256);
+                                        n.program = merged.program;
+                                        n.args = merged.args;
+                                        n.env = merged.env;
+                                        n.working_dir = merged.working_dir;
+                                        n.user = merged.user;
+                                        n.data_mounts = merged.data_mounts;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            tmp_override_dir = Some(tmp_dir);
+                            Some(nodes)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut effective_byo_scripts_sha = expected_byo_scripts_sha256;
+                let mut tmp_client_scripts_dir: Option<PathBuf> = None;
+                let client_tools_override = if let Some(sdir) = byo_scripts_dir_opt.as_deref() {
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-cbyo-scripts")?;
+                    let out_img = tmp_dir.join("client-scripts.tools.img");
+                    let (tp, sha, staged_scripts_sha, _) = pack::build_service_and_scripts_pack(
+                        &cache_dir,
+                        None,
+                        None,
+                        Some(sdir),
+                        &out_img,
+                        None,
+                    )?;
+                    if staged_scripts_sha.is_some() {
+                        effective_byo_scripts_sha = staged_scripts_sha;
+                    }
+                    tmp_client_scripts_dir = Some(tmp_dir);
+                    Some((tp.to_string_lossy().into_owned(), sha))
+                } else {
+                    None
+                };
+
+                let vcfg = VerifyFixConfig {
+                    accel_override: accel.to_override_for_http(),
+                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    max_window_barriers,
+                    expect_seed_sha256: expect_seed_sha256.clone(),
+                    expected_config_sha256,
+                    expected_byo_scripts_sha256: effective_byo_scripts_sha,
+                    target_override: None,
+                    allow_env_fix,
+                    out_dir: out_dir.clone(),
+                };
+                let parsed_env_map: BTreeMap<String, String> = parsed_env.iter().cloned().collect();
+                let res = verify_fix_cluster_byo_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    &vcfg,
+                    nodes_override,
+                    client_tools_override,
+                    &parsed_env_map,
+                )
+                .await;
+                if let Some(d) = tmp_override_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                if let Some(d) = tmp_client_scripts_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                res
             } else if kind_tag.as_deref() == Some("cluster_seed") {
-                return fail_harness(
-                    "verify-fix for cluster_seed is not yet supported; use `nemesis replay` for cluster seeds".to_string(),
-                    &verify_redactor,
-                );
+                if binary.is_some()
+                    || image.is_some()
+                    || !parsed_env.is_empty()
+                    || allow_env_fix
+                    || !sidecars.is_empty()
+                    || target.is_some()
+                {
+                    return fail_harness(
+                        "--binary/--image/--env/--allow-env-fix/--sidecar/--target are not supported for legacy cluster_seed; use --pack-dir or --tools-img".to_string(),
+                        &verify_redactor,
+                    );
+                }
+                let mut tmp_pack_dir: Option<PathBuf> = None;
+                let tools_override = if let Some(t_img) = &tools_img {
+                    Some(t_img.clone())
+                } else if let Some(pdir) = &pack_dir {
+                    let tmp_dir = pack::create_private_temp_dir("verify-fix-cluster-pack")?;
+                    let tools_out = tmp_dir.join("override.tools.img");
+                    let _ = pack::build_tools_pack(&cache_dir, pdir, &tools_out, None)?;
+                    tmp_pack_dir = Some(tmp_dir);
+                    Some(tools_out)
+                } else {
+                    None
+                };
+                let vcfg = VerifyFixConfig {
+                    accel_override: accel.to_override(),
+                    jobs: jobs.unwrap_or_else(default_parallel_jobs),
+                    max_window_barriers,
+                    expect_seed_sha256: expect_seed_sha256.clone(),
+                    expected_config_sha256: None,
+                    expected_byo_scripts_sha256: None,
+                    target_override: None,
+                    allow_env_fix,
+                    out_dir: out_dir.clone(),
+                };
+                let res = verify_fix_cluster_seed(
+                    &assets,
+                    &Arc::new(base_disk),
+                    &seed_file,
+                    &vcfg,
+                    tools_override,
+                )
+                .await;
+                if let Some(d) = tmp_pack_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                res
             } else {
                 // BugSeed (KV, SQLite, DuckDB, GenericPack): reject HTTP-only flags explicitly!
                 if binary.is_some()
@@ -4077,8 +5382,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Inspect { seed_file, trace } => {
-            let resolved_seed = resolve_seed_arg_or_url(&seed_file, &cache_dir, false, false)?;
-            inspect_seed(&resolved_seed, trace.as_deref())?;
+            let (seed_arg, trace_arg) = resolve_inspect_args(seed_file, trace)?;
+            let resolved_seed = resolve_seed_arg_or_url(&seed_arg, &cache_dir, false, false)?;
+            let trace_path = trace_arg.as_deref().map(Path::new);
+            inspect_seed(&resolved_seed, trace_path)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -4191,12 +5498,21 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if let Some(tgt) = cfg_toml.target.as_mut() {
                     tgt.fs = ov;
                 }
+                if let Some(cl) = cfg_toml.cluster.as_mut() {
+                    cl.fs = ov;
+                }
             }
             if let Some(vc) = vcpus {
+                anyhow::ensure!((1..=4).contains(&vc), "--vcpus must be in 1..=4");
                 if let Some(svc) = cfg_toml.service.as_mut() {
                     svc.vcpus = Some(vc);
+                } else if let Some(cl) = cfg_toml.cluster.as_mut() {
+                    cl.vcpus = Some(vc);
+                    for n in &mut cl.nodes {
+                        n.vcpus = Some(vc);
+                    }
                 } else if cfg_toml.target.is_some() {
-                    bail!("--vcpus is only supported for [service] manifests, not legacy [target] packs");
+                    bail!("--vcpus is only supported for [service] and [cluster] manifests, not legacy [target] packs");
                 }
             }
             if disk_eio {
@@ -4246,6 +5562,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             for stale in [
                 "bug.seed",
                 "bug.seed.cow.json",
+                "cluster.seed",
+                "cluster.seed.disks.json",
+                "diff.json",
                 "trace.jsonl",
                 "verdict.json",
                 "check.md",
@@ -4267,6 +5586,428 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
+            }
+
+            // Route C: Zero-Adapter Multi-Node BYO & OCI Cluster (`[cluster]` + `[[cluster.nodes]]`)
+            if let Some(cl_toml) = cfg_toml.cluster {
+                if cfg_toml.service.is_some() || cfg_toml.target.is_some() {
+                    bail!("nemesis.toml cannot combine [cluster] with [service] or [target]");
+                }
+                if disk_eio
+                    || enospc
+                    || enospc_release_before_crash
+                    || clock_step.is_some()
+                    || cpu_freeze_ms.is_some()
+                    || cpu_throttle_pct.is_some()
+                    || mem_pressure_pct.is_some()
+                    || oom_kill
+                    || slow_disk_ms.is_some()
+                {
+                    bail!(
+                        "single-node fault flags (--disk-eio/--enospc/--clock-step/--cpu-freeze-ms/--cpu-throttle-pct/--mem-pressure-pct/--oom-kill/--slow-disk-ms) do not apply to [cluster] manifests; declare cluster faults via [cluster].preset or [[cluster.faults]]"
+                    );
+                }
+                pack::validate_target_name(&cl_toml.name)?;
+                let mut byo_spec = cfg_toml.workload.byo.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[cluster] requires a [workload.byo] section with workload_cmd and verify_cmd"
+                    )
+                })?;
+                if cl_toml.preset.is_some() && !cl_toml.faults.is_empty() {
+                    bail!("[cluster] cannot set both `preset` and `[[cluster.faults]]`");
+                }
+                let expanded_nodes = pack::expand_toml_cluster_nodes(&cl_toml)?;
+                let server_ids: Vec<u8> = expanded_nodes.iter().map(|n| n.id).collect();
+                let server_id_set: BTreeSet<u8> = server_ids.iter().copied().collect();
+                let client_node = match cl_toml.client_node {
+                    Some(cid) => {
+                        anyhow::ensure!(
+                            (1..=254).contains(&cid) && !server_id_set.contains(&cid),
+                            "[cluster].client_node {cid} must be in 1..=254 and distinct from server node IDs {server_ids:?}"
+                        );
+                        cid
+                    }
+                    None => (10u8..=254)
+                        .chain(1u8..10)
+                        .find(|id| !server_id_set.contains(id))
+                        .ok_or_else(|| anyhow::anyhow!("no free client_node id available"))?,
+                };
+
+                // Deduplicate identical node binary / pack_dir builds so a 3-node cluster sharing
+                // one binary packs only once!
+                let mut bin_pack_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
+                let mut resolved_nodes: Vec<ClusterNodeSpec> =
+                    Vec::with_capacity(expanded_nodes.len());
+                let mut needs_large_disk = false;
+
+                for en in &expanded_nodes {
+                    anyhow::ensure!(
+                        en.vcpus.is_none_or(|v| (1..=4).contains(&v)),
+                        "[[cluster.nodes]] ({}) vcpus must be in 1..=4",
+                        en.name
+                    );
+                    let mut node_env = pack::expand_env_placeholders(&en.env)?;
+                    for (k, v) in &parsed_gate_env {
+                        node_env.insert(k.clone(), v.clone());
+                    }
+                    let mut node_mocks = Vec::with_capacity(en.mocks.len());
+                    for m in &en.mocks {
+                        node_mocks.push(pack::expand_toml_mock_server(m)?);
+                    }
+                    let node_spec = match (&en.binary, &en.pack_dir, &en.image) {
+                        (Some(bin_rel), None, None) => {
+                            let bin_host = resolve_confined_rel_path(cfg_dir, bin_rel)?;
+                            dx::assert_binary_microvm_compatible(&bin_host)?;
+                            let cache_key = format!("bin:{}", bin_host.display());
+                            let (tools_img, sha) = if let Some(cached) =
+                                bin_pack_cache.get(&cache_key)
+                            {
+                                cached.clone()
+                            } else {
+                                let out_img = work_out
+                                    .join(format!("{}-{}.tools.img", cl_toml.name, en.name));
+                                let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                                    &cache_dir,
+                                    Some(&bin_host),
+                                    None,
+                                    None,
+                                    &out_img,
+                                    en.size_mb,
+                                )?;
+                                let pair = (tp.to_string_lossy().into_owned(), sha);
+                                bin_pack_cache.insert(cache_key, pair.clone());
+                                pair
+                            };
+                            ClusterNodeSpec {
+                                id: en.id,
+                                name: en.name.clone(),
+                                tools_img,
+                                tools_sha256: Some(sha),
+                                erofs_img: None,
+                                erofs_sha256: None,
+                                program: "bin/app".to_string(),
+                                args: en.args.clone(),
+                                env: node_env,
+                                working_dir: String::new(),
+                                user: String::new(),
+                                data_mounts: Vec::new(),
+                                port: en.port,
+                                health: en.health.clone(),
+                                ready_cmd: en.ready_cmd.clone(),
+                                ready_timeout_ms: en.ready_timeout_ms,
+                                memory_mb: en.memory_mb.unwrap_or(256),
+                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
+                                monotonic_offset_ms: en.monotonic_offset_ms,
+                                mocks: node_mocks,
+                            }
+                        }
+                        (None, Some(dir_rel), None) => {
+                            let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
+                            let prog_str = en
+                                .program
+                                .clone()
+                                .unwrap_or_else(|| "bin/app".to_string());
+                            let prog_host = resolve_confined_rel_path(&pack_src, &prog_str)?;
+                            if prog_host.is_file() {
+                                dx::assert_binary_microvm_compatible(&prog_host)?;
+                            }
+                            let cache_key = format!("pack:{}", pack_src.display());
+                            let (tools_img, sha) = if let Some(cached) =
+                                bin_pack_cache.get(&cache_key)
+                            {
+                                cached.clone()
+                            } else {
+                                let out_img = work_out
+                                    .join(format!("{}-{}.tools.img", cl_toml.name, en.name));
+                                let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                                    &cache_dir,
+                                    None,
+                                    Some(&pack_src),
+                                    None,
+                                    &out_img,
+                                    en.size_mb,
+                                )?;
+                                let pair = (tp.to_string_lossy().into_owned(), sha);
+                                bin_pack_cache.insert(cache_key, pair.clone());
+                                pair
+                            };
+                            ClusterNodeSpec {
+                                id: en.id,
+                                name: en.name.clone(),
+                                tools_img,
+                                tools_sha256: Some(sha),
+                                erofs_img: None,
+                                erofs_sha256: None,
+                                program: prog_str,
+                                args: en.args.clone(),
+                                env: node_env,
+                                working_dir: String::new(),
+                                user: String::new(),
+                                data_mounts: Vec::new(),
+                                port: en.port,
+                                health: en.health.clone(),
+                                ready_cmd: en.ready_cmd.clone(),
+                                ready_timeout_ms: en.ready_timeout_ms,
+                                memory_mb: en.memory_mb.unwrap_or(256),
+                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
+                                monotonic_offset_ms: en.monotonic_offset_ms,
+                                mocks: node_mocks,
+                            }
+                        }
+                        (None, None, Some(img_spec)) => {
+                            let imported =
+                                pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), img_spec)
+                                    .with_context(|| {
+                                        format!(
+                                            "failed resolving OCI image for cluster node {:?}",
+                                            en.name
+                                        )
+                                    })?;
+                            let merged = pack::merge_oci_container_config_opts(
+                                &imported,
+                                en.program.as_deref(),
+                                &en.args,
+                                &node_env,
+                                en.working_dir.as_deref(),
+                                en.user.as_deref(),
+                                &en.data_mounts,
+                                false,
+                            )?;
+                            if pack::is_db_container_merged(&en.name, Some(img_spec), &merged) {
+                                needs_large_disk = true;
+                            }
+                            ClusterNodeSpec {
+                                id: en.id,
+                                name: en.name.clone(),
+                                tools_img: String::new(),
+                                tools_sha256: None,
+                                erofs_img: Some(merged.erofs_img),
+                                erofs_sha256: Some(merged.erofs_sha256),
+                                program: merged.program,
+                                args: merged.args,
+                                env: merged.env,
+                                working_dir: merged.working_dir,
+                                user: merged.user,
+                                data_mounts: merged.data_mounts,
+                                port: en.port,
+                                health: en.health.clone(),
+                                ready_cmd: en.ready_cmd.clone(),
+                                ready_timeout_ms: en.ready_timeout_ms,
+                                memory_mb: en.memory_mb.unwrap_or(512),
+                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
+                                monotonic_offset_ms: en.monotonic_offset_ms,
+                                mocks: node_mocks,
+                            }
+                        }
+                        _ => bail!(
+                            "[[cluster.nodes]] ({}) must set exactly one of `binary`, `pack_dir`, or `image`",
+                            en.name
+                        ),
+                    };
+                    resolved_nodes.push(node_spec);
+                }
+
+                // Pack `[workload.byo].scripts_dir` for the Client VM and optionally resolve `client_image`.
+                let (client_tools_img, client_tools_sha256, byo_scripts_sha256) =
+                    if let Some(rel_sdir) = byo_spec.scripts_dir.as_deref() {
+                        let sdir = resolve_confined_rel_path(cfg_dir, rel_sdir)?;
+                        let out_img =
+                            work_out.join(format!("{}-client-scripts.tools.img", cl_toml.name));
+                        let (tp, tsha, ssha, _) = pack::build_service_and_scripts_pack(
+                            &cache_dir,
+                            None,
+                            None,
+                            Some(&sdir),
+                            &out_img,
+                            None,
+                        )?;
+                        (Some(tp.to_string_lossy().into_owned()), Some(tsha), ssha)
+                    } else {
+                        (None, None, None)
+                    };
+
+                let (client_erofs_img, client_erofs_sha256, client_wd, client_user) =
+                    if let Some(cimg) = cl_toml.client_image.as_deref() {
+                        let imported = pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), cimg)
+                            .with_context(|| {
+                                format!("failed resolving [cluster].client_image {cimg:?}")
+                            })?;
+                        (
+                            Some(imported.erofs_path.to_string_lossy().into_owned()),
+                            Some(imported.erofs_sha256),
+                            cl_toml
+                                .client_working_dir
+                                .clone()
+                                .unwrap_or(imported.meta.working_dir),
+                            cl_toml.client_user.clone().unwrap_or(imported.meta.user),
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            cl_toml.client_working_dir.clone().unwrap_or_default(),
+                            cl_toml.client_user.clone().unwrap_or_default(),
+                        )
+                    };
+
+                byo_spec.env = pack::expand_env_placeholders(&byo_spec.env)?;
+                let net_seed = cl_toml.net_seed.unwrap_or(42);
+                let fault_schedule = if let Some(preset_name) = cl_toml.preset.as_deref() {
+                    preset_cluster_byo_schedule(preset_name, net_seed, &server_ids)?
+                } else {
+                    ClusterByoFaultSchedule {
+                        net_seed,
+                        faults: cl_toml.faults,
+                    }
+                };
+
+                let cl_fs = cl_toml.fs;
+                let data_disk_img_path: Option<String> = match cl_toml.data_disk_size.as_deref() {
+                    Some("256m") | Some("256M") => {
+                        if cl_fs == FsType::Xfs {
+                            bail!(
+                                "data_disk_size=\"256m\" selects base-ext4-256m.img and cannot be combined with fs=\"xfs\"; omit data_disk_size or supply a custom XFS image path"
+                            );
+                        }
+                        let p = assets.base_ext4_256m().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "data_disk_size=\"256m\" requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
+                            )
+                        })?;
+                        Some(p.to_string_lossy().into_owned())
+                    }
+                    Some("32m") | Some("32M") | None => {
+                        if cl_fs == FsType::Ext4 && needs_large_disk {
+                            assets
+                                .base_ext4_256m()
+                                .map(|p| p.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    Some(custom_path) => {
+                        let p = resolve_confined_rel_path(cfg_dir, custom_path)?;
+                        Some(p.to_string_lossy().into_owned())
+                    }
+                };
+
+                let cl_base_disk = if cl_fs == FsType::Xfs {
+                    Arc::new(load_base_disk_for_fs(&assets, FsType::Xfs)?)
+                } else {
+                    Arc::new(base_disk)
+                };
+                let gate_accel = resolve_gate_accel(accel);
+                let cl_cfg = ClusterByoConfig {
+                    name: cl_toml.name.clone(),
+                    nodes: resolved_nodes,
+                    client_node,
+                    client_memory_mb: cl_toml
+                        .client_memory_mb
+                        .unwrap_or(if client_erofs_img.is_some() { 384 } else { 192 }),
+                    client_tools_img,
+                    client_tools_sha256,
+                    client_erofs_img,
+                    client_erofs_sha256,
+                    client_working_dir: client_wd,
+                    client_user,
+                    settle_ms: cl_toml.settle_ms.unwrap_or(2_000),
+                    data_disk_img: data_disk_img_path,
+                    byo: byo_spec,
+                    byo_scripts_sha256,
+                    fault_schedule,
+                    properties: cfg_toml.properties,
+                    strict_properties,
+                    accel: gate_accel,
+                    fs_type: cl_fs,
+                    config_sha256: Some(canonical_config_sha256),
+                    out_dir: Some(work_out.clone()),
+                };
+
+                let mut cl_redactor = Redactor::new();
+                cl_redactor.ingest_raw_cli_env(&env_overrides);
+                for n in &cl_cfg.nodes {
+                    cl_redactor.ingest_kv_map(&n.env);
+                    cl_redactor.ingest_args(&n.args);
+                    if let Some(rc) = &n.ready_cmd {
+                        cl_redactor.ingest_args(rc);
+                    }
+                    for m in &n.mocks {
+                        for r in &m.rules {
+                            cl_redactor.ingest_kv_map(&r.headers);
+                            cl_redactor.ingest_kv_map(&r.response_headers);
+                            cl_redactor.ingest_kv_map(&r.json_match);
+                        }
+                    }
+                }
+                cl_redactor.ingest_kv_map(&cl_cfg.byo.env);
+                cl_redactor.ingest_args(&cl_cfg.byo.workload_cmd);
+                cl_redactor.ingest_args(&cl_cfg.byo.verify_cmd);
+
+                let report = run_cluster_byo_gate(&assets, &cl_base_disk, &cl_cfg).await?;
+                if let Some(tv) = report.trial_verdict.as_ref() {
+                    emit_check_md_if_requested(check_out.as_deref(), tv, &cl_redactor)?;
+                    if let Some(md_path) = markdown.as_deref() {
+                        write_check_md_atomic(md_path, tv, &cl_redactor)?;
+                    }
+                }
+                if let Some(rp) = report_out.as_deref() {
+                    let input = nemesis_oracle::load_report_input_from_dir(&work_out, &cl_redactor)?;
+                    nemesis_oracle::write_html_report_atomic(rp, &input, &cl_redactor)?;
+                }
+                let is_inconclusive = report
+                    .trial_verdict
+                    .as_ref()
+                    .is_some_and(|tv| tv.is_inconclusive());
+                if json {
+                    print_scrubbed_json(&report, &cl_redactor)?;
+                } else {
+                    let st = if report.passed {
+                        "PASS"
+                    } else if is_inconclusive {
+                        "INCONCLUSIVE"
+                    } else {
+                        "BUG CAUGHT"
+                    };
+                    println!(
+                        "[GATE CLUSTER {st}] cluster={} nodes={} accel={:?} receipts={} faults_executed={} wall={:.2}s",
+                        report.target_name,
+                        cl_cfg.nodes.len(),
+                        report.accel,
+                        report.summary.receipts_captured,
+                        report.summary.faults_executed,
+                        (report.summary.total_wall_ms as f64) / 1000.0
+                    );
+                    if let Some(reason) = report
+                        .trial_verdict
+                        .as_ref()
+                        .and_then(|tv| tv.inconclusive_reason.as_deref())
+                    {
+                        println!(
+                            "  INCONCLUSIVE REASON: {}",
+                            cl_redactor.scrub_untrusted_output(reason)
+                        );
+                    }
+                    for v in &report.violations {
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            v.kind,
+                            cl_redactor.scrub_untrusted_output(&v.message)
+                        );
+                    }
+                    if let Some(sp) = &report.saved_seed {
+                        println!(
+                            "  Cluster seed saved: {sp} -> replay via `nemesis replay {sp}` or verify fix via `nemesis verify-fix {sp} --config {}`",
+                            config_file.display()
+                        );
+                    }
+                }
+                return Ok(if report.passed {
+                    ExitCode::SUCCESS
+                } else if is_inconclusive {
+                    ExitCode::from(3)
+                } else {
+                    ExitCode::from(2)
+                });
             }
 
             // Route A: Zero-Adapter HTTP Service Mode (`[service]`)
@@ -4413,6 +6154,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
                 svc_toml.env = svc_env_expanded;
                 if let Some(ref mut fuzz_cfg) = cfg_toml.workload.fuzz {
+                    fuzz_cfg.validate()?;
                     fuzz_cfg.headers =
                         pack::expand_env_placeholders(&fuzz_cfg.headers).with_context(|| {
                             format!(
@@ -4481,6 +6223,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
+                            monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                         };
                         (spec, scripts_sha)
                     }
@@ -4546,6 +6289,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
+                            monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                         };
                         (spec, scripts_sha)
                     }
@@ -4616,6 +6360,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             ready_timeout_ms: svc_toml.ready_timeout_ms,
                             headers: expanded_headers,
                             setup_cmd: svc_toml.setup_cmd,
+                            monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                         };
                         (spec, scripts_sha)
                     }
@@ -5124,6 +6869,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     fill_disk_leave_bytes: None,
                     release_disk_before_crash: false,
                     continue_after_fault: false,
+                    clock_step_ms: None,
+                    vm_pause_ms: None,
                 };
                 let trial = run_trial(&assets, &pack_base_disk, target_spec, wl, crash).await?;
                 if let Some(tv) = trial.report.trial_verdict.as_ref() {
@@ -5398,8 +7145,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
 
                 if let Some(mut svc_toml) = parsed.service {
-                    if parsed.target.is_some() {
-                        bail!("nemesis.toml cannot define both [service] and [target]");
+                    if parsed.target.is_some() || parsed.cluster.is_some() {
+                        bail!(
+                            "nemesis.toml cannot combine [service] with [target] or [cluster]"
+                        );
                     }
                     anyhow::ensure!(
                         svc_toml.vcpus.is_none_or(|v| (1..=4).contains(&v)),
@@ -5503,6 +7252,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)?;
                     svc_toml.env = pack::expand_env_placeholders(&svc_toml.env)?;
                     if let Some(ref mut fuzz_cfg) = parsed.workload.fuzz {
+                        fuzz_cfg.validate()?;
                         fuzz_cfg.headers = pack::expand_env_placeholders(&fuzz_cfg.headers)?;
                     }
                     if let Some(ref mut byo_cfg) = parsed.workload.byo {
@@ -5560,6 +7310,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         ready_timeout_ms: svc_toml.ready_timeout_ms,
                                         headers: expanded_headers,
                                         setup_cmd: svc_toml.setup_cmd,
+                                        monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                                     },
                                     scripts_sha,
                                 )
@@ -5616,6 +7367,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         ready_timeout_ms: svc_toml.ready_timeout_ms,
                                         headers: expanded_headers,
                                         setup_cmd: svc_toml.setup_cmd,
+                                        monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                                     },
                                     scripts_sha,
                                 )
@@ -5696,6 +7448,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                         ready_timeout_ms: svc_toml.ready_timeout_ms,
                                         headers: expanded_headers,
                                         setup_cmd: svc_toml.setup_cmd,
+                                        monotonic_offset_ms: svc_toml.monotonic_offset_ms,
                                     },
                                     scripts_sha,
                                 )
@@ -5750,6 +7503,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         config_sha256: Some(canonical_sha),
                         out_dir: Some(out.clone()),
                     });
+                } else if parsed.cluster.is_some() {
+                    bail!(
+                        "`nemesis hunt --config` supports single-node [service] configs; for multi-node [cluster] configs in {}, run `nemesis gate {}`",
+                        cfg_path.display(),
+                        cfg_path.display()
+                    );
                 } else if parsed.target.is_some() {
                     bail!(
                         "`nemesis hunt --config` supports [service] (binary/pack/OCI container) configs; for legacy GenericPack [target] configs in {}, use `nemesis gate {}` or `nemesis search`",
@@ -5812,11 +7571,92 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::from(report.verdict.exit_code))
         }
+        Commands::Diff {
+            seed_file,
+            accel,
+            crashed_only,
+            out_dir,
+            report_out,
+            json,
+        } => {
+            assets.validate()?;
+            let is_remote_url =
+                seed_file.starts_with("https://") || seed_file.starts_with("http://");
+            let effective_crashed_only = if is_remote_url && !crashed_only {
+                eprintln!(
+                    "nemesis diff: remote seed URL detected — defaulting to --crashed-only to avoid executing untrusted clean-baseline workloads"
+                );
+                true
+            } else {
+                crashed_only
+            };
+            let resolved_seed = resolve_seed_arg_or_url(&seed_file, &cache_dir, true, false)?;
+            let seed_redactor = build_seed_redactor_for_file(&resolved_seed, &default_redactor);
+            let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
+            let opts = DiffOptions {
+                accel_override: accel.to_override(),
+                crashed_only: effective_crashed_only,
+            };
+            let report =
+                run_seed_diff(&assets, &base_disk, &resolved_seed, &opts, &seed_redactor)
+                    .await?;
+            if let Some(dir) = out_dir.as_deref() {
+                fs::create_dir_all(dir)?;
+                write_diff_json_atomic(&dir.join("diff.json"), &report, &seed_redactor)?;
+                let has_hunt_html = dir.join("hunt.html").is_file();
+                let has_report_html = dir.join("report.html").is_file();
+                if report_out.is_some()
+                    || dir.join("verdict.json").is_file()
+                    || has_report_html
+                    || has_hunt_html
+                {
+                    let html_in =
+                        nemesis_oracle::load_report_input_from_dir(dir, &seed_redactor)?;
+                    let dest = report_out.clone().unwrap_or_else(|| {
+                        if has_hunt_html && !has_report_html {
+                            dir.join("hunt.html")
+                        } else {
+                            dir.join("report.html")
+                        }
+                    });
+                    nemesis_oracle::write_html_report_atomic(&dest, &html_in, &seed_redactor)?;
+                }
+            } else if let Some(dest) = report_out.as_deref() {
+                let mut html_in = dest
+                    .parent()
+                    .filter(|p| {
+                        !p.as_os_str().is_empty()
+                            && (p.join("verdict.json").is_file()
+                                || p.join("multiverse.json").is_file()
+                                || p.join("trace.jsonl").is_file())
+                    })
+                    .and_then(|p| nemesis_oracle::load_report_input_from_dir(p, &seed_redactor).ok())
+                    .unwrap_or_else(|| nemesis_oracle::HtmlReportInput {
+                        title: format!("Nemesis Forensic Disk Diff — {}", report.target),
+                        ..Default::default()
+                    });
+                html_in.disk_diff = Some(report.clone());
+                nemesis_oracle::write_html_report_atomic(dest, &html_in, &seed_redactor)?;
+            }
+            if json {
+                let mut val = serde_json::to_value(&report)?;
+                seed_redactor.scrub_json_value(&mut val);
+                let mut s = serde_json::to_string_pretty(&val)?;
+                s.push('\n');
+                write_stdout_ignore_broken_pipe(&s)?;
+            } else {
+                write_stdout_ignore_broken_pipe(&format_disk_diff_human(&report))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Report { out_dir, out } => {
             let input = nemesis_oracle::load_report_input_from_dir(&out_dir, &default_redactor)?;
             let dest = out.unwrap_or_else(|| out_dir.join("report.html"));
             nemesis_oracle::write_html_report_atomic(&dest, &input, &default_redactor)?;
-            println!("Interactive HTML report written to {}", dest.display());
+            write_stdout_ignore_broken_pipe(&format!(
+                "Interactive HTML report written to {}\n",
+                dest.display()
+            ))?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor { binary, json } => {
@@ -6037,6 +7877,23 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let supports_check_out = !matches!(
+        cli.command,
+        Commands::Diff { .. }
+            | Commands::Inspect { .. }
+            | Commands::Report { .. }
+            | Commands::Pack { .. }
+            | Commands::OciImport { .. }
+            | Commands::Init { .. }
+            | Commands::Scan { .. }
+            | Commands::Skill { .. }
+    );
+    if cli.check_out.is_some() && !supports_check_out {
+        eprintln!(
+            "Error: --check-out is only supported on verdict-producing subcommands (gate, hunt, demo, replay, verify-fix, run, campaign, sweep, search, cluster, doctor)"
+        );
+        return ExitCode::FAILURE;
+    }
     let check_out_on_err = cli.check_out.clone();
     // Pre-populate top-level redactor from any `--env` flags so even unexpected errors never leak secrets.
     let mut top_redactor = Redactor::new();
@@ -6233,6 +8090,40 @@ mod tests {
             .expect("nemesis report should parse");
         assert!(matches!(rep_cmd.command, Commands::Report { .. }));
 
+        let diff_cmd = Cli::try_parse_from([
+            "nemesis",
+            "diff",
+            "bug.seed",
+            "--crashed-only",
+            "--out-dir",
+            "diff-out",
+            "--json",
+        ])
+        .expect("nemesis diff should parse");
+        assert!(matches!(
+            diff_cmd.command,
+            Commands::Diff {
+                crashed_only: true,
+                json: true,
+                ..
+            }
+        ));
+
+        let insp_bare = Cli::try_parse_from(["nemesis", "inspect", "bug.seed", "--trace"])
+            .expect("nemesis inspect --trace (bare) should parse");
+        assert!(matches!(
+            insp_bare.command,
+            Commands::Inspect { trace: Some(_), .. }
+        ));
+
+        let insp_explicit =
+            Cli::try_parse_from(["nemesis", "inspect", "bug.seed", "--trace", "trace.jsonl"])
+                .expect("nemesis inspect --trace <path> should parse");
+        assert!(matches!(
+            insp_explicit.command,
+            Commands::Inspect { trace: Some(_), .. }
+        ));
+
         let demo_cmd = Cli::try_parse_from(["nemesis", "demo", "--fs", "xfs", "--out", "demo-out"])
             .expect("nemesis demo should parse");
         assert!(matches!(
@@ -6293,6 +8184,41 @@ mod tests {
         assert!(!is_safe_single_filename(".."));
         assert!(!is_safe_single_filename("."));
         assert!(is_safe_single_filename("bug.seed.cow.json"));
+
+        // `nemesis inspect` must accept `--trace` in every position without swallowing `<SEED_FILE>`.
+        for (argv, exp_seed, exp_trace) in [
+            (vec!["nemesis", "inspect", "bug.seed"], "bug.seed", None),
+            (
+                vec!["nemesis", "inspect", "bug.seed", "--trace"],
+                "bug.seed",
+                Some(""),
+            ),
+            (
+                vec!["nemesis", "inspect", "--trace", "bug.seed"],
+                "bug.seed",
+                Some(""),
+            ),
+            (
+                vec!["nemesis", "inspect", "bug.seed", "--trace", "t.jsonl"],
+                "bug.seed",
+                Some("t.jsonl"),
+            ),
+            (
+                vec!["nemesis", "inspect", "--trace=t.jsonl", "bug.seed"],
+                "bug.seed",
+                Some("t.jsonl"),
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv).expect("inspect args should parse");
+            match parsed.command {
+                Commands::Inspect { seed_file, trace } => {
+                    let (sf, tr) = resolve_inspect_args(seed_file, trace).unwrap();
+                    assert_eq!(sf, exp_seed);
+                    assert_eq!(tr.as_deref(), exp_trace);
+                }
+                _ => panic!("expected Commands::Inspect"),
+            }
+        }
     }
 }
 

@@ -50,7 +50,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.5.1', or 'source' to build locally)"
+    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.6.0', or 'source' to build locally)"
     required: false
     default: "auto"
   release-repo:
@@ -282,7 +282,9 @@ runs:
         mkdir -p "$INPUT_OUT_DIR"
         rm -f "$INPUT_OUT_DIR/summary.md" "$INPUT_OUT_DIR/hunt-comment.md" \
           "$INPUT_OUT_DIR/check.md" "$INPUT_OUT_DIR/report.html" \
+          "$INPUT_OUT_DIR/diff.json" \
           "$INPUT_OUT_DIR/bug.seed" "$INPUT_OUT_DIR/bug.seed.cow.json" \
+          "$INPUT_OUT_DIR/cluster.seed" "$INPUT_OUT_DIR/cluster.seed.disks.json" \
           "$INPUT_OUT_DIR/trace.jsonl" "$INPUT_OUT_DIR/verdict.json" \
           "$INPUT_OUT_DIR/multiverse.json" "$INPUT_OUT_DIR/properties.json" \
           "$INPUT_OUT_DIR"/branch-*.bug.seed "$INPUT_OUT_DIR"/branch-*.bug.seed.cow.json
@@ -348,6 +350,12 @@ runs:
           {
             echo "bug_seed<<${EOF_DELIM}"
             printf '%s/bug.seed\n' "$INPUT_OUT_DIR"
+            echo "${EOF_DELIM}"
+          } >> "$GITHUB_OUTPUT"
+        elif [ "$RC" -eq 2 ] && [ -f "$INPUT_OUT_DIR/cluster.seed" ]; then
+          {
+            echo "bug_seed<<${EOF_DELIM}"
+            printf '%s/cluster.seed\n' "$INPUT_OUT_DIR"
             echo "${EOF_DELIM}"
           } >> "$GITHUB_OUTPUT"
         fi
@@ -418,8 +426,11 @@ runs:
         name: ${{ steps.gate.outputs.artifact_name }}
         path: |
           ${{ inputs.out-dir }}/report.html
+          ${{ inputs.out-dir }}/diff.json
           ${{ inputs.out-dir }}/bug.seed
           ${{ inputs.out-dir }}/bug.seed.cow.json
+          ${{ inputs.out-dir }}/cluster.seed
+          ${{ inputs.out-dir }}/cluster.seed.disks.json
           ${{ inputs.out-dir }}/branch-*.bug.seed
           ${{ inputs.out-dir }}/branch-*.bug.seed.cow.json
           ${{ inputs.out-dir }}/trace.jsonl

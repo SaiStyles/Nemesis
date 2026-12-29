@@ -72,7 +72,7 @@ fn csprng_u64() -> u64 {
 /// Build an unguessable per-run phantom receipt file by **replacing** one real receipt at a CSPRNG
 /// index with a shape-matched phantom ID (keeping `NEMESIS_RECEIPT_COUNT` identical and never
 /// revealing a static canary token!).
-pub(super) fn build_phantom_receipt_content(receipts: &[ByoReceipt]) -> String {
+pub(crate) fn build_phantom_receipt_content(receipts: &[ByoReceipt]) -> String {
     if receipts.is_empty() {
         return format!("r{:016x} p{:016x}\n", csprng_u64(), csprng_u64());
     }
@@ -359,7 +359,7 @@ pub(crate) async fn evaluate_byo_recovery_candidate(
         let allowed_errors = if allow_eio_mount_errors {
             pre_sb_errors.max(ready.fs_health.fs_errors_count)
         } else {
-            pre_sb_errors
+            0
         };
         if let Some(reason) = ready.fs_health.degraded_reason(allowed_errors) {
             violations.push(Violation {
@@ -1760,8 +1760,9 @@ pub(super) async fn run_byo_gate(
         cap_jobs_for_memory(cfg.jobs.max(1), cfg.service.memory_mb)
     };
     let sem = Arc::new(Semaphore::new(jobs));
-    let mut join_set: JoinSet<Result<(usize, ByoRecoveryOutcome)>> = JoinSet::new();
-    let cand_snapshots: Vec<DurableSnapshot> = candidates.iter().map(|c| c.snapshot.clone()).collect();
+    let mut join_set: JoinSet<Result<(usize, DurableSnapshot, ByoRecoveryOutcome)>> = JoinSet::new();
+    let mut cand_snapshots: Vec<DurableSnapshot> =
+        candidates.iter().map(|c| c.snapshot.clone()).collect();
     let cand_pre_durables: Vec<DurableSnapshot> = candidates
         .iter()
         .map(|c| c.pre_amnesia_durable.clone())
@@ -1827,8 +1828,10 @@ pub(super) async fn run_byo_gate(
     }
 
     let resolved_arc = Arc::new(resolved_disks);
-    let allow_eio_mount = live_faults_expected || live_faults_injected > 0;
+    let allow_eio_mount = live_faults_expected || live_faults_injected > 0 || live_enospc_fired;
     let need_recovery_phantom = canary_expected && (live_faults_injected > 0 || live_enospc_fired);
+    let do_rec_crash = cfg.faults.recovery_crash;
+    let do_rec_torn = cfg.faults.recovery_crash_torn;
     for (idx, cand) in candidates.into_iter().enumerate() {
         let permit = Arc::clone(&sem).acquire_owned().await?;
         let assets_c = assets.clone();
@@ -1839,6 +1842,7 @@ pub(super) async fn run_byo_gate(
         let accel_c = cfg.accel;
         let fs_c = cfg.fs_type;
         let seed_c = cfg.faults.base_seed;
+        let rec1_dir = work_root.join(format!("rec1_{idx}"));
         let cdir = work_root.join(format!("rec_{idx}"));
         let ops_att = cand.receipts_at_cut.len() + cand.ambiguous_at_cut.len();
         let run_ph = need_recovery_phantom && !cand.receipts_at_cut.is_empty();
@@ -1849,6 +1853,22 @@ pub(super) async fn run_byo_gate(
         std::fs::create_dir_all(&cdir)?;
         join_set.spawn(async move {
             let _permit = permit;
+            let eval_snap = if do_rec_crash {
+                apply_http_recovery_crash_stage2(
+                    &assets_c,
+                    &svc_c,
+                    &disks_c,
+                    accel_c,
+                    fs_c,
+                    &rec1_dir,
+                    cand.snapshot,
+                    seed_c ^ (idx as u64),
+                    do_rec_torn,
+                )
+                .await?
+            } else {
+                cand.snapshot
+            };
             let res = evaluate_byo_recovery_candidate(
                 &assets_c,
                 &svc_c,
@@ -1860,7 +1880,7 @@ pub(super) async fn run_byo_gate(
                 allow_eio_mount,
                 seed_c,
                 &cdir,
-                cand.snapshot,
+                eval_snap.clone(),
                 &cand.receipts_at_cut,
                 &cand.ambiguous_at_cut,
                 &cand.effects_at_cut,
@@ -1870,7 +1890,7 @@ pub(super) async fn run_byo_gate(
                 cand_marker.as_deref(),
             )
             .await?;
-            Ok((idx, res))
+            Ok((idx, eval_snap, res))
         });
     }
 
@@ -1882,7 +1902,8 @@ pub(super) async fn run_byo_gate(
     let mut any_rec_phantom_failed = false;
 
     while let Some(joined) = join_set.join_next().await {
-        let (idx, outcome) = joined??;
+        let (idx, eval_snap, outcome) = joined??;
+        cand_snapshots[idx] = eval_snap;
         evaluated += 1;
         total_mock_dropped = total_mock_dropped.saturating_add(outcome.mock_dropped);
         v05_ev.properties.merge(&outcome.properties);

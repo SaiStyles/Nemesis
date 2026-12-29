@@ -39,6 +39,11 @@ This document tracks what has shipped in Nemesis and what is planned next.
 - Zero-dependency 5-modality Antithesis-style property assertion SDKs (`sdk/{rust,go,python,ts,c}/`) and `@http-stateful` / S3 ETag CAS linearizability fuzzing (`[workload.fuzz]`).
 - `O(volatile)` NBD CoW overlay, 5-second zero-setup `nemesis demo`, hardened `https://` URL replay/inspect, upgraded `nemesis-action` (`gate`/`hunt`, `fs`, `disk-eio`, `enospc`, `vcpus`, `branches`, HTML report upload & sticky PR comments), and 7-verb primary CLI `--help`.
 
+### `v0.6` (`v0.6.0`) — Zero-adapter BYO/OCI clusters, unified causal & compound multiverse, and forensic disk diffing
+- Upgraded to `PROTOCOL_VERSION = 14` with zero-adapter multi-node BYO & OCI clusters (`[cluster]` + `[[cluster.nodes]]` + `[workload.byo]` + `[[cluster.faults]]` / presets), per-node `CLONE_NEWTIME` monotonic offsets, multi-step clock schedules (`+Δ -> -Δ`), consistent all-N-node `ExactDisks`, `<5 KB` `cluster.seed`, and auto-repacking `nemesis verify-fix --config`.
+- Unified causal & compound multiverse (`nemesis hunt` v2 across 14 arm families): FIEMAP WAL/Manifest `DiskEio`, interior `PreFlushBarrier` `TornWrite4K`, 0-RAM-snapshot mid-recovery double crashes (`RecoveryCrash`), replayable compound chains (`Enospc -> PowerCut`, `OomKill -> PowerCut`, `Clock -> Freeze -> PowerCut`), zero-recompile read-only eBPF `raw_syscalls/sys_exit` UCB1 coverage, per-TID `SCHED_IDLE` jitter, zero-RAM `pread(2)` `BaseDisk`, `rdseed=off` + post-restore `RNDADDENTROPY`/`RNDRESEEDCRNG` CRNG reseed, and multi-page 4 KiB–256 KiB + RFC-2046 `multipart/form-data` payloads in `[workload.fuzz]`.
+- Pure forensic clean-vs-crashed disk & extent diffing (`nemesis diff <seed>`) across `BugSeed`, `HttpServiceSeed`, `ClusterSeed`, and `ClusterByoSeed`, read-only SHA-256 + 4 KiB page hashing in `FiemapScan`, side-by-side HTML diff panel embedded in `report.html` (including `nemesis demo`), and unlocked `nemesis inspect <seed> --trace` across all 4 seed kinds.
+
 ---
 
 ## Next
@@ -52,6 +57,6 @@ This document tracks what has shipped in Nemesis and what is planned next.
 ## Future ideas (unscheduled)
 
 Longer-term ideas to evaluate only if real usage calls for them:
-- `aarch64` Linux builds and a macOS local runner wrapper (e.g., via Lima / OrbStack / Virtualization.framework).
-- Zero-adapter multi-node BYO clusters (`[[cluster.services]]`) bringing `[workload.byo]` and `[[service.mocks]]` into `nemesis cluster`.
-- Additional filesystems (`btrfs`) and deeper multi-depth CoW branch trees.
+- `aarch64` Linux builds and native macOS Apple Silicon (`qemu-system-aarch64 -M virt -accel hvf`) local runner support.
+- 3-node synchronized post-election Golden Cluster CoW snapshots (`restore_paused()` + simultaneous `qmp_cont()`).
+- Additional filesystems (`btrfs`) and an optional Elle-lite SQL ACID isolation oracle.

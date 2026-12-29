@@ -65,11 +65,40 @@ pub fn strip_any_cache_prefix(raw: &str) -> Option<&str> {
     None
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let p = Path::new(raw);
+    !p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+
+fn is_canonical_within(candidate: &Path, allowed_root: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(allowed_root) else {
+        return false;
+    };
+    let Ok(cand) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    cand.starts_with(&root)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactResolver {
     pub cache_dir: Option<PathBuf>,
     pub seed_dir: Option<PathBuf>,
     pub sidecar_overrides: BTreeMap<String, PathBuf>,
+    /// When true (used by untrusted-seed consumers such as `nemesis diff`), resolution is strictly
+    /// confined to canonicalized `cache_dir` and `seed_dir`, unpinned (`expected_sha256 == None`)
+    /// disk images are refused when `verify_sha == true`, and mismatch errors omit computed host
+    /// file SHA-256 digests so seeds cannot probe host files as a hash oracle.
+    pub confined: bool,
 }
 
 impl ArtifactResolver {
@@ -78,6 +107,19 @@ impl ArtifactResolver {
             cache_dir,
             seed_dir,
             sidecar_overrides: BTreeMap::new(),
+            confined: false,
+        }
+    }
+
+    /// Strictly confined resolver for untrusted seeds (e.g. `nemesis diff`): only allows files
+    /// whose canonical path lies inside `cache_dir` or `seed_dir`, refuses unpinned disk images
+    /// when `verify_sha == true`, and hides computed digests on mismatch.
+    pub fn new_confined(cache_dir: Option<PathBuf>, seed_dir: Option<PathBuf>) -> Self {
+        Self {
+            cache_dir,
+            seed_dir,
+            sidecar_overrides: BTreeMap::new(),
+            confined: true,
         }
     }
 
@@ -86,12 +128,29 @@ impl ArtifactResolver {
         self
     }
 
+    fn is_allowed_in_confined_mode(&self, path: &Path) -> bool {
+        if !self.confined {
+            return true;
+        }
+        if let Some(cdir) = &self.cache_dir {
+            if is_canonical_within(path, cdir) {
+                return true;
+            }
+        }
+        if let Some(sdir) = &self.seed_dir {
+            if is_canonical_within(path, sdir) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolve a tools image or OCI EROFS disk using deterministic portability fallbacks:
     /// 1. Explicit `--sidecar <name>=<path>` override
-    /// 2. Direct path if it exists as a file
+    /// 2. Direct path if it exists as a file (subject to confinement when `self.confined`)
     /// 3. Content-addressed SHA lookup inside `<cache_dir>/oci/` (and `by-sha/`)
     /// 4. Relative to `seed_dir` (`<seed_dir>/<raw>` and `<seed_dir>/<basename>`)
-    /// 5. Rebased `*/.nemesis-cache/<suffix>` against `<cache_dir>` and `~/.nemesis-cache`
+    /// 5. Rebased `*/.nemesis-cache/<suffix>` against `<cache_dir>` (and `~/.nemesis-cache` if unconfined)
     pub fn resolve_path(
         &self,
         raw: &str,
@@ -105,50 +164,61 @@ impl ArtifactResolver {
         }
 
         let direct = PathBuf::from(raw);
-        if direct.is_file() {
+        if direct.is_file() && self.is_allowed_in_confined_mode(&direct) {
             return direct;
         }
 
         // Content-addressed SHA lookup in cache_dir (`oci/<sha>.erofs` or `oci/by-sha/<sha>.erofs`).
         if let (Some(cdir), Some(sha)) = (&self.cache_dir, expected_sha256) {
-            for cand in [
-                cdir.join("oci").join(format!("{sha}.erofs")),
-                cdir.join("oci").join("by-sha").join(format!("{sha}.erofs")),
-            ] {
-                if cand.is_file() {
-                    return cand;
+            if is_valid_sha256_hex(sha) {
+                for cand in [
+                    cdir.join("oci").join(format!("{sha}.erofs")),
+                    cdir.join("oci").join("by-sha").join(format!("{sha}.erofs")),
+                ] {
+                    if cand.is_file() && self.is_allowed_in_confined_mode(&cand) {
+                        return cand;
+                    }
                 }
             }
         }
 
-        // Seed-directory relative lookup (`<seed_dir>/<raw>` if relative, or `<seed_dir>/<basename>`).
+        // Seed-directory relative lookup (`<seed_dir>/<raw>` if relative without `..`, or `<seed_dir>/<basename>`).
+        let has_parent_dir = direct
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
         if let Some(sdir) = &self.seed_dir {
-            if !direct.is_absolute() {
+            if !direct.is_absolute() && !has_parent_dir {
                 let joined = sdir.join(raw);
-                if joined.is_file() {
+                if joined.is_file() && self.is_allowed_in_confined_mode(&joined) {
                     return joined;
                 }
             }
-            if let Some(fname) = direct.file_name() {
-                let by_name = sdir.join(fname);
-                if by_name.is_file() {
-                    return by_name;
+            if !has_parent_dir {
+                if let Some(fname) = direct.file_name() {
+                    let by_name = sdir.join(fname);
+                    if by_name.is_file() && self.is_allowed_in_confined_mode(&by_name) {
+                        return by_name;
+                    }
                 }
             }
         }
 
         // Rebase any `*/.nemesis-cache/<suffix>` (even host-absolute CI runner paths!) onto configured cache_dir or HOME.
         if let Some(suffix) = strip_any_cache_prefix(raw) {
-            if let Some(cdir) = &self.cache_dir {
-                let rebased = cdir.join(suffix);
-                if rebased.is_file() {
-                    return rebased;
+            if is_safe_relative_subpath(suffix) {
+                if let Some(cdir) = &self.cache_dir {
+                    let rebased = cdir.join(suffix);
+                    if rebased.is_file() && self.is_allowed_in_confined_mode(&rebased) {
+                        return rebased;
+                    }
                 }
-            }
-            if let Ok(home) = std::env::var("HOME") {
-                let home_cache = PathBuf::from(home).join(".nemesis-cache").join(suffix);
-                if home_cache.is_file() {
-                    return home_cache;
+                if !self.confined {
+                    if let Ok(home) = std::env::var("HOME") {
+                        let home_cache = PathBuf::from(home).join(".nemesis-cache").join(suffix);
+                        if home_cache.is_file() {
+                            return home_cache;
+                        }
+                    }
                 }
             }
         }
@@ -156,17 +226,20 @@ impl ArtifactResolver {
         // Also check `<cache_dir>/packs/<basename>` or `<cache_dir>/<basename>` as a final local cache hit.
         if let (Some(cdir), Some(fname)) = (&self.cache_dir, direct.file_name()) {
             for cand in [cdir.join("packs").join(fname), cdir.join(fname)] {
-                if cand.is_file() {
+                if cand.is_file() && self.is_allowed_in_confined_mode(&cand) {
                     return cand;
                 }
             }
         }
 
         // Preserve non-absolute fallback under seed_dir for clear error messages when missing.
-        if !direct.is_absolute() {
+        if !direct.is_absolute() && !has_parent_dir {
             if let Some(sdir) = &self.seed_dir {
                 return sdir.join(direct);
             }
+        }
+        if self.confined {
+            return PathBuf::from("<confined-path-rejected>");
         }
         direct
     }
@@ -180,8 +253,19 @@ impl ArtifactResolver {
         sidecar_name: Option<&str>,
         verify_sha: bool,
     ) -> Result<(PathBuf, String)> {
+        if self.confined && verify_sha {
+            let Some(exp) = expected_sha256 else {
+                bail!(
+                    "refusing unpinned {label} (missing expected SHA-256 in seed); re-run with --crashed-only"
+                );
+            };
+            ensure!(
+                is_valid_sha256_hex(exp),
+                "invalid expected SHA-256 for {label}"
+            );
+        }
         let resolved = self.resolve_path(raw, expected_sha256, sidecar_name);
-        if !resolved.is_file() {
+        if !resolved.is_file() || !self.is_allowed_in_confined_mode(&resolved) {
             let hint = if let Some(name) = sidecar_name {
                 format!(
                     " (pass `--sidecar {name}=<image_or_erofs>` or set `NEMESIS_CACHE_DIR`)"
@@ -190,16 +274,20 @@ impl ArtifactResolver {
                 " (set `NEMESIS_CACHE_DIR`, pass `--image`/`--binary`, or rebuild the pack)"
                     .to_string()
             };
-            bail!("missing {label} at {}{hint}", resolved.display());
+            bail!("missing or unconfined {label} at {}{hint}", resolved.display());
         }
         let actual_sha = compute_file_sha256(&resolved)?;
         if verify_sha {
             if let Some(expected) = expected_sha256 {
-                ensure!(
-                    actual_sha == expected,
-                    "{label} SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
-                    resolved.display()
-                );
+                if actual_sha != expected {
+                    if self.confined {
+                        bail!("{label} SHA-256 mismatch (expected pinned digest does not match local file)");
+                    }
+                    bail!(
+                        "{label} SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
+                        resolved.display()
+                    );
+                }
             }
         }
         Ok((resolved, actual_sha))
@@ -241,5 +329,55 @@ mod tests {
             resolver2.resolve_path("/nonexistent/db.erofs", None, Some("db")),
             custom
         );
+    }
+
+    #[test]
+    fn confined_resolver_blocks_host_escape_unpinned_and_hash_oracle() {
+        let tmp = crate::engine::TempDirGuard::new("art-conf").unwrap();
+        let cache = tmp.path().join("cache");
+        let seed_dir = tmp.path().join("seed");
+        let secret_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let outside_file = secret_dir.join("id_rsa");
+        std::fs::write(&outside_file, b"top-secret-key").unwrap();
+        let seed_file = seed_dir.join("app.tools.img");
+        std::fs::write(&seed_file, b"legit-tools").unwrap();
+        let seed_sha = compute_file_sha256(&seed_file).unwrap();
+
+        let confined = ArtifactResolver::new_confined(Some(cache), Some(seed_dir));
+
+        // 1. Arbitrary host path outside cache/seed is blocked even with a valid SHA!
+        let outside_sha = compute_file_sha256(&outside_file).unwrap();
+        let err = confined
+            .resolve_and_verify(
+                "erofs",
+                &outside_file.display().to_string(),
+                Some(&outside_sha),
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unconfined") || format!("{err:#}").contains("missing"));
+
+        // 2. Unpinned image (expected_sha256 = None) is refused in confined mode.
+        assert!(confined
+            .resolve_and_verify("tools", "app.tools.img", None, None, true)
+            .is_err());
+
+        // 3. Mismatch error NEVER leaks actual file SHA-256 (blocks SHA oracle).
+        let dummy_sha = "0".repeat(64);
+        let mismatch_err = confined
+            .resolve_and_verify("tools", "app.tools.img", Some(&dummy_sha), None, true)
+            .unwrap_err();
+        assert!(!format!("{mismatch_err:#}").contains(&seed_sha));
+
+        // 4. Legitimate confined + pinned seed-dir artifact resolves & verifies cleanly.
+        let (ok_path, ok_sha) = confined
+            .resolve_and_verify("tools", "app.tools.img", Some(&seed_sha), None, true)
+            .unwrap();
+        assert_eq!(ok_path, seed_file);
+        assert_eq!(ok_sha, seed_sha);
     }
 }
