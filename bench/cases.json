@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "description": "DurabilityBench: zero-adapter, CI-verifiable crash-consistency & chaos scoreboard driven strictly by live Nemesis JSON verdicts, diff.json, and <5 KB seeds.",
+  "cases": [
+    {
+      "id": "kv-powercut-nosync",
+      "target": "KV Store (NaiveNoFsync vs FullFsync)",
+      "category": "Storage Durability",
+      "fault": "Power Cut (ext4, DropAllUnflushed)",
+      "fs": "ext4",
+      "kind": "trial_pair",
+      "buggy_cmd": ["run", "--target", "kv-naive", "--ops", "8", "--crash-after", "6", "--seed", "2026", "--accel", "auto", "--out-seed", "bug.seed", "--trace", "trace.jsonl", "--json"],
+      "fixed_cmd": ["verify-fix", "bug.seed", "--target", "kv-full-fsync", "--accel", "auto", "--out-dir", "fixed", "--json"],
+      "run_diff": true,
+      "repro_hint": "nemesis demo"
+    },
+    {
+      "id": "kv-nodir-fsync-xfs",
+      "target": "KV Store (NoDirFsync vs FullFsync)",
+      "category": "Cross-FS Dir Sync",
+      "fault": "Power Cut (XFS, missing parent-dir fsync)",
+      "fs": "xfs",
+      "kind": "trial_pair",
+      "buggy_cmd": ["run", "--target", "kv-no-dir-fsync", "--fs", "xfs", "--ops", "8", "--crash-after", "6", "--seed", "3030", "--accel", "auto", "--out-seed", "bug.seed", "--trace", "trace.jsonl", "--json"],
+      "fixed_cmd": ["verify-fix", "bug.seed", "--target", "kv-full-fsync", "--accel", "auto", "--out-dir", "fixed", "--json"],
+      "run_diff": true,
+      "repro_hint": "nemesis run --target kv-no-dir-fsync --fs xfs --ops 8 --crash-after 6 --seed 3030"
+    },
+    {
+      "id": "sqlite-wal-sync-off",
+      "target": "SQLite 3.54.1 WAL (SYNCHRONOUS=OFF vs FULL)",
+      "category": "Database WAL",
+      "fault": "4 KiB Torn Write + Power Cut (ext4)",
+      "fs": "ext4",
+      "kind": "trial_pair",
+      "buggy_cmd": ["run", "--target", "sqlite-wal-off", "--bootstrap-durable", "--ops", "8", "--crash-after", "6", "--policy", "torn4k", "--seed", "42", "--accel", "auto", "--out-seed", "bug.seed", "--trace", "trace.jsonl", "--json"],
+      "fixed_cmd": ["verify-fix", "bug.seed", "--target", "sqlite-wal-full", "--accel", "auto", "--out-dir", "fixed", "--json"],
+      "run_diff": true,
+      "repro_hint": "nemesis run --target sqlite-wal-off --bootstrap-durable --ops 8 --crash-after 6 --policy torn4k --seed 42"
+    },
+    {
+      "id": "sqlite-wal-enospc-control",
+      "target": "SQLite 3.54.1 WAL (FULL, 0-FP Control)",
+      "category": "0-FP Gold Control",
+      "fault": "True Guest -ENOSPC + Power Cut (ext4)",
+      "fs": "ext4",
+      "kind": "control_pass",
+      "cmd": ["run", "--target", "sqlite-wal-full", "--bootstrap-durable", "--ops", "4", "--fill-disk-after-op", "2", "--fill-disk-leave-bytes", "4096", "--release-disk-before-crash", "--seed", "42", "--accel", "auto", "--trace", "trace.jsonl", "--json"],
+      "repro_hint": "nemesis run --target sqlite-wal-full --bootstrap-durable --ops 4 --fill-disk-after-op 2 --fill-disk-leave-bytes 4096 --release-disk-before-crash --seed 42"
+    },
+    {
+      "id": "duckdb-v201-block0-torn4k",
+      "target": "DuckDB v2.0.1 (Upstream #27837)",
+      "category": "Upstream Bug Repro",
+      "fault": "4 KiB Torn Write (Block-0 in-place overwrite)",
+      "fs": "ext4",
+      "kind": "seed_replay",
+      "seed": "docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed",
+      "replay_args": ["--exact-disk", "--accel", "auto", "--json"],
+      "run_diff": true,
+      "repro_hint": "nemesis replay docs/reproducers/duckdb-v2.0.1-block0-inplace-corruption.seed --exact-disk"
+    },
+    {
+      "id": "valkey-922-split-brain",
+      "target": "Valkey 9.2.2 Sentinel Split-Brain",
+      "category": "Cluster Linearizability",
+      "fault": "Network Partition -> Stale Read (Porcupine)",
+      "fs": "ext4",
+      "kind": "history_check",
+      "seed": "docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed",
+      "repro_hint": "nemesis replay --check-history docs/reproducers/valkey-9.2.2-sentinel-split-brain-stale-read.seed"
+    },
+    {
+      "id": "hunt-v2-multiverse-kv",
+      "target": "Multiverse Hunt v2 (KV Naive vs FullFsync)",
+      "category": "CoW Multiverse + eBPF",
+      "fault": "8-Branch CoW Multiverse (PowerCut, RecoveryCrash, Compound, EIO, ENOSPC, Clock, SlowDisk)",
+      "fs": "ext4",
+      "kind": "hunt_pair",
+      "buggy_cmd": ["hunt", "--target", "kv-naive", "--branches", "8", "--jobs", "4", "--seed", "700", "--accel", "auto", "--out", "hunt-buggy"],
+      "fixed_cmd": ["hunt", "--target", "kv-full-fsync", "--branches", "8", "--jobs", "4", "--seed", "700", "--accel", "auto", "--out", "hunt-fixed"],
+      "repro_hint": "nemesis hunt --target kv-naive --branches 8 --jobs 4 --seed 700 --out hunt-buggy"
+    }
+  ]
+}

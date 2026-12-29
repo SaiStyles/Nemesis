@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod pull;
+pub use pull::{parse_oci_image_ref, pull_oci_image, OciImageRef};
+
 pub const OCI_EPOCH: u64 = 1_765_929_600;
 pub const OCI_EROFS_UUID: &str = "55555555-6666-4777-8888-999999999999";
 /// Bump whenever OCI whiteout/usrmerge/EROFS conversion semantics change so stale cached `.erofs`
@@ -104,6 +107,8 @@ impl<R: Read> Read for BudgetReader<R> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OciImageMeta {
     pub digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub erofs_sha256: String,
     #[serde(default)]
     pub converter_version: u32,
     pub os: String,
@@ -1022,7 +1027,7 @@ pub fn import_oci_tar_file(cache_dir: &Path, tar_path: &Path) -> Result<Imported
     let mut f = File::open(tar_path)
         .with_context(|| format!("failed opening tarball {}", tar_path.display()))?;
     let input_sha = sha256_open_file(&mut f)?;
-    if let Some(cached) = try_load_cached(cache_dir, &input_sha)? {
+    if let Some(cached) = try_load_cached_lenient(cache_dir, &input_sha)? {
         return Ok(cached);
     }
     import_from_staged_tar(cache_dir, tar_path, f, &input_sha)
@@ -1057,7 +1062,7 @@ pub fn import_oci_tar_stream<R: Read>(cache_dir: &Path, mut reader: R) -> Result
     drop(out);
 
     let input_sha = hex_encode(&hasher.finalize());
-    if let Some(cached) = try_load_cached(cache_dir, &input_sha)? {
+    if let Some(cached) = try_load_cached_lenient(cache_dir, &input_sha)? {
         return Ok(cached);
     }
     let f = File::open(&tmp_tar)?;
@@ -1140,17 +1145,60 @@ pub fn validate_oci_tag(tag: &str) -> Result<()> {
 }
 
 fn try_load_cached(cache_dir: &Path, digest: &str) -> Result<Option<ImportedOciImage>> {
+    try_load_cached_inner(cache_dir, digest, false)
+}
+
+fn try_load_cached_lenient(cache_dir: &Path, digest: &str) -> Result<Option<ImportedOciImage>> {
+    try_load_cached_inner(cache_dir, digest, true)
+}
+
+fn try_load_cached_inner(
+    cache_dir: &Path,
+    digest: &str,
+    lenient_corrupt_meta: bool,
+) -> Result<Option<ImportedOciImage>> {
     let oci_dir = cache_dir.join("oci");
     let erofs_path = oci_dir.join(format!("{digest}.erofs"));
     let meta_path = oci_dir.join(format!("{digest}.meta.json"));
     if erofs_path.is_file() && meta_path.is_file() {
-        let raw = fs::read_to_string(&meta_path)?;
-        let meta: OciImageMeta = serde_json::from_str(&raw)
-            .with_context(|| format!("corrupt OCI meta cache {}", meta_path.display()))?;
-        if meta.converter_version != OCI_CONVERTER_VERSION {
+        let raw = match fs::read_to_string(&meta_path) {
+            Ok(s) => s,
+            Err(_) if lenient_corrupt_meta => {
+                let _ = fs::remove_file(&meta_path);
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let meta: OciImageMeta = match serde_json::from_str(&raw) {
+            Ok(m) => m,
+            Err(_) if lenient_corrupt_meta => {
+                let _ = fs::remove_file(&meta_path);
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "corrupt OCI meta cache {}: {e}",
+                    meta_path.display()
+                ));
+            }
+        };
+        if meta.converter_version != OCI_CONVERTER_VERSION || meta.digest != digest {
             return Ok(None);
         }
         let erofs_sha256 = sha256_file(&erofs_path)?;
+        if !meta.erofs_sha256.is_empty() && meta.erofs_sha256 != erofs_sha256 {
+            if lenient_corrupt_meta {
+                let _ = fs::remove_file(&erofs_path);
+                let _ = fs::remove_file(&meta_path);
+                return Ok(None);
+            }
+            bail!(
+                "OCI EROFS SHA-256 mismatch for cached digest {digest}: meta expects {}, file {} has {}",
+                meta.erofs_sha256,
+                erofs_path.display(),
+                erofs_sha256
+            );
+        }
         return Ok(Some(ImportedOciImage {
             digest: digest.to_string(),
             erofs_path,
@@ -1161,6 +1209,13 @@ fn try_load_cached(cache_dir: &Path, digest: &str) -> Result<Option<ImportedOciI
         }));
     }
     Ok(None)
+}
+
+fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1335,9 +1390,13 @@ fn import_from_staged_tar(
     drop(merger);
 
     let erofs_sha256 = sha256_file(&erofs_tmp)?;
+    meta.erofs_sha256 = erofs_sha256.clone();
+    if let Ok(f) = File::open(&erofs_tmp) {
+        let _ = f.sync_all();
+    }
     fs::rename(&erofs_tmp, &erofs_path)?;
     erofs_guard.disarm();
-    fs::write(&meta_tmp, serde_json::to_string_pretty(&meta)?)?;
+    write_file_synced(&meta_tmp, serde_json::to_string_pretty(&meta)?.as_bytes())?;
     fs::rename(&meta_tmp, &meta_path)?;
     meta_guard.disarm();
 
@@ -1563,6 +1622,7 @@ fn parse_image_config_json(bytes: &[u8], digest: &str) -> Result<OciImageMeta> {
     exposed_ports.dedup();
     Ok(OciImageMeta {
         digest: digest.to_string(),
+        erofs_sha256: String::new(),
         converter_version: OCI_CONVERTER_VERSION,
         os: doc.os,
         architecture: doc.architecture,

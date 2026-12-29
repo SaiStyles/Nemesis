@@ -78,9 +78,19 @@ impl Default for HttpStatefulFuzzSpec {
 }
 
 impl HttpStatefulFuzzSpec {
-    /// Strictly validate `payload_profile` so typos or wrong casing never silently fall back
-    /// to ~30 B payloads.
+    /// Strictly validate `driver` and `payload_profile` so typos or wrong casing never silently
+    /// fall back to incompatible ETag/CAS or payload semantics.
     pub fn validate(&self) -> Result<()> {
+        let drv = self.driver.as_str();
+        if !matches!(
+            drv.to_ascii_lowercase().as_str(),
+            "http-stateful" | "http-kv" | "kv" | "s3"
+        ) || drv != drv.trim()
+        {
+            bail!(
+                "invalid [workload.fuzz].driver={drv:?}: expected \"http-stateful\", \"http-kv\", \"kv\", or \"s3\""
+            );
+        }
         if let Some(raw) = self.payload_profile.as_deref() {
             match raw {
                 "small" | "mixed" | "large" | "multipart" => {}
@@ -117,7 +127,18 @@ pub fn set_default_header_ci(map: &mut BTreeMap<String, String>, key: &str, val:
 /// Compact a fuzz history for `<5 KB` `bug.seed` serialization by pruning per-key prefix ops
 /// that completed strictly BEFORE that key's last quiescent (non-overlapping) committed
 /// `Write` or `Delete`, while keeping all later & concurrent ops intact (0-FP sound!).
+///
+/// Crucially preserves Herlihy-Wing `u64::MAX` effective return bounds for `Indeterminate`
+/// mutating ops (`Write`/`Cas`/`Delete`) so an earlier ambiguous mutation that legally linearized
+/// later can NEVER be pruned and fabricated into a phantom read or lost write.
 pub fn compact_fuzz_history_for_seed(history: &[HistoryOp]) -> Vec<HistoryOp> {
+    let eff_ret = |op: &HistoryOp| -> u64 {
+        if op.op.is_mutating() && matches!(op.outcome, OpOutcome::Indeterminate { .. }) {
+            u64::MAX
+        } else {
+            op.return_ns
+        }
+    };
     let mut last_quiescent_commit_ns: BTreeMap<&str, u64> = BTreeMap::new();
     for h in history {
         let key = match &h.op {
@@ -139,7 +160,8 @@ pub fn compact_fuzz_history_for_seed(history: &[HistoryOp]) -> Vec<HistoryOp> {
         if !is_state_reset {
             continue;
         }
-        // Check no other op on the same key overlaps `[h.invoke_ns, h.return_ns]`.
+        // Check no other op on the same key overlaps `[h.invoke_ns, h.return_ns]` under
+        // Herlihy-Wing effective return bounds (`Indeterminate` mutations extend to `u64::MAX`).
         let overlaps = history.iter().any(|other| {
             if other.op_id == h.op_id {
                 return false;
@@ -150,7 +172,7 @@ pub fn compact_fuzz_history_for_seed(history: &[HistoryOp]) -> Vec<HistoryOp> {
                 | KvOp::Cas { key, .. }
                 | KvOp::Delete { key } => key.as_str(),
             };
-            ok == key && other.invoke_ns <= h.return_ns && other.return_ns >= h.invoke_ns
+            ok == key && other.invoke_ns <= h.return_ns && eff_ret(other) >= h.invoke_ns
         });
         if !overlaps {
             let entry = last_quiescent_commit_ns.entry(key).or_insert(0);
@@ -170,7 +192,7 @@ pub fn compact_fuzz_history_for_seed(history: &[HistoryOp]) -> Vec<HistoryOp> {
                 | KvOp::Delete { key } => key.as_str(),
             };
             match last_quiescent_commit_ns.get(key) {
-                Some(&cutoff_invoke_ns) => h.return_ns >= cutoff_invoke_ns,
+                Some(&cutoff_invoke_ns) => eff_ret(h) >= cutoff_invoke_ns,
                 None => true,
             }
         })
@@ -581,11 +603,27 @@ pub fn classify_http_stateful_outcome(
     timed_out: bool,
     err: Option<&str>,
 ) -> OpOutcome {
+    classify_http_stateful_outcome_for_driver("kv", kv_op, status, body, timed_out, err)
+}
+
+/// Driver-aware 0-FP HTTP status -> `OpOutcome` classifier.
+/// For `driver == "s3"`, HTTP `409 Conflict` on a CAS request is mapped to `Indeterminate`
+/// (since distributed S3 servers return `409` for cluster/bucket/leader conflicts that do not
+/// prove an ETag mismatch); only `412 Precondition Failed` proves `CasResult { swapped: false }`.
+pub fn classify_http_stateful_outcome_for_driver(
+    driver: &str,
+    kv_op: &KvOp,
+    status: Option<u16>,
+    body: &str,
+    timed_out: bool,
+    err: Option<&str>,
+) -> OpOutcome {
     if timed_out || err.is_some() {
         return OpOutcome::Indeterminate {
             reason: err.unwrap_or("HTTP timeout/reset").to_string(),
         };
     }
+    let is_s3 = driver.eq_ignore_ascii_case("s3");
     match (kv_op, status) {
         (KvOp::Read { .. }, Some(200..=299)) => {
             let trimmed = body.trim();
@@ -632,9 +670,20 @@ pub fn classify_http_stateful_outcome(
         (KvOp::Cas { .. }, Some(200..=299)) => OpOutcome::Ok {
             output: KvOutput::CasResult { swapped: true },
         },
-        (KvOp::Cas { .. }, Some(409 | 412)) => OpOutcome::Ok {
+        (KvOp::Cas { .. }, Some(412)) => OpOutcome::Ok {
             output: KvOutput::CasResult { swapped: false },
         },
+        (KvOp::Cas { .. }, Some(409)) => {
+            if is_s3 {
+                OpOutcome::Indeterminate {
+                    reason: "HTTP 409 Conflict on S3 CAS (ambiguous cluster/concurrent conflict; only 412 proves ETag mismatch)".to_string(),
+                }
+            } else {
+                OpOutcome::Ok {
+                    output: KvOutput::CasResult { swapped: false },
+                }
+            }
+        }
         (_, Some(400 | 401 | 403 | 405 | 422)) => OpOutcome::Err {
             reason: format!("HTTP {}", status.unwrap()),
         },
@@ -1016,5 +1065,96 @@ mod tests {
         assert!(trunc_v
             .iter()
             .any(|v| v.kind == ViolationKind::CorruptedWriteValue));
+    }
+
+    #[test]
+    fn s3_cas_409_maps_to_indeterminate_while_412_and_kv_409_prove_not_swapped() {
+        let cas = KvOp::Cas {
+            key: "k01".to_string(),
+            expected: Some("v1".to_string()),
+            new_value: "v2".to_string(),
+        };
+        let s3_409 =
+            classify_http_stateful_outcome_for_driver("s3", &cas, Some(409), "", false, None);
+        assert!(
+            matches!(s3_409, OpOutcome::Indeterminate { .. }),
+            "S3 CAS 409 must map to Indeterminate (0-FP on distributed S3 clusters), got {s3_409:?}"
+        );
+        let s3_412 =
+            classify_http_stateful_outcome_for_driver("s3", &cas, Some(412), "", false, None);
+        assert_eq!(
+            s3_412,
+            OpOutcome::Ok {
+                output: KvOutput::CasResult { swapped: false }
+            }
+        );
+        let kv_409 =
+            classify_http_stateful_outcome_for_driver("kv", &cas, Some(409), "", false, None);
+        assert_eq!(
+            kv_409,
+            OpOutcome::Ok {
+                output: KvOutput::CasResult { swapped: false }
+            }
+        );
+
+        // Herlihy-Wing compaction soundness: an Indeterminate mutating op extends to u64::MAX
+        // and MUST NOT be pruned by a subsequent Write (which would fabricate a phantom read!).
+        let v1 = make_verifiable_value(1, "k01");
+        let v2 = make_verifiable_value(2, "k01");
+        let hist = vec![
+            HistoryOp {
+                op_id: 1,
+                client_id: 1,
+                target_node: 1,
+                invoke_ns: 10,
+                return_ns: 20,
+                op: KvOp::Write {
+                    key: "k01".into(),
+                    value: v1.clone(),
+                },
+                outcome: OpOutcome::Indeterminate {
+                    reason: "HTTP 503".into(),
+                },
+            },
+            HistoryOp {
+                op_id: 2,
+                client_id: 2,
+                target_node: 1,
+                invoke_ns: 25,
+                return_ns: 30,
+                op: KvOp::Write {
+                    key: "k01".into(),
+                    value: v2,
+                },
+                outcome: OpOutcome::Ok {
+                    output: KvOutput::WriteOk,
+                },
+            },
+            HistoryOp {
+                op_id: 3,
+                client_id: 3,
+                target_node: 1,
+                invoke_ns: 40,
+                return_ns: 50,
+                op: KvOp::Read { key: "k01".into() },
+                outcome: OpOutcome::Ok {
+                    output: KvOutput::ReadVal { value: Some(v1) },
+                },
+            },
+        ];
+        let compacted = compact_fuzz_history_for_seed(&hist);
+        assert_eq!(compacted.len(), 3, "Indeterminate write must never be pruned");
+        let (lin, viols, _) = evaluate_http_stateful_history(&compacted);
+        assert!(
+            matches!(lin, LinearizabilityVerdict::Linearizable { .. }) && viols.is_empty(),
+            "compacted history must stay Linearizable, got {lin:?} / {viols:?}"
+        );
+
+        // Driver validation rejects typos.
+        let bad_drv = HttpStatefulFuzzSpec {
+            driver: "s3 ".into(),
+            ..Default::default()
+        };
+        assert!(bad_drv.validate().is_err());
     }
 }

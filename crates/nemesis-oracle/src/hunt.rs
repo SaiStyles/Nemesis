@@ -13,9 +13,9 @@
 //! - Antithesis-Style `PropertyLedger` + Offline Interactive HTML Multiverse DAG & Swimlane Report.
 
 use crate::artifacts::{compute_file_sha256, ArtifactResolver};
-use crate::engine::{check_post_fs_health, generate_workload_ops};
+use crate::engine::{check_post_fs_health, generate_workload_ops, write_bytes_atomic};
 use crate::http_gate::{
-    apply_http_recovery_crash_stage2, build_byo_env, build_service_redactor_with_fuzz,
+    apply_http_recovery_crash_stage2, build_byo_env, build_service_redactor_full,
     cap_jobs_for_memory, classify_http_attempt, classify_webhook_attempt,
     clear_http_v05_live_chaos, drain_vm_properties, evaluate_byo_recovery_candidate,
     evaluate_fuzz_recovery_candidate, evaluate_http_recovery_candidate,
@@ -29,9 +29,9 @@ use crate::http_gate::{
     HttpLedgerWorkloadSpec, HttpServiceSeed, HttpV05Evidence, ResolvedServiceDisks,
 };
 use crate::http_stateful::{
-    classify_http_stateful_outcome, compact_fuzz_history_for_seed, evaluate_http_stateful_history,
-    generate_http_stateful_plan, insert_header_ci, set_default_header_ci, HttpStatefulFuzzSpec,
-    PlannedHttpFuzzOp,
+    classify_http_stateful_outcome_for_driver, compact_fuzz_history_for_seed,
+    evaluate_http_stateful_history, generate_http_stateful_plan, insert_header_ci,
+    set_default_header_ci, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
 };
 use crate::ledger::{evaluate_ledger_oracle, LedgerSpec, TransferAttempt, TransferOutcome};
 use crate::linearizability::{HistoryOp, OpOutcome};
@@ -518,11 +518,14 @@ pub async fn run_autonomous_hunt(
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("failed creating hunt out_dir {}", cfg.out_dir.display()))?;
 
-    let eff_redactor = if let Some(sg) = &cfg.service_gate {
-        build_service_redactor_with_fuzz(&sg.service, sg.fuzz.as_ref())
-    } else {
-        redactor.clone()
-    };
+    let mut eff_redactor = redactor.clone();
+    if let Some(sg) = &cfg.service_gate {
+        eff_redactor.merge_from(&build_service_redactor_full(
+            &sg.service,
+            sg.fuzz.as_ref(),
+            sg.byo.as_ref(),
+        ));
+    }
 
     let base_disk: BaseDisk = if let Some(bd) = &cfg.base_disk_override {
         bd.as_ref().clone()
@@ -552,11 +555,16 @@ pub async fn run_autonomous_hunt(
     for stale in [
         "bug.seed",
         "bug.seed.cow.json",
+        "cluster.seed",
+        "cluster.seed.disks.json",
+        "trace.jsonl",
         "multiverse.json",
         "properties.json",
+        "diff.json",
         "verdict.json",
         "check.md",
         "hunt.html",
+        "report.html",
     ] {
         let _ = std::fs::remove_file(cfg.out_dir.join(stale));
     }
@@ -1197,17 +1205,67 @@ pub async fn run_autonomous_hunt(
         None,
     );
 
-    // 5. Persist artifacts (`multiverse.json`, `properties.json`, `verdict.json`, `check.md`, `hunt.html`).
-    std::fs::write(
-        cfg.out_dir.join("multiverse.json"),
-        serde_json::to_string_pretty(&multiverse)?,
+    // Drop `snap` BEFORE running read-only forensic disk diff so `/dev/shm` RAM is released first.
+    drop(snap);
+
+    // 5. Persist artifacts (`multiverse.json`, `properties.json`, `verdict.json`, `check.md`, optional `diff.json`, `hunt.html`).
+    let mut mv_val = serde_json::to_value(&multiverse)?;
+    eff_redactor.scrub_json_value(&mut mv_val);
+    write_bytes_atomic(
+        &cfg.out_dir.join("multiverse.json"),
+        serde_json::to_string_pretty(&mv_val)?.as_bytes(),
     )?;
-    std::fs::write(
-        cfg.out_dir.join("properties.json"),
-        serde_json::to_string_pretty(&agg_props)?,
+    let mut prop_val = serde_json::to_value(&agg_props)?;
+    eff_redactor.scrub_json_value(&mut prop_val);
+    write_bytes_atomic(
+        &cfg.out_dir.join("properties.json"),
+        serde_json::to_string_pretty(&prop_val)?.as_bytes(),
     )?;
     write_verdict_json_atomic(&cfg.out_dir.join("verdict.json"), &verdict, &eff_redactor)?;
     write_check_md_atomic(&cfg.out_dir.join("check.md"), &verdict, &eff_redactor)?;
+
+    // When hunt caught a failure with an exact crashed disk patch, automatically compute
+    // clean-vs-crashed forensic `diff.json` and embed `#diff-panel` inside `hunt.html`.
+    let disk_diff = if verdict.artifacts.bug_seed.is_some()
+        && verdict.artifacts.exact_disk_patch.is_some()
+    {
+        let canonical_seed_path = cfg.out_dir.join("bug.seed");
+        match crate::diff::run_seed_diff(
+            assets,
+            &base_disk,
+            &canonical_seed_path,
+            &crate::diff::DiffOptions {
+                accel_override: Some(cfg.accel),
+                crashed_only: false,
+            },
+            &eff_redactor,
+        )
+        .await
+        {
+            Ok(rep) => {
+                if let Err(e) = crate::diff::write_diff_json_atomic(
+                    &cfg.out_dir.join("diff.json"),
+                    &rep,
+                    &eff_redactor,
+                ) {
+                    eprintln!(
+                        "nemesis hunt: warning: failed writing diff.json: {}",
+                        eff_redactor.scrub_untrusted_output(&format!("{e:#}"))
+                    );
+                }
+                Some(rep)
+            }
+            Err(e) => {
+                eprintln!(
+                    "nemesis hunt: warning: auto forensic diff skipped: {}",
+                    eff_redactor.scrub_untrusted_output(&format!("{e:#}"))
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let html_path = cfg
         .report_out
@@ -1220,12 +1278,9 @@ pub async fn run_autonomous_hunt(
         properties: Some(agg_props),
         timeline,
         check_md: Some(verdict.render_check_md(&eff_redactor)),
-        disk_diff: None,
+        disk_diff,
     };
     write_html_report_atomic(&html_path, &html_input, &eff_redactor)?;
-
-    // Drop `snap` before RAII `_snap_dir_guard` / `_work_guard` clean up `/dev/shm` & tmp dirs.
-    drop(snap);
 
     Ok(HuntReport {
         verdict,
@@ -2562,6 +2617,7 @@ async fn run_single_service_hunt_branch(
                 let cmux = Arc::clone(&mux);
                 let burl = base_url.clone();
                 let bheaders = base_headers.clone();
+                let drv = branch_fuzz.driver.clone();
                 set.spawn(async move {
                     loop {
                         let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
@@ -2601,7 +2657,8 @@ async fn run_single_service_hunt_branch(
                                         if let Some(code) = att.status {
                                             ss.lock().unwrap_or_else(|e| e.into_inner()).push(code);
                                         }
-                                        classify_http_stateful_outcome(
+                                        classify_http_stateful_outcome_for_driver(
+                                            &drv,
                                             &op.kv_op,
                                             att.status,
                                             &att.body,
@@ -2966,7 +3023,8 @@ async fn run_single_service_hunt_branch(
                 http_statuses.push(code);
             }
             let outcome = if let Some(att) = att_opt {
-                classify_http_stateful_outcome(
+                classify_http_stateful_outcome_for_driver(
+                    &branch_fuzz.driver,
                     &op.kv_op,
                     att.status,
                     &att.body,

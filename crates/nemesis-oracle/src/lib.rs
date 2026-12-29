@@ -31,9 +31,10 @@ pub use cluster::{
 };
 pub use cluster_byo::{
     preset_cluster_byo_schedule, render_node_template, replay_cluster_byo_seed,
-    run_cluster_byo_gate, verify_fix_cluster_byo_seed, ClusterByoConfig, ClusterByoFaultSchedule,
+    run_cluster_byo_gate, run_cluster_byo_gate_with_redactor, run_cluster_hunt,
+    verify_fix_cluster_byo_seed, ClusterByoConfig, ClusterByoFaultSchedule,
     ClusterByoFaultTrigger, ClusterByoReport, ClusterByoRunDigest, ClusterByoScheduledFault,
-    ClusterByoSeed, ClusterNodeSpec,
+    ClusterByoSeed, ClusterHuntConfig, ClusterHuntReport, ClusterNodeSpec,
 };
 pub use diff::{
     build_seed_redactor_for_file, build_seed_redactor_from_value, format_disk_diff_human,
@@ -54,8 +55,9 @@ pub use http_gate::{
     HttpLedgerWorkloadSpec, HttpReplayResult, HttpServiceSeed, HttpServiceSpec, HttpSidecarSpec,
 };
 pub use http_stateful::{
-    classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
-    make_verifiable_value, verify_value_integrity, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
+    classify_http_stateful_outcome, classify_http_stateful_outcome_for_driver,
+    evaluate_http_stateful_history, generate_http_stateful_plan, make_verifiable_value,
+    verify_value_integrity, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
 };
 pub use hunt::{run_autonomous_hunt, HuntArmFamily, HuntConfig, HuntFaultArm, HuntReport};
 pub use ledger::{

@@ -326,6 +326,72 @@ impl<A: SearchArm> Ucb1Scheduler<A> {
         best.map(|(a, _)| a.clone())
     }
 
+    /// Select up to `batch_size` arms for parallel wave execution without returning duplicates
+    /// within the same wave (as long as enough distinct registered candidates exist).
+    ///
+    /// When `explore_unpulled_first` is `true`, registered candidates with `pulls == 0` are
+    /// selected first (ranked by Bayesian-UCB1 / structural prior) before exploiting already-pulled
+    /// arms so an early bug hit never starves untested fault classes on short campaigns.
+    /// If `batch_size` exceeds the number of distinct registered candidates, extra slots fall back
+    /// to `select` over the full candidate set.
+    pub fn select_batch(
+        &self,
+        available: Option<&[A]>,
+        batch_size: usize,
+        explore_unpulled_first: bool,
+    ) -> Vec<A> {
+        if batch_size == 0 {
+            return Vec::new();
+        }
+        let candidates: &[A] = available.unwrap_or(&self.arms);
+        if !candidates.iter().any(|a| self.stats.contains_key(a)) {
+            return Vec::new();
+        }
+
+        let mut chosen: BTreeSet<A> = BTreeSet::new();
+        let mut batch = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let picked = if explore_unpulled_first {
+                let unpulled: Vec<A> = candidates
+                    .iter()
+                    .filter(|a| {
+                        !chosen.contains(*a)
+                            && self.stats.get(*a).is_some_and(|st| st.pulls == 0)
+                    })
+                    .cloned()
+                    .collect();
+                if !unpulled.is_empty() {
+                    self.select(Some(&unpulled))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                let remaining: Vec<A> = candidates
+                    .iter()
+                    .filter(|a| !chosen.contains(*a) && self.stats.contains_key(*a))
+                    .cloned()
+                    .collect();
+                if !remaining.is_empty() {
+                    self.select(Some(&remaining))
+                } else {
+                    self.select(Some(candidates))
+                }
+            });
+
+            match picked {
+                Some(arm) => {
+                    chosen.insert(arm.clone());
+                    batch.push(arm);
+                }
+                None => break,
+            }
+        }
+        batch
+    }
+
     /// Record an execution outcome and return the computed reward.
     /// Ignores unregistered arms so global counters never drift.
     pub fn observe(
@@ -1056,6 +1122,52 @@ mod tests {
             sched.observe_dedup(&a_high);
         }
         assert_eq!(sched.select(None), Some(a_low));
+    }
+
+    #[test]
+    fn ucb1_select_batch_is_distinct_and_explores_unpulled_first() {
+        let a1 = DiskFaultArm {
+            barrier_class: BarrierClass::InPlaceMultiPage,
+            fault_family: FaultFamily::Torn4kHead,
+        };
+        let a2 = DiskFaultArm {
+            barrier_class: BarrierClass::InPlaceMultiPage,
+            fault_family: FaultFamily::DropAll,
+        };
+        let a3 = DiskFaultArm {
+            barrier_class: BarrierClass::FreshSmall,
+            fault_family: FaultFamily::Reorder,
+        };
+        let mut sched = Ucb1Scheduler::new(vec![(a1, 10.0), (a2, 6.0), (a3, 1.0)], 1.414);
+
+        // Zero batch returns empty.
+        assert!(sched.select_batch(None, 0, true).is_empty());
+
+        // Parallel batch of 2 picks the top 2 distinct arms in priority order.
+        let wave1 = sched.select_batch(None, 2, true);
+        assert_eq!(wave1, vec![a1, a2]);
+
+        // Even after a1 scores a huge bug hit, explore_unpulled_first=true still picks
+        // unpulled a3 first in wave 2, paired with distinct a1 (highest UCB1 among pulled).
+        sched.observe(&a1, 1, 5, true);
+        sched.observe(&a2, 2, 1, false);
+        let wave2 = sched.select_batch(None, 2, true);
+        assert_eq!(wave2, vec![a3, a1]);
+
+        // With explore_unpulled_first=false on a fresh bug hit, exploitation picks a1 first
+        // while still keeping the wave distinct.
+        let mut sched2 = Ucb1Scheduler::new(vec![(a1, 10.0), (a2, 6.0), (a3, 1.0)], 1.414);
+        sched2.observe(&a1, 1, 5, true);
+        let exploit_wave = sched2.select_batch(None, 2, false);
+        assert_eq!(exploit_wave[0], a1);
+        assert_ne!(exploit_wave[0], exploit_wave[1]);
+
+        // Batch larger than arm count returns all distinct arms first, then wraps via select().
+        let oversized = sched.select_batch(None, 5, true);
+        assert_eq!(oversized.len(), 5);
+        assert_eq!(oversized[0], a3);
+        let first_three: BTreeSet<_> = oversized[..3].iter().copied().collect();
+        assert_eq!(first_three.len(), 3);
     }
 
     #[test]

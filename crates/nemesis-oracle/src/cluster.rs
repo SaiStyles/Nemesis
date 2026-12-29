@@ -3199,13 +3199,21 @@ pub async fn verify_fix_cluster_seed(
 
 /// Zero-VM offline linearizability check on a saved `cluster-history.jsonl` (`<5ms`).
 pub fn check_cluster_history_file(history_path: &Path) -> Result<LinearizabilityVerdict> {
-    let raw = std::fs::read_to_string(history_path)
+    const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_HISTORY_OPS: usize = 100_000;
+    let raw = crate::engine::read_file_capped(history_path, MAX_HISTORY_FILE_BYTES)
         .with_context(|| format!("failed to read history file {}", history_path.display()))?;
     let mut ops = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if ops.len() >= MAX_HISTORY_OPS {
+            bail!(
+                "history file {} exceeds maximum allowed operations ({MAX_HISTORY_OPS})",
+                history_path.display()
+            );
         }
         let op: HistoryOp = serde_json::from_str(trimmed)
             .with_context(|| format!("invalid HistoryOp JSON on line {}", idx + 1))?;

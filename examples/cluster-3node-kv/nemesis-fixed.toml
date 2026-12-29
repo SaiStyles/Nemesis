@@ -1,0 +1,23 @@
+# Zero-adapter 3-node cluster linearizability gate (fixed: leader-serialized quorum + RFC-1321 MD5 CAS + checked fsync)
+[cluster]
+name = "cluster-3node-kv"
+preset = "split-brain"
+net_seed = 4242
+settle_ms = 800
+
+[[cluster.nodes]]
+name = "node"
+count = 3
+binary = "kv_fixed"
+args = ["--id", "{{node_id}}", "--port", "8080", "--peers", "{{peer_ips}}"]
+port = 8080
+health = "GET /healthz"
+memory_mb = 192
+
+[workload.fuzz]
+driver = "s3"
+ops = 24
+concurrency = 3
+key_space = 5
+seed = 777
+path_template = "/kv/{{key}}"

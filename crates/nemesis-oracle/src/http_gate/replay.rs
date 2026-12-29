@@ -300,6 +300,7 @@ pub async fn replay_http_service_seed_with_sidecars(
     let require_accel_parity = expect_barrier_phase
         || expect_hunt_phase
         || expect_live_net_chaos
+        || (seed.faults.network_chaos && seed.accel == VmAccel::Kvm)
         || seed.faults.has_live_non_storage_chaos()
         || seed.fuzz.is_some()
         || seed.service.vcpus > 1;
@@ -699,6 +700,7 @@ pub async fn verify_fix_http_service_seed(
     let require_accel_parity = expect_barrier_phase
         || expect_hunt_phase
         || expect_live_net_chaos
+        || (seed.faults.network_chaos && seed.accel == VmAccel::Kvm)
         || seed.faults.has_live_non_storage_chaos()
         || seed.fuzz.is_some()
         || seed.service.vcpus > 1;
@@ -788,6 +790,14 @@ pub async fn verify_fix_http_service_seed(
     }
 
     let safe_jobs = cap_jobs_for_memory(cfg.jobs.max(1), service.memory_mb);
+    let is_ledger_seed =
+        seed.webhook.is_none() && seed.byo.is_none() && seed.fuzz.is_none();
+    let raw_min_committed = seed.live_committed_count.unwrap_or(1).max(1);
+    let min_committed_ops = if is_ledger_seed && seed.workload.ops > 0 {
+        raw_min_committed.min(seed.workload.ops as u64).max(1)
+    } else {
+        raw_min_committed
+    };
     let replay_target = HttpReplayTarget {
         barrier_flush: if expect_barrier_phase {
             seed.expected_failure.failing_barrier_flush
@@ -801,7 +811,7 @@ pub async fn verify_fix_http_service_seed(
         require_keep_all: seed.expected_failure.failing_policy_keep_all,
         verify_fix_mode: true,
         max_window_barriers: cfg.max_window_barriers.max(1),
-        min_committed_ops: Some(seed.live_committed_count.unwrap_or(1).max(1)),
+        min_committed_ops: Some(min_committed_ops),
         artifact_changed,
         seed_sha256: Some(seed_sha256.clone()),
         config_sha256: effective_cfg_sha.clone(),
@@ -813,11 +823,12 @@ pub async fn verify_fix_http_service_seed(
         live_verify_attempts: 0,
         min_live_verify_attempts: 0,
     };
-    let min_live_verify_attempts = if seed.faults.has_live_non_storage_chaos() {
-        3usize
-    } else {
-        0usize
-    };
+    let min_live_verify_attempts =
+        if seed.faults.has_live_non_storage_chaos() || expect_live_net_chaos {
+            3usize
+        } else {
+            0usize
+        };
     let total_attempts = min_live_verify_attempts.max(1);
     let gate_cfg = HttpGateConfig {
         service,

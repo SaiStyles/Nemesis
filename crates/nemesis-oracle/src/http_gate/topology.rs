@@ -369,7 +369,7 @@ pub(crate) fn build_service_redactor(svc: &HttpServiceSpec) -> Redactor {
     build_service_redactor_with_fuzz(svc, None)
 }
 
-pub(crate) fn build_service_redactor_full(
+pub fn build_service_redactor_full(
     svc: &HttpServiceSpec,
     fuzz: Option<&crate::http_stateful::HttpStatefulFuzzSpec>,
     byo: Option<&ByoWorkloadSpec>,
@@ -570,6 +570,18 @@ pub(crate) fn sanitize_history_op_for_seed(
         crate::linearizability::OpOutcome::Err { reason }
         | crate::linearizability::OpOutcome::Indeterminate { reason } => {
             *reason = redactor.cap_outcome_reason(reason);
+        }
+        crate::linearizability::OpOutcome::Ok {
+            output: crate::linearizability::KvOutput::ReadVal { value: Some(v) },
+        } => {
+            if !crate::http_stateful::verify_value_integrity(v) {
+                let scrubbed = redactor.scrub_untrusted_output(v);
+                *v = if scrubbed.starts_with("CORRUPT:") {
+                    scrubbed
+                } else {
+                    format!("CORRUPT:{scrubbed}")
+                };
+            }
         }
         crate::linearizability::OpOutcome::Ok { .. } => {}
     }
@@ -901,6 +913,155 @@ pub(crate) async fn send_http_via_vm(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_http_via_mux(
+    vm: &nemesis_vm::MultiplexedVm,
+    worker_id: u8,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: &str,
+    concurrent: usize,
+    timeout_ms: u64,
+) -> Result<(ClientOpOutcome, Option<GuestHttpResp>)> {
+    let op_json = serde_json::json!({
+        "method": method,
+        "url": url,
+        "headers": headers,
+        "body": body,
+        "concurrent": concurrent,
+    })
+    .to_string();
+    let out = vm.client_op(worker_id, "@http", &op_json, timeout_ms).await?;
+    let parsed = serde_json::from_str::<GuestHttpResp>(&out.result_json).ok();
+    Ok((out, parsed))
+}
+
+fn lookup_body_indicates_rejection(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let status = val
+        .get("status")
+        .or_else(|| val.get("state"))
+        .and_then(|v| v.as_str());
+    matches!(
+        status.map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("rejected" | "failed" | "aborted" | "declined" | "error")
+    )
+}
+
+fn parse_balances_response(
+    out: &ClientOpOutcome,
+    parsed: Option<GuestHttpResp>,
+) -> std::result::Result<BTreeMap<String, i64>, String> {
+    let resp = parsed.ok_or_else(|| {
+        format!(
+            "GET balances failed (ok={} timed_out={} err={:?}): {:?}",
+            out.ok, out.timed_out, out.error, out.result_json
+        )
+    })?;
+    if !matches!(resp.status, Some(200..=299)) {
+        return Err(format!(
+            "GET balances returned non-2xx {:?}: {}",
+            resp.status, resp.body
+        ));
+    }
+    parse_balances_json(&resp.body).map_err(|e| format!("{e:#}"))
+}
+
+fn apply_transfer_lookup_response(
+    lk_url: &str,
+    key: &str,
+    lk_out: &ClientOpOutcome,
+    lk_parsed: Option<GuestHttpResp>,
+    map: &mut BTreeMap<String, u64>,
+) -> std::result::Result<(), String> {
+    let lr = lk_parsed.ok_or_else(|| {
+        format!(
+            "transfer_lookup {lk_url} failed (ok={} timed_out={} err={:?})",
+            lk_out.ok, lk_out.timed_out, lk_out.error
+        )
+    })?;
+    match lr.status {
+        Some(200..=299) => {
+            // Pure standard HTTP presence (`count = 1`), skipping explicitly persisted
+            // rejected/failed records so compliant servers that log rejected attempts do not
+            // false-positive as `RejectedTransferApplied`.
+            if !lookup_body_indicates_rejection(&lr.body) {
+                map.insert(key.to_string(), 1);
+            }
+            Ok(())
+        }
+        Some(404) => Ok(()),
+        other => Err(format!(
+            "transfer_lookup {lk_url} returned unexpected status {other:?}: {}",
+            lr.body.trim()
+        )),
+    }
+}
+
+/// Query balances (+ optional `transfer_lookup`) over a [`MultiplexedVm`].
+/// Outer `Err` indicates a host/VM virtio-serial transport failure (harness error, exit 1);
+/// inner `Err(String)` indicates an HTTP/JSON application failure (oracle violation, exit 2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn query_ledger_snapshot_via_mux(
+    caller_vm: &nemesis_vm::MultiplexedVm,
+    base_url: &str,
+    endpoints: &HttpEndpointsSpec,
+    base_headers: &BTreeMap<String, String>,
+    keys_to_lookup: &[String],
+    snapshot_id: u64,
+    phase: &str,
+    clock_origin: Instant,
+) -> Result<std::result::Result<BalanceSnapshot, String>> {
+    let (bal_method, bal_path) = parse_method_path(&endpoints.balances)?;
+    let url = format!("{base_url}{bal_path}");
+    let (out, parsed) =
+        send_http_via_mux(caller_vm, 0, &bal_method, &url, base_headers, "", 1, 4_000).await?;
+    let balances = match parse_balances_response(&out, parsed) {
+        Ok(b) => b,
+        Err(msg) => return Ok(Err(msg)),
+    };
+
+    let committed_keys = if let Some(lookup_tpl) = &endpoints.transfer_lookup {
+        let (lk_method, lk_path_tpl) = parse_method_path(lookup_tpl)?;
+        let mut map = BTreeMap::new();
+        for key in keys_to_lookup {
+            let path = render_template(&lk_path_tpl, &[("idempotency_key", key.clone())]);
+            let lk_url = format!("{base_url}{path}");
+            let (lk_out, lk_parsed) = send_http_via_mux(
+                caller_vm,
+                0,
+                &lk_method,
+                &lk_url,
+                base_headers,
+                "",
+                1,
+                3_000,
+            )
+            .await?;
+            if let Err(msg) =
+                apply_transfer_lookup_response(&lk_url, key, &lk_out, lk_parsed, &mut map)
+            {
+                return Ok(Err(msg));
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    Ok(Ok(BalanceSnapshot {
+        snapshot_id,
+        taken_at_ns: clock_origin.elapsed().as_nanos() as u64,
+        node_id: 1,
+        phase: phase.to_string(),
+        balances,
+        committed_keys,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn query_ledger_snapshot(
     caller_vm: &mut RunningVm,
     base_url: &str,
@@ -915,23 +1076,7 @@ pub(crate) async fn query_ledger_snapshot(
     let url = format!("{base_url}{bal_path}");
     let (out, parsed) =
         send_http_via_vm(caller_vm, &bal_method, &url, base_headers, "", 1, 4_000).await?;
-    let resp = parsed.ok_or_else(|| {
-        anyhow::anyhow!(
-            "GET balances failed (ok={} timed_out={} err={:?}): {:?}",
-            out.ok,
-            out.timed_out,
-            out.error,
-            out.result_json
-        )
-    })?;
-    if !matches!(resp.status, Some(200..=299)) {
-        bail!(
-            "GET balances returned non-2xx {:?}: {}",
-            resp.status,
-            resp.body
-        );
-    }
-    let balances = parse_balances_json(&resp.body)?;
+    let balances = parse_balances_response(&out, parsed).map_err(anyhow::Error::msg)?;
 
     let committed_keys = if let Some(lookup_tpl) = &endpoints.transfer_lookup {
         let (lk_method, lk_path_tpl) = parse_method_path(lookup_tpl)?;
@@ -949,28 +1094,8 @@ pub(crate) async fn query_ledger_snapshot(
                 3_000,
             )
             .await?;
-            let lr = lk_parsed.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "transfer_lookup {lk_url} failed (ok={} timed_out={} err={:?})",
-                    lk_out.ok,
-                    lk_out.timed_out,
-                    lk_out.error
-                )
-            })?;
-            match lr.status {
-                Some(200..=299) => {
-                    // Pure standard HTTP presence (`count = 1`); double-charges are caught by
-                    // black-box balance reconciliation in `ledger.rs` without custom fields!
-                    map.insert(key.clone(), 1);
-                }
-                Some(404) => {}
-                other => {
-                    bail!(
-                        "transfer_lookup {lk_url} returned unexpected status {other:?}: {}",
-                        lr.body.trim()
-                    );
-                }
-            }
+            apply_transfer_lookup_response(&lk_url, key, &lk_out, lk_parsed, &mut map)
+                .map_err(anyhow::Error::msg)?;
         }
         Some(map)
     } else {

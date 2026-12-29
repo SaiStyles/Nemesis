@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline';">
+<title>DurabilityBench — Nemesis Crash-Consistency &amp; Chaos Scoreboard</title>
+<style>
+:root { --bg:#0b101b; --card:#121927; --border:#233047; --text:#e6edf7; --muted:#8fa2bf; --pass:#22c55e; --fail:#ef4444; --accent:#38bdf8; }
+* { box-sizing:border-box; }
+body { margin:0; padding:32px 20px; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+.wrap { max-width:1280px; margin:0 auto; }
+header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:16px; margin-bottom:24px; border-bottom:1px solid var(--border); padding-bottom:18px; }
+h1 { margin:0 0 6px; font-size:26px; letter-spacing:-0.02em; }
+.lead { margin:0; color:var(--muted); max-width:760px; }
+.stats { display:flex; gap:12px; flex-wrap:wrap; }
+.stat { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px 14px; min-width:120px; }
+.stat .k { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
+.stat .v { font-size:18px; font-weight:700; margin-top:2px; }
+.meta { color:var(--muted); font-size:12px; margin-bottom:16px; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:auto; }
+table { width:100%; border-collapse:collapse; min-width:960px; }
+th, td { text-align:left; padding:12px 14px; border-bottom:1px solid var(--border); vertical-align:top; }
+th { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); background:#0f1624; }
+tr:last-child td { border-bottom:none; }
+.sub { color:var(--muted); font-size:12px; margin-top:2px; }
+.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; background:#0d1421; border:1px solid var(--border); border-radius:5px; padding:2px 6px; }
+.badge { display:inline-block; padding:3px 8px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.04em; }
+.badge.pass { background:rgba(34,197,94,0.16); color:#4ade80; border:1px solid rgba(34,197,94,0.4); }
+.badge.fail { background:rgba(239,68,68,0.16); color:#f87171; border:1px solid rgba(239,68,68,0.4); }
+.btn { display:inline-block; color:var(--accent); text-decoration:none; border:1px solid rgba(56,189,248,0.35); background:rgba(56,189,248,0.08); padding:4px 9px; border-radius:6px; font-size:12px; font-weight:600; white-space:nowrap; }
+.btn:hover { background:rgba(56,189,248,0.18); }
+.muted { color:var(--muted); font-size:12px; }
+footer { margin-top:18px; color:var(--muted); font-size:12px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+footer a { color:var(--accent); text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div>
+    <h1>DurabilityBench &mdash; Nemesis Live Scoreboard</h1>
+    <p class="lead">Zero-hardcoded, CI-verifiable crash-consistency &amp; distributed chaos benchmark suite. Every verdict, forensic <code>diff.json</code> anomaly count, and interactive HTML report is generated directly from live Nemesis microVM executions and offline Porcupine history checks.</p>
+  </div>
+  <div class="stats">
+    <div class="stat"><div class="k">Verified</div><div class="v">7 / 7</div></div>
+    <div class="stat"><div class="k">Total Wall</div><div class="v">75.9 s</div></div>
+    <div class="stat"><div class="k">Accel</div><div class="v">KVM</div></div>
+  </div>
+</header>
+<div class="meta">Generated 2026-12-29T16:17:10Z &middot; Nemesis <code>0.7.1</code> &middot; Commit <code>dae4153-dirty</code> &middot; Re-run locally: <code>python3 bench/run.py --out-dir docs/bench</code></div>
+<div class="card">
+<table>
+  <thead>
+    <tr>
+      <th>Status</th>
+      <th>Target &amp; Category</th>
+      <th>Fault Class</th>
+      <th>Buggy Run</th>
+      <th>Fixed / Control</th>
+      <th>Forensic Disk Diff</th>
+      <th class="num">Seed</th>
+      <th class="num">Wall</th>
+      <th>Report</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><span class="badge pass">VERIFIED</span></td><td><strong>KV Store (NaiveNoFsync vs FullFsync)</strong><div class="sub">Storage Durability &middot; <code>ext4</code></div></td><td>Power Cut (ext4, DropAllUnflushed)</td><td><code>CAUGHT (exit 2)</code></td><td><code>VERIFIED PASS (exit 0)</code></td><td>6 missing (8 dirty sec)</td><td class="num">2,320 B</td><td class="num">20,160 ms</td><td><a class="btn" href="reports/kv-powercut-nosync.html">Open HTML Report</a></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>KV Store (NoDirFsync vs FullFsync)</strong><div class="sub">Cross-FS Dir Sync &middot; <code>xfs</code></div></td><td>Power Cut (XFS, missing parent-dir fsync)</td><td><code>CAUGHT (exit 2)</code></td><td><code>VERIFIED PASS (exit 0)</code></td><td>1 missing, 1 extra (4144 dirty sec)</td><td class="num">1,604 B</td><td class="num">27,732 ms</td><td><a class="btn" href="reports/kv-nodir-fsync-xfs.html">Open HTML Report</a></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>SQLite 3.54.1 WAL (SYNCHRONOUS=OFF vs FULL)</strong><div class="sub">Database WAL &middot; <code>ext4</code></div></td><td>4 KiB Torn Write + Power Cut (ext4)</td><td><code>CAUGHT (exit 2)</code></td><td><code>VERIFIED PASS (exit 0)</code></td><td>2 missing, 1 corrupt (720 dirty sec)</td><td class="num">1,988 B</td><td class="num">13,198 ms</td><td><a class="btn" href="reports/sqlite-wal-sync-off.html">Open HTML Report</a></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>SQLite 3.54.1 WAL (FULL, 0-FP Control)</strong><div class="sub">0-FP Gold Control &middot; <code>ext4</code></div></td><td>True Guest -ENOSPC + Power Cut (ext4)</td><td><code>control</code></td><td><code>0-FP PASS (exit 0)</code></td><td>-</td><td class="num">-</td><td class="num">1,163 ms</td><td><span class="muted">CLI replay</span></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>DuckDB v2.0.1 (Upstream #27837)</strong><div class="sub">Upstream Bug Repro &middot; <code>ext4</code></div></td><td>4 KiB Torn Write (Block-0 in-place overwrite)</td><td><code>REPRODUCED (exit 0)</code></td><td><code>fixed upstream</code></td><td>1 corrupt, 1 extra (3096 dirty sec)</td><td class="num">2,097 B</td><td class="num">2,146 ms</td><td><a class="btn" href="reports/duckdb-v201-block0-torn4k.html">Open HTML Report</a></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>Valkey 9.2.2 Sentinel Split-Brain</strong><div class="sub">Cluster Linearizability &middot; <code>ext4</code></div></td><td>Network Partition -&gt; Stale Read (Porcupine)</td><td><code>VIOLATION CAUGHT (exit 2)</code></td><td><code>offline Porcupine oracle</code></td><td>-</td><td class="num">2,649 B</td><td class="num">9 ms</td><td><span class="muted">CLI replay</span></td></tr><tr><td><span class="badge pass">VERIFIED</span></td><td><strong>Multiverse Hunt v2 (KV Naive vs FullFsync)</strong><div class="sub">CoW Multiverse + eBPF &middot; <code>ext4</code></div></td><td>8-Branch CoW Multiverse (PowerCut, RecoveryCrash, Compound, EIO, ENOSPC, Clock, SlowDisk)</td><td><code>CAUGHT (exit 2)</code></td><td><code>0-FP PASS (exit 0)</code></td><td>2 missing (280 dirty sec)</td><td class="num">1,442 B</td><td class="num">11,490 ms</td><td><a class="btn" href="reports/hunt-v2-multiverse-kv.html">Open HTML Report</a></td></tr>
+  </tbody>
+</table>
+</div>
+<footer>
+  <span>Zero hardcoded verdicts &mdash; every row is attested by real Nemesis JSON verdicts, <code>diff.json</code>, and <code>&lt;5 KB</code> seeds.</span>
+  <span><a href="results.json">Download results.json</a> &middot; <a href="../demo-report.html">Standalone Hunt Report</a></span>
+</footer>
+</div>
+</body>
+</html>

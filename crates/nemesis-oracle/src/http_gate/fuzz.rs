@@ -13,8 +13,9 @@
 
 use super::*;
 use crate::http_stateful::{
-    classify_http_stateful_outcome, evaluate_http_stateful_history, generate_http_stateful_plan,
-    insert_header_ci, set_default_header_ci, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
+    classify_http_stateful_outcome_for_driver, evaluate_http_stateful_history,
+    generate_http_stateful_plan, insert_header_ci, set_default_header_ci, HttpStatefulFuzzSpec,
+    PlannedHttpFuzzOp,
 };
 use crate::linearizability::{HistoryOp, KvOp, KvOutput, OpOutcome};
 use std::collections::VecDeque;
@@ -286,6 +287,7 @@ pub(super) async fn run_http_fuzz_gate(
                     let cmux = Arc::clone(cli_mux);
                     let burl = base_url.clone();
                     let bheaders = base_headers.clone();
+                    let drv = fuzz.driver.clone();
                     set.spawn(async move {
                         loop {
                             let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
@@ -327,7 +329,8 @@ pub(super) async fn run_http_fuzz_gate(
                                         serde_json::from_str::<GuestHttpResp>(&o.result_json)
                                     {
                                         if let Some(att) = resp.attempts.into_iter().next() {
-                                            classify_http_stateful_outcome(
+                                            classify_http_stateful_outcome_for_driver(
+                                                &drv,
                                                 &op.kv_op,
                                                 att.status,
                                                 &att.body,
@@ -485,7 +488,8 @@ pub(super) async fn run_http_fuzz_gate(
                 let ret = start.elapsed().as_nanos() as u64;
                 let seq_end = srv_nbd.with_store(|st| st.trace_seq());
                 let outcome = if let Some(att) = resp.and_then(|r| r.attempts.into_iter().next()) {
-                    classify_http_stateful_outcome(
+                    classify_http_stateful_outcome_for_driver(
+                        &fuzz.driver,
                         &op.kv_op,
                         att.status,
                         &att.body,
@@ -1082,7 +1086,8 @@ pub(crate) async fn evaluate_fuzz_recovery_candidate(
                 .max(inv.saturating_add(1));
             let kv_op = KvOp::Read { key };
             let outcome = if let Some(att) = resp.and_then(|r| r.attempts.into_iter().next()) {
-                classify_http_stateful_outcome(
+                classify_http_stateful_outcome_for_driver(
+                    &fuzz.driver,
                     &kv_op,
                     att.status,
                     &att.body,

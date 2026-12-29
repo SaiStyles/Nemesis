@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
-use nemesis_oci::{import_oci_tar_file, load_cached_oci_image, load_oci_tag, ImportedOciImage};
+use nemesis_oci::{
+    import_oci_tar_file, load_cached_oci_image, load_oci_tag, pull_oci_image, ImportedOciImage,
+};
 use nemesis_oracle::{
     compute_file_sha256, resolve_confined_rel_path, ByoWorkloadSpec, ClusterByoScheduledFault,
     FsType, HttpEndpointsSpec, HttpFaultsSpec, HttpSidecarSpec, HttpStatefulFuzzSpec,
@@ -1268,7 +1270,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     compute_file_sha256(path)
 }
 
-/// Resolve an OCI image specifier (`sha256:<hex>`, `oci:<tag>`, `.oci.json`, or a `.tar` archive path)
+/// Resolve an OCI image specifier (`docker://<ref>`, `sha256:<hex>`, `oci:<tag>`, `.oci.json`, or a `.tar` archive path)
 /// into a cached `.erofs` image + parsed OCI runtime metadata.
 pub fn resolve_oci_spec(
     cache_dir: &Path,
@@ -1278,6 +1280,9 @@ pub fn resolve_oci_spec(
     let trimmed = image_spec.trim();
     if trimmed.is_empty() {
         bail!("empty OCI image specifier");
+    }
+    if trimmed.starts_with("docker://") {
+        return pull_oci_image(cache_dir, trimmed);
     }
     if let Some(hex) = trimmed.strip_prefix("sha256:") {
         return load_cached_oci_image(cache_dir, hex);
@@ -1878,6 +1883,21 @@ pub fn expand_env_placeholders(
     map: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
     expand_env_placeholders_with(map, |k| std::env::var(k).ok())
+}
+
+/// Same as [`expand_env_placeholders`], checking CLI `--env KEY=VAL` overrides before process env.
+pub fn expand_env_placeholders_with_overrides(
+    map: &BTreeMap<String, String>,
+    overrides: &[(String, String)],
+) -> Result<BTreeMap<String, String>> {
+    expand_env_placeholders_with(map, |k| {
+        overrides
+            .iter()
+            .rev()
+            .find(|(ok, _)| ok == k)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(k).ok())
+    })
 }
 
 fn expand_env_placeholders_with<F>(

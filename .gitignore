@@ -1,6 +1,8 @@
 /target
 targets/*/target
 examples/**/target
+examples/cluster-3node-kv/kv_buggy
+examples/cluster-3node-kv/kv_fixed
 /.nemesis-cache
 /*.sock
 /*.img

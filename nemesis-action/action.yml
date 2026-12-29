@@ -50,7 +50,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.6.0', or 'source' to build locally)"
+    description: "Release tag to download prebuilt static binary + guest-core ('auto', 'latest', 'v0.7.1', or 'source' to build locally)"
     required: false
     default: "auto"
   release-repo:
@@ -324,6 +324,30 @@ runs:
         "$RESOLVED_BIN" "${CMD_ARGS[@]}"
         RC=$?
         set -e
+
+        if [ "$RC" -eq 2 ] && [ ! -f "$INPUT_OUT_DIR/diff.json" ]; then
+          DIFF_SEED=""
+          if [ -f "$INPUT_OUT_DIR/bug.seed" ]; then
+            DIFF_SEED="$INPUT_OUT_DIR/bug.seed"
+          elif [ -f "$INPUT_OUT_DIR/cluster.seed" ] && [ -f "$INPUT_OUT_DIR/cluster.seed.disks.json" ]; then
+            DIFF_SEED="$INPUT_OUT_DIR/cluster.seed"
+          fi
+          if [ -n "$DIFF_SEED" ]; then
+            [[ "$DIFF_SEED" != /* ]] && DIFF_SEED="./$DIFF_SEED"
+            DIFF_ACCEL="$INPUT_ACCEL"
+            if [ "$DIFF_ACCEL" = "auto" ]; then
+              DIFF_ACCEL="seed"
+            fi
+            DIFF_ARGS=(--cache-dir "$INPUT_CACHE_DIR" diff --accel "$DIFF_ACCEL" --out-dir "$INPUT_OUT_DIR" --report-out "$INPUT_OUT_DIR/report.html")
+            if [ -n "$INPUT_CONFIG" ] && [ -f "$INPUT_CONFIG" ]; then
+              DIFF_ARGS+=(--config "$INPUT_CONFIG")
+            fi
+            DIFF_ARGS+=(-- "$DIFF_SEED")
+            if ! DIFF_ERR="$("$RESOLVED_BIN" "${DIFF_ARGS[@]}" 2>&1 >/dev/null)"; then
+              echo "::warning::nemesis diff skipped: ${DIFF_ERR%%$'\n'*}"
+            fi
+          fi
+        fi
 
         EOF_DELIM="NEMESIS_EOF_$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$(date +%s%N)")"
         if [ -f "$INPUT_OUT_DIR/report.html" ]; then

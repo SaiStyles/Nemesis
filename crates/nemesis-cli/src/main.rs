@@ -14,12 +14,13 @@ use nemesis_oracle::{
     preset_cluster_byo_schedule, preset_cluster_schedule, read_file_capped,
     replay_cluster_byo_seed, replay_cluster_seed, replay_http_service_seed,
     replay_http_service_seed_with_sidecars, replay_seed, replay_seed_with_overrides,
-    resolve_confined_rel_path, run_barrier_sweep, run_campaign, run_cluster_byo_gate,
-    run_cluster_trial, run_guided_search, run_http_service_gate, run_seed_diff, run_trial,
-    shrink_crash, verify_fix_bug_seed, verify_fix_cluster_byo_seed, verify_fix_cluster_seed,
-    verify_fix_http_service_seed, write_check_md_atomic, write_diff_json_atomic,
-    write_verdict_json_atomic, ArtifactPaths, BugSeed, CampaignConfig, ClusterByoConfig,
-    ClusterByoFaultSchedule, ClusterByoSeed, ClusterFaultSchedule, ClusterNodeSpec,
+    resolve_confined_rel_path, run_barrier_sweep, run_campaign, run_cluster_byo_gate_with_redactor,
+    run_cluster_hunt, run_cluster_trial, run_guided_search, run_http_service_gate, run_seed_diff,
+    run_trial, shrink_crash, verify_fix_bug_seed, verify_fix_cluster_byo_seed,
+    verify_fix_cluster_seed, verify_fix_http_service_seed, write_check_md_atomic,
+    write_diff_json_atomic, write_verdict_json_atomic, ArtifactPaths, BugSeed, CampaignConfig,
+    ClusterByoConfig, ClusterByoFaultSchedule, ClusterByoSeed, ClusterFaultSchedule,
+    ClusterHuntConfig, ClusterNodeSpec,
     ClusterReplayMode, ClusterSeed, ClusterTargetSpec, ClusterTopologySpec, ClusterTrialConfig,
     ClusterWorkloadSpec, CoverageProof, CoverageRequirements, CrashSpec, DiffOptions, FsType,
     GuidedSearchConfig, HistoryOp, HttpGateConfig, HttpGateReport, HttpLedgerWorkloadSpec,
@@ -40,7 +41,7 @@ use std::sync::Arc;
     name = "nemesis",
     version,
     about = "Local-first, open-source chaos & crash-consistency engine in real Linux microVMs",
-    after_help = "Advanced & plumbing commands (all supported; run `nemesis <cmd> --help`):\n  cluster      Multi-node distributed chaos trial with Porcupine linearizability\n  doctor       Check host QEMU, /dev/kvm, guest assets, and binary compatibility\n  scan         Statically inspect a repo's persistence surface (`--json`)\n  run          Single low-level crash-consistency trial\n  campaign     Multi-seed randomized crash campaign\n  sweep        Exhaustive NBD-barrier CoW branching sweep\n  search       UCB1 guided NBD fault optimizer\n  inspect      Inspect any bug.seed, http_service_seed, or cluster.seed (+ `--trace`)\n  pack         Pack a Linux binary/adapter directory into an ext4 tools.img\n  oci-import   Rootlessly convert an OCI tarball into a cached EROFS image\n  skill        Print bundled coding-agent playbooks (`SKILL.md`)\n  net-smoke    3-node userspace L2 switch smoke test\n\nQuickstart:\n  nemesis demo         5-second crash-loss catch, <1s replay, fix proof & HTML report\n  nemesis doctor       Verify QEMU, /dev/kvm, and pinned guest assets"
+    after_help = "Advanced & plumbing commands (all supported; run `nemesis <cmd> --help`):\n  cluster      Multi-node distributed chaos trial with Porcupine linearizability\n  doctor       Check host QEMU, /dev/kvm, guest assets, and binary compatibility\n  scan         Statically inspect a repo's persistence surface (`--json`)\n  run          Single low-level crash-consistency trial\n  campaign     Multi-seed randomized crash campaign\n  sweep        Exhaustive NBD-barrier CoW branching sweep\n  search       UCB1 guided NBD fault optimizer\n  inspect      Inspect any bug.seed, http_service_seed, or cluster.seed (+ `--trace`)\n  pack         Pack a Linux binary/adapter directory into an ext4 tools.img\n  skill        Print bundled coding-agent playbooks (`SKILL.md`)\n  net-smoke    3-node userspace L2 switch smoke test\n\nQuickstart:\n  nemesis demo         5-second crash-loss catch, <1s replay, fix proof & HTML report\n  nemesis doctor       Verify QEMU, /dev/kvm, and pinned guest assets"
 )]
 struct Cli {
     /// Path to .nemesis-cache containing guest/vmlinuz-virt, initramfs.cpio, base-ext4-32m.img (defaults to $NEMESIS_CACHE_DIR or .nemesis-cache)
@@ -75,6 +76,7 @@ enum PolicyArg {
     KeepAll,
     Reorder,
     Torn,
+    #[value(alias = "torn-4k")]
     Torn4k,
     Prefix,
 }
@@ -379,6 +381,383 @@ fn build_http_service_redactor(svc: &HttpServiceSpec) -> Redactor {
     r
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_cluster_byo_from_toml(
+    assets: &GuestAssets,
+    cache_dir: &Path,
+    cfg_dir: &Path,
+    work_out: &Path,
+    cl_toml: pack::TomlCluster,
+    workload: pack::TomlWorkload,
+    properties: nemesis_oracle::PropertyConfig,
+    strict_properties: bool,
+    canonical_config_sha256: String,
+    accel: VmAccel,
+    fs_override: Option<FsType>,
+    vcpus_override: Option<u8>,
+    env_overrides_raw: &[String],
+    parsed_env_overrides: &[(String, String)],
+    allow_empty_schedule_for_hunt: bool,
+) -> Result<(ClusterByoConfig, Arc<BaseDisk>, Redactor)> {
+    pack::validate_target_name(&cl_toml.name)?;
+    if workload.webhook.is_some() {
+        bail!("[cluster] does not support [workload.webhook]; use [workload.byo] or [workload.fuzz]");
+    }
+    let (mut byo_spec, mut fuzz_spec) = match (workload.byo, workload.fuzz) {
+        (Some(b), None) => (Some(b), None),
+        (None, Some(f)) => {
+            f.validate()?;
+            (None, Some(f))
+        }
+        (Some(_), Some(_)) => {
+            bail!("[cluster] cannot combine [workload.byo] and [workload.fuzz] — choose one")
+        }
+        (None, None) => {
+            bail!("[cluster] requires either [workload.byo] or [workload.fuzz]")
+        }
+    };
+    if cl_toml.preset.is_some() && !cl_toml.faults.is_empty() {
+        bail!("[cluster] cannot set both `preset` and `[[cluster.faults]]`");
+    }
+    let expanded_nodes = pack::expand_toml_cluster_nodes(&cl_toml)?;
+    let server_ids: Vec<u8> = expanded_nodes.iter().map(|n| n.id).collect();
+    let server_id_set: BTreeSet<u8> = server_ids.iter().copied().collect();
+    let client_node = match cl_toml.client_node {
+        Some(cid) => {
+            anyhow::ensure!(
+                (1..=254).contains(&cid) && !server_id_set.contains(&cid),
+                "[cluster].client_node {cid} must be in 1..=254 and distinct from server node IDs {server_ids:?}"
+            );
+            cid
+        }
+        None => (10u8..=254)
+            .chain(1u8..10)
+            .find(|id| !server_id_set.contains(id))
+            .ok_or_else(|| anyhow::anyhow!("no free client_node id available"))?,
+    };
+
+    fs::create_dir_all(work_out)?;
+    let mut bin_pack_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut resolved_nodes: Vec<ClusterNodeSpec> = Vec::with_capacity(expanded_nodes.len());
+    let mut needs_large_disk = false;
+
+    for en in &expanded_nodes {
+        let eff_vcpus = vcpus_override.or(en.vcpus).unwrap_or(1);
+        anyhow::ensure!(
+            (1..=4).contains(&eff_vcpus),
+            "[[cluster.nodes]] ({}) vcpus must be in 1..=4",
+            en.name
+        );
+        if fuzz_spec.is_some() && !en.port.is_some_and(|p| p > 0) {
+            bail!(
+                "[[cluster.nodes]] ({}) must set `port` when using [workload.fuzz]",
+                en.name
+            );
+        }
+        let mut node_env =
+            pack::expand_env_placeholders_with_overrides(&en.env, parsed_env_overrides)?;
+        for (k, v) in parsed_env_overrides {
+            node_env.insert(k.clone(), v.clone());
+        }
+        let mut node_mocks = Vec::with_capacity(en.mocks.len());
+        for m in &en.mocks {
+            node_mocks.push(pack::expand_toml_mock_server(m)?);
+        }
+        let node_spec = match (&en.binary, &en.pack_dir, &en.image) {
+            (Some(bin_rel), None, None) => {
+                let bin_host = resolve_confined_rel_path(cfg_dir, bin_rel)?;
+                dx::assert_binary_microvm_compatible(&bin_host)?;
+                let cache_key = format!("bin:{}", bin_host.display());
+                let (tools_img, sha) = if let Some(cached) = bin_pack_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let out_img = work_out.join(format!("{}-{}.tools.img", cl_toml.name, en.name));
+                    let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                        cache_dir,
+                        Some(&bin_host),
+                        None,
+                        None,
+                        &out_img,
+                        en.size_mb,
+                    )?;
+                    let pair = (tp.to_string_lossy().into_owned(), sha);
+                    bin_pack_cache.insert(cache_key, pair.clone());
+                    pair
+                };
+                ClusterNodeSpec {
+                    id: en.id,
+                    name: en.name.clone(),
+                    tools_img,
+                    tools_sha256: Some(sha),
+                    erofs_img: None,
+                    erofs_sha256: None,
+                    program: "bin/app".to_string(),
+                    args: en.args.clone(),
+                    env: node_env,
+                    working_dir: String::new(),
+                    user: String::new(),
+                    data_mounts: Vec::new(),
+                    port: en.port,
+                    health: en.health.clone(),
+                    ready_cmd: en.ready_cmd.clone(),
+                    ready_timeout_ms: en.ready_timeout_ms,
+                    memory_mb: en.memory_mb.unwrap_or(256),
+                    vcpus: eff_vcpus,
+                    monotonic_offset_ms: en.monotonic_offset_ms,
+                    mocks: node_mocks,
+                }
+            }
+            (None, Some(dir_rel), None) => {
+                let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
+                let prog_str = en.program.clone().unwrap_or_else(|| "bin/app".to_string());
+                let prog_host = resolve_confined_rel_path(&pack_src, &prog_str)?;
+                if prog_host.is_file() {
+                    dx::assert_binary_microvm_compatible(&prog_host)?;
+                }
+                let cache_key = format!("pack:{}", pack_src.display());
+                let (tools_img, sha) = if let Some(cached) = bin_pack_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let out_img = work_out.join(format!("{}-{}.tools.img", cl_toml.name, en.name));
+                    let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
+                        cache_dir,
+                        None,
+                        Some(&pack_src),
+                        None,
+                        &out_img,
+                        en.size_mb,
+                    )?;
+                    let pair = (tp.to_string_lossy().into_owned(), sha);
+                    bin_pack_cache.insert(cache_key, pair.clone());
+                    pair
+                };
+                ClusterNodeSpec {
+                    id: en.id,
+                    name: en.name.clone(),
+                    tools_img,
+                    tools_sha256: Some(sha),
+                    erofs_img: None,
+                    erofs_sha256: None,
+                    program: prog_str,
+                    args: en.args.clone(),
+                    env: node_env,
+                    working_dir: String::new(),
+                    user: String::new(),
+                    data_mounts: Vec::new(),
+                    port: en.port,
+                    health: en.health.clone(),
+                    ready_cmd: en.ready_cmd.clone(),
+                    ready_timeout_ms: en.ready_timeout_ms,
+                    memory_mb: en.memory_mb.unwrap_or(256),
+                    vcpus: eff_vcpus,
+                    monotonic_offset_ms: en.monotonic_offset_ms,
+                    mocks: node_mocks,
+                }
+            }
+            (None, None, Some(img_spec)) => {
+                let imported = pack::resolve_oci_spec(cache_dir, Some(cfg_dir), img_spec)
+                    .with_context(|| {
+                        format!("failed resolving OCI image for cluster node {:?}", en.name)
+                    })?;
+                let merged = pack::merge_oci_container_config_opts(
+                    &imported,
+                    en.program.as_deref(),
+                    &en.args,
+                    &node_env,
+                    en.working_dir.as_deref(),
+                    en.user.as_deref(),
+                    &en.data_mounts,
+                    false,
+                )?;
+                if pack::is_db_container_merged(&en.name, Some(img_spec), &merged) {
+                    needs_large_disk = true;
+                }
+                ClusterNodeSpec {
+                    id: en.id,
+                    name: en.name.clone(),
+                    tools_img: String::new(),
+                    tools_sha256: None,
+                    erofs_img: Some(merged.erofs_img),
+                    erofs_sha256: Some(merged.erofs_sha256),
+                    program: merged.program,
+                    args: merged.args,
+                    env: merged.env,
+                    working_dir: merged.working_dir,
+                    user: merged.user,
+                    data_mounts: merged.data_mounts,
+                    port: en.port,
+                    health: en.health.clone(),
+                    ready_cmd: en.ready_cmd.clone(),
+                    ready_timeout_ms: en.ready_timeout_ms,
+                    memory_mb: en.memory_mb.unwrap_or(512),
+                    vcpus: eff_vcpus,
+                    monotonic_offset_ms: en.monotonic_offset_ms,
+                    mocks: node_mocks,
+                }
+            }
+            _ => bail!(
+                "[[cluster.nodes]] ({}) must set exactly one of `binary`, `pack_dir`, or `image`",
+                en.name
+            ),
+        };
+        resolved_nodes.push(node_spec);
+    }
+
+    let (client_tools_img, client_tools_sha256, byo_scripts_sha256) = if let Some(rel_sdir) =
+        byo_spec.as_ref().and_then(|b| b.scripts_dir.as_deref())
+    {
+        let sdir = resolve_confined_rel_path(cfg_dir, rel_sdir)?;
+        let out_img = work_out.join(format!("{}-client-scripts.tools.img", cl_toml.name));
+        let (tp, tsha, ssha, _) =
+            pack::build_service_and_scripts_pack(cache_dir, None, None, Some(&sdir), &out_img, None)?;
+        (Some(tp.to_string_lossy().into_owned()), Some(tsha), ssha)
+    } else {
+        (None, None, None)
+    };
+
+    let (client_erofs_img, client_erofs_sha256, client_wd, client_user) =
+        if let Some(cimg) = cl_toml.client_image.as_deref() {
+            let imported = pack::resolve_oci_spec(cache_dir, Some(cfg_dir), cimg)
+                .with_context(|| format!("failed resolving [cluster].client_image {cimg:?}"))?;
+            (
+                Some(imported.erofs_path.to_string_lossy().into_owned()),
+                Some(imported.erofs_sha256),
+                cl_toml
+                    .client_working_dir
+                    .clone()
+                    .unwrap_or(imported.meta.working_dir),
+                cl_toml.client_user.clone().unwrap_or(imported.meta.user),
+            )
+        } else {
+            (
+                None,
+                None,
+                cl_toml.client_working_dir.clone().unwrap_or_default(),
+                cl_toml.client_user.clone().unwrap_or_default(),
+            )
+        };
+
+    if let Some(b) = byo_spec.as_mut() {
+        b.env = pack::expand_env_placeholders_with_overrides(&b.env, parsed_env_overrides)?;
+        for (k, v) in parsed_env_overrides {
+            b.env.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(f) = fuzz_spec.as_mut() {
+        f.headers =
+            pack::expand_env_placeholders_with_overrides(&f.headers, parsed_env_overrides)?;
+    }
+
+    let net_seed = cl_toml.net_seed.unwrap_or(42);
+    let fault_schedule = if allow_empty_schedule_for_hunt {
+        ClusterByoFaultSchedule {
+            net_seed,
+            faults: Vec::new(),
+        }
+    } else if let Some(preset_name) = cl_toml.preset.as_deref() {
+        preset_cluster_byo_schedule(preset_name, net_seed, &server_ids)?
+    } else {
+        ClusterByoFaultSchedule {
+            net_seed,
+            faults: cl_toml.faults,
+        }
+    };
+
+    let cl_fs = fs_override.unwrap_or(cl_toml.fs);
+    if cl_fs == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
+    let data_disk_img_path: Option<String> = match cl_toml.data_disk_size.as_deref() {
+        Some("256m") | Some("256M") => {
+            if cl_fs == FsType::Xfs {
+                bail!(
+                    "data_disk_size=\"256m\" selects base-ext4-256m.img and cannot be combined with fs=\"xfs\"; omit data_disk_size or supply a custom XFS image path"
+                );
+            }
+            let p = assets.base_ext4_256m().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "data_disk_size=\"256m\" requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
+                )
+            })?;
+            Some(p.to_string_lossy().into_owned())
+        }
+        Some("32m") | Some("32M") | None => {
+            if cl_fs == FsType::Ext4 && needs_large_disk {
+                assets
+                    .base_ext4_256m()
+                    .map(|p| p.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        }
+        Some(custom_path) => {
+            let p = resolve_confined_rel_path(cfg_dir, custom_path)?;
+            Some(p.to_string_lossy().into_owned())
+        }
+    };
+
+    let cl_base_disk = if cl_fs == FsType::Xfs {
+        Arc::new(load_base_disk_for_fs(assets, FsType::Xfs)?)
+    } else {
+        Arc::new(BaseDisk::from_file(&assets.base_ext4)?)
+    };
+
+    let cl_cfg = ClusterByoConfig {
+        name: cl_toml.name,
+        nodes: resolved_nodes,
+        client_node,
+        client_memory_mb: cl_toml
+            .client_memory_mb
+            .unwrap_or(if client_erofs_img.is_some() { 384 } else { 192 }),
+        client_tools_img,
+        client_tools_sha256,
+        client_erofs_img,
+        client_erofs_sha256,
+        client_working_dir: client_wd,
+        client_user,
+        settle_ms: cl_toml.settle_ms.unwrap_or(2_000),
+        data_disk_img: data_disk_img_path,
+        byo: byo_spec,
+        fuzz: fuzz_spec,
+        byo_scripts_sha256,
+        fault_schedule,
+        properties,
+        strict_properties,
+        accel,
+        fs_type: cl_fs,
+        config_sha256: Some(canonical_config_sha256),
+        out_dir: Some(work_out.to_path_buf()),
+        min_committed_ops_override: None,
+    };
+
+    let mut cl_redactor = Redactor::new();
+    cl_redactor.ingest_raw_cli_env(env_overrides_raw);
+    for n in &cl_cfg.nodes {
+        cl_redactor.ingest_kv_map(&n.env);
+        cl_redactor.ingest_args(&n.args);
+        if let Some(rc) = &n.ready_cmd {
+            cl_redactor.ingest_args(rc);
+        }
+        for m in &n.mocks {
+            for r in &m.rules {
+                cl_redactor.ingest_kv_map(&r.headers);
+                cl_redactor.ingest_kv_map(&r.response_headers);
+                cl_redactor.ingest_kv_map(&r.json_match);
+            }
+        }
+    }
+    if let Some(b) = &cl_cfg.byo {
+        cl_redactor.ingest_kv_map(&b.env);
+        cl_redactor.ingest_args(&b.workload_cmd);
+        cl_redactor.ingest_args(&b.verify_cmd);
+    }
+    if let Some(f) = &cl_cfg.fuzz {
+        cl_redactor.ingest_kv_map(&f.headers);
+    }
+
+    Ok((cl_cfg, cl_base_disk, cl_redactor))
+}
+
 fn print_scrubbed_json<T: serde::Serialize>(val: &T, redactor: &Redactor) -> Result<()> {
     let mut v = serde_json::to_value(val)?;
     redactor.scrub_json_value(&mut v);
@@ -492,7 +871,7 @@ enum Commands {
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
         tear_prob: u8,
 
-        /// Tear pattern when `--policy torn-4k` is selected
+        /// Tear pattern when `--policy torn4k` is selected
         #[arg(long, value_enum, default_value = "random")]
         tear4k_pattern: Tear4kPatternArg,
 
@@ -870,9 +1249,9 @@ enum Commands {
         #[arg(long)]
         binary: Option<PathBuf>,
 
-        /// Verify-fix mode (HTTP OCI container seeds): replace the recorded container tarball with a patched tarball (`exit 0` = fix verified, `exit 2` = bug still reproduces)
+        /// Verify-fix mode (HTTP OCI container seeds): replace the recorded container with a tarball, `oci:<tag>`, or `docker://<ref>`
         #[arg(long)]
-        image: Option<PathBuf>,
+        image: Option<String>,
 
         /// Inject or override runtime environment variables (`KEY=VAL`) during `http_service_seed` replay (for redacted secrets or patched config)
         #[arg(long = "env", value_name = "KEY=VAL")]
@@ -891,13 +1270,13 @@ enum Commands {
     VerifyFix {
         seed_file: PathBuf,
 
-        /// Candidate patched static/musl Linux binary (for HTTP binary seeds)
+        /// Candidate patched static/musl Linux binary (for HTTP or cluster BYO binary seeds)
         #[arg(long)]
         binary: Option<PathBuf>,
 
-        /// Candidate patched OCI container tarball or `oci:<tag>` (for HTTP OCI seeds)
+        /// Candidate patched OCI container tarball, `oci:<tag>`, or `docker://<ref>` (for HTTP or cluster OCI seeds)
         #[arg(long)]
-        image: Option<PathBuf>,
+        image: Option<String>,
 
         /// Candidate patched multi-file directory packed into `/mnt/tools/`
         #[arg(long)]
@@ -978,11 +1357,15 @@ enum Commands {
         size_mb: Option<u64>,
     },
 
-    /// Rootlessly convert a `docker save` or `oci-archive` tarball (file or stdin) into a deterministic cached EROFS image
-    #[command(hide = true)]
+    /// Rootlessly pull (`--pull <ref>`) or convert a `docker save` / `oci-archive` tarball into a deterministic cached EROFS image
+    #[command(display_order = 9)]
     OciImport {
         /// Path to `.tar` OCI/Docker archive; omit or pass `-` to stream directly from stdin (`docker save app | nemesis oci-import`)
         input: Option<PathBuf>,
+
+        /// Rootlessly pull a public `linux/amd64` OCI image via `curl` with zero Docker daemon (e.g. `alpine:3.20`, `postgres:16-alpine`, `ghcr.io/org/app:v1`)
+        #[arg(long, value_name = "IMAGE_REF")]
+        pull: Option<String>,
 
         /// Save a lightweight tag pointer in `.nemesis-cache/oci/tags/<name>.json` (usable via `image = "oci:<name>"` in nemesis.toml)
         #[arg(long)]
@@ -1157,10 +1540,10 @@ enum Commands {
         json: bool,
     },
 
-    /// Adaptive CoW multiverse chaos hunt from a warm VM snapshot (emits replayable `bug.seed` + interactive HTML DAG)
+    /// Adaptive multiverse chaos hunt: single-node CoW VM forks (`[service]`) or cold-boot multi-node cluster UCB1 (`[cluster]`)
     #[command(display_order = 4)]
     Hunt {
-        /// Optional `nemesis.toml` configuration (loads `[properties]`, `[multiverse]`, target name, and fs)
+        /// Optional `nemesis.toml` configuration (`[service]` or `[cluster]`, plus `[properties]`, `[multiverse]`, and fs)
         #[arg(long)]
         config: Option<PathBuf>,
 
@@ -1168,11 +1551,11 @@ enum Commands {
         #[arg(long, default_value = "kv-full-fsync")]
         target: String,
 
-        /// Number of Depth-1 CoW multiverse chaos branches to fan out from the Golden Snapshot (default: 9, or `[multiverse].max_branches`)
+        /// Number of chaos branches to explore (default: 9 for single-node, 8 for `[cluster]`, or `[multiverse].max_branches`)
         #[arg(long)]
         branches: Option<usize>,
 
-        /// Maximum parallel CoW fork microVMs (`1..=8`; default: 4, or `[multiverse].jobs`)
+        /// Maximum parallel branches (`1..=8`; default: 4 single-node, 1 `[cluster]`, or `[multiverse].jobs`)
         #[arg(long)]
         jobs: Option<usize>,
 
@@ -1190,6 +1573,10 @@ enum Commands {
         /// Filesystem override (`ext4` or `xfs`; defaults to `[service].fs` in nemesis.toml or `ext4`)
         #[arg(long, value_enum)]
         fs: Option<FsArg>,
+
+        /// Override or inject secret environment variables (`KEY=VAL`, repeatable; resolves `${ENV}` placeholders)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
 
         /// Treat unmet `sometimes` / `reachable` properties as hard `Fail` (exit 2)
         #[arg(long)]
@@ -1216,6 +1603,10 @@ enum Commands {
         /// QEMU acceleration override (`auto`, `kvm`, `tcg`, `tcg-fast`, `seed`)
         #[arg(long, value_enum, default_value = "auto")]
         accel: ReplayAccelArg,
+
+        /// Optional `nemesis.toml` config path so secret env/headers/args are ingested into the redactor even when `bug.seed` was pre-redacted
+        #[arg(long)]
+        config: Option<PathBuf>,
 
         /// Skip clean baseline run and inspect only the crashed disk against empty base disk
         #[arg(long)]
@@ -1296,8 +1687,9 @@ enum Commands {
         #[arg(long)]
         binary: Option<PathBuf>,
 
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
+        /// Service HTTP port (defaults to Dockerfile `EXPOSE` port or `8080`)
+        #[arg(long)]
+        port: Option<u16>,
 
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -2188,12 +2580,24 @@ fn inspect_seed_to_writer(
                 seed.fs_type
             )?;
             writeln!(w, "Nodes ({}):       {}", seed.nodes.len(), node_summary.join(", "))?;
-            writeln!(
-                w,
-                "BYO Workload:     workload={} verify={}",
-                scrub_dbg(format!("{:?}", seed.byo.workload_cmd)),
-                scrub_dbg(format!("{:?}", seed.byo.verify_cmd))
-            )?;
+            if let Some(byo) = &seed.byo {
+                writeln!(
+                    w,
+                    "BYO Workload:     workload={} verify={}",
+                    scrub_dbg(format!("{:?}", byo.workload_cmd)),
+                    scrub_dbg(format!("{:?}", byo.verify_cmd))
+                )?;
+            } else if let Some(fuzz) = &seed.fuzz {
+                writeln!(
+                    w,
+                    "Fuzz Workload:    driver={} ops={} concurrency={} key_space={} history_ops={}",
+                    redactor.scrub_untrusted_output(&fuzz.driver),
+                    fuzz.ops,
+                    fuzz.concurrency,
+                    fuzz.key_space,
+                    seed.fuzz_history.len()
+                )?;
+            }
             writeln!(
                 w,
                 "Fault Schedule:   net_seed={} faults={}",
@@ -2207,9 +2611,11 @@ fn inspect_seed_to_writer(
             )?;
             writeln!(
                 w,
-                "Summary:          receipts={} ambiguous={} markers={} faults_executed={} wall={}ms",
+                "Summary:          receipts={} ambiguous={} fuzz_ops={}/{} markers={} faults_executed={} wall={}ms",
                 seed.summary.receipts_captured,
                 seed.summary.ambiguous_captured,
+                seed.summary.fuzz_ops_committed,
+                seed.summary.fuzz_ops_executed,
                 seed.summary.markers_seen,
                 seed.summary.faults_executed,
                 seed.summary.total_wall_ms
@@ -2273,6 +2679,47 @@ fn inspect_seed_to_writer(
                             redactor.scrub_untrusted_output(&a.id),
                             a.trace_before,
                             a.trace_seq
+                        )?;
+                    }
+                }
+                if !seed.fuzz_history.is_empty() {
+                    let witness_set: BTreeSet<u64> = seed
+                        .expected_failure
+                        .witness_op_ids
+                        .iter()
+                        .copied()
+                        .collect();
+                    let shown = seed.fuzz_history.len().min(200);
+                    writeln!(
+                        w,
+                        "  Recorded Fuzz History ({} ops; showing {}):",
+                        seed.fuzz_history.len(),
+                        shown
+                    )?;
+                    for h in seed.fuzz_history.iter().take(shown) {
+                        let tag = if witness_set.contains(&h.op_id) {
+                            " *WITNESS*"
+                        } else {
+                            ""
+                        };
+                        writeln!(
+                            w,
+                            "    [OP #{:<4}] c={} n={} [{:>10}..={:>10}] {} => {}{}",
+                            h.op_id,
+                            h.client_id,
+                            h.target_node,
+                            h.invoke_ns,
+                            h.return_ns,
+                            scrub_dbg(format!("{:?}", h.op)),
+                            scrub_dbg(format!("{:?}", h.outcome)),
+                            tag
+                        )?;
+                    }
+                    if seed.fuzz_history.len() > shown {
+                        writeln!(
+                            w,
+                            "    ... ({} additional ops omitted)",
+                            seed.fuzz_history.len() - shown
                         )?;
                     }
                 }
@@ -3906,15 +4353,57 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 if exact_disk {
                     bail!("--check-history is an offline zero-VM check and cannot be combined with --exact-disk");
                 }
-                // Accept either a raw `cluster-history.jsonl` OR a `cluster.seed` (auto-resolving confined `recorded_history_file`).
+                // Accept a raw `cluster-history.jsonl`, a `cluster_seed` (auto-resolving confined
+                // `recorded_history_file`), OR a `cluster_byo_seed` with recorded `fuzz_history`!
                 let seed_dir = seed_file
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
-                let history_path = match fs::read_to_string(&seed_file)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                {
+                let raw_history_file = read_file_capped(&seed_file, 16 * 1024 * 1024)?;
+                let parsed_json_opt = serde_json::from_str::<serde_json::Value>(&raw_history_file).ok();
+                let mut check_redactor = default_redactor.clone();
+                let (verdict, extra_viols, history_label) = match parsed_json_opt {
+                    Some(v)
+                        if v.get("kind").and_then(|k| k.as_str()) == Some("cluster_byo_seed") =>
+                    {
+                        check_redactor =
+                            nemesis_oracle::build_seed_redactor_from_value(&v, &default_redactor);
+                        let cb_seed: ClusterByoSeed = serde_json::from_value(v)?;
+                        if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION)
+                            .contains(&cb_seed.schema_version)
+                        {
+                            bail!(
+                                "unsupported cluster_byo_seed schema_version {} (supported {}..={})",
+                                cb_seed.schema_version,
+                                MIN_SUPPORTED_SCHEMA_VERSION,
+                                SCHEMA_VERSION
+                            );
+                        }
+                        cb_seed.verify_workload_integrity()?;
+                        if cb_seed.fuzz_history.is_empty() {
+                            bail!(
+                                "cluster_byo_seed {} has no recorded `fuzz_history`; run live `nemesis replay {}` instead",
+                                seed_file.display(),
+                                seed_file.display()
+                            );
+                        }
+                        if cb_seed.fuzz_history.len() > 100_000 {
+                            bail!(
+                                "cluster_byo_seed {} fuzz_history has {} ops (exceeds 100,000 cap)",
+                                seed_file.display(),
+                                cb_seed.fuzz_history.len()
+                            );
+                        }
+                        let (lin_v, eval_viols, _budget) =
+                            nemesis_oracle::evaluate_http_stateful_history(&cb_seed.fuzz_history);
+                        let non_lin_viols: Vec<nemesis_oracle::Violation> = eval_viols
+                            .into_iter()
+                            .filter(|vv| {
+                                vv.kind != nemesis_oracle::ViolationKind::LinearizabilityViolation
+                            })
+                            .collect();
+                        (lin_v, non_lin_viols, seed_file.display().to_string())
+                    }
                     Some(v)
                         if v.get("kind").and_then(|k| k.as_str()) == Some("cluster_seed") =>
                     {
@@ -3927,35 +4416,53 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                     seed_file.display()
                                 )
                             })?;
-                        resolve_confined_rel_path(seed_dir, rel)?
+                        let history_path = resolve_confined_rel_path(seed_dir, rel)?;
+                        (
+                            check_cluster_history_file(&history_path)?,
+                            Vec::new(),
+                            history_path.display().to_string(),
+                        )
                     }
                     Some(v) if v.is_object() && v.get("schema_version").is_some() => {
                         bail!(
-                            "--check-history expects a cluster_seed or cluster-history.jsonl, not a single-node/HTTP seed ({})",
+                            "--check-history expects a cluster_seed, cluster_byo_seed (with fuzz_history), or cluster-history.jsonl, not a single-node/HTTP seed ({})",
                             seed_file.display()
                         );
                     }
-                    _ => seed_file.clone(),
+                    _ => (
+                        check_cluster_history_file(&seed_file)?,
+                        Vec::new(),
+                        seed_file.display().to_string(),
+                    ),
                 };
-                let verdict = check_cluster_history_file(&history_path)?;
                 if check_out.is_some() {
-                    let (viols, explicit_inc) = match &verdict {
+                    let (mut viols, explicit_inc) = match &verdict {
                         nemesis_oracle::LinearizabilityVerdict::Linearizable { .. } => {
                             (Vec::new(), None)
                         }
                         nemesis_oracle::LinearizabilityVerdict::NonLinearizable { .. } => (
                             vec![nemesis_oracle::Violation {
                                 kind: nemesis_oracle::ViolationKind::LinearizabilityViolation,
-                                message: format!("{verdict:?}"),
+                                message: check_redactor
+                                    .scrub_untrusted_output(&format!("{verdict:?}")),
                             }],
                             None,
                         ),
-                        nemesis_oracle::LinearizabilityVerdict::BudgetExceeded { .. } => {
-                            (Vec::new(), Some(format!("{verdict:?}")))
-                        }
+                        nemesis_oracle::LinearizabilityVerdict::BudgetExceeded { .. } => (
+                            Vec::new(),
+                            Some(
+                                check_redactor.scrub_untrusted_output(&format!("{verdict:?}")),
+                            ),
+                        ),
                     };
+                    for ev in &extra_viols {
+                        viols.push(nemesis_oracle::Violation {
+                            kind: ev.kind,
+                            message: check_redactor.scrub_untrusted_output(&ev.message),
+                        });
+                    }
                     let (tv, _) = TrialVerdict::finalize(
-                        history_path.display().to_string(),
+                        history_label,
                         VmAccel::TcgIcount,
                         FsType::Ext4,
                         0,
@@ -3967,12 +4474,33 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         ArtifactPaths::default(),
                         None,
                     );
-                    emit_check_md_if_requested(check_out.as_deref(), &tv, &default_redactor)?;
+                    emit_check_md_if_requested(check_out.as_deref(), &tv, &check_redactor)?;
                 }
                 if json {
-                    print_scrubbed_json(&verdict, &default_redactor)?;
+                    if extra_viols.is_empty() {
+                        print_scrubbed_json(&verdict, &check_redactor)?;
+                    } else {
+                        let out = serde_json::json!({
+                            "linearizability": &verdict,
+                            "value_integrity_violations": &extra_viols,
+                        });
+                        print_scrubbed_json(&out, &check_redactor)?;
+                    }
                 } else {
-                    println!("[HISTORY CHECK] {verdict:?}");
+                    println!(
+                        "[HISTORY CHECK] {}",
+                        check_redactor.scrub_untrusted_output(&format!("{verdict:?}"))
+                    );
+                    for ev in &extra_viols {
+                        println!(
+                            "  VIOLATION [{:?}]: {}",
+                            ev.kind,
+                            check_redactor.scrub_untrusted_output(&ev.message)
+                        );
+                    }
+                }
+                if !extra_viols.is_empty() {
+                    return Ok(ExitCode::from(2));
                 }
                 return Ok(match verdict {
                     nemesis_oracle::LinearizabilityVerdict::Linearizable { .. } => {
@@ -3997,6 +4525,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
 
             if kind_tag.as_deref() == Some("cluster_byo_seed") {
+                if binary.is_some() || image.is_some() || !parsed_sidecar_overrides.is_empty() {
+                    bail!(
+                        "--binary/--image/--sidecar are not supported on `nemesis replay` for cluster_byo_seed; use `nemesis verify-fix <cluster.seed> --config <nemesis.toml> [--binary ... | --image ...]` to test a patched build"
+                    );
+                }
                 let mut replay_redactor = Redactor::new();
                 replay_redactor.ingest_raw_cli_env(&env_overrides);
                 if let Ok(seed_preview) = serde_json::from_str::<ClusterByoSeed>(&raw_seed) {
@@ -4014,9 +4547,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             }
                         }
                     }
-                    replay_redactor.ingest_kv_map(&seed_preview.byo.env);
-                    replay_redactor.ingest_args(&seed_preview.byo.workload_cmd);
-                    replay_redactor.ingest_args(&seed_preview.byo.verify_cmd);
+                    if let Some(byo) = &seed_preview.byo {
+                        replay_redactor.ingest_kv_map(&byo.env);
+                        replay_redactor.ingest_args(&byo.workload_cmd);
+                        replay_redactor.ingest_args(&byo.verify_cmd);
+                    }
+                    if let Some(fuzz) = &seed_preview.fuzz {
+                        replay_redactor.ingest_kv_map(&fuzz.headers);
+                    }
                 }
                 let parsed_replay_env: BTreeMap<String, String> =
                     parse_env_overrides(&env_overrides)?.into_iter().collect();
@@ -4031,7 +4569,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     &Arc::new(base_disk),
                     &seed_file,
                     mode,
-                    accel.to_override(),
+                    accel.to_override_for_http(),
                     retries,
                     &parsed_replay_env,
                 )
@@ -4077,6 +4615,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
 
             if kind_tag.as_deref() == Some("cluster_seed") {
+                if binary.is_some() || image.is_some() || !parsed_sidecar_overrides.is_empty() {
+                    bail!(
+                        "--binary/--image/--sidecar are not supported on `nemesis replay` for cluster_seed; use `nemesis verify-fix <cluster.seed> --pack-dir ...` to test a patched build"
+                    );
+                }
                 let mode = if exact_disk {
                     ClusterReplayMode::ExactDisks
                 } else {
@@ -4087,7 +4630,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     &Arc::new(base_disk),
                     &seed_file,
                     mode,
-                    accel.to_override(),
+                    accel.to_override_for_http(),
                     retries,
                 )
                 .await?;
@@ -4161,7 +4704,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     svc.tools_sha256 = Some(sha);
                     svc.program = "bin/app".to_string();
                     Some(svc)
-                } else if let Some(img_path) = &image {
+                } else if let Some(img_spec) = &image {
                     let parsed: nemesis_oracle::HttpServiceSeed =
                         serde_json::from_str(&raw_seed).with_context(|| {
                             format!("failed to parse http_service_seed {}", seed_file.display())
@@ -4172,8 +4715,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             "--image override requires an OCI container http_service_seed (recorded seed uses tools_img, use --binary instead)"
                         );
                     }
-                    let img_spec = img_path.to_string_lossy();
-                    let imported = pack::resolve_oci_spec(&cache_dir, None, &img_spec)?;
+                    let imported = pack::resolve_oci_spec(&cache_dir, None, img_spec)?;
                     // Re-merge patched OCI image metadata (Entrypoint/Cmd/Env/WorkingDir/User/Volumes)
                     // while preserving seed-level env vars (e.g. DB_PATH/PGHOST from nemesis.toml)
                     // that are not redefined by the patched image.
@@ -4682,7 +5224,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     svc.tools_img = tools_out.to_string_lossy().into_owned();
                     svc.tools_sha256 = Some(sha);
                     Some(svc)
-                } else if let Some(img_path) = &image {
+                } else if let Some(img_spec) = &image {
                     let mut svc = parsed_seed.service.clone();
                     if svc.erofs_img.is_none() {
                         return fail_harness(
@@ -4690,49 +5232,70 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                             &verify_redactor,
                         );
                     }
-                    let img_spec = img_path.to_string_lossy();
-                    let imported = match pack::resolve_oci_spec(&cache_dir, None, &img_spec) {
+                    let imported = match pack::resolve_oci_spec(&cache_dir, None, img_spec) {
                         Ok(imp) => imp,
                         Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
                     };
-                    let mut merged_env = BTreeMap::new();
-                    for kv in &imported.meta.env {
-                        if let Some((k, v)) = kv.split_once('=') {
-                            merged_env.insert(k.to_string(), v.to_string());
+                    let matched_svc = parsed_cfg_opt
+                        .as_ref()
+                        .and_then(|(_, cfg_v)| cfg_v.service.as_ref());
+                    let merged = if let Some(cfg_svc) = matched_svc {
+                        let mut toml_env_locked = BTreeMap::new();
+                        for k in cfg_svc.env.keys() {
+                            if let Some(v) = svc.env.get(k) {
+                                toml_env_locked.insert(k.clone(), v.clone());
+                            }
                         }
-                    }
-                    for (k, v) in &svc.env {
-                        merged_env.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                    let (program, args) = if !imported.meta.entrypoint.is_empty()
-                        || !imported.meta.cmd.is_empty()
-                    {
-                        let mut full = imported.meta.entrypoint.clone();
-                        full.extend(imported.meta.cmd.iter().cloned());
-                        (full[0].clone(), full[1..].to_vec())
+                        pack::merge_oci_container_config_opts(
+                            &imported,
+                            cfg_svc.program.as_deref(),
+                            &cfg_svc.args,
+                            &toml_env_locked,
+                            cfg_svc.working_dir.as_deref(),
+                            cfg_svc.user.as_deref(),
+                            &cfg_svc.data_mounts,
+                            svc.oneshot,
+                        )?
                     } else {
-                        (svc.program.clone(), svc.args.clone())
+                        let mut merged_env = BTreeMap::new();
+                        for kv in &imported.meta.env {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                merged_env.insert(k.to_string(), v.to_string());
+                            }
+                        }
+                        for (k, v) in &svc.env {
+                            merged_env.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        let (program, args) = if !imported.meta.entrypoint.is_empty()
+                            || !imported.meta.cmd.is_empty()
+                        {
+                            let mut full = imported.meta.entrypoint.clone();
+                            full.extend(imported.meta.cmd.iter().cloned());
+                            (full[0].clone(), full[1..].to_vec())
+                        } else {
+                            (svc.program.clone(), svc.args.clone())
+                        };
+                        let wd_override = if imported.meta.working_dir.trim().is_empty() {
+                            Some(svc.working_dir.as_str())
+                        } else {
+                            Some(imported.meta.working_dir.as_str())
+                        };
+                        let user_override = if imported.meta.user.trim().is_empty() {
+                            Some(svc.user.as_str())
+                        } else {
+                            Some(imported.meta.user.as_str())
+                        };
+                        pack::merge_oci_container_config_opts(
+                            &imported,
+                            Some(&program),
+                            &args,
+                            &merged_env,
+                            wd_override,
+                            user_override,
+                            &svc.data_mounts,
+                            svc.oneshot,
+                        )?
                     };
-                    let wd_override = if imported.meta.working_dir.trim().is_empty() {
-                        Some(svc.working_dir.as_str())
-                    } else {
-                        Some(imported.meta.working_dir.as_str())
-                    };
-                    let user_override = if imported.meta.user.trim().is_empty() {
-                        Some(svc.user.as_str())
-                    } else {
-                        Some(imported.meta.user.as_str())
-                    };
-                    let merged = pack::merge_oci_container_config_opts(
-                        &imported,
-                        Some(&program),
-                        &args,
-                        &merged_env,
-                        wd_override,
-                        user_override,
-                        &svc.data_mounts,
-                        svc.oneshot,
-                    )?;
                     svc.erofs_img = Some(merged.erofs_img);
                     svc.erofs_sha256 = Some(merged.erofs_sha256);
                     svc.program = merged.program;
@@ -4832,9 +5395,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         }
                     }
                 }
-                verify_redactor.ingest_kv_map(&parsed_seed.byo.env);
-                verify_redactor.ingest_args(&parsed_seed.byo.workload_cmd);
-                verify_redactor.ingest_args(&parsed_seed.byo.verify_cmd);
+                if let Some(byo) = &parsed_seed.byo {
+                    verify_redactor.ingest_kv_map(&byo.env);
+                    verify_redactor.ingest_args(&byo.workload_cmd);
+                    verify_redactor.ingest_args(&byo.verify_cmd);
+                }
+                if let Some(fuzz) = &parsed_seed.fuzz {
+                    verify_redactor.ingest_kv_map(&fuzz.headers);
+                }
 
                 if !allow_env_fix {
                     for (k, _) in &parsed_env {
@@ -4907,61 +5475,97 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         }
                     }
                     Some(nodes)
-                } else if let Some(img_path) = &image {
+                } else if let Some(img_spec) = &image {
                     if !parsed_seed.nodes.iter().any(|n| n.erofs_img.is_some()) {
                         return fail_harness(
                             "--image requires at least one OCI container node in cluster_byo_seed (recorded cluster uses binary/pack tools_img; use --binary or --pack-dir)".to_string(),
                             &verify_redactor,
                         );
                     }
-                    let img_spec = img_path.to_string_lossy();
-                    let imported = match pack::resolve_oci_spec(&cache_dir, None, &img_spec) {
+                    let imported = match pack::resolve_oci_spec(&cache_dir, None, img_spec) {
                         Ok(imp) => imp,
                         Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
                     };
+                    let expanded_from_cfg = parsed_cfg_opt
+                        .as_ref()
+                        .and_then(|(_, cfg_v)| cfg_v.cluster.as_ref())
+                        .and_then(|cl_v| pack::expand_toml_cluster_nodes(cl_v).ok());
                     let mut nodes = parsed_seed.nodes.clone();
                     for n in &mut nodes {
                         if n.erofs_img.is_some() {
-                            let mut merged_env = BTreeMap::new();
-                            for kv in &imported.meta.env {
-                                if let Some((k, v)) = kv.split_once('=') {
-                                    merged_env.insert(k.to_string(), v.to_string());
+                            let matched_en = expanded_from_cfg
+                                .as_ref()
+                                .and_then(|list| list.iter().find(|e| e.id == n.id));
+                            let merged = if let Some(en) = matched_en {
+                                let mut toml_env_locked = BTreeMap::new();
+                                for k in en.env.keys() {
+                                    if let Some(v) = n.env.get(k) {
+                                        toml_env_locked.insert(k.clone(), v.clone());
+                                    }
                                 }
-                            }
-                            for (k, v) in &n.env {
-                                merged_env.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                            let (program, args) = if !imported.meta.entrypoint.is_empty()
-                                || !imported.meta.cmd.is_empty()
-                            {
-                                let mut full = imported.meta.entrypoint.clone();
-                                full.extend(imported.meta.cmd.iter().cloned());
-                                (full[0].clone(), full[1..].to_vec())
+                                match pack::merge_oci_container_config_opts(
+                                    &imported,
+                                    en.program.as_deref(),
+                                    &en.args,
+                                    &toml_env_locked,
+                                    en.working_dir.as_deref(),
+                                    en.user.as_deref(),
+                                    &en.data_mounts,
+                                    false,
+                                ) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        return fail_harness(format!("{e:#}"), &verify_redactor)
+                                    }
+                                }
                             } else {
-                                (n.program.clone(), n.args.clone())
-                            };
-                            let wd_override = if imported.meta.working_dir.trim().is_empty() {
-                                Some(n.working_dir.as_str())
-                            } else {
-                                Some(imported.meta.working_dir.as_str())
-                            };
-                            let user_override = if imported.meta.user.trim().is_empty() {
-                                Some(n.user.as_str())
-                            } else {
-                                Some(imported.meta.user.as_str())
-                            };
-                            let merged = match pack::merge_oci_container_config_opts(
-                                &imported,
-                                Some(&program),
-                                &args,
-                                &merged_env,
-                                wd_override,
-                                user_override,
-                                &n.data_mounts,
-                                false,
-                            ) {
-                                Ok(m) => m,
-                                Err(e) => return fail_harness(format!("{e:#}"), &verify_redactor),
+                                // Without `--config`, preserve recorded node `program` + `args`
+                                // (which carry `{{node_id}}` / `{{peer_ips}}` cluster flags!) and
+                                // let patched OCI `ENV`s take effect except for template/redacted
+                                // or seed-only env keys.
+                                let mut img_env_keys: BTreeSet<String> = BTreeSet::new();
+                                for kv in &imported.meta.env {
+                                    if let Some((k, _)) = kv.split_once('=') {
+                                        img_env_keys.insert(k.to_string());
+                                    }
+                                }
+                                let mut overlay_env = BTreeMap::new();
+                                for (k, v) in &n.env {
+                                    if !img_env_keys.contains(k)
+                                        || v.contains("<REDACTED>")
+                                        || v.contains("{{")
+                                    {
+                                        overlay_env.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                let prog_opt = (!n.program.trim().is_empty())
+                                    .then_some(n.program.as_str());
+                                let wd_override = if imported.meta.working_dir.trim().is_empty() {
+                                    (!n.working_dir.trim().is_empty())
+                                        .then_some(n.working_dir.as_str())
+                                } else {
+                                    Some(imported.meta.working_dir.as_str())
+                                };
+                                let user_override = if imported.meta.user.trim().is_empty() {
+                                    (!n.user.trim().is_empty()).then_some(n.user.as_str())
+                                } else {
+                                    Some(imported.meta.user.as_str())
+                                };
+                                match pack::merge_oci_container_config_opts(
+                                    &imported,
+                                    prog_opt,
+                                    &n.args,
+                                    &overlay_env,
+                                    wd_override,
+                                    user_override,
+                                    &n.data_mounts,
+                                    false,
+                                ) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        return fail_harness(format!("{e:#}"), &verify_redactor)
+                                    }
+                                }
                             };
                             n.erofs_img = Some(merged.erofs_img);
                             n.erofs_sha256 = Some(merged.erofs_sha256);
@@ -5081,11 +5685,17 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                                                 return fail_harness(format!("{e:#}"), &verify_redactor);
                                             }
                                         };
+                                        let mut toml_env_locked = BTreeMap::new();
+                                        for k in en.env.keys() {
+                                            if let Some(v) = n.env.get(k) {
+                                                toml_env_locked.insert(k.clone(), v.clone());
+                                            }
+                                        }
                                         let merged = match pack::merge_oci_container_config_opts(
                                             &imported,
                                             en.program.as_deref(),
                                             &en.args,
-                                            &n.env,
+                                            &toml_env_locked,
                                             en.working_dir.as_deref(),
                                             en.user.as_deref(),
                                             &en.data_mounts,
@@ -5407,6 +6017,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
 
         Commands::OciImport {
             input,
+            pull,
             name,
             out,
             json,
@@ -5414,22 +6025,32 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if let Some(tag) = &name {
                 nemesis_oci::validate_oci_tag(tag)?;
             }
-            let imported = match input.as_deref() {
-                None => {
-                    let stdin = std::io::stdin();
-                    if stdin.is_terminal() {
-                        bail!(
-                            "no input tarball path provided and stdin is an interactive TTY.\n\
-                             Usage: `nemesis oci-import <image.tar> --name <tag>` or `docker save <image> | nemesis oci-import --name <tag>`"
-                        );
+            if pull.is_some() && input.is_some() {
+                bail!("--pull <image-ref> and positional tarball <input> are mutually exclusive on `nemesis oci-import`");
+            }
+            let imported = if let Some(image_ref) = pull.as_deref() {
+                nemesis_oci::pull_oci_image(&cache_dir, image_ref)?
+            } else {
+                match input.as_deref() {
+                    None => {
+                        let stdin = std::io::stdin();
+                        if stdin.is_terminal() {
+                            bail!(
+                                "no input tarball or --pull image provided and stdin is an interactive TTY.\n\
+                                 Usage:\n  \
+                                 nemesis oci-import --pull alpine:3.20 --name alpine\n  \
+                                 nemesis oci-import <image.tar> --name <tag>\n  \
+                                 docker save <image> | nemesis oci-import --name <tag>"
+                            );
+                        }
+                        nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
                     }
-                    nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
+                    Some(p) if p.as_os_str() == "-" => {
+                        let stdin = std::io::stdin();
+                        nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
+                    }
+                    Some(p) => nemesis_oci::import_oci_tar_file(&cache_dir, p)?,
                 }
-                Some(p) if p.as_os_str() == "-" => {
-                    let stdin = std::io::stdin();
-                    nemesis_oci::import_oci_tar_stream(&cache_dir, stdin.lock())?
-                }
-                Some(p) => nemesis_oci::import_oci_tar_file(&cache_dir, p)?,
             };
             if let Some(tag) = &name {
                 nemesis_oci::save_oci_tag(&cache_dir, tag, &imported)?;
@@ -5588,7 +6209,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
-            // Route C: Zero-Adapter Multi-Node BYO & OCI Cluster (`[cluster]` + `[[cluster.nodes]]`)
+            // Route C: Zero-Adapter Multi-Node BYO, OCI & Stateful Fuzz Cluster (`[cluster]` + `[[cluster.nodes]]`)
             if let Some(cl_toml) = cfg_toml.cluster {
                 if cfg_toml.service.is_some() || cfg_toml.target.is_some() {
                     bail!("nemesis.toml cannot combine [cluster] with [service] or [target]");
@@ -5607,343 +6228,33 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         "single-node fault flags (--disk-eio/--enospc/--clock-step/--cpu-freeze-ms/--cpu-throttle-pct/--mem-pressure-pct/--oom-kill/--slow-disk-ms) do not apply to [cluster] manifests; declare cluster faults via [cluster].preset or [[cluster.faults]]"
                     );
                 }
-                pack::validate_target_name(&cl_toml.name)?;
-                let mut byo_spec = cfg_toml.workload.byo.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "[cluster] requires a [workload.byo] section with workload_cmd and verify_cmd"
-                    )
-                })?;
-                if cl_toml.preset.is_some() && !cl_toml.faults.is_empty() {
-                    bail!("[cluster] cannot set both `preset` and `[[cluster.faults]]`");
-                }
-                let expanded_nodes = pack::expand_toml_cluster_nodes(&cl_toml)?;
-                let server_ids: Vec<u8> = expanded_nodes.iter().map(|n| n.id).collect();
-                let server_id_set: BTreeSet<u8> = server_ids.iter().copied().collect();
-                let client_node = match cl_toml.client_node {
-                    Some(cid) => {
-                        anyhow::ensure!(
-                            (1..=254).contains(&cid) && !server_id_set.contains(&cid),
-                            "[cluster].client_node {cid} must be in 1..=254 and distinct from server node IDs {server_ids:?}"
-                        );
-                        cid
-                    }
-                    None => (10u8..=254)
-                        .chain(1u8..10)
-                        .find(|id| !server_id_set.contains(id))
-                        .ok_or_else(|| anyhow::anyhow!("no free client_node id available"))?,
-                };
-
-                // Deduplicate identical node binary / pack_dir builds so a 3-node cluster sharing
-                // one binary packs only once!
-                let mut bin_pack_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
-                let mut resolved_nodes: Vec<ClusterNodeSpec> =
-                    Vec::with_capacity(expanded_nodes.len());
-                let mut needs_large_disk = false;
-
-                for en in &expanded_nodes {
-                    anyhow::ensure!(
-                        en.vcpus.is_none_or(|v| (1..=4).contains(&v)),
-                        "[[cluster.nodes]] ({}) vcpus must be in 1..=4",
-                        en.name
-                    );
-                    let mut node_env = pack::expand_env_placeholders(&en.env)?;
-                    for (k, v) in &parsed_gate_env {
-                        node_env.insert(k.clone(), v.clone());
-                    }
-                    let mut node_mocks = Vec::with_capacity(en.mocks.len());
-                    for m in &en.mocks {
-                        node_mocks.push(pack::expand_toml_mock_server(m)?);
-                    }
-                    let node_spec = match (&en.binary, &en.pack_dir, &en.image) {
-                        (Some(bin_rel), None, None) => {
-                            let bin_host = resolve_confined_rel_path(cfg_dir, bin_rel)?;
-                            dx::assert_binary_microvm_compatible(&bin_host)?;
-                            let cache_key = format!("bin:{}", bin_host.display());
-                            let (tools_img, sha) = if let Some(cached) =
-                                bin_pack_cache.get(&cache_key)
-                            {
-                                cached.clone()
-                            } else {
-                                let out_img = work_out
-                                    .join(format!("{}-{}.tools.img", cl_toml.name, en.name));
-                                let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
-                                    &cache_dir,
-                                    Some(&bin_host),
-                                    None,
-                                    None,
-                                    &out_img,
-                                    en.size_mb,
-                                )?;
-                                let pair = (tp.to_string_lossy().into_owned(), sha);
-                                bin_pack_cache.insert(cache_key, pair.clone());
-                                pair
-                            };
-                            ClusterNodeSpec {
-                                id: en.id,
-                                name: en.name.clone(),
-                                tools_img,
-                                tools_sha256: Some(sha),
-                                erofs_img: None,
-                                erofs_sha256: None,
-                                program: "bin/app".to_string(),
-                                args: en.args.clone(),
-                                env: node_env,
-                                working_dir: String::new(),
-                                user: String::new(),
-                                data_mounts: Vec::new(),
-                                port: en.port,
-                                health: en.health.clone(),
-                                ready_cmd: en.ready_cmd.clone(),
-                                ready_timeout_ms: en.ready_timeout_ms,
-                                memory_mb: en.memory_mb.unwrap_or(256),
-                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
-                                monotonic_offset_ms: en.monotonic_offset_ms,
-                                mocks: node_mocks,
-                            }
-                        }
-                        (None, Some(dir_rel), None) => {
-                            let pack_src = resolve_confined_rel_path(cfg_dir, dir_rel)?;
-                            let prog_str = en
-                                .program
-                                .clone()
-                                .unwrap_or_else(|| "bin/app".to_string());
-                            let prog_host = resolve_confined_rel_path(&pack_src, &prog_str)?;
-                            if prog_host.is_file() {
-                                dx::assert_binary_microvm_compatible(&prog_host)?;
-                            }
-                            let cache_key = format!("pack:{}", pack_src.display());
-                            let (tools_img, sha) = if let Some(cached) =
-                                bin_pack_cache.get(&cache_key)
-                            {
-                                cached.clone()
-                            } else {
-                                let out_img = work_out
-                                    .join(format!("{}-{}.tools.img", cl_toml.name, en.name));
-                                let (tp, sha, _, _) = pack::build_service_and_scripts_pack(
-                                    &cache_dir,
-                                    None,
-                                    Some(&pack_src),
-                                    None,
-                                    &out_img,
-                                    en.size_mb,
-                                )?;
-                                let pair = (tp.to_string_lossy().into_owned(), sha);
-                                bin_pack_cache.insert(cache_key, pair.clone());
-                                pair
-                            };
-                            ClusterNodeSpec {
-                                id: en.id,
-                                name: en.name.clone(),
-                                tools_img,
-                                tools_sha256: Some(sha),
-                                erofs_img: None,
-                                erofs_sha256: None,
-                                program: prog_str,
-                                args: en.args.clone(),
-                                env: node_env,
-                                working_dir: String::new(),
-                                user: String::new(),
-                                data_mounts: Vec::new(),
-                                port: en.port,
-                                health: en.health.clone(),
-                                ready_cmd: en.ready_cmd.clone(),
-                                ready_timeout_ms: en.ready_timeout_ms,
-                                memory_mb: en.memory_mb.unwrap_or(256),
-                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
-                                monotonic_offset_ms: en.monotonic_offset_ms,
-                                mocks: node_mocks,
-                            }
-                        }
-                        (None, None, Some(img_spec)) => {
-                            let imported =
-                                pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), img_spec)
-                                    .with_context(|| {
-                                        format!(
-                                            "failed resolving OCI image for cluster node {:?}",
-                                            en.name
-                                        )
-                                    })?;
-                            let merged = pack::merge_oci_container_config_opts(
-                                &imported,
-                                en.program.as_deref(),
-                                &en.args,
-                                &node_env,
-                                en.working_dir.as_deref(),
-                                en.user.as_deref(),
-                                &en.data_mounts,
-                                false,
-                            )?;
-                            if pack::is_db_container_merged(&en.name, Some(img_spec), &merged) {
-                                needs_large_disk = true;
-                            }
-                            ClusterNodeSpec {
-                                id: en.id,
-                                name: en.name.clone(),
-                                tools_img: String::new(),
-                                tools_sha256: None,
-                                erofs_img: Some(merged.erofs_img),
-                                erofs_sha256: Some(merged.erofs_sha256),
-                                program: merged.program,
-                                args: merged.args,
-                                env: merged.env,
-                                working_dir: merged.working_dir,
-                                user: merged.user,
-                                data_mounts: merged.data_mounts,
-                                port: en.port,
-                                health: en.health.clone(),
-                                ready_cmd: en.ready_cmd.clone(),
-                                ready_timeout_ms: en.ready_timeout_ms,
-                                memory_mb: en.memory_mb.unwrap_or(512),
-                                vcpus: en.vcpus.unwrap_or(1).clamp(1, 4),
-                                monotonic_offset_ms: en.monotonic_offset_ms,
-                                mocks: node_mocks,
-                            }
-                        }
-                        _ => bail!(
-                            "[[cluster.nodes]] ({}) must set exactly one of `binary`, `pack_dir`, or `image`",
-                            en.name
-                        ),
-                    };
-                    resolved_nodes.push(node_spec);
-                }
-
-                // Pack `[workload.byo].scripts_dir` for the Client VM and optionally resolve `client_image`.
-                let (client_tools_img, client_tools_sha256, byo_scripts_sha256) =
-                    if let Some(rel_sdir) = byo_spec.scripts_dir.as_deref() {
-                        let sdir = resolve_confined_rel_path(cfg_dir, rel_sdir)?;
-                        let out_img =
-                            work_out.join(format!("{}-client-scripts.tools.img", cl_toml.name));
-                        let (tp, tsha, ssha, _) = pack::build_service_and_scripts_pack(
-                            &cache_dir,
-                            None,
-                            None,
-                            Some(&sdir),
-                            &out_img,
-                            None,
-                        )?;
-                        (Some(tp.to_string_lossy().into_owned()), Some(tsha), ssha)
-                    } else {
-                        (None, None, None)
-                    };
-
-                let (client_erofs_img, client_erofs_sha256, client_wd, client_user) =
-                    if let Some(cimg) = cl_toml.client_image.as_deref() {
-                        let imported = pack::resolve_oci_spec(&cache_dir, Some(cfg_dir), cimg)
-                            .with_context(|| {
-                                format!("failed resolving [cluster].client_image {cimg:?}")
-                            })?;
-                        (
-                            Some(imported.erofs_path.to_string_lossy().into_owned()),
-                            Some(imported.erofs_sha256),
-                            cl_toml
-                                .client_working_dir
-                                .clone()
-                                .unwrap_or(imported.meta.working_dir),
-                            cl_toml.client_user.clone().unwrap_or(imported.meta.user),
-                        )
-                    } else {
-                        (
-                            None,
-                            None,
-                            cl_toml.client_working_dir.clone().unwrap_or_default(),
-                            cl_toml.client_user.clone().unwrap_or_default(),
-                        )
-                    };
-
-                byo_spec.env = pack::expand_env_placeholders(&byo_spec.env)?;
-                let net_seed = cl_toml.net_seed.unwrap_or(42);
-                let fault_schedule = if let Some(preset_name) = cl_toml.preset.as_deref() {
-                    preset_cluster_byo_schedule(preset_name, net_seed, &server_ids)?
-                } else {
-                    ClusterByoFaultSchedule {
-                        net_seed,
-                        faults: cl_toml.faults,
-                    }
-                };
-
-                let cl_fs = cl_toml.fs;
-                let data_disk_img_path: Option<String> = match cl_toml.data_disk_size.as_deref() {
-                    Some("256m") | Some("256M") => {
-                        if cl_fs == FsType::Xfs {
-                            bail!(
-                                "data_disk_size=\"256m\" selects base-ext4-256m.img and cannot be combined with fs=\"xfs\"; omit data_disk_size or supply a custom XFS image path"
-                            );
-                        }
-                        let p = assets.base_ext4_256m().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "data_disk_size=\"256m\" requires guest/base-ext4-256m.img — run `./scripts/build-guest.sh`"
-                            )
-                        })?;
-                        Some(p.to_string_lossy().into_owned())
-                    }
-                    Some("32m") | Some("32M") | None => {
-                        if cl_fs == FsType::Ext4 && needs_large_disk {
-                            assets
-                                .base_ext4_256m()
-                                .map(|p| p.to_string_lossy().into_owned())
-                        } else {
-                            None
-                        }
-                    }
-                    Some(custom_path) => {
-                        let p = resolve_confined_rel_path(cfg_dir, custom_path)?;
-                        Some(p.to_string_lossy().into_owned())
-                    }
-                };
-
-                let cl_base_disk = if cl_fs == FsType::Xfs {
-                    Arc::new(load_base_disk_for_fs(&assets, FsType::Xfs)?)
-                } else {
-                    Arc::new(base_disk)
-                };
                 let gate_accel = resolve_gate_accel(accel);
-                let cl_cfg = ClusterByoConfig {
-                    name: cl_toml.name.clone(),
-                    nodes: resolved_nodes,
-                    client_node,
-                    client_memory_mb: cl_toml
-                        .client_memory_mb
-                        .unwrap_or(if client_erofs_img.is_some() { 384 } else { 192 }),
-                    client_tools_img,
-                    client_tools_sha256,
-                    client_erofs_img,
-                    client_erofs_sha256,
-                    client_working_dir: client_wd,
-                    client_user,
-                    settle_ms: cl_toml.settle_ms.unwrap_or(2_000),
-                    data_disk_img: data_disk_img_path,
-                    byo: byo_spec,
-                    byo_scripts_sha256,
-                    fault_schedule,
-                    properties: cfg_toml.properties,
+                let (cl_cfg, cl_base_disk, cl_redactor) = resolve_cluster_byo_from_toml(
+                    &assets,
+                    &cache_dir,
+                    cfg_dir,
+                    &work_out,
+                    cl_toml,
+                    cfg_toml.workload,
+                    cfg_toml.properties,
                     strict_properties,
-                    accel: gate_accel,
-                    fs_type: cl_fs,
-                    config_sha256: Some(canonical_config_sha256),
-                    out_dir: Some(work_out.clone()),
-                };
+                    canonical_config_sha256,
+                    gate_accel,
+                    fs_override,
+                    vcpus,
+                    &env_overrides,
+                    &parsed_gate_env,
+                    false,
+                )?;
+                let is_fuzz_cluster = cl_cfg.fuzz.is_some();
 
-                let mut cl_redactor = Redactor::new();
-                cl_redactor.ingest_raw_cli_env(&env_overrides);
-                for n in &cl_cfg.nodes {
-                    cl_redactor.ingest_kv_map(&n.env);
-                    cl_redactor.ingest_args(&n.args);
-                    if let Some(rc) = &n.ready_cmd {
-                        cl_redactor.ingest_args(rc);
-                    }
-                    for m in &n.mocks {
-                        for r in &m.rules {
-                            cl_redactor.ingest_kv_map(&r.headers);
-                            cl_redactor.ingest_kv_map(&r.response_headers);
-                            cl_redactor.ingest_kv_map(&r.json_match);
-                        }
-                    }
-                }
-                cl_redactor.ingest_kv_map(&cl_cfg.byo.env);
-                cl_redactor.ingest_args(&cl_cfg.byo.workload_cmd);
-                cl_redactor.ingest_args(&cl_cfg.byo.verify_cmd);
-
-                let report = run_cluster_byo_gate(&assets, &cl_base_disk, &cl_cfg).await?;
+                let report = run_cluster_byo_gate_with_redactor(
+                    &assets,
+                    &cl_base_disk,
+                    &cl_cfg,
+                    &cl_redactor,
+                )
+                .await?;
                 if let Some(tv) = report.trial_verdict.as_ref() {
                     emit_check_md_if_requested(check_out.as_deref(), tv, &cl_redactor)?;
                     if let Some(md_path) = markdown.as_deref() {
@@ -5968,15 +6279,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     } else {
                         "BUG CAUGHT"
                     };
-                    println!(
-                        "[GATE CLUSTER {st}] cluster={} nodes={} accel={:?} receipts={} faults_executed={} wall={:.2}s",
-                        report.target_name,
-                        cl_cfg.nodes.len(),
-                        report.accel,
-                        report.summary.receipts_captured,
-                        report.summary.faults_executed,
-                        (report.summary.total_wall_ms as f64) / 1000.0
-                    );
+                    if is_fuzz_cluster {
+                        println!(
+                            "[GATE CLUSTER FUZZ {st}] cluster={} nodes={} accel={:?} fuzz_ops={}/{} faults_executed={} wall={:.2}s",
+                            report.target_name,
+                            cl_cfg.nodes.len(),
+                            report.accel,
+                            report.summary.fuzz_ops_committed,
+                            report.summary.fuzz_ops_executed,
+                            report.summary.faults_executed,
+                            (report.summary.total_wall_ms as f64) / 1000.0
+                        );
+                    } else {
+                        println!(
+                            "[GATE CLUSTER {st}] cluster={} nodes={} accel={:?} receipts={} faults_executed={} wall={:.2}s",
+                            report.target_name,
+                            cl_cfg.nodes.len(),
+                            report.accel,
+                            report.summary.receipts_captured,
+                            report.summary.faults_executed,
+                            (report.summary.total_wall_ms as f64) / 1000.0
+                        );
+                    }
                     if let Some(reason) = report
                         .trial_verdict
                         .as_ref()
@@ -7103,12 +7427,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             seed,
             accel,
             fs,
+            env_overrides,
             strict_properties,
             out,
             report_out,
             json,
         } => {
             assets.validate()?;
+            let parsed_hunt_env = parse_env_overrides(&env_overrides)?;
             let mut props = nemesis_oracle::PropertyConfig::default();
             let mut target_name = target.clone();
             let fs_override: Option<FsType> = fs.map(Into::into);
@@ -7121,6 +7447,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             let mut eff_mem_mb = 256u32;
             let mut eff_vcpus = vcpus.unwrap_or(1).clamp(1, 4);
             let mut hunt_redactor = default_redactor.clone();
+            hunt_redactor.ingest_raw_cli_env(&env_overrides);
 
             if let Some(cfg_path) = config.as_deref() {
                 let raw = fs::read_to_string(cfg_path)
@@ -7249,14 +7576,32 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     for tm in &svc_toml.mocks {
                         resolved_mocks.push(pack::expand_toml_mock_server(tm)?);
                     }
-                    let expanded_headers = pack::expand_env_placeholders(&svc_toml.headers)?;
-                    svc_toml.env = pack::expand_env_placeholders(&svc_toml.env)?;
+                    let expanded_headers = pack::expand_env_placeholders_with_overrides(
+                        &svc_toml.headers,
+                        &parsed_hunt_env,
+                    )?;
+                    svc_toml.env = pack::expand_env_placeholders_with_overrides(
+                        &svc_toml.env,
+                        &parsed_hunt_env,
+                    )?;
+                    for (k, v) in &parsed_hunt_env {
+                        svc_toml.env.insert(k.clone(), v.clone());
+                    }
                     if let Some(ref mut fuzz_cfg) = parsed.workload.fuzz {
                         fuzz_cfg.validate()?;
-                        fuzz_cfg.headers = pack::expand_env_placeholders(&fuzz_cfg.headers)?;
+                        fuzz_cfg.headers = pack::expand_env_placeholders_with_overrides(
+                            &fuzz_cfg.headers,
+                            &parsed_hunt_env,
+                        )?;
                     }
                     if let Some(ref mut byo_cfg) = parsed.workload.byo {
-                        byo_cfg.env = pack::expand_env_placeholders(&byo_cfg.env)?;
+                        byo_cfg.env = pack::expand_env_placeholders_with_overrides(
+                            &byo_cfg.env,
+                            &parsed_hunt_env,
+                        )?;
+                        for (k, v) in &parsed_hunt_env {
+                            byo_cfg.env.insert(k.clone(), v.clone());
+                        }
                     }
                     let is_container_sc = resolved_sidecars.iter().any(|s| s.erofs_img.is_some());
                     let (service_spec, byo_scripts_sha256) =
@@ -7462,7 +7807,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                     fs_type = fs_override.unwrap_or(svc_toml.fs);
                     eff_mem_mb = service_spec.memory_mb;
                     eff_vcpus = service_spec.vcpus;
-                    hunt_redactor = build_http_service_redactor(&service_spec);
+                    hunt_redactor = nemesis_oracle::http_gate::build_service_redactor_full(
+                        &service_spec,
+                        parsed.workload.fuzz.as_ref(),
+                        parsed.workload.byo.as_ref(),
+                    );
+                    hunt_redactor.ingest_raw_cli_env(&env_overrides);
 
                     let svc_bd = if fs_type == FsType::Xfs {
                         Arc::new(load_base_disk_for_fs(&assets, FsType::Xfs)?)
@@ -7503,15 +7853,82 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         config_sha256: Some(canonical_sha),
                         out_dir: Some(out.clone()),
                     });
-                } else if parsed.cluster.is_some() {
-                    bail!(
-                        "`nemesis hunt --config` supports single-node [service] configs; for multi-node [cluster] configs in {}, run `nemesis gate {}`",
-                        cfg_path.display(),
-                        cfg_path.display()
-                    );
+                } else if let Some(cl_toml) = parsed.cluster {
+                    if parsed.target.is_some() {
+                        bail!("nemesis.toml cannot combine [cluster] with [target]");
+                    }
+                    let cfg_dir = cfg_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let hunt_accel = resolve_gate_accel(accel);
+                    let (cl_cfg, cl_base_disk, cl_redactor) = resolve_cluster_byo_from_toml(
+                        &assets,
+                        &cache_dir,
+                        cfg_dir,
+                        &out,
+                        cl_toml,
+                        parsed.workload,
+                        parsed.properties,
+                        strict_properties,
+                        canonical_sha,
+                        hunt_accel,
+                        fs_override,
+                        vcpus,
+                        &env_overrides,
+                        &parsed_hunt_env,
+                        true,
+                    )?;
+                    let cl_branches = branches.unwrap_or(if parsed.multiverse.enabled {
+                        parsed.multiverse.max_branches
+                    } else {
+                        8
+                    });
+                    let cl_jobs = jobs.unwrap_or(if parsed.multiverse.enabled {
+                        parsed.multiverse.jobs
+                    } else {
+                        1
+                    });
+                    let cluster_hunt_cfg = ClusterHuntConfig {
+                        base: cl_cfg,
+                        branches: cl_branches,
+                        jobs: cl_jobs,
+                        base_seed: seed,
+                        out_dir: out,
+                        report_out,
+                    };
+                    let report = run_cluster_hunt(
+                        &assets,
+                        &cl_base_disk,
+                        &cluster_hunt_cfg,
+                        &cl_redactor,
+                    )
+                    .await?;
+                    emit_check_md_if_requested(check_out.as_deref(), &report.verdict, &cl_redactor)?;
+                    if json {
+                        print_scrubbed_json(&report, &cl_redactor)?;
+                    } else {
+                        println!(
+                            "[CLUSTER HUNT {}] cluster={} branches={} failed={} interesting={} fingerprints={} wall={:.2}s",
+                            report.verdict.status.as_str().to_uppercase(),
+                            report.multiverse.target,
+                            report.multiverse.total_branches,
+                            report.multiverse.failed_branches,
+                            report.multiverse.interesting_branches,
+                            report.multiverse.total_unique_edges,
+                            (report.verdict.wall_ms as f64) / 1000.0,
+                        );
+                        if let Some(hp) = &report.report_html_path {
+                            println!("  Interactive HTML report: {hp}");
+                        }
+                        if let Some(sp) = &report.verdict.artifacts.bug_seed {
+                            println!("  Replayable cluster.seed: {sp}");
+                        }
+                    }
+                    return Ok(ExitCode::from(report.verdict.exit_code));
                 } else if parsed.target.is_some() {
                     bail!(
-                        "`nemesis hunt --config` supports [service] (binary/pack/OCI container) configs; for legacy GenericPack [target] configs in {}, use `nemesis gate {}` or `nemesis search`",
+                        "`nemesis hunt --config` supports [service] and [cluster] configs; for legacy GenericPack [target] configs in {}, use `nemesis gate {}` or `nemesis search`",
                         cfg_path.display(),
                         cfg_path.display()
                     );
@@ -7574,6 +7991,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Diff {
             seed_file,
             accel,
+            config,
             crashed_only,
             out_dir,
             report_out,
@@ -7591,10 +8009,91 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 crashed_only
             };
             let resolved_seed = resolve_seed_arg_or_url(&seed_file, &cache_dir, true, false)?;
-            let seed_redactor = build_seed_redactor_for_file(&resolved_seed, &default_redactor);
+            let mut seed_redactor =
+                build_seed_redactor_for_file(&resolved_seed, &default_redactor);
+            if let Some(cfg_path) = config.as_deref() {
+                if let Ok(raw) = nemesis_oracle::read_file_capped(cfg_path, 4 * 1024 * 1024) {
+                    if let Ok(parsed) = toml::from_str::<pack::NemesisToml>(&raw) {
+                        let expand_map = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+                            m.iter()
+                                .map(|(k, v)| {
+                                    let mut single = BTreeMap::new();
+                                    single.insert(k.clone(), v.clone());
+                                    let ev = pack::expand_env_placeholders(&single)
+                                        .ok()
+                                        .and_then(|mut out| out.remove(k))
+                                        .unwrap_or_else(|| v.clone());
+                                    (k.clone(), ev)
+                                })
+                                .collect()
+                        };
+                        if let Some(svc) = parsed.service.as_ref() {
+                            seed_redactor.ingest_kv_map(&expand_map(&svc.env));
+                            seed_redactor.ingest_kv_map(&expand_map(&svc.headers));
+                            seed_redactor.ingest_args(&svc.args);
+                            if let Some(rc) = &svc.ready_cmd {
+                                seed_redactor.ingest_args(rc);
+                            }
+                            if let Some(sc) = &svc.setup_cmd {
+                                seed_redactor.ingest_args(sc);
+                            }
+                            for side in &svc.sidecars {
+                                seed_redactor.ingest_kv_map(&expand_map(&side.env));
+                                seed_redactor.ingest_args(&side.args);
+                                if let Some(rc) = &side.ready_cmd {
+                                    seed_redactor.ingest_args(rc);
+                                }
+                            }
+                            for m in &svc.mocks {
+                                for r in &m.rules {
+                                    seed_redactor.ingest_kv_map(&expand_map(&r.headers));
+                                    seed_redactor.ingest_kv_map(&expand_map(&r.response_headers));
+                                    seed_redactor.ingest_kv_map(&expand_map(&r.json_match));
+                                }
+                            }
+                        }
+                        if let Some(cl) = parsed.cluster.as_ref() {
+                            for n in &cl.nodes {
+                                seed_redactor.ingest_kv_map(&expand_map(&n.env));
+                                seed_redactor.ingest_args(&n.args);
+                                if let Some(rc) = &n.ready_cmd {
+                                    seed_redactor.ingest_args(rc);
+                                }
+                                for m in &n.mocks {
+                                    for r in &m.rules {
+                                        seed_redactor.ingest_kv_map(&expand_map(&r.headers));
+                                        seed_redactor.ingest_kv_map(&expand_map(&r.response_headers));
+                                        seed_redactor.ingest_kv_map(&expand_map(&r.json_match));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(fuzz) = parsed.workload.fuzz.as_ref() {
+                            seed_redactor.ingest_kv_map(&expand_map(&fuzz.headers));
+                        }
+                        if let Some(byo) = parsed.workload.byo.as_ref() {
+                            seed_redactor.ingest_kv_map(&expand_map(&byo.env));
+                            seed_redactor.ingest_args(&byo.workload_cmd);
+                            seed_redactor.ingest_args(&byo.verify_cmd);
+                        }
+                    }
+                }
+            }
+            let is_http_or_cluster_seed = nemesis_oracle::read_file_capped(&resolved_seed, 16 * 1024 * 1024)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+                .is_some_and(|k| {
+                    k == "http_service_seed" || k == "cluster_byo_seed" || k == "cluster_seed"
+                });
+            let accel_override = if is_http_or_cluster_seed {
+                accel.to_override_for_http()
+            } else {
+                accel.to_override()
+            };
             let base_disk = BaseDisk::from_file(&assets.base_ext4)?;
             let opts = DiffOptions {
-                accel_override: accel.to_override(),
+                accel_override,
                 crashed_only: effective_crashed_only,
             };
             let report =
@@ -7900,7 +8399,8 @@ async fn main() -> ExitCode {
     match &cli.command {
         Commands::VerifyFix { env_overrides, .. }
         | Commands::Replay { env_overrides, .. }
-        | Commands::Gate { env_overrides, .. } => {
+        | Commands::Gate { env_overrides, .. }
+        | Commands::Hunt { env_overrides, .. } => {
             top_redactor.ingest_raw_cli_env(env_overrides);
         }
         _ => {}
@@ -8130,6 +8630,24 @@ mod tests {
             demo_cmd.command,
             Commands::Demo {
                 fs: FsArg::Xfs,
+                ..
+            }
+        ));
+
+        let pull_cmd = Cli::try_parse_from([
+            "nemesis",
+            "oci-import",
+            "--pull",
+            "alpine:3.20",
+            "--name",
+            "alpine",
+        ])
+        .expect("nemesis oci-import --pull should parse");
+        assert!(matches!(
+            pull_cmd.command,
+            Commands::OciImport {
+                pull: Some(_),
+                name: Some(_),
                 ..
             }
         ));

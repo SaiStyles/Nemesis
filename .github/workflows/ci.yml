@@ -101,10 +101,20 @@ jobs:
           python3 - "$WORK_INIT" <<'PY'
           import sys, yaml
           work = sys.argv[1]
-          for path in [".github/workflows/ci.yml", ".github/workflows/release.yml", "nemesis-action/action.yml"]:
+          for path in [
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml",
+              ".github/workflows/durability-bench.yml",
+              "nemesis-action/action.yml",
+              "scripts/nemesis-lima.yaml",
+          ]:
               with open(path, "r", encoding="utf-8") as f:
                   doc = yaml.safe_load(f)
               assert isinstance(doc, dict) and doc, f"invalid YAML: {path}"
+          import json
+          with open("bench/cases.json", "r", encoding="utf-8") as f:
+              bc = json.load(f)
+          assert isinstance(bc, dict) and bc.get("cases"), "invalid bench/cases.json"
           with open("nemesis-action/action.yml", "r", encoding="utf-8") as f:
               allowed_inputs = set((yaml.safe_load(f).get("inputs") or {}).keys())
           for sub in ("ctr", "bin"):

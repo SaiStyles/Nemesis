@@ -1,0 +1,67 @@
+# Nemesis macOS quick-start Lima VM template (x86_64 Ubuntu 24.04)
+#
+# Runs an x86_64 Ubuntu 24.04 Linux VM with QEMU + zstd + Nemesis preinstalled
+# so macOS developers can replay Linux x86_64 bug.seeds or run `nemesis demo`.
+#
+# IMPORTANT — Performance / Virtualization Note:
+#   macOS does not expose Linux `/dev/kvm` inside Lima VMs. On Apple Silicon,
+#   `vmType: "qemu"` + `arch: "x86_64"` emulates x86_64 in software (double-TCG
+#   when booting Nemesis microVMs), so pass `--accel tcg-fast` and expect slower
+#   boots locally. For full hardware `/dev/kvm` speed (free ~350 ms microVMs),
+#   run on Linux `/dev/kvm` or GitHub Actions (`ubuntu-latest`):
+#     uses: SaiStyles/Nemesis/nemesis-action@v0.7.1
+#
+# Usage:
+#   brew install lima
+#   limactl start --name=nemesis scripts/nemesis-lima.yaml
+#   limactl shell --workdir /tmp/lima nemesis -- nemesis demo --accel tcg-fast --out /tmp/lima/nemesis-demo-out
+
+vmType: "qemu"
+arch: "x86_64"
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+    digest: "sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+
+cpus: 4
+memory: "4GiB"
+disk: "20GiB"
+
+mounts:
+  - location: "~"
+    writable: false
+  - location: "/tmp/lima"
+    writable: true
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends curl zstd qemu-system-x86 ca-certificates coreutils
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -euxo pipefail
+      NEMESIS_TAG="v0.7.1"
+      BASE_URL="https://github.com/SaiStyles/Nemesis/releases/download/${NEMESIS_TAG}"
+      if [ ! -x "$HOME/.local/bin/nemesis" ]; then
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt"
+        curl -fsSL "${BASE_URL}/install.sh" -o "$TMP/install.sh"
+        (cd "$TMP" && grep -E '  (\./)?install\.sh$' SHA256SUMS.txt | sha256sum -c -)
+        NEMESIS_VERSION="${NEMESIS_TAG}" \
+          NEMESIS_BIN_DIR="$HOME/.local/bin" \
+          NEMESIS_CACHE_DIR="$HOME/.nemesis-cache" \
+          bash "$TMP/install.sh"
+      fi
+      sudo ln -sf "$HOME/.local/bin/nemesis" /usr/local/bin/nemesis
+
+message: |
+  Nemesis Linux x86_64 VM is ready (note: no /dev/kvm inside macOS Lima; use --accel tcg-fast).
+  Run the interactive demo in writable /tmp/lima:
+    limactl shell --workdir /tmp/lima nemesis -- nemesis demo --accel tcg-fast --out /tmp/lima/nemesis-demo-out

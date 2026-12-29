@@ -213,6 +213,39 @@ pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result
         }
     }
 
+    if timeline.is_empty() {
+        if let Some(mv) = multiverse.as_ref() {
+            for (idx, b) in mv.branches.iter().enumerate() {
+                let lbl_low = b.label.to_ascii_lowercase();
+                let lane = if lbl_low.contains("power")
+                    || lbl_low.contains("torn")
+                    || lbl_low.contains("eio")
+                    || lbl_low.contains("enospc")
+                    || lbl_low.contains("slow")
+                    || lbl_low.contains("recovery")
+                    || lbl_low.contains("compound")
+                {
+                    "nbd"
+                } else if lbl_low.contains("partition")
+                    || lbl_low.contains("split")
+                    || lbl_low.contains("gray")
+                    || lbl_low.contains("rst")
+                {
+                    "net"
+                } else {
+                    "client"
+                };
+                let sev = if b.status == "fail" { "fail" } else { "fault" };
+                timeline.push(TimelineEvent {
+                    seq: (idx + 1) as u64,
+                    lane: lane.to_string(),
+                    label: redactor.scrub_untrusted_output(&format!("b{}: {}", b.branch_id, b.label)),
+                    severity: sev.to_string(),
+                });
+            }
+        }
+    }
+
     if verdict.is_none()
         && multiverse.is_none()
         && properties.is_none()
@@ -226,26 +259,24 @@ pub fn load_report_input_from_dir(out_dir: &Path, redactor: &Redactor) -> Result
         );
     }
 
-    let title = verdict
-        .as_ref()
-        .map(|v| format!("Nemesis Report — {}", redactor.scrub_untrusted_output(&v.target)))
-        .or_else(|| {
-            multiverse.as_ref().map(|m| {
-                format!(
-                    "Nemesis Multiverse Hunt — {}",
-                    redactor.scrub_untrusted_output(&m.target)
-                )
-            })
-        })
-        .or_else(|| {
-            disk_diff.as_ref().map(|d| {
-                format!(
-                    "Nemesis Forensic Disk Diff — {}",
-                    redactor.scrub_untrusted_output(&d.target)
-                )
-            })
-        })
-        .unwrap_or_else(|| "Nemesis Interactive Report".to_string());
+    let title = if let Some(m) = multiverse.as_ref() {
+        format!(
+            "Nemesis Multiverse Hunt — {}",
+            redactor.scrub_untrusted_output(&m.target)
+        )
+    } else if let Some(v) = verdict.as_ref() {
+        format!(
+            "Nemesis Report — {}",
+            redactor.scrub_untrusted_output(&v.target)
+        )
+    } else if let Some(d) = disk_diff.as_ref() {
+        format!(
+            "Nemesis Forensic Disk Diff — {}",
+            redactor.scrub_untrusted_output(&d.target)
+        )
+    } else {
+        "Nemesis Interactive Report".to_string()
+    };
 
     Ok(HtmlReportInput {
         title,

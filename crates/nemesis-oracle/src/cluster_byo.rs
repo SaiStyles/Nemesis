@@ -14,11 +14,22 @@ use crate::cluster::{
     ClusterDisksSidecar, ClusterFailureSignature, ClusterFaultAction, ClusterReplayMode,
     ClusterReplayResult,
 };
-use crate::engine::{resolve_confined_rel_path, select_base_disk_for_fs, TempDirGuard};
-use crate::http_gate::{
-    build_container_volume_mounts, build_phantom_receipt_content, format_byo_receipts,
-    parse_method_path, ByoReceipt, ByoWorkloadSpec,
+use crate::engine::{
+    read_file_capped, resolve_confined_rel_path, select_base_disk_for_fs, write_bytes_atomic,
+    TempDirGuard,
 };
+use crate::http_gate::{
+    build_container_volume_mounts, build_phantom_receipt_content, cap_jobs_for_memory,
+    format_byo_receipts, parse_method_path, redact_fuzz_for_seed, sanitize_history_op_for_seed,
+    ByoReceipt, ByoWorkloadSpec, GuestHttpResp,
+};
+use crate::http_stateful::{
+    classify_http_stateful_outcome_for_driver, compact_fuzz_history_for_seed,
+    evaluate_http_stateful_history, generate_http_stateful_plan, insert_header_ci,
+    set_default_header_ci, HttpStatefulFuzzSpec, PlannedHttpFuzzOp,
+};
+use crate::linearizability::{HistoryOp, KvOp, KvOutput, LinearizabilityVerdict, OpOutcome};
+use crate::multiverse::{MultiverseBranchRecord, MultiverseTreeSummary};
 use crate::oracle::{Violation, ViolationKind};
 use crate::properties::{PropertyConfig, PropertyLedger};
 use crate::redact::{
@@ -41,12 +52,14 @@ use nemesis_net::{LinkImpairment, NetSwitchConfig, NetSwitchHandle, NetSwitchSta
 use nemesis_protocol::{
     CmdStreamEventKind, CommandExecTarget, ContainerSpec, MockFaultSpec, MockServerSpec,
 };
-use nemesis_vm::{GuestAssets, RunningVm, VmAccel, VmConfig, VmNetConfig};
+use nemesis_search::Ucb1Scheduler;
+use nemesis_vm::{GuestAssets, MultiplexedVm, RunningVm, VmAccel, VmConfig, VmNetConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -54,6 +67,7 @@ use tokio::task::JoinSet;
 const MAX_CLUSTER_BYO_NODES: usize = 16;
 const MAX_FAULT_WAIT_MS: u64 = 600_000;
 const MIN_CLUSTER_LIVE_VERIFY_ATTEMPTS: usize = 3;
+const MAX_CLUSTER_SEED_BYTES: usize = 5120;
 
 fn default_node_mem() -> u32 {
     256
@@ -96,7 +110,7 @@ fn scale_timeout_for_accel(ms: u64, accel: VmAccel) -> u64 {
 pub struct ClusterNodeSpec {
     pub id: u8,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tools_img: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_sha256: Option<String>,
@@ -104,17 +118,17 @@ pub struct ClusterNodeSpec {
     pub erofs_img: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erofs_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub program: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub working_dir: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_mounts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -403,30 +417,42 @@ pub fn preset_cluster_byo_schedule(
                 "preset \"gray-link-quorum\" requires at least 2 server nodes (got {})",
                 server_nodes.len()
             );
-            let n2 = server_nodes[1];
+            let imp = LinkImpairment {
+                base_delay_ms: 350,
+                jitter_ms: 75,
+                burst_loss_pct: 15,
+                burst_len_frames: 4,
+                rate_kbps: 512,
+                ..Default::default()
+            };
+            let mut faults = Vec::new();
+            for (idx_i, &src) in server_nodes.iter().enumerate() {
+                for (idx_j, &dst) in server_nodes.iter().enumerate() {
+                    if idx_i == idx_j {
+                        continue;
+                    }
+                    let trigger = if faults.is_empty() {
+                        ClusterByoFaultTrigger::AfterReceipts { count: 1 }
+                    } else {
+                        ClusterByoFaultTrigger::AfterPrevMs { ms: 0 }
+                    };
+                    faults.push(ClusterByoScheduledFault {
+                        trigger,
+                        action: ClusterFaultAction::SetLinkGrayFailure {
+                            src,
+                            dst,
+                            impairment: imp,
+                        },
+                    });
+                }
+            }
+            faults.push(ClusterByoScheduledFault {
+                trigger: ClusterByoFaultTrigger::AfterPrevMs { ms: 2_500 },
+                action: ClusterFaultAction::HealNetwork,
+            });
             Ok(ClusterByoFaultSchedule {
                 net_seed: seed,
-                faults: vec![
-                    ClusterByoScheduledFault {
-                        trigger: ClusterByoFaultTrigger::AfterReceipts { count: 1 },
-                        action: ClusterFaultAction::SetLinkGrayFailure {
-                            src: n1,
-                            dst: n2,
-                            impairment: LinkImpairment {
-                                base_delay_ms: 350,
-                                jitter_ms: 75,
-                                burst_loss_pct: 15,
-                                burst_len_frames: 4,
-                                rate_kbps: 512,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    ClusterByoScheduledFault {
-                        trigger: ClusterByoFaultTrigger::AfterPrevMs { ms: 2_500 },
-                        action: ClusterFaultAction::HealNetwork,
-                    },
-                ],
+                faults,
             })
         }
         "oom-node" => Ok(ClusterByoFaultSchedule {
@@ -454,6 +480,47 @@ pub fn preset_cluster_byo_schedule(
                 },
             ],
         }),
+        "tcp-rst-storm" => {
+            ensure!(
+                server_nodes.len() >= 2,
+                "preset \"tcp-rst-storm\" requires at least 2 server nodes (got {})",
+                server_nodes.len()
+            );
+            let imp = LinkImpairment {
+                mss_clamp: Some(536),
+                rst_after_payload_pct: 40,
+                ..Default::default()
+            };
+            let mut faults = Vec::new();
+            for (idx_i, &src) in server_nodes.iter().enumerate() {
+                for (idx_j, &dst) in server_nodes.iter().enumerate() {
+                    if idx_i == idx_j {
+                        continue;
+                    }
+                    let trigger = if faults.is_empty() {
+                        ClusterByoFaultTrigger::AfterReceipts { count: 1 }
+                    } else {
+                        ClusterByoFaultTrigger::AfterPrevMs { ms: 0 }
+                    };
+                    faults.push(ClusterByoScheduledFault {
+                        trigger,
+                        action: ClusterFaultAction::SetLinkGrayFailure {
+                            src,
+                            dst,
+                            impairment: imp,
+                        },
+                    });
+                }
+            }
+            faults.push(ClusterByoScheduledFault {
+                trigger: ClusterByoFaultTrigger::AfterPrevMs { ms: 2_000 },
+                action: ClusterFaultAction::HealNetwork,
+            });
+            Ok(ClusterByoFaultSchedule {
+                net_seed: seed,
+                faults,
+            })
+        }
         "fsyncgate-eio" => Ok(ClusterByoFaultSchedule {
             net_seed: seed,
             faults: vec![
@@ -490,7 +557,7 @@ pub fn preset_cluster_byo_schedule(
             ],
         }),
         other => bail!(
-            "unknown [cluster].preset {other:?} (expected: none, split-brain, asym-partition, power-cut-leader, partition-and-cut, fsyncgate-eio, clock-skew, clock-spike-360s, gc-pause-leader, vm-pause-leader, slow-disk-leader, gray-link-quorum, oom-node)"
+            "unknown [cluster].preset {other:?} (expected: none, split-brain, asym-partition, power-cut-leader, partition-and-cut, fsyncgate-eio, clock-skew, clock-spike-360s, gc-pause-leader, vm-pause-leader, slow-disk-leader, gray-link-quorum, oom-node, tcp-rst-storm)"
         ),
     }
 }
@@ -509,7 +576,8 @@ pub struct ClusterByoConfig {
     pub client_user: String,
     pub settle_ms: u64,
     pub data_disk_img: Option<String>,
-    pub byo: ByoWorkloadSpec,
+    pub byo: Option<ByoWorkloadSpec>,
+    pub fuzz: Option<HttpStatefulFuzzSpec>,
     pub byo_scripts_sha256: Option<String>,
     pub fault_schedule: ClusterByoFaultSchedule,
     pub properties: PropertyConfig,
@@ -518,6 +586,8 @@ pub struct ClusterByoConfig {
     pub fs_type: FsType,
     pub config_sha256: Option<String>,
     pub out_dir: Option<PathBuf>,
+    /// Optional minimum committed-ops floor enforced by `verify_fix_cluster_byo_seed` for fuzz seeds.
+    pub min_committed_ops_override: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +596,10 @@ pub struct ClusterByoRunDigest {
     pub ambiguous_captured: usize,
     pub markers_seen: usize,
     pub faults_executed: usize,
+    #[serde(default)]
+    pub fuzz_ops_executed: usize,
+    #[serde(default)]
+    pub fuzz_ops_committed: usize,
     pub boot_wall_ms: u64,
     pub total_wall_ms: u64,
     pub switch_stats: NetSwitchStats,
@@ -534,7 +608,7 @@ pub struct ClusterByoRunDigest {
     pub frozen_by_barrier_nodes: Vec<u8>,
 }
 
-/// Self-contained `<5 KB` reproducible zero-adapter multi-node BYO/OCI cluster failure seed.
+/// Self-contained `<5 KB` reproducible zero-adapter multi-node BYO/OCI/Fuzz cluster failure seed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterByoSeed {
     pub schema_version: u32,
@@ -554,15 +628,18 @@ pub struct ClusterByoSeed {
     pub client_erofs_img: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_erofs_sha256: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_working_dir: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_user: String,
     #[serde(default = "default_settle_ms")]
     pub settle_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_disk_img: Option<String>,
-    pub byo: ByoWorkloadSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byo: Option<ByoWorkloadSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzz: Option<HttpStatefulFuzzSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byo_scripts_sha256: Option<String>,
     pub fault_schedule: ClusterByoFaultSchedule,
@@ -580,6 +657,8 @@ pub struct ClusterByoSeed {
     pub exact_disk_byo_receipts: Vec<ByoReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact_disk_byo_ambiguous: Vec<ByoReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fuzz_history: Vec<HistoryOp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,7 +711,7 @@ impl ClusterByoSeed {
                 })
             })
             .collect();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "name": &self.name,
             "nodes": nodes_inv,
             "client_node": self.client_node,
@@ -654,6 +733,11 @@ impl ClusterByoSeed {
             "live_committed_count": self.live_committed_count,
             "expected_failure": &self.expected_failure,
         });
+        if let Some(fuzz) = &self.fuzz {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("fuzz".to_string(), serde_json::to_value(fuzz)?);
+            }
+        }
         let bytes = serde_json::to_vec(&payload)?;
         Ok(sha256_hex_str(&bytes))
     }
@@ -741,6 +825,7 @@ impl LiveByoServerNode {
 struct ClusterByoGuard {
     servers: BTreeMap<u8, LiveByoServerNode>,
     client_vm: Option<RunningVm>,
+    client_mux: Option<Arc<MultiplexedVm>>,
     client_nbd: Option<NbdServerHandle>,
     switch: Option<NetSwitchHandle>,
     _tmp: TempDirGuard,
@@ -748,6 +833,9 @@ struct ClusterByoGuard {
 
 impl ClusterByoGuard {
     async fn teardown(mut self) -> NetSwitchStats {
+        if let Some(cmux) = self.client_mux.take() {
+            let _ = cmux.kill_hard().await;
+        }
         if let Some(cvm) = self.client_vm.take() {
             let _ = cvm.kill_hard().await;
         }
@@ -869,22 +957,44 @@ fn validate_cluster_byo_config(cfg: &ClusterByoConfig) -> Result<()> {
         "cluster must define 1..={MAX_CLUSTER_BYO_NODES} server nodes (got {})",
         cfg.nodes.len()
     );
-    ensure!(
-        !cfg.byo.workload_cmd.is_empty() && !cfg.byo.workload_cmd[0].is_empty(),
-        "[workload.byo].workload_cmd must not be empty"
-    );
-    ensure!(
-        !cfg.byo.verify_cmd.is_empty() && !cfg.byo.verify_cmd[0].is_empty(),
-        "[workload.byo].verify_cmd must not be empty"
-    );
-    ensure!(
-        cfg.byo.min_receipts >= 1,
-        "[workload.byo].min_receipts must be >= 1 for cluster gates (got 0)"
-    );
-    ensure!(
-        cfg.byo.min_nbd_writes >= 1,
-        "[workload.byo].min_nbd_writes must be >= 1 for cluster gates (got 0)"
-    );
+    match (&cfg.byo, &cfg.fuzz) {
+        (Some(byo), None) => {
+            ensure!(
+                !byo.workload_cmd.is_empty() && !byo.workload_cmd[0].is_empty(),
+                "[workload.byo].workload_cmd must not be empty"
+            );
+            ensure!(
+                !byo.verify_cmd.is_empty() && !byo.verify_cmd[0].is_empty(),
+                "[workload.byo].verify_cmd must not be empty"
+            );
+            ensure!(
+                byo.min_receipts >= 1,
+                "[workload.byo].min_receipts must be >= 1 for cluster gates (got 0)"
+            );
+            ensure!(
+                byo.min_nbd_writes >= 1,
+                "[workload.byo].min_nbd_writes must be >= 1 for cluster gates (got 0)"
+            );
+        }
+        (None, Some(fuzz)) => {
+            fuzz.validate()?;
+            ensure!(fuzz.ops >= 1, "[workload.fuzz].ops must be >= 1");
+            for node in &cfg.nodes {
+                ensure!(
+                    node.port.is_some_and(|p| p > 0),
+                    "cluster node {:?} (id={}) must set `port` when using [workload.fuzz]",
+                    node.name,
+                    node.id
+                );
+            }
+        }
+        (Some(_), Some(_)) => {
+            bail!("[cluster] cannot combine [workload.byo] and [workload.fuzz] — pick one");
+        }
+        (None, None) => {
+            bail!("[cluster] requires either [workload.byo] or [workload.fuzz]");
+        }
+    }
 
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
@@ -946,6 +1056,10 @@ fn validate_cluster_byo_config(cfg: &ClusterByoConfig) -> Result<()> {
     for (idx, sf) in cfg.fault_schedule.faults.iter().enumerate() {
         match &sf.trigger {
             ClusterByoFaultTrigger::AfterMarker { marker } => {
+                ensure!(
+                    cfg.byo.is_some(),
+                    "cluster fault #{idx}: AfterMarker trigger is only supported with [workload.byo] (use AfterReceipts / AtElapsedMs / AfterPrevMs with [workload.fuzz])"
+                );
                 ensure!(
                     !marker.trim().is_empty(),
                     "cluster fault #{idx}: AfterMarker marker cannot be empty"
@@ -1084,7 +1198,11 @@ fn build_cluster_byo_client_env(
     cfg: &ClusterByoConfig,
     has_scripts_tools: bool,
 ) -> BTreeMap<String, String> {
-    let mut env = cfg.byo.env.clone();
+    let mut env = cfg
+        .byo
+        .as_ref()
+        .map(|b| b.env.clone())
+        .unwrap_or_default();
     let ips: Vec<String> = cfg
         .nodes
         .iter()
@@ -2032,9 +2150,14 @@ fn build_cluster_byo_redactor(cfg: &ClusterByoConfig) -> Redactor {
         }
         ingest_mocks_into_redactor(&mut r, &n.mocks);
     }
-    r.ingest_kv_map(&cfg.byo.env);
-    r.ingest_args(&cfg.byo.workload_cmd);
-    r.ingest_args(&cfg.byo.verify_cmd);
+    if let Some(byo) = &cfg.byo {
+        r.ingest_kv_map(&byo.env);
+        r.ingest_args(&byo.workload_cmd);
+        r.ingest_args(&byo.verify_cmd);
+    }
+    if let Some(fuzz) = &cfg.fuzz {
+        r.ingest_kv_map(&fuzz.headers);
+    }
     r
 }
 
@@ -2084,8 +2207,12 @@ fn redact_cluster_nodes_for_seed(
             copy.erofs_img = Some(normalize_artifact_path_for_seed(ep, cache_dir));
         }
         copy.env = redact_env_map_with_keys(&copy.env, &mut redacted_keys);
-        for v in copy.env.values_mut() {
-            *v = redactor.apply_taint(v);
+        for (k, v) in &mut copy.env {
+            let scrubbed = redactor.scrub_text(v);
+            if scrubbed != *v || scrubbed.contains("<REDACTED>") {
+                redacted_keys.insert(k.clone());
+            }
+            *v = scrubbed;
         }
         copy.args = redact_args_vec(&copy.args)
             .into_iter()
@@ -2124,10 +2251,31 @@ fn redact_byo_spec_for_seed(
         .collect();
     let mut keys = BTreeSet::new();
     copy.env = redact_env_map_with_keys(&copy.env, &mut keys);
-    for v in copy.env.values_mut() {
-        *v = redactor.apply_taint(v);
+    for (k, v) in &mut copy.env {
+        let scrubbed = redactor.scrub_text(v);
+        if scrubbed != *v || scrubbed.contains("<REDACTED>") {
+            keys.insert(k.clone());
+        }
+        *v = scrubbed;
     }
     (copy, keys.into_iter().collect())
+}
+
+fn redact_fuzz_spec_for_cluster_seed(
+    fuzz: &HttpStatefulFuzzSpec,
+    redactor: &Redactor,
+) -> (HttpStatefulFuzzSpec, Vec<String>) {
+    let mut keys = BTreeSet::new();
+    let mut rf = redact_fuzz_for_seed(fuzz, redactor);
+    rf.headers = redact_env_map_with_keys(&fuzz.headers, &mut keys);
+    for (k, v) in &mut rf.headers {
+        let scrubbed = redactor.scrub_text(v);
+        if scrubbed != *v || scrubbed.contains("<REDACTED>") {
+            keys.insert(k.clone());
+        }
+        *v = scrubbed;
+    }
+    (rf, keys.into_iter().collect())
 }
 
 fn redact_receipts_for_seed(receipts: &[ByoReceipt], redactor: &Redactor) -> Vec<ByoReceipt> {
@@ -2145,7 +2293,8 @@ fn redact_receipts_for_seed(receipts: &[ByoReceipt], redactor: &Redactor) -> Vec
 
 fn assert_no_redacted_placeholders(
     nodes: &[ClusterNodeSpec],
-    byo: &ByoWorkloadSpec,
+    byo: Option<&ByoWorkloadSpec>,
+    fuzz: Option<&HttpStatefulFuzzSpec>,
     needs_env: &[String],
 ) -> Result<()> {
     for n in nodes {
@@ -2166,11 +2315,27 @@ fn assert_no_redacted_placeholders(
             }
         }
     }
-    for (k, v) in &byo.env {
-        if v.contains("<REDACTED>") {
+    if let Some(byo) = byo {
+        for (k, v) in &byo.env {
+            if v.contains("<REDACTED>") {
+                bail!(
+                    "[workload.byo].env {k:?} contains literal \"<REDACTED>\" — pass `--env {k}=<value>` (required secrets: {needs_env:?})"
+                );
+            }
+        }
+    }
+    if let Some(fuzz) = fuzz {
+        if fuzz.path_template.contains("<REDACTED>") {
             bail!(
-                "[workload.byo].env {k:?} contains literal \"<REDACTED>\" — pass `--env {k}=<value>` (required secrets: {needs_env:?})"
+                "[workload.fuzz].path_template contains literal \"<REDACTED>\" which cannot be re-injected via `--env`"
             );
+        }
+        for (k, v) in &fuzz.headers {
+            if v.contains("<REDACTED>") {
+                bail!(
+                    "[workload.fuzz].headers {k:?} contains literal \"<REDACTED>\" — pass `--env {k}=<value>` (required secrets: {needs_env:?})"
+                );
+            }
         }
     }
     Ok(())
@@ -2192,16 +2357,170 @@ fn compute_cluster_byo_digest(kinds: &[ViolationKind], name: &str) -> String {
     out
 }
 
-/// Run a live zero-adapter multi-node BYO / OCI cluster chaos gate (`[[cluster.nodes]]`).
+/// Serialize `ClusterByoSeed` strictly within `MAX_CLUSTER_SEED_BYTES` (5120 B) without ever
+/// head-truncating a key's history (which would drop a `Write` while keeping a `Read` of its value
+/// and fabricate a synthetic phantom read!).
+/// Returns `(serialized_json, fuzz_history_was_cleared)`.
+fn serialize_cluster_seed_under_budget(
+    seed: &mut ClusterByoSeed,
+    offending_keys: &BTreeSet<String>,
+) -> Result<(String, bool)> {
+    let mut json = serde_json::to_string_pretty(seed)?;
+    if json.len() <= MAX_CLUSTER_SEED_BYTES {
+        return Ok((json, false));
+    }
+    json = serde_json::to_string(seed)?;
+    if json.len() <= MAX_CLUSTER_SEED_BYTES || seed.fuzz_history.is_empty() {
+        return Ok((json, false));
+    }
+    // Step 2: Filter to offending key(s) only (preserving 100% of ops on those keys).
+    if !offending_keys.is_empty() {
+        let filtered: Vec<HistoryOp> = seed
+            .fuzz_history
+            .iter()
+            .filter(|h| {
+                let k = match &h.op {
+                    KvOp::Write { key, .. }
+                    | KvOp::Read { key }
+                    | KvOp::Cas { key, .. }
+                    | KvOp::Delete { key } => key,
+                };
+                offending_keys.contains(k)
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            seed.fuzz_history = filtered;
+            json = serde_json::to_string(seed)?;
+            if json.len() <= MAX_CLUSTER_SEED_BYTES {
+                return Ok((json, false));
+            }
+        }
+    }
+    // Step 3: Sound closed-prefix trim at the witness horizon (drop ONLY ops whose `invoke_ns`
+    // is strictly after the latest witness op's `return_ns` — never drops any earlier Write!).
+    if !seed.expected_failure.witness_op_ids.is_empty() {
+        let witness_ids: BTreeSet<u64> = seed
+            .expected_failure
+            .witness_op_ids
+            .iter()
+            .copied()
+            .collect();
+        if let Some(max_w_ret) = seed
+            .fuzz_history
+            .iter()
+            .filter(|h| witness_ids.contains(&h.op_id))
+            .map(|h| h.return_ns)
+            .max()
+        {
+            let prefix: Vec<HistoryOp> = seed
+                .fuzz_history
+                .iter()
+                .filter(|h| h.invoke_ns <= max_w_ret)
+                .cloned()
+                .collect();
+            if !prefix.is_empty() && prefix.len() < seed.fuzz_history.len() {
+                let expects_hist_fail = seed.expected_failure.violation_kinds.iter().any(|k| {
+                    matches!(
+                        k,
+                        ViolationKind::LinearizabilityViolation
+                            | ViolationKind::CorruptedWriteValue
+                    )
+                });
+                let still_reproduces = if expects_hist_fail {
+                    let (_, v, _) = evaluate_http_stateful_history(&prefix);
+                    !v.is_empty()
+                } else {
+                    true
+                };
+                if still_reproduces {
+                    seed.fuzz_history = prefix;
+                    json = serde_json::to_string(seed)?;
+                    if json.len() <= MAX_CLUSTER_SEED_BYTES {
+                        return Ok((json, false));
+                    }
+                }
+            }
+        }
+    }
+    // Step 4: Sound Herlihy-Wing compaction (only accepted if it still preserves failure when
+    // linearizability/corruption was the expected failure).
+    let compacted = compact_fuzz_history_for_seed(&seed.fuzz_history);
+    if compacted.len() < seed.fuzz_history.len() {
+        let expects_hist_fail = seed.expected_failure.violation_kinds.iter().any(|k| {
+            matches!(
+                k,
+                ViolationKind::LinearizabilityViolation | ViolationKind::CorruptedWriteValue
+            )
+        });
+        let still_reproduces = if expects_hist_fail {
+            let (_, v, _) = evaluate_http_stateful_history(&compacted);
+            !v.is_empty()
+        } else {
+            true
+        };
+        if still_reproduces {
+            seed.fuzz_history = compacted;
+            json = serde_json::to_string(seed)?;
+            if json.len() <= MAX_CLUSTER_SEED_BYTES {
+                return Ok((json, false));
+            }
+        }
+    }
+    // Step 5: If even the compacted offending-key history exceeds 5120 B, clear `fuzz_history`
+    // completely (and clear `exact_disks_patch_file` for fuzz seeds so ExactDisks never runs
+    // read-only Porcupine against zero writes!).
+    seed.fuzz_history.clear();
+    if seed.fuzz.is_some() {
+        seed.exact_disks_patch_file = None;
+    }
+    json = serde_json::to_string_pretty(seed)?;
+    if json.len() > MAX_CLUSTER_SEED_BYTES {
+        json = serde_json::to_string(seed)?;
+    }
+    Ok((json, true))
+}
+
+/// Run a live zero-adapter multi-node BYO / OCI / Stateful Fuzz cluster chaos gate (`[[cluster.nodes]]`).
 pub async fn run_cluster_byo_gate(
     assets: &GuestAssets,
     base_disk: &Arc<BaseDisk>,
     cfg: &ClusterByoConfig,
 ) -> Result<ClusterByoReport> {
+    run_cluster_byo_gate_inner(assets, base_disk, cfg, false, false, None, false).await
+}
+
+/// Same as [`run_cluster_byo_gate`], merging `extra_redactor` (e.g. CLI `--env` raw taints)
+/// so every emitted artifact (`cluster.seed`, `verdict.json`, `check.md`, `report.html`) scrubs them.
+pub async fn run_cluster_byo_gate_with_redactor(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &ClusterByoConfig,
+    extra_redactor: &Redactor,
+) -> Result<ClusterByoReport> {
+    run_cluster_byo_gate_inner(assets, base_disk, cfg, false, false, Some(extra_redactor), false)
+        .await
+}
+
+async fn run_cluster_byo_gate_inner(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &ClusterByoConfig,
+    skip_canary: bool,
+    is_hunt_branch: bool,
+    extra_redactor: Option<&Redactor>,
+    base_disk_already_resolved: bool,
+) -> Result<ClusterByoReport> {
     validate_cluster_byo_config(cfg)?;
     assets.validate()?;
+    if cfg.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
 
-    let redactor = build_cluster_byo_redactor(cfg);
+    let mut redactor = build_cluster_byo_redactor(cfg);
+    if let Some(er) = extra_redactor {
+        redactor.merge_from(er);
+    }
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let resolver = ArtifactResolver::new(cache_dir.map(Path::to_path_buf), None);
 
@@ -2260,12 +2579,16 @@ pub async fn run_cluster_byo_gate(
         effective_cfg.client_erofs_sha256 = Some(sha);
     }
 
-    let effective_base_disk: Arc<BaseDisk> = match &effective_cfg.data_disk_img {
-        Some(p) => Arc::new(
-            BaseDisk::from_file(Path::new(p))
-                .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
-        ),
-        None => Arc::clone(base_disk),
+    let effective_base_disk: Arc<BaseDisk> = if base_disk_already_resolved {
+        Arc::clone(base_disk)
+    } else {
+        match &effective_cfg.data_disk_img {
+            Some(p) => Arc::new(
+                BaseDisk::from_file(Path::new(p))
+                    .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
+            ),
+            None => Arc::clone(base_disk),
+        }
     };
     let base_disk = &effective_base_disk;
 
@@ -2321,6 +2644,7 @@ pub async fn run_cluster_byo_gate(
     let mut guard = ClusterByoGuard {
         servers: BTreeMap::new(),
         client_vm: None,
+        client_mux: None,
         client_nbd: None,
         switch: Some(sw),
         _tmp: tmp,
@@ -2365,13 +2689,26 @@ pub async fn run_cluster_byo_gate(
         &effective_cfg,
         effective_cfg.client_tools_img.is_some(),
     );
-    let wl_timeout_ms =
-        scale_timeout_for_accel(effective_cfg.byo.workload_timeout_ms, effective_cfg.accel);
-    let verify_timeout_ms =
-        scale_timeout_for_accel(effective_cfg.byo.verify_timeout_ms, effective_cfg.accel);
+    let wl_timeout_ms = scale_timeout_for_accel(
+        effective_cfg
+            .byo
+            .as_ref()
+            .map(|b| b.workload_timeout_ms)
+            .unwrap_or(45_000),
+        effective_cfg.accel,
+    );
+    let verify_timeout_ms = scale_timeout_for_accel(
+        effective_cfg
+            .byo
+            .as_ref()
+            .map(|b| b.verify_timeout_ms)
+            .unwrap_or(20_000),
+        effective_cfg.accel,
+    );
 
     // Move server nodes & switch into a single-owner async fault coordinator task so
-    // `NEMESIS_MARKER_SYNC` & `NEMESIS_RECEIPT` execute scheduled faults cleanly with zero deadlocks.
+    // `NEMESIS_MARKER_SYNC`, `NEMESIS_RECEIPT`, and concurrent `[workload.fuzz]` ops execute
+    // scheduled faults cleanly with zero deadlocks.
     let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
     let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
     let mut coord_servers = std::mem::take(&mut guard.servers);
@@ -2400,10 +2737,54 @@ pub async fn run_cluster_byo_gate(
         let fault_start = Instant::now();
         let mut prev_fault_time = fault_start;
         let mut workload_finished = false;
+        let mut post_wl_drain_deadline: Option<Instant> = None;
         let mut pending_thaws: Vec<PendingThaw> = Vec::new();
         let mut pending_flush_cuts: Vec<PendingFlushCut> = Vec::new();
         let mut abort_tx = Some(abort_tx);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
+
+        // Compute realistic remaining drain budget once the workload finishes: sum remaining
+        // time-based trigger delays + per-action execution budgets (PowerCut, RestartNodes,
+        // FreezeNode, scaled for TCG) so fast BYO/Fuzz workloads never trip `CLUSTER_FAULTS_INCOMPLETE`
+        // and armed `FreezeNode` thaws run their full duration.
+        let compute_drain_budget =
+            |sched: &[ClusterByoScheduledFault],
+             start_idx: usize,
+             thaws: &[PendingThaw],
+             accel: VmAccel|
+             -> Duration {
+                let mut ms = 2_000u64;
+                for sf in sched.iter().skip(start_idx) {
+                    match &sf.trigger {
+                        ClusterByoFaultTrigger::AfterPrevMs { ms: d }
+                        | ClusterByoFaultTrigger::AtElapsedMs { ms: d } => {
+                            ms = ms.saturating_add((*d).min(MAX_FAULT_WAIT_MS));
+                        }
+                        _ => break,
+                    }
+                    match &sf.action {
+                        ClusterFaultAction::PowerCut { nodes, .. } => {
+                            ms = ms.saturating_add((nodes.len() as u64).saturating_mul(2_500));
+                        }
+                        ClusterFaultAction::RestartNodes { nodes, .. } => {
+                            let per = if accel.is_tcg() { 45_000 } else { 20_000 };
+                            ms = ms.saturating_add((nodes.len() as u64).saturating_mul(per));
+                        }
+                        ClusterFaultAction::FreezeNode { duration_ms, .. } => {
+                            ms = ms.saturating_add((*duration_ms).clamp(50, 30_000));
+                        }
+                        _ => {
+                            ms = ms.saturating_add(500);
+                        }
+                    }
+                }
+                let now_t = Instant::now();
+                for pt in thaws {
+                    let rem = pt.deadline.saturating_duration_since(now_t).as_millis() as u64;
+                    ms = ms.saturating_add(rem);
+                }
+                Duration::from_millis(ms.min(180_000))
+            };
 
         loop {
             // 1. Complete any elapsed non-blocking thaws (`FreezeNode`) and armed `PowerCutOnFlush`.
@@ -2513,8 +2894,23 @@ pub async fn run_cluster_byo_gate(
                 }
                 break;
             }
-            if workload_finished && pending_flush_cuts.is_empty() {
-                break;
+            if workload_finished {
+                let next_is_time_based = coord_schedule.get(fault_idx).is_some_and(|sf| {
+                    matches!(
+                        sf.trigger,
+                        ClusterByoFaultTrigger::AfterPrevMs { .. }
+                            | ClusterByoFaultTrigger::AtElapsedMs { .. }
+                    )
+                });
+                let drain_expired = post_wl_drain_deadline
+                    .is_some_and(|dl| Instant::now() >= dl);
+                if (pending_flush_cuts.is_empty()
+                    && pending_thaws.is_empty()
+                    && !next_is_time_based)
+                    || drain_expired
+                {
+                    break;
+                }
             }
 
             tokio::select! {
@@ -2601,7 +2997,16 @@ pub async fn run_cluster_byo_gate(
                             }
                         }
                         Some(CoordinatorMsg::WorkloadDone) | None => {
-                            workload_finished = true;
+                            if !workload_finished {
+                                workload_finished = true;
+                                let budget = compute_drain_budget(
+                                    &coord_schedule,
+                                    fault_idx,
+                                    &pending_thaws,
+                                    coord_accel,
+                                );
+                                post_wl_drain_deadline = Some(Instant::now() + budget);
+                            }
                         }
                     }
                 }
@@ -2631,92 +3036,370 @@ pub async fn run_cluster_byo_gate(
         (coord_servers, coord_switch, v05, recovery_errors, harness_error)
     });
 
-    // Stream workload_cmd on the Client microVM, racing against coordinator fatal harness_error!
+    // Drive EITHER `[workload.byo]` streaming command OR `[workload.fuzz]` concurrent
+    // multi-node HTTP/S3 stateful fuzzer on Client VM 10 while the fault coordinator runs!
     let mut receipts: Vec<ByoReceipt> = Vec::new();
     let mut ambiguous: Vec<ByoReceipt> = Vec::new();
     let mut markers_seen: usize = 0;
+    let mut fuzz_history: Vec<HistoryOp> = Vec::new();
+    let mut fuzz_offending_keys: BTreeSet<String> = BTreeSet::new();
+    let mut fuzz_witness_ops: Vec<u64> = Vec::new();
+    let mut fuzz_ops_executed: usize = 0;
+    let mut fuzz_ops_committed: usize = 0;
+    let mut fuzz_multipage_committed: usize = 0;
+    let mut fuzz_budget_exceeded = false;
+    let mut violations: Vec<Violation> = Vec::new();
+    let mut inconclusive_reason: Option<String> = None;
 
-    let wl_res = {
-        let cvm = guard.client_vm.as_mut().unwrap();
-        let tx_ev = tx.clone();
-        let wl_fut = cvm.run_command_streaming_async(
-            client_exec_target.clone(),
-            effective_cfg.byo.workload_cmd.clone(),
-            client_env.clone(),
-            None,
-            None,
-            false,
-            false,
-            true,
-            false,
-            Vec::new(),
-            wl_timeout_ms,
-            |seq, event| {
-                match &event {
-                    CmdStreamEventKind::Marker { .. } => {
-                        markers_seen += 1;
-                    }
-                    CmdStreamEventKind::Receipt {
-                        receipt_id,
-                        payload,
-                    } => {
-                        receipts.push(ByoReceipt {
-                            id: receipt_id.clone(),
-                            payload: payload.clone(),
-                            trace_before: seq,
-                            trace_seq: seq,
-                            op_ordinal: receipts.len(),
-                        });
-                    }
-                    CmdStreamEventKind::Ambiguous {
-                        receipt_id,
-                        payload,
-                    } => {
-                        ambiguous.push(ByoReceipt {
-                            id: receipt_id.clone(),
-                            payload: payload.clone(),
-                            trace_before: seq,
-                            trace_seq: seq,
-                            op_ordinal: ambiguous.len(),
-                        });
-                    }
-                    _ => {}
-                }
-                // Await coordinator ack on BOTH `NEMESIS_MARKER_SYNC` AND `NEMESIS_RECEIPT`
-                // so `AfterReceipts` faults fire deterministically before the next workload step!
-                let wait_coord = matches!(
-                    &event,
-                    CmdStreamEventKind::Marker { sync: true, .. }
-                        | CmdStreamEventKind::Receipt { .. }
-                );
-                let tx_inner = tx_ev.clone();
-                async move {
-                    if wait_coord {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        if tx_inner
-                            .send(CoordinatorMsg::Event {
-                                event,
-                                sync_ack: Some(ack_tx),
-                            })
-                            .is_ok()
-                        {
-                            let _ = ack_rx.await;
+    let mut byo_wl_outcome = None;
+    let mut fuzz_transport_err: Option<anyhow::Error> = None;
+
+    if let Some(byo_spec) = effective_cfg.byo.as_ref() {
+        let wl_res = {
+            let cvm = guard.client_vm.as_mut().unwrap();
+            let tx_ev = tx.clone();
+            let wl_fut = cvm.run_command_streaming_async(
+                client_exec_target.clone(),
+                byo_spec.workload_cmd.clone(),
+                client_env.clone(),
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                Vec::new(),
+                wl_timeout_ms,
+                |seq, event| {
+                    match &event {
+                        CmdStreamEventKind::Marker { .. } => {
+                            markers_seen += 1;
                         }
-                    } else {
-                        let _ = tx_inner.send(CoordinatorMsg::Event {
-                            event,
-                            sync_ack: None,
-                        });
+                        CmdStreamEventKind::Receipt {
+                            receipt_id,
+                            payload,
+                        } => {
+                            receipts.push(ByoReceipt {
+                                id: receipt_id.clone(),
+                                payload: payload.clone(),
+                                trace_before: seq,
+                                trace_seq: seq,
+                                op_ordinal: receipts.len(),
+                            });
+                        }
+                        CmdStreamEventKind::Ambiguous {
+                            receipt_id,
+                            payload,
+                        } => {
+                            ambiguous.push(ByoReceipt {
+                                id: receipt_id.clone(),
+                                payload: payload.clone(),
+                                trace_before: seq,
+                                trace_seq: seq,
+                                op_ordinal: ambiguous.len(),
+                            });
+                        }
+                        _ => {}
+                    }
+                    // Await coordinator ack on BOTH `NEMESIS_MARKER_SYNC` AND `NEMESIS_RECEIPT`
+                    // so `AfterReceipts` faults fire deterministically before the next workload step!
+                    let wait_coord = matches!(
+                        &event,
+                        CmdStreamEventKind::Marker { sync: true, .. }
+                            | CmdStreamEventKind::Receipt { .. }
+                    );
+                    let tx_inner = tx_ev.clone();
+                    async move {
+                        if wait_coord {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            if tx_inner
+                                .send(CoordinatorMsg::Event {
+                                    event,
+                                    sync_ack: Some(ack_tx),
+                                })
+                                .is_ok()
+                            {
+                                let _ = ack_rx.await;
+                            }
+                        } else {
+                            let _ = tx_inner.send(CoordinatorMsg::Event {
+                                event,
+                                sync_ack: None,
+                            });
+                        }
+                    }
+                },
+            );
+            tokio::select! {
+                biased;
+                res = wl_fut => Some(res),
+                _ = &mut abort_rx => None,
+            }
+        };
+        byo_wl_outcome = Some(wl_res);
+    } else if let Some(fuzz_spec) = effective_cfg.fuzz.as_ref() {
+        let plan = generate_http_stateful_plan(fuzz_spec);
+        let client_mux = match guard.client_vm.take().unwrap().into_multiplexed() {
+            Ok(m) => Arc::new(m),
+            Err(e) => {
+                let _ = tx.send(CoordinatorMsg::WorkloadDone);
+                drop(tx);
+                if let Ok((s, sw, _, _, _)) = coord_handle.await {
+                    guard.servers = s;
+                    guard.switch = sw;
+                }
+                let _ = guard.teardown().await;
+                return Err(e.context("failed multiplexing cluster fuzz client microVM"));
+            }
+        };
+        guard.client_mux = Some(Arc::clone(&client_mux));
+
+        let node_endpoints: Vec<(u8, String)> = resolved_nodes
+            .iter()
+            .map(|n| (n.id, format!("http://10.77.0.{}:{}", n.id, n.port.unwrap_or(80))))
+            .collect();
+        let base_headers = fuzz_spec.headers.clone();
+        let driver = fuzz_spec.driver.clone();
+        let workers = fuzz_spec.concurrency.clamp(1, 8);
+        let hist_shared: Arc<StdMutex<Vec<HistoryOp>>> =
+            Arc::new(StdMutex::new(Vec::with_capacity(plan.len() + 32)));
+        let first_receipt_synced = Arc::new(AtomicBool::new(false));
+        let committed_atomic = Arc::new(AtomicUsize::new(0));
+        let multipage_committed_atomic = Arc::new(AtomicUsize::new(0));
+
+        let execute_fuzz_op = move |cmux: Arc<MultiplexedVm>,
+                               wid: u8,
+                               target_node: u8,
+                               base_url: String,
+                               bheaders: BTreeMap<String, String>,
+                               drv: String,
+                               op: PlannedHttpFuzzOp,
+                               tx_ev: mpsc::UnboundedSender<CoordinatorMsg>,
+                               synced_flag: Arc<AtomicBool>,
+                               comm_cnt: Arc<AtomicUsize>,
+                               mp_cnt: Arc<AtomicUsize>,
+                               hist: Arc<StdMutex<Vec<HistoryOp>>>| async move {
+            let url = format!("{base_url}{}", op.path);
+            let mut headers = bheaders;
+            if let Some(etag) = &op.if_match {
+                insert_header_ci(&mut headers, "If-Match", etag.clone());
+            }
+            if let Some(ct) = &op.content_type {
+                insert_header_ci(&mut headers, "Content-Type", ct.clone());
+            } else if op.body.as_ref().is_some_and(|b| !b.is_empty()) {
+                set_default_header_ci(
+                    &mut headers,
+                    "Content-Type",
+                    "application/octet-stream".to_string(),
+                );
+            }
+            let body = op.body.as_deref().unwrap_or("");
+            let is_mp = body.len() > 4096;
+            let op_json = serde_json::json!({
+                "method": op.method,
+                "url": url,
+                "headers": headers,
+                "body": body,
+                "concurrent": 1,
+            })
+            .to_string();
+            let inv = total_start.elapsed().as_nanos() as u64;
+            let rpc_out = cmux.client_op(wid, "@http", &op_json, 4_000).await?;
+            let ret = total_start
+                .elapsed()
+                .as_nanos()
+                .max(u128::from(inv.saturating_add(1))) as u64;
+            let outcome = if let Ok(resp) = serde_json::from_str::<GuestHttpResp>(&rpc_out.result_json) {
+                if let Some(att) = resp.attempts.into_iter().next() {
+                    classify_http_stateful_outcome_for_driver(
+                        &drv,
+                        &op.kv_op,
+                        att.status,
+                        &att.body,
+                        att.timed_out,
+                        att.error.as_deref(),
+                    )
+                } else {
+                    OpOutcome::Indeterminate {
+                        reason: "empty HTTP attempt list".to_string(),
                     }
                 }
-            },
-        );
-        tokio::select! {
-            biased;
-            res = wl_fut => Some(res),
-            _ = &mut abort_rx => None,
+            } else {
+                OpOutcome::Indeterminate {
+                    reason: rpc_out
+                        .error
+                        .unwrap_or_else(|| "malformed @http reply".to_string()),
+                }
+            };
+
+            let is_committed_mut = matches!(
+                (&op.kv_op, &outcome),
+                (KvOp::Write { .. }, OpOutcome::Ok { output: KvOutput::WriteOk })
+                    | (
+                        KvOp::Cas { .. },
+                        OpOutcome::Ok {
+                            output: KvOutput::CasResult { swapped: true }
+                        }
+                    )
+                    | (KvOp::Delete { .. }, OpOutcome::Ok { output: KvOutput::DeleteOk })
+            );
+            if is_committed_mut {
+                if is_mp {
+                    mp_cnt.fetch_add(1, Ordering::AcqRel);
+                }
+                let c = comm_cnt.fetch_add(1, Ordering::AcqRel) + 1;
+                let ev = CmdStreamEventKind::Receipt {
+                    receipt_id: format!("fuzz-op-{}", op.op_id),
+                    payload: format!("node={target_node}"),
+                };
+                if c == 1 && !synced_flag.swap(true, Ordering::AcqRel) {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if tx_ev
+                        .send(CoordinatorMsg::Event {
+                            event: ev,
+                            sync_ack: Some(ack_tx),
+                        })
+                        .is_ok()
+                    {
+                        let _ = ack_rx.await;
+                    }
+                } else {
+                    let _ = tx_ev.send(CoordinatorMsg::Event {
+                        event: ev,
+                        sync_ack: None,
+                    });
+                }
+            }
+
+            hist.lock().unwrap_or_else(|e| e.into_inner()).push(HistoryOp {
+                op_id: op.op_id,
+                client_id: wid.saturating_add(1),
+                target_node,
+                invoke_ns: inv,
+                return_ns: ret,
+                op: op.kv_op,
+                outcome,
+            });
+            Ok::<(), anyhow::Error>(())
+        };
+
+        // Wave 1 (small warm-up): lands baseline writes across nodes & triggers `AfterReceipts { count: 1 }`.
+        let wave1_len = (plan.len() / 6).clamp(1, 4).min(plan.len());
+        let (wave1, wave2) = plan.split_at(wave1_len);
+        let mut aborted = false;
+        for (idx, op) in wave1.iter().cloned().enumerate() {
+            let (nid, burl) = node_endpoints[idx % node_endpoints.len()].clone();
+            let fut = execute_fuzz_op(
+                Arc::clone(&client_mux),
+                0,
+                nid,
+                burl,
+                base_headers.clone(),
+                driver.clone(),
+                op,
+                tx.clone(),
+                Arc::clone(&first_receipt_synced),
+                Arc::clone(&committed_atomic),
+                Arc::clone(&multipage_committed_atomic),
+                Arc::clone(&hist_shared),
+            );
+            tokio::select! {
+                biased;
+                res = fut => {
+                    if let Err(e) = res {
+                        fuzz_transport_err = Some(e);
+                        break;
+                    }
+                }
+                _ = &mut abort_rx => {
+                    aborted = true;
+                    break;
+                }
+            }
         }
-    };
+
+        // Wave 2: true concurrent multi-client fuzzing spread across ALL cluster nodes while
+        // partitions / power-cuts / clock-spikes / freezes / gray-links / EIOs execute!
+        if fuzz_transport_err.is_none() && !aborted && !wave2.is_empty() {
+            let queue: Arc<StdMutex<VecDeque<(usize, PlannedHttpFuzzOp)>>> = Arc::new(StdMutex::new(
+                wave2
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, op)| (i + wave1_len, op))
+                    .collect(),
+            ));
+            let mut set: JoinSet<Result<()>> = JoinSet::new();
+            for wid in 0..workers {
+                let q = Arc::clone(&queue);
+                let cmux = Arc::clone(&client_mux);
+                let eps = node_endpoints.clone();
+                let bheaders = base_headers.clone();
+                let drv = driver.clone();
+                let tx_ev = tx.clone();
+                let sf = Arc::clone(&first_receipt_synced);
+                let cc = Arc::clone(&committed_atomic);
+                let mc = Arc::clone(&multipage_committed_atomic);
+                let hs = Arc::clone(&hist_shared);
+                set.spawn(async move {
+                    loop {
+                        let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
+                        let Some((idx, op)) = next else {
+                            break;
+                        };
+                        let (nid, burl) = eps[(idx + wid) % eps.len()].clone();
+                        execute_fuzz_op(
+                            Arc::clone(&cmux),
+                            wid as u8,
+                            nid,
+                            burl,
+                            bheaders.clone(),
+                            drv.clone(),
+                            op,
+                            tx_ev.clone(),
+                            Arc::clone(&sf),
+                            Arc::clone(&cc),
+                            Arc::clone(&mc),
+                            Arc::clone(&hs),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                });
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    joined = set.join_next() => {
+                        match joined {
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(e))) => {
+                                fuzz_transport_err = Some(e);
+                                set.abort_all();
+                                break;
+                            }
+                            Some(Err(je)) => {
+                                fuzz_transport_err = Some(anyhow::anyhow!("cluster fuzz worker panicked: {je}"));
+                                set.abort_all();
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = &mut abort_rx => {
+                        set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+
+        fuzz_history =
+            std::mem::take(&mut *hist_shared.lock().unwrap_or_else(|e| e.into_inner()));
+        fuzz_ops_executed = fuzz_history.len();
+        fuzz_ops_committed = committed_atomic.load(Ordering::Acquire);
+        fuzz_multipage_committed = multipage_committed_atomic.load(Ordering::Acquire);
+    }
 
     let _ = tx.send(CoordinatorMsg::WorkloadDone);
     drop(tx);
@@ -2735,46 +3418,50 @@ pub async fn run_cluster_byo_gate(
         let _ = guard.teardown().await;
         return Err(err);
     }
-    let wl_outcome = match wl_res {
-        Some(Ok(o)) => o,
-        Some(Err(e)) => {
-            let _ = guard.teardown().await;
-            return Err(e.context("cluster BYO workload_cmd transport failed"));
-        }
-        None => {
-            let _ = guard.teardown().await;
-            bail!("cluster BYO workload_cmd aborted due to fault coordinator error");
-        }
-    };
+    if let Some(err) = fuzz_transport_err {
+        let _ = guard.teardown().await;
+        return Err(err.context("cluster fuzz client_op transport failed"));
+    }
 
-    let mut violations: Vec<Violation> = Vec::new();
-    let mut inconclusive_reason: Option<String> = None;
+    if let Some(wl_res) = byo_wl_outcome {
+        let wl_outcome = match wl_res {
+            Some(Ok(o)) => o,
+            Some(Err(e)) => {
+                let _ = guard.teardown().await;
+                return Err(e.context("cluster BYO workload_cmd transport failed"));
+            }
+            None => {
+                let _ = guard.teardown().await;
+                bail!("cluster BYO workload_cmd aborted due to fault coordinator error");
+            }
+        };
 
-    if let Some(proto_err) = &wl_outcome.protocol_error {
-        violations.push(Violation {
-            kind: ViolationKind::VerifyCmdFailed,
-            message: format!(
-                "cluster workload_cmd protocol error: {}",
-                redactor.scrub_text(proto_err)
-            ),
-        });
-    } else if wl_outcome.timed_out {
-        violations.push(Violation {
-            kind: ViolationKind::VerifyCmdFailed,
-            message: format!(
-                "cluster workload_cmd timed out after {wl_timeout_ms}ms (stderr={:?})",
-                redactor.scrub_text(&wl_outcome.stderr)
-            ),
-        });
-    } else if !wl_outcome.ok {
-        violations.push(Violation {
-            kind: ViolationKind::VerifyCmdFailed,
-            message: format!(
-                "cluster workload_cmd exited with code {:?}: {}",
-                wl_outcome.exit_code,
-                redactor.scrub_text(&wl_outcome.stderr)
-            ),
-        });
+        if let Some(proto_err) = &wl_outcome.protocol_error {
+            violations.push(Violation {
+                kind: ViolationKind::VerifyCmdFailed,
+                message: format!(
+                    "cluster workload_cmd protocol error: {}",
+                    redactor.scrub_text(proto_err)
+                ),
+            });
+        } else if wl_outcome.timed_out {
+            violations.push(Violation {
+                kind: ViolationKind::VerifyCmdFailed,
+                message: format!(
+                    "cluster workload_cmd timed out after {wl_timeout_ms}ms (stderr={:?})",
+                    redactor.scrub_text(&wl_outcome.stderr)
+                ),
+            });
+        } else if !wl_outcome.ok {
+            violations.push(Violation {
+                kind: ViolationKind::VerifyCmdFailed,
+                message: format!(
+                    "cluster workload_cmd exited with code {:?}: {}",
+                    wl_outcome.exit_code,
+                    redactor.scrub_text(&wl_outcome.stderr)
+                ),
+            });
+        }
     }
 
     // Post-workload convergence: heal network, thaw/unthrottle/unlimit, release filled disks,
@@ -2918,173 +3605,329 @@ pub async fn run_cluster_byo_gate(
         }
     }
 
-    // Run `verify_cmd` inside Client VM with 0o444 RAM tmpfs receipts + inotify read verification!
-    let receipts_text = format_byo_receipts(&receipts);
-    let ambiguous_text = if ambiguous.is_empty() {
-        None
-    } else {
-        Some(format_byo_receipts(&ambiguous))
-    };
+    // Post-convergence verification:
+    // - BYO mode: run `verify_cmd` inside Client VM with 0o444 RAM tmpfs receipts + inotify check
+    //   + isolated phantom canary (skipped only on non-baseline cluster hunt branches).
+    // - Fuzz mode: Wave 3 reads every touched key across EVERY live cluster node via Client VM 10
+    //   and checks Porcupine linearizability + bit-level SHA-256 value integrity!
     let mut receipt_read_verified = false;
     let mut canary_expected = false;
     let mut canary_passed = false;
 
-    if let Some(cvm) = guard.client_vm.as_mut() {
-        let verify_res = cvm
-            .run_command_streaming(
-                client_exec_target.clone(),
-                effective_cfg.byo.verify_cmd.clone(),
-                client_env.clone(),
-                Some(receipts_text),
-                ambiguous_text.clone(),
-                true,
-                false,
-                false,
-                true, // anti-smuggling: strip candidate /mnt/tools/lib on verify_cmd!
-                Vec::new(),
-                verify_timeout_ms,
-                |_, _| {},
-            )
-            .await;
+    if let Some(byo_spec) = effective_cfg.byo.as_ref() {
+        let receipts_text = format_byo_receipts(&receipts);
+        let ambiguous_text = if ambiguous.is_empty() {
+            None
+        } else {
+            Some(format_byo_receipts(&ambiguous))
+        };
 
-        match verify_res {
-            Ok(vr) => {
-                receipt_read_verified = vr.receipt_opened;
-                if let Some(pe) = &vr.protocol_error {
-                    violations.push(Violation {
-                        kind: ViolationKind::VerifyCmdFailed,
-                        message: format!(
-                            "cluster verify_cmd protocol error: {}",
-                            redactor.scrub_text(pe)
-                        ),
-                    });
-                } else if vr.timed_out {
-                    violations.push(Violation {
-                        kind: ViolationKind::VerifyCmdFailed,
-                        message: format!(
-                            "cluster verify_cmd timed out after {verify_timeout_ms}ms: {}",
-                            redactor.scrub_text(&vr.stderr)
-                        ),
-                    });
-                } else if !vr.ok {
-                    let detail = if !vr.stderr.trim().is_empty() {
-                        redactor.scrub_text(vr.stderr.trim())
-                    } else {
-                        redactor.scrub_text(vr.stdout.trim())
-                    };
-                    violations.push(Violation {
-                        kind: ViolationKind::VerifyCmdFailed,
-                        message: format!(
-                            "cluster verify_cmd failed (exit={:?}): {detail}",
-                            vr.exit_code
-                        ),
-                    });
-                } else if !receipts.is_empty() {
-                    if !receipt_read_verified && inconclusive_reason.is_none() {
-                        inconclusive_reason = Some(
-                            "verify_cmd exited 0 without opening $NEMESIS_RECEIPT (anti-cheat inotify check)"
-                                .to_string(),
-                        );
-                    } else {
-                        // Anti-cheat phantom canary on a FRESH isolated Client microVM so a
-                        // stateful script (`/tmp/.ran`) cannot distinguish call #1 from call #2!
-                        canary_expected = true;
-                        // Shut down primary client VM before reusing client_node on the switch.
-                        if let Some(old_cvm) = guard.client_vm.take() {
-                            let _ = old_cvm.kill_hard().await;
-                        }
-                        if let Some(old_cnbd) = guard.client_nbd.take() {
-                            let _ = old_cnbd.shutdown().await;
-                        }
-                        let canary_sw_sock = guard
-                            .switch
-                            .as_ref()
-                            .and_then(|s| s.socket_path(effective_cfg.client_node))
-                            .map(Path::to_path_buf);
-                        match canary_sw_sock {
-                            Some(sock) => {
-                                match boot_byo_client_vm(
-                                    &effective_cfg,
-                                    base_disk,
-                                    assets,
-                                    &sock,
-                                    &work_root,
-                                    "-canary",
-                                )
-                                .await
-                                {
-                                    Ok((mut canary_vm, canary_nbd, canary_target)) => {
-                                        let phantom = build_phantom_receipt_content(&receipts);
-                                        let pr_res = canary_vm
-                                            .run_command_streaming(
-                                                canary_target,
-                                                effective_cfg.byo.verify_cmd.clone(),
-                                                client_env.clone(),
-                                                Some(phantom),
-                                                ambiguous_text,
-                                                true,
-                                                false,
-                                                false,
-                                                true,
-                                                Vec::new(),
-                                                verify_timeout_ms,
-                                                |_, _| {},
-                                            )
-                                            .await;
-                                        let _ = canary_vm.kill_hard().await;
-                                        let _ = canary_nbd.shutdown().await;
-                                        match pr_res {
-                                            Ok(pr)
-                                                if !pr.ok
-                                                    && !pr.timed_out
-                                                    && pr.receipt_opened
-                                                    && !matches!(pr.exit_code, 126 | 127) =>
-                                            {
-                                                canary_passed = true;
-                                            }
-                                            Ok(pr) => {
-                                                if inconclusive_reason.is_none() {
-                                                    inconclusive_reason = Some(format!(
-                                                        "phantom receipt canary failed: verify_cmd did not validly reject fake receipt (ok={}, exit={:?}, receipt_opened={}, timed_out={})",
-                                                        pr.ok, pr.exit_code, pr.receipt_opened, pr.timed_out
-                                                    ));
+        if let Some(cvm) = guard.client_vm.as_mut() {
+            let verify_res = cvm
+                .run_command_streaming(
+                    client_exec_target.clone(),
+                    byo_spec.verify_cmd.clone(),
+                    client_env.clone(),
+                    Some(receipts_text),
+                    ambiguous_text.clone(),
+                    true,
+                    false,
+                    false,
+                    true, // anti-smuggling: strip candidate /mnt/tools/lib on verify_cmd!
+                    Vec::new(),
+                    verify_timeout_ms,
+                    |_, _| {},
+                )
+                .await;
+
+            match verify_res {
+                Ok(vr) => {
+                    receipt_read_verified = vr.receipt_opened;
+                    if let Some(pe) = &vr.protocol_error {
+                        violations.push(Violation {
+                            kind: ViolationKind::VerifyCmdFailed,
+                            message: format!(
+                                "cluster verify_cmd protocol error: {}",
+                                redactor.scrub_text(pe)
+                            ),
+                        });
+                    } else if vr.timed_out {
+                        violations.push(Violation {
+                            kind: ViolationKind::VerifyCmdFailed,
+                            message: format!(
+                                "cluster verify_cmd timed out after {verify_timeout_ms}ms: {}",
+                                redactor.scrub_text(&vr.stderr)
+                            ),
+                        });
+                    } else if !vr.ok {
+                        let detail = if !vr.stderr.trim().is_empty() {
+                            redactor.scrub_text(vr.stderr.trim())
+                        } else {
+                            redactor.scrub_text(vr.stdout.trim())
+                        };
+                        violations.push(Violation {
+                            kind: ViolationKind::VerifyCmdFailed,
+                            message: format!(
+                                "cluster verify_cmd failed (exit={:?}): {detail}",
+                                vr.exit_code
+                            ),
+                        });
+                    } else if !receipts.is_empty() {
+                        if !receipt_read_verified && inconclusive_reason.is_none() {
+                            inconclusive_reason = Some(
+                                "verify_cmd exited 0 without opening $NEMESIS_RECEIPT (anti-cheat inotify check)"
+                                    .to_string(),
+                            );
+                        } else if !skip_canary {
+                            // Anti-cheat phantom canary on a FRESH isolated Client microVM so a
+                            // stateful script (`/tmp/.ran`) cannot distinguish call #1 from call #2!
+                            canary_expected = true;
+                            if let Some(old_cvm) = guard.client_vm.take() {
+                                let _ = old_cvm.kill_hard().await;
+                            }
+                            if let Some(old_cnbd) = guard.client_nbd.take() {
+                                let _ = old_cnbd.shutdown().await;
+                            }
+                            let canary_sw_sock = guard
+                                .switch
+                                .as_ref()
+                                .and_then(|s| s.socket_path(effective_cfg.client_node))
+                                .map(Path::to_path_buf);
+                            match canary_sw_sock {
+                                Some(sock) => {
+                                    match boot_byo_client_vm(
+                                        &effective_cfg,
+                                        base_disk,
+                                        assets,
+                                        &sock,
+                                        &work_root,
+                                        "-canary",
+                                    )
+                                    .await
+                                    {
+                                        Ok((mut canary_vm, canary_nbd, canary_target)) => {
+                                            let phantom = build_phantom_receipt_content(&receipts);
+                                            let pr_res = canary_vm
+                                                .run_command_streaming(
+                                                    canary_target,
+                                                    byo_spec.verify_cmd.clone(),
+                                                    client_env.clone(),
+                                                    Some(phantom),
+                                                    ambiguous_text,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    true,
+                                                    Vec::new(),
+                                                    verify_timeout_ms,
+                                                    |_, _| {},
+                                                )
+                                                .await;
+                                            let _ = canary_vm.kill_hard().await;
+                                            let _ = canary_nbd.shutdown().await;
+                                            match pr_res {
+                                                Ok(pr)
+                                                    if !pr.ok
+                                                        && !pr.timed_out
+                                                        && pr.receipt_opened
+                                                        && !matches!(pr.exit_code, 126 | 127) =>
+                                                {
+                                                    canary_passed = true;
                                                 }
-                                            }
-                                            Err(e) => {
-                                                if inconclusive_reason.is_none() {
-                                                    inconclusive_reason = Some(format!(
-                                                        "phantom receipt canary RPC error: {e:#}"
-                                                    ));
+                                                Ok(pr) => {
+                                                    if inconclusive_reason.is_none() {
+                                                        inconclusive_reason = Some(format!(
+                                                            "phantom receipt canary failed: verify_cmd did not validly reject fake receipt (ok={}, exit={:?}, receipt_opened={}, timed_out={})",
+                                                            pr.ok, pr.exit_code, pr.receipt_opened, pr.timed_out
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if inconclusive_reason.is_none() {
+                                                        inconclusive_reason = Some(format!(
+                                                            "phantom receipt canary RPC error: {e:#}"
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    Err(e) => {
-                                        if inconclusive_reason.is_none() {
-                                            inconclusive_reason = Some(format!(
-                                                "phantom canary client VM boot failed: {e:#}"
-                                            ));
+                                        Err(e) => {
+                                            if inconclusive_reason.is_none() {
+                                                inconclusive_reason = Some(format!(
+                                                    "phantom canary client VM boot failed: {e:#}"
+                                                ));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            None => {
-                                if inconclusive_reason.is_none() {
-                                    inconclusive_reason = Some(
-                                        "switch unavailable for isolated phantom canary".to_string(),
-                                    );
+                                None => {
+                                    if inconclusive_reason.is_none() {
+                                        inconclusive_reason = Some(
+                                            "switch unavailable for isolated phantom canary"
+                                                .to_string(),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Err(e) => {
+                    violations.push(Violation {
+                        kind: ViolationKind::VerifyCmdFailed,
+                        message: format!("cluster verify_cmd RPC failed: {e:#}"),
+                    });
+                }
             }
-            Err(e) => {
-                violations.push(Violation {
-                    kind: ViolationKind::VerifyCmdFailed,
-                    message: format!("cluster verify_cmd RPC failed: {e:#}"),
-                });
+        }
+    } else if let Some(fuzz_spec) = effective_cfg.fuzz.as_ref() {
+        // Wave 3: Post-convergence verification reads across EVERY live server node to catch
+        // lost writes, stale followers, resurrected deletes, and split-brain divergence!
+        if let Some(cmux) = guard.client_mux.as_ref() {
+            let mut touched_keys: BTreeSet<String> = BTreeSet::new();
+            for h in &fuzz_history {
+                let k = match &h.op {
+                    KvOp::Write { key, .. }
+                    | KvOp::Read { key }
+                    | KvOp::Cas { key, .. }
+                    | KvOp::Delete { key } => key.clone(),
+                };
+                touched_keys.insert(k);
             }
+            if touched_keys.is_empty() {
+                for k_idx in 1..=fuzz_spec.key_space.clamp(1, 64) {
+                    touched_keys.insert(format!("k{k_idx:02}"));
+                }
+            }
+            let mut next_op_id = fuzz_history
+                .iter()
+                .map(|h| h.op_id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let base_ns = fuzz_history
+                .iter()
+                .map(|h| h.return_ns)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1_000);
+            let mut last_ret_ns = base_ns;
+            let wave3_t0 = Instant::now();
+            for node in &resolved_nodes {
+                let is_live = guard
+                    .servers
+                    .get(&node.id)
+                    .and_then(|s| s.vm.as_ref())
+                    .is_some_and(|v| v.ready_info().mount_ok);
+                if !is_live {
+                    continue;
+                }
+                let port = node.port.unwrap_or(80);
+                for key in &touched_keys {
+                    let path = fuzz_spec.path_template.replace("{{key}}", key);
+                    let url = format!("http://10.77.0.{}:{port}{path}", node.id);
+                    let op_json = serde_json::json!({
+                        "method": "GET",
+                        "url": url,
+                        "headers": fuzz_spec.headers,
+                        "body": "",
+                        "concurrent": 1,
+                    })
+                    .to_string();
+                    let inv = base_ns
+                        .saturating_add(wave3_t0.elapsed().as_nanos() as u64)
+                        .max(last_ret_ns.saturating_add(1));
+                    let rpc_out = cmux.client_op(0, "@http", &op_json, 4_000).await;
+                    let ret = base_ns
+                        .saturating_add(wave3_t0.elapsed().as_nanos() as u64)
+                        .max(inv.saturating_add(1));
+                    last_ret_ns = ret;
+                    let kv_op = KvOp::Read { key: key.clone() };
+                    let outcome = match rpc_out {
+                        Ok(o) => {
+                            if let Ok(resp) = serde_json::from_str::<GuestHttpResp>(&o.result_json)
+                            {
+                                if let Some(att) = resp.attempts.into_iter().next() {
+                                    classify_http_stateful_outcome_for_driver(
+                                        &fuzz_spec.driver,
+                                        &kv_op,
+                                        att.status,
+                                        &att.body,
+                                        att.timed_out,
+                                        att.error.as_deref(),
+                                    )
+                                } else {
+                                    OpOutcome::Indeterminate {
+                                        reason: "post-convergence GET empty attempts".to_string(),
+                                    }
+                                }
+                            } else {
+                                OpOutcome::Indeterminate {
+                                    reason: o
+                                        .error
+                                        .unwrap_or_else(|| "post-convergence GET malformed".into()),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = guard.teardown().await;
+                            return Err(e.context("cluster fuzz wave-3 client_op transport failed"));
+                        }
+                    };
+                    fuzz_history.push(HistoryOp {
+                        op_id: next_op_id,
+                        client_id: 99,
+                        target_node: node.id,
+                        invoke_ns: inv,
+                        return_ns: ret,
+                        op: kv_op,
+                        outcome,
+                    });
+                    next_op_id += 1;
+                }
+            }
+        }
+
+        let (lin_verdict, fuzz_viols, budget_hit) = evaluate_http_stateful_history(&fuzz_history);
+        if let LinearizabilityVerdict::NonLinearizable {
+            offending_key,
+            conflicting_ops,
+            ..
+        } = &lin_verdict
+        {
+            fuzz_offending_keys.insert(offending_key.clone());
+            fuzz_witness_ops.extend(conflicting_ops.iter().copied());
+        }
+        for h in &fuzz_history {
+            if let OpOutcome::Ok {
+                output: KvOutput::ReadVal { value: Some(v) },
+            } = &h.outcome
+            {
+                if !crate::http_stateful::verify_value_integrity(v) {
+                    if let KvOp::Read { key } = &h.op {
+                        fuzz_offending_keys.insert(key.clone());
+                    }
+                    if !fuzz_witness_ops.contains(&h.op_id) {
+                        fuzz_witness_ops.push(h.op_id);
+                    }
+                }
+            }
+        }
+        violations.extend(fuzz_viols);
+        fuzz_budget_exceeded = budget_hit;
+        if fuzz_ops_committed == 0 && violations.is_empty() && inconclusive_reason.is_none() {
+            inconclusive_reason = Some(format!(
+                "0/{fuzz_ops_executed} cluster fuzz write/CAS/delete ops committed (check routes/auth/port) — refusing vacuous PASS"
+            ));
+        } else if fuzz_spec.is_multipage_profile()
+            && fuzz_multipage_committed == 0
+            && violations.is_empty()
+            && inconclusive_reason.is_none()
+        {
+            inconclusive_reason = Some(format!(
+                "0 multipage (>4 KiB) writes committed under payload_profile={:?} — refusing vacuous PASS",
+                fuzz_spec.payload_profile
+            ));
         }
     }
 
@@ -3104,11 +3947,33 @@ pub async fn run_cluster_byo_gate(
     }
 
     // For consistent `ExactDisks` replay: if a failure occurred AND any PowerCut happened, snapshot
-    // EVERY live server node's current durable disk so all N nodes in `cluster.seed.disks.json`
-    // match `exact_disk_byo_receipts` instead of leaving non-crashed peers blank!
+    // surviving healthy peers cleanly (`trigger_writeback()` + `KeepAllUnflushed` so we never
+    // inflict an unscheduled all-nodes `DropAllUnflushed` power cut!) while preserving any crashed
+    // node's pre-restart `last_crash_patch` whenever that node suffered a mount/FS/recovery error!
     let has_failures = !violations.is_empty();
+    let has_node_fs_or_mount_failure = violations.iter().any(|v| {
+        matches!(
+            v.kind,
+            ViolationKind::MountFailure
+                | ViolationKind::IntegrityCorruption
+                | ViolationKind::RecoveryHealthViolation
+        )
+    });
     if has_failures && had_any_power_cut && effective_cfg.out_dir.is_some() {
         for (&nid, node) in &mut guard.servers {
+            // Preserve pre-restart crashed disk on any crashed node when mount/FS/recovery failed.
+            if node.last_crash_patch.is_some() && has_node_fs_or_mount_failure {
+                continue;
+            }
+            if let Some(vm) = node.vm.as_mut() {
+                if vm.ready_info().mount_ok && !vm.is_vcpu_paused() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1_000),
+                        vm.trigger_writeback(),
+                    )
+                    .await;
+                }
+            }
             if node.vm.is_some() {
                 if let Some(nbd) = node.nbd.as_ref() {
                     nbd.freeze();
@@ -3118,7 +3983,13 @@ pub async fn run_cluster_byo_gate(
                 }
                 if let Some(nbd) = node.nbd.take() {
                     if let Ok(store) = nbd.shutdown().await {
-                        if let Ok(patch) = CowDiskPatch::from_snapshot(store.durable_snapshot()) {
+                        let kept = apply_crash(
+                            store.durable_snapshot(),
+                            store.volatile_ops(),
+                            &CrashPolicy::KeepAllUnflushed,
+                            0,
+                        );
+                        if let Ok(patch) = CowDiskPatch::from_snapshot(&kept.snapshot) {
                             node_crash_disk_sha_prefixes.insert(
                                 nid,
                                 patch.post_crash_sha256.chars().take(16).collect(),
@@ -3132,15 +4003,34 @@ pub async fn run_cluster_byo_gate(
     }
 
     let switch_stats = guard.teardown().await;
-    let prop_eval = v05.properties.evaluate(true, effective_cfg.strict_properties);
+    let is_aggregate_props = !is_hunt_branch;
+    let prop_eval = v05.properties.evaluate(
+        is_aggregate_props,
+        is_aggregate_props && effective_cfg.strict_properties,
+    );
     violations.extend(prop_eval.violations.clone());
 
+    let is_fuzz_mode = effective_cfg.fuzz.is_some();
+    let min_ops_req = effective_cfg
+        .min_committed_ops_override
+        .unwrap_or(
+            effective_cfg
+                .byo
+                .as_ref()
+                .map_or(1u64, |b| b.min_receipts as u64),
+        )
+        .max(1);
+    let min_nbd_req = effective_cfg
+        .byo
+        .as_ref()
+        .map(|b| b.min_nbd_writes)
+        .unwrap_or(1);
     let mut reqs = CoverageRequirements {
-        min_committed_ops: effective_cfg.byo.min_receipts as u64,
-        require_nbd_writes: effective_cfg.byo.min_nbd_writes > 0,
-        min_nbd_writes: effective_cfg.byo.min_nbd_writes,
+        min_committed_ops: min_ops_req,
+        require_nbd_writes: min_nbd_req > 0,
+        min_nbd_writes: min_nbd_req,
         require_crash_states_evaluated: true,
-        require_receipt_read: !receipts.is_empty(),
+        require_receipt_read: !is_fuzz_mode && !receipts.is_empty(),
         require_canary_passed: canary_expected,
         ..Default::default()
     };
@@ -3225,9 +4115,19 @@ pub async fn run_cluster_byo_gate(
         ));
     }
 
+    let committed_total = if is_fuzz_mode {
+        fuzz_ops_committed as u64
+    } else {
+        receipts.len() as u64
+    };
+    let attempted_total = if is_fuzz_mode {
+        fuzz_ops_executed as u64
+    } else {
+        receipts.len().saturating_add(ambiguous.len()) as u64
+    };
     let mut cov = CoverageProof {
-        ops_attempted: receipts.len().saturating_add(ambiguous.len()) as u64,
-        ops_committed: receipts.len() as u64,
+        ops_attempted: attempted_total,
+        ops_committed: committed_total,
         nbd_writes_workload: v05.nbd_writes_accum,
         barriers_dropped: v05.barriers_dropped_accum,
         volatile_bytes_evicted: v05.volatile_bytes_evicted_accum,
@@ -3238,6 +4138,7 @@ pub async fn run_cluster_byo_gate(
         faults_injected: v05.nbd_faults_injected_accum,
         freeze_expected,
         frozen_by_barrier: !frozen_by_barrier_nodes.is_empty(),
+        oracle_budget_exceeded: fuzz_budget_exceeded,
         receipt_read_verified,
         canary_expected,
         canary_passed,
@@ -3256,15 +4157,20 @@ pub async fn run_cluster_byo_gate(
         ..Default::default()
     };
     v05.properties
-        .apply_to_coverage(&prop_eval, true, &mut cov, &mut reqs);
+        .apply_to_coverage(&prop_eval, is_aggregate_props, &mut cov, &mut reqs);
 
     let total_wall_ms = total_start.elapsed().as_millis() as u64;
+    let phase_name = if is_fuzz_mode {
+        "cluster_fuzz"
+    } else {
+        "cluster_byo"
+    };
     let (mut cluster_verdict, _) = TrialVerdict::finalize(
         effective_cfg.name.clone(),
         effective_cfg.accel,
         effective_cfg.fs_type,
         total_wall_ms,
-        Some("cluster_byo".to_string()),
+        Some(phase_name.to_string()),
         violations.clone(),
         inconclusive_reason,
         cov,
@@ -3279,6 +4185,8 @@ pub async fn run_cluster_byo_gate(
         ambiguous_captured: ambiguous.len(),
         markers_seen,
         faults_executed: v05.faults_executed,
+        fuzz_ops_executed,
+        fuzz_ops_committed,
         boot_wall_ms,
         total_wall_ms,
         switch_stats,
@@ -3295,8 +4203,8 @@ pub async fn run_cluster_byo_gate(
         let digest_sha256 = compute_cluster_byo_digest(&kinds, &effective_cfg.name);
         Some(ClusterFailureSignature {
             violation_kinds: kinds,
-            offending_key: None,
-            witness_op_ids: Vec::new(),
+            offending_key: fuzz_offending_keys.iter().next().cloned(),
+            witness_op_ids: fuzz_witness_ops,
             digest_sha256,
         })
     };
@@ -3305,35 +4213,46 @@ pub async fn run_cluster_byo_gate(
     if let Some(out_dir) = &effective_cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
         if !v05.properties.records.is_empty() || v05.properties.dropped_events > 0 {
-            std::fs::write(
-                out_dir.join("properties.json"),
-                serde_json::to_string_pretty(&v05.properties)?,
+            let mut pv = serde_json::to_value(&v05.properties)?;
+            redactor.scrub_json_value(&mut pv);
+            write_bytes_atomic(
+                &out_dir.join("properties.json"),
+                serde_json::to_string_pretty(&pv)?.as_bytes(),
             )?;
         }
 
         if let Some(sig) = &failure_signature {
             let seed_path = out_dir.join("cluster.seed");
-            let sidecar_name = if !node_patches.is_empty() {
-                let name = "cluster.seed.disks.json".to_string();
-                let sidecar = ClusterDisksSidecar {
-                    schema_version: SCHEMA_VERSION,
-                    node_patches,
-                };
-                std::fs::write(out_dir.join(&name), serde_json::to_string(&sidecar)?)?;
-                Some(name)
-            } else {
-                None
-            };
+            let candidate_sidecar_name =
+                (!node_patches.is_empty()).then(|| "cluster.seed.disks.json".to_string());
 
             let (redacted_nodes, mut needs_env) =
                 redact_cluster_nodes_for_seed(&resolved_nodes, cache_dir, &redactor);
-            let (redacted_byo, byo_needs) = redact_byo_spec_for_seed(&effective_cfg.byo, &redactor);
-            for k in byo_needs {
+            let (redacted_byo, byo_needs) = match effective_cfg.byo.as_ref() {
+                Some(b) => {
+                    let (rb, bn) = redact_byo_spec_for_seed(b, &redactor);
+                    (Some(rb), bn)
+                }
+                None => (None, Vec::new()),
+            };
+            let (redacted_fuzz, fuzz_needs) = match effective_cfg.fuzz.as_ref() {
+                Some(f) => {
+                    let (rf, fn_) = redact_fuzz_spec_for_cluster_seed(f, &redactor);
+                    (Some(rf), fn_)
+                }
+                None => (None, Vec::new()),
+            };
+            for k in byo_needs.into_iter().chain(fuzz_needs) {
                 if !needs_env.contains(&k) {
                     needs_env.push(k);
                 }
             }
             needs_env.sort();
+
+            let sanitized_hist: Vec<HistoryOp> = fuzz_history
+                .iter()
+                .map(|h| sanitize_history_op_for_seed(h, &redactor))
+                .collect();
 
             let mut seed = ClusterByoSeed {
                 schema_version: SCHEMA_VERSION,
@@ -3361,6 +4280,7 @@ pub async fn run_cluster_byo_gate(
                     .as_deref()
                     .map(|p| normalize_artifact_path_for_seed(p, cache_dir)),
                 byo: redacted_byo,
+                fuzz: redacted_fuzz,
                 byo_scripts_sha256: effective_cfg.byo_scripts_sha256.clone(),
                 fault_schedule: effective_cfg.fault_schedule.clone(),
                 properties: (!effective_cfg.properties.expect.is_empty())
@@ -3370,16 +4290,33 @@ pub async fn run_cluster_byo_gate(
                 base_disk_sha256: base_disk.sha256().to_string(),
                 expected_failure: sig.clone(),
                 summary: summary.clone(),
-                exact_disks_patch_file: sidecar_name,
+                exact_disks_patch_file: candidate_sidecar_name,
                 exact_disk_byo_receipts: redact_receipts_for_seed(&receipts, &redactor),
                 exact_disk_byo_ambiguous: redact_receipts_for_seed(&ambiguous, &redactor),
+                fuzz_history: sanitized_hist,
                 needs_env,
                 config_sha256: effective_cfg.config_sha256.clone(),
                 workload_sha256: None,
-                live_committed_count: Some(summary.receipts_captured as u64),
+                live_committed_count: Some(committed_total),
             };
             seed.workload_sha256 = Some(seed.compute_workload_sha256()?);
-            std::fs::write(&seed_path, serde_json::to_string_pretty(&seed)?)?;
+            // Enforce `<5 KB` seed budget BEFORE persisting `.disks.json` so a cleared fuzz_history
+            // never leaves an orphan sidecar or a broken 0-write ExactDisks seed!
+            let (seed_json, _) =
+                serialize_cluster_seed_under_budget(&mut seed, &fuzz_offending_keys)?;
+            if let Some(sc_name) = &seed.exact_disks_patch_file {
+                let sidecar = ClusterDisksSidecar {
+                    schema_version: SCHEMA_VERSION,
+                    node_patches,
+                };
+                write_bytes_atomic(
+                    &out_dir.join(sc_name),
+                    serde_json::to_string(&sidecar)?.as_bytes(),
+                )?;
+                cluster_verdict.artifacts.exact_disk_patch =
+                    Some(out_dir.join(sc_name).display().to_string());
+            }
+            write_bytes_atomic(&seed_path, seed_json.as_bytes())?;
             saved_seed = Some(seed_path.display().to_string());
             cluster_verdict.artifacts.bug_seed = saved_seed.clone();
         }
@@ -3448,11 +4385,23 @@ pub async fn replay_cluster_byo_seed(
                 n.env.insert(k.clone(), v.clone());
             }
         }
-        if seed.byo.env.contains_key(k) {
-            seed.byo.env.insert(k.clone(), v.clone());
+        if let Some(byo) = seed.byo.as_mut() {
+            if byo.env.contains_key(k) {
+                byo.env.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(fuzz) = seed.fuzz.as_mut() {
+            if fuzz.headers.contains_key(k) {
+                fuzz.headers.insert(k.clone(), v.clone());
+            }
         }
     }
-    assert_no_redacted_placeholders(&seed.nodes, &seed.byo, &seed.needs_env)?;
+    assert_no_redacted_placeholders(
+        &seed.nodes,
+        seed.byo.as_ref(),
+        seed.fuzz.as_ref(),
+        &seed.needs_env,
+    )?;
 
     let accel = accel_override.unwrap_or(seed.accel);
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
@@ -3564,6 +4513,7 @@ pub async fn replay_cluster_byo_seed(
                     settle_ms: seed.settle_ms,
                     data_disk_img: None,
                     byo: seed.byo.clone(),
+                    fuzz: seed.fuzz.clone(),
                     byo_scripts_sha256: seed.byo_scripts_sha256.clone(),
                     fault_schedule: seed.fault_schedule.clone(),
                     properties: seed.properties.clone().unwrap_or_default(),
@@ -3572,8 +4522,17 @@ pub async fn replay_cluster_byo_seed(
                     fs_type: seed.fs_type,
                     config_sha256: seed.config_sha256.clone(),
                     out_dir: None,
+                    min_committed_ops_override: None,
                 };
-                let report = run_cluster_byo_gate(assets, &effective_base_disk, &cfg).await?;
+                let mut live_redactor = build_cluster_byo_redactor(&cfg);
+                live_redactor.ingest_kv_map(env_overrides);
+                let report = run_cluster_byo_gate_with_redactor(
+                    assets,
+                    &effective_base_disk,
+                    &cfg,
+                    &live_redactor,
+                )
+                .await?;
                 if !report.passed && !report.violations.is_empty() {
                     let actual_kinds = report
                         .failure_signature
@@ -3624,8 +4583,25 @@ pub async fn replay_cluster_byo_seed(
                 )
             })?;
             let sidecar_path = resolve_confined_rel_path(seed_dir, sidecar_rel)?;
-            let sidecar: ClusterDisksSidecar =
-                serde_json::from_str(&std::fs::read_to_string(&sidecar_path)?)?;
+            let raw_sidecar = read_file_capped(&sidecar_path, 128 * 1024 * 1024)?;
+            let sidecar: ClusterDisksSidecar = serde_json::from_str(&raw_sidecar)
+                .with_context(|| format!("invalid cluster disks sidecar {}", sidecar_path.display()))?;
+            ensure!(
+                (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&sidecar.schema_version),
+                "unsupported cluster disks sidecar schema_version {} (supported {}..={})",
+                sidecar.schema_version,
+                MIN_SUPPORTED_SCHEMA_VERSION,
+                SCHEMA_VERSION
+            );
+            for (nid, patch) in &sidecar.node_patches {
+                if let Some(expected_prefix) = seed.summary.node_crash_disk_sha_prefixes.get(nid) {
+                    ensure!(
+                        patch.post_crash_sha256.starts_with(expected_prefix),
+                        "EXACT_DISKS_SHA_MISMATCH: node {nid} patch post_crash_sha256 ({}) does not match seed prefix ({expected_prefix})",
+                        patch.post_crash_sha256
+                    );
+                }
+            }
 
             let tmp = TempDirGuard::new("nemesis-cluster-byo-exact")?;
             let work_root = tmp.path().to_path_buf();
@@ -3674,6 +4650,7 @@ pub async fn replay_cluster_byo_seed(
                 settle_ms: seed.settle_ms,
                 data_disk_img: None,
                 byo: seed.byo.clone(),
+                fuzz: seed.fuzz.clone(),
                 byo_scripts_sha256: seed.byo_scripts_sha256.clone(),
                 fault_schedule: seed.fault_schedule.clone(),
                 properties: seed.properties.clone().unwrap_or_default(),
@@ -3682,6 +4659,7 @@ pub async fn replay_cluster_byo_seed(
                 fs_type: seed.fs_type,
                 config_sha256: seed.config_sha256.clone(),
                 out_dir: None,
+                min_committed_ops_override: None,
             };
             let mut redactor = build_cluster_byo_redactor(&exact_cfg);
             redactor.ingest_kv_map(env_overrides);
@@ -3701,6 +4679,7 @@ pub async fn replay_cluster_byo_seed(
             let mut guard = ClusterByoGuard {
                 servers: BTreeMap::new(),
                 client_vm: None,
+                client_mux: None,
                 client_nbd: None,
                 switch: Some(sw),
                 _tmp: tmp,
@@ -3779,67 +4758,232 @@ pub async fn replay_cluster_byo_seed(
                     }
                 }
             }
-            if let Some(cvm) = guard.client_vm.as_mut() {
-                let cenv =
-                    build_cluster_byo_client_env(&exact_cfg, exact_cfg.client_tools_img.is_some());
-                let receipts_text = format_byo_receipts(&seed.exact_disk_byo_receipts);
-                let ambiguous_text = if seed.exact_disk_byo_ambiguous.is_empty() {
-                    None
-                } else {
-                    Some(format_byo_receipts(&seed.exact_disk_byo_ambiguous))
-                };
-                let verify_to = scale_timeout_for_accel(seed.byo.verify_timeout_ms, accel);
-                match cvm
-                    .run_command_streaming(
-                        exec_target,
-                        seed.byo.verify_cmd.clone(),
-                        cenv,
-                        Some(receipts_text),
-                        ambiguous_text,
-                        true,
-                        false,
-                        false,
-                        true,
-                        Vec::new(),
-                        verify_to,
-                        |_, _| {},
-                    )
-                    .await
-                {
-                    Ok(vr) if vr.protocol_error.is_some() => {
-                        violations.push(Violation {
-                            kind: ViolationKind::VerifyCmdFailed,
-                            message: format!(
-                                "exact-disk verify_cmd protocol error: {}",
-                                redactor.scrub_text(vr.protocol_error.as_deref().unwrap_or(""))
-                            ),
-                        });
+            if let Some(byo_spec) = seed.byo.as_ref() {
+                if let Some(cvm) = guard.client_vm.as_mut() {
+                    let cenv = build_cluster_byo_client_env(
+                        &exact_cfg,
+                        exact_cfg.client_tools_img.is_some(),
+                    );
+                    let receipts_text = format_byo_receipts(&seed.exact_disk_byo_receipts);
+                    let ambiguous_text = if seed.exact_disk_byo_ambiguous.is_empty() {
+                        None
+                    } else {
+                        Some(format_byo_receipts(&seed.exact_disk_byo_ambiguous))
+                    };
+                    let verify_to = scale_timeout_for_accel(byo_spec.verify_timeout_ms, accel);
+                    match cvm
+                        .run_command_streaming(
+                            exec_target,
+                            byo_spec.verify_cmd.clone(),
+                            cenv,
+                            Some(receipts_text),
+                            ambiguous_text,
+                            true,
+                            false,
+                            false,
+                            true,
+                            Vec::new(),
+                            verify_to,
+                            |_, _| {},
+                        )
+                        .await
+                    {
+                        Ok(vr) if vr.protocol_error.is_some() => {
+                            violations.push(Violation {
+                                kind: ViolationKind::VerifyCmdFailed,
+                                message: format!(
+                                    "exact-disk verify_cmd protocol error: {}",
+                                    redactor.scrub_text(vr.protocol_error.as_deref().unwrap_or(""))
+                                ),
+                            });
+                        }
+                        Ok(vr) if !vr.ok || vr.timed_out => {
+                            violations.push(Violation {
+                                kind: ViolationKind::VerifyCmdFailed,
+                                message: format!(
+                                    "exact-disk verify_cmd failed (exit={:?}, timed_out={}): {}",
+                                    vr.exit_code,
+                                    vr.timed_out,
+                                    redactor.scrub_text(&vr.stderr)
+                                ),
+                            });
+                        }
+                        Ok(vr)
+                            if !seed.exact_disk_byo_receipts.is_empty() && !vr.receipt_opened =>
+                        {
+                            inconclusive = true;
+                            inconclusive_reason = Some(
+                                "exact-disk verify_cmd exited 0 without opening $NEMESIS_RECEIPT"
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            violations.push(Violation {
+                                kind: ViolationKind::VerifyCmdFailed,
+                                message: format!("exact-disk verify_cmd RPC err: {e:#}"),
+                            });
+                        }
+                        _ => {}
                     }
-                    Ok(vr) if !vr.ok || vr.timed_out => {
-                        violations.push(Violation {
-                            kind: ViolationKind::VerifyCmdFailed,
-                            message: format!(
-                                "exact-disk verify_cmd failed (exit={:?}, timed_out={}): {}",
-                                vr.exit_code,
-                                vr.timed_out,
-                                redactor.scrub_text(&vr.stderr)
-                            ),
-                        });
+                }
+            } else if let Some(fuzz_spec) = seed.fuzz.as_ref() {
+                // Exact-disk replay for `[cluster]` + `[workload.fuzz]`: strip prior Wave-3
+                // reads (`client_id == 99`), read every touched key across EVERY mounted node,
+                // check SHA-256 value integrity, and run Porcupine when pre-crash writes exist.
+                if let Some(cvm) = guard.client_vm.take() {
+                    let cmux = match cvm.into_multiplexed() {
+                        Ok(m) => Arc::new(m),
+                        Err(e) => {
+                            let _ = guard.teardown().await;
+                            return Err(e.context("exact-disk cluster fuzz mux failed"));
+                        }
+                    };
+                    guard.client_mux = Some(Arc::clone(&cmux));
+                    let mut combined: Vec<HistoryOp> = seed
+                        .fuzz_history
+                        .iter()
+                        .filter(|h| h.client_id != 99)
+                        .cloned()
+                        .collect();
+                    let has_pre_writes = combined
+                        .iter()
+                        .any(|h| !matches!(h.op, KvOp::Read { .. }));
+                    let mut keys: BTreeSet<String> = BTreeSet::new();
+                    for h in &combined {
+                        let k = match &h.op {
+                            KvOp::Write { key, .. }
+                            | KvOp::Read { key }
+                            | KvOp::Cas { key, .. }
+                            | KvOp::Delete { key } => key.clone(),
+                        };
+                        keys.insert(k);
                     }
-                    Ok(vr) if !seed.exact_disk_byo_receipts.is_empty() && !vr.receipt_opened => {
-                        inconclusive = true;
-                        inconclusive_reason = Some(
-                            "exact-disk verify_cmd exited 0 without opening $NEMESIS_RECEIPT"
-                                .to_string(),
-                        );
+                    if keys.is_empty() {
+                        for k_idx in 1..=fuzz_spec.key_space.clamp(1, 64) {
+                            keys.insert(format!("k{k_idx:02}"));
+                        }
                     }
-                    Err(e) => {
-                        violations.push(Violation {
-                            kind: ViolationKind::VerifyCmdFailed,
-                            message: format!("exact-disk verify_cmd RPC err: {e:#}"),
-                        });
+                    let mut next_id = combined
+                        .iter()
+                        .map(|h| h.op_id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let base_ns = combined
+                        .iter()
+                        .map(|h| h.return_ns)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1_000);
+                    let mut last_ret_ns = base_ns;
+                    let t0 = Instant::now();
+                    let mut fresh_reads: Vec<HistoryOp> = Vec::new();
+                    for node in &resolved_nodes {
+                        let live = guard
+                            .servers
+                            .get(&node.id)
+                            .and_then(|s| s.vm.as_ref())
+                            .is_some_and(|v| v.ready_info().mount_ok);
+                        if !live {
+                            continue;
+                        }
+                        let port = node.port.unwrap_or(80);
+                        for key in &keys {
+                            let path = fuzz_spec.path_template.replace("{{key}}", key);
+                            let url = format!("http://10.77.0.{}:{port}{path}", node.id);
+                            let op_json = serde_json::json!({
+                                "method": "GET",
+                                "url": url,
+                                "headers": fuzz_spec.headers,
+                                "body": "",
+                                "concurrent": 1,
+                            })
+                            .to_string();
+                            let inv = base_ns
+                                .saturating_add(t0.elapsed().as_nanos() as u64)
+                                .max(last_ret_ns.saturating_add(1));
+                            let rpc_out = cmux.client_op(0, "@http", &op_json, 4_000).await;
+                            let ret = base_ns
+                                .saturating_add(t0.elapsed().as_nanos() as u64)
+                                .max(inv.saturating_add(1));
+                            last_ret_ns = ret;
+                            let kv_op = KvOp::Read { key: key.clone() };
+                            let outcome = match rpc_out {
+                                Ok(o) => serde_json::from_str::<GuestHttpResp>(&o.result_json)
+                                    .ok()
+                                    .and_then(|r| r.attempts.into_iter().next())
+                                    .map(|att| {
+                                        classify_http_stateful_outcome_for_driver(
+                                            &fuzz_spec.driver,
+                                            &kv_op,
+                                            att.status,
+                                            &att.body,
+                                            att.timed_out,
+                                            att.error.as_deref(),
+                                        )
+                                    })
+                                    .unwrap_or(OpOutcome::Indeterminate {
+                                        reason: "exact-disk GET failed".into(),
+                                    }),
+                                Err(e) => {
+                                    let _ = guard.teardown().await;
+                                    return Err(e.context("exact-disk cluster fuzz GET transport err"));
+                                }
+                            };
+                            let hop = HistoryOp {
+                                op_id: next_id,
+                                client_id: 99,
+                                target_node: node.id,
+                                invoke_ns: inv,
+                                return_ns: ret,
+                                op: kv_op,
+                                outcome,
+                            };
+                            fresh_reads.push(hop.clone());
+                            combined.push(hop);
+                            next_id += 1;
+                        }
                     }
-                    _ => {}
+                    if has_pre_writes {
+                        let (_, f_viols, f_budget) = evaluate_http_stateful_history(&combined);
+                        violations.extend(f_viols);
+                        if f_budget && violations.is_empty() {
+                            inconclusive = true;
+                            inconclusive_reason = Some(
+                                "exact-disk Porcupine linearizability budget exceeded".to_string(),
+                            );
+                        }
+                    } else {
+                        for h in &fresh_reads {
+                            if let OpOutcome::Ok {
+                                output: KvOutput::ReadVal { value: Some(v) },
+                            } = &h.outcome
+                            {
+                                if !crate::http_stateful::verify_value_integrity(v) {
+                                    let safe_v = redactor.scrub_untrusted_output(v);
+                                    violations.push(Violation {
+                                        kind: ViolationKind::CorruptedWriteValue,
+                                        message: format!(
+                                            "exact-disk node {} op {} returned corrupted value {:?}",
+                                            h.target_node, h.op_id, safe_v
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if violations.is_empty()
+                            && seed
+                                .expected_failure
+                                .violation_kinds
+                                .contains(&ViolationKind::LinearizabilityViolation)
+                        {
+                            inconclusive = true;
+                            inconclusive_reason = Some(
+                                "fuzz_history omitted due to 5 KB seed cap (no pre-crash writes recorded); use live `nemesis replay` for linearizability"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
             let _ = guard.teardown().await;
@@ -3848,15 +4992,38 @@ pub async fn replay_cluster_byo_seed(
             kinds.sort();
             kinds.dedup();
             let kinds_match = reproduced && kinds == seed.expected_failure.violation_kinds;
+            let wall_ms = start.elapsed().as_millis() as u64;
+            let (tv, _) = TrialVerdict::finalize(
+                seed.name.clone(),
+                accel,
+                seed.fs_type,
+                wall_ms,
+                Some("replay_cluster_byo_exact_disks".to_string()),
+                violations.clone(),
+                inconclusive_reason.clone(),
+                CoverageProof {
+                    crash_states_evaluated: 1,
+                    crash_states_failed: usize::from(reproduced),
+                    ..Default::default()
+                },
+                &CoverageRequirements::default(),
+                ArtifactPaths {
+                    bug_seed: Some(seed_path.display().to_string()),
+                    exact_disk_patch: Some(sidecar_path.display().to_string()),
+                    config_sha256: seed.config_sha256.clone(),
+                    ..Default::default()
+                },
+                None,
+            );
             Ok(ClusterReplayResult {
                 reproduced_failure: reproduced,
                 kinds_match,
                 inconclusive,
                 inconclusive_reason,
-                wall_ms: start.elapsed().as_millis() as u64,
+                wall_ms,
                 attempts_run: 1,
                 violations,
-                trial_verdict: None,
+                trial_verdict: Some(tv),
             })
         }
     }
@@ -3942,26 +5109,66 @@ pub async fn verify_fix_cluster_byo_seed(
     let had_nodes_override = nodes_override.is_some();
     let mut active_nodes = nodes_override.unwrap_or_else(|| seed.nodes.clone());
 
-    // Apply `--env`: allow server node env changes when `cfg.allow_env_fix` or key is in `needs_env`,
-    // and NEVER inject arbitrary `--env` into Client VM `seed.byo.env` (only re-inject redacted secrets)!
+    // Apply `--env`: allow server node env changes when `cfg.allow_env_fix` (except for
+    // fuzz/byo-only `needs_env` secret keys) or when a `needs_env` key already exists on that
+    // server node; NEVER inject arbitrary `--env` into Client VM `seed.byo.env` or `fuzz.headers`!
+    let mut server_has_key: BTreeSet<String> = BTreeSet::new();
+    for n in &seed.nodes {
+        for k in n.env.keys() {
+            server_has_key.insert(k.clone());
+        }
+    }
     for (k, v) in env_overrides {
         let is_needed = seed.needs_env.iter().any(|nk| nk == k);
+        let is_client_only_needed = is_needed
+            && !server_has_key.contains(k)
+            && (seed.byo.as_ref().is_some_and(|b| b.env.contains_key(k))
+                || seed
+                    .fuzz
+                    .as_ref()
+                    .is_some_and(|f| f.headers.contains_key(k)));
         for n in &mut active_nodes {
-            if cfg.allow_env_fix || (is_needed && n.env.contains_key(k)) {
+            if (is_needed && n.env.contains_key(k)) || (cfg.allow_env_fix && !is_client_only_needed)
+            {
                 n.env.insert(k.clone(), v.clone());
             }
         }
-        if is_needed && seed.byo.env.get(k).is_some_and(|old| old.contains("<REDACTED>")) {
-            seed.byo.env.insert(k.clone(), v.clone());
+        if let Some(byo) = seed.byo.as_mut() {
+            if is_needed && byo.env.get(k).is_some_and(|old| old.contains("<REDACTED>")) {
+                byo.env.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(fuzz) = seed.fuzz.as_mut() {
+            if is_needed
+                && fuzz
+                    .headers
+                    .get(k)
+                    .is_some_and(|old| old.contains("<REDACTED>"))
+            {
+                fuzz.headers.insert(k.clone(), v.clone());
+            }
         }
     }
-    assert_no_redacted_placeholders(&active_nodes, &seed.byo, &seed.needs_env)?;
+    assert_no_redacted_placeholders(
+        &active_nodes,
+        seed.byo.as_ref(),
+        seed.fuzz.as_ref(),
+        &seed.needs_env,
+    )?;
 
+    // Exclude `<REDACTED>` secret keys from `env_actually_changed` so re-supplying a redacted
+    // secret with `--allow-env-fix` can never forge a "changed config" bypass!
     let env_actually_changed = cfg.allow_env_fix
-        && active_nodes
-            .iter()
-            .zip(&seed.nodes)
-            .any(|(a, b)| a.env != b.env);
+        && active_nodes.iter().zip(&seed.nodes).any(|(a, b)| {
+            a.env.iter().any(|(k, v)| match b.env.get(k) {
+                Some(old) if old.contains("<REDACTED>") => false,
+                Some(old) => old != v,
+                None => true,
+            }) || b
+                .env
+                .iter()
+                .any(|(k, old)| !old.contains("<REDACTED>") && !a.env.contains_key(k))
+        });
 
     let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
     let seed_dir = seed_path
@@ -4062,11 +5269,39 @@ pub async fn verify_fix_cluster_byo_seed(
         );
     }
 
-    // Enforce recorded `live_committed_count` as the minimum receipt floor during `verify-fix`!
+    // Enforce recorded `live_committed_count` as the minimum receipt / fuzz-op floor during
+    // `verify-fix` (quorum-safe for fuzz schedules with availability faults so a valid quorum fix
+    // isn't falsely rejected while blocking 1-op reward-hacking!).
     let mut enforced_byo = seed.byo.clone();
-    if let Some(floor) = seed.live_committed_count.filter(|&c| c > 0) {
-        enforced_byo.min_receipts = enforced_byo.min_receipts.max(floor as usize);
+    if let (Some(byo), Some(floor)) = (
+        enforced_byo.as_mut(),
+        seed.live_committed_count.filter(|&c| c > 0),
+    ) {
+        byo.min_receipts = byo.min_receipts.max(floor as usize);
     }
+    let min_committed_ops_override = if seed.fuzz.is_some() {
+        seed.live_committed_count.filter(|&c| c > 0).map(|floor| {
+            let has_avail_fault = seed.fault_schedule.faults.iter().any(|f| {
+                matches!(
+                    f.action,
+                    ClusterFaultAction::SetPartition { .. }
+                        | ClusterFaultAction::PowerCut { .. }
+                        | ClusterFaultAction::PowerCutOnFlush { .. }
+                        | ClusterFaultAction::FreezeNode { .. }
+                        | ClusterFaultAction::MemoryPressure { .. }
+                        | ClusterFaultAction::SetLinkGrayFailure { .. }
+                        | ClusterFaultAction::FillDisk { .. }
+                )
+            });
+            if has_avail_fault {
+                floor.div_ceil(2).max(1)
+            } else {
+                (floor.saturating_mul(2) / 3).max(1)
+            }
+        })
+    } else {
+        None
+    };
 
     let run_cfg = ClusterByoConfig {
         name: seed.name.clone(),
@@ -4082,6 +5317,7 @@ pub async fn verify_fix_cluster_byo_seed(
         settle_ms: seed.settle_ms,
         data_disk_img: None,
         byo: enforced_byo,
+        fuzz: seed.fuzz.clone(),
         byo_scripts_sha256: seed.byo_scripts_sha256.clone(),
         fault_schedule: seed.fault_schedule.clone(),
         properties: seed.properties.clone().unwrap_or_default(),
@@ -4090,7 +5326,11 @@ pub async fn verify_fix_cluster_byo_seed(
         fs_type: seed.fs_type,
         config_sha256: seed.config_sha256.clone(),
         out_dir: None,
+        min_committed_ops_override,
     };
+
+    let mut vf_redactor = build_cluster_byo_redactor(&run_cfg);
+    vf_redactor.ingest_kv_map(env_overrides);
 
     // Multi-attempt anti-flake verification: live distributed chaos requires 3 consecutive passes on KVM.
     let attempts = if accel.is_tcg() {
@@ -4102,7 +5342,13 @@ pub async fn verify_fix_cluster_byo_seed(
     let mut attempts_run: usize = 0;
     for _ in 0..attempts {
         attempts_run += 1;
-        let rep = run_cluster_byo_gate(assets, &effective_base_disk, &run_cfg).await?;
+        let rep = run_cluster_byo_gate_with_redactor(
+            assets,
+            &effective_base_disk,
+            &run_cfg,
+            &vf_redactor,
+        )
+        .await?;
         let passed = rep.passed;
         last_report = Some(rep);
         if !passed {
@@ -4110,6 +5356,12 @@ pub async fn verify_fix_cluster_byo_seed(
         }
     }
     let report = last_report.expect("at least 1 verify-fix attempt");
+    let vf_artifacts = ArtifactPaths {
+        bug_seed: Some(seed_path.display().to_string()),
+        seed_sha256: Some(seed_sha256.clone()),
+        config_sha256: seed.config_sha256.clone(),
+        ..Default::default()
+    };
     let mut trial_verdict = report.trial_verdict.unwrap_or_else(|| {
         let (tv, _) = TrialVerdict::finalize(
             seed.name.clone(),
@@ -4121,12 +5373,25 @@ pub async fn verify_fix_cluster_byo_seed(
             None,
             CoverageProof::default(),
             &CoverageRequirements::default(),
-            ArtifactPaths::default(),
+            vf_artifacts.clone(),
             None,
         );
         tv
     });
+    trial_verdict.artifacts.bug_seed = vf_artifacts.bug_seed.clone();
+    trial_verdict.artifacts.seed_sha256 = vf_artifacts.seed_sha256.clone();
+    trial_verdict.artifacts.config_sha256 = vf_artifacts.config_sha256.clone();
     trial_verdict.coverage.live_verify_attempts = attempts_run as u32;
+    trial_verdict.coverage.artifact_changed = Some(artifact_changed || env_actually_changed);
+    if cfg.allow_env_fix {
+        let note = match trial_verdict.coverage.partial_coverage_note.take() {
+            Some(existing) if !existing.is_empty() => {
+                format!("{existing}; env_override_fix_enabled")
+            }
+            _ => "env_override_fix_enabled".to_string(),
+        };
+        trial_verdict.coverage.partial_coverage_note = Some(note);
+    }
 
     // Anti-cheat: refuse a flaky PASS when candidate cluster artifacts AND env are byte-identical!
     if trial_verdict.is_pass() && !artifact_changed && !env_actually_changed {
@@ -4144,7 +5409,7 @@ pub async fn verify_fix_cluster_byo_seed(
             ),
             cov,
             &CoverageRequirements::default(),
-            ArtifactPaths::default(),
+            vf_artifacts,
             None,
         );
         trial_verdict = inc;
@@ -4159,11 +5424,19 @@ pub async fn verify_fix_cluster_byo_seed(
 
     if let Some(out_dir) = &cfg.out_dir {
         std::fs::create_dir_all(out_dir)?;
-        let mut redactor = build_cluster_byo_redactor(&run_cfg);
-        redactor.ingest_kv_map(env_overrides);
-        let _ = write_verdict_json_atomic(&out_dir.join("verdict.json"), &trial_verdict, &redactor);
-        let _ = write_check_md_atomic(&out_dir.join("check.md"), &trial_verdict, &redactor);
+        let _ =
+            write_verdict_json_atomic(&out_dir.join("verdict.json"), &trial_verdict, &vf_redactor);
+        let _ = write_check_md_atomic(&out_dir.join("check.md"), &trial_verdict, &vf_redactor);
     }
+
+    let scrubbed_violations: Vec<Violation> = report
+        .violations
+        .into_iter()
+        .map(|v| Violation {
+            kind: v.kind,
+            message: vf_redactor.scrub_untrusted_output(&v.message),
+        })
+        .collect();
 
     Ok(VerifyFixReport {
         schema_version: SCHEMA_VERSION,
@@ -4179,9 +5452,898 @@ pub async fn verify_fix_cluster_byo_seed(
         wall_ms: start.elapsed().as_millis() as u64,
         expected_kinds: seed.expected_failure.violation_kinds,
         observed_kinds,
-        violations: report.violations,
+        violations: scrubbed_violations,
         trial_verdict,
     })
+}
+
+/// Configuration for cold-boot adaptive multi-node cluster hunting (`nemesis hunt --config cluster.toml`).
+#[derive(Debug, Clone)]
+pub struct ClusterHuntConfig {
+    pub base: ClusterByoConfig,
+    pub branches: usize,
+    pub jobs: usize,
+    pub base_seed: u64,
+    pub out_dir: PathBuf,
+    pub report_out: Option<PathBuf>,
+}
+
+/// Output summary emitted by [`run_cluster_hunt`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterHuntReport {
+    pub verdict: TrialVerdict,
+    pub multiverse: MultiverseTreeSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_html_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ClusterHuntArm(&'static str);
+
+impl nemesis_search::SearchArm for ClusterHuntArm {}
+
+fn eligible_cluster_hunt_presets(node_count: usize) -> Vec<&'static str> {
+    let mut arms = vec![
+        "power-cut-leader",
+        "fsyncgate-eio",
+        "clock-skew",
+        "clock-spike-360s",
+        "gc-pause-leader",
+        "slow-disk-leader",
+        "oom-node",
+        "vm-pause-leader",
+    ];
+    if node_count >= 2 {
+        arms.push("split-brain");
+        arms.push("partition-and-cut");
+        arms.push("gray-link-quorum");
+        arms.push("tcp-rst-storm");
+    }
+    if node_count >= 3 {
+        arms.push("asym-partition");
+    }
+    arms
+}
+
+fn cluster_hunt_arm_prior(arm: &str) -> f64 {
+    match arm {
+        "split-brain" => 1.50,
+        "power-cut-leader" => 1.45,
+        "partition-and-cut" => 1.40,
+        "asym-partition" => 1.35,
+        "fsyncgate-eio" => 1.30,
+        "clock-skew" => 1.25,
+        "clock-spike-360s" => 1.20,
+        "gc-pause-leader" => 1.15,
+        "slow-disk-leader" => 1.10,
+        "gray-link-quorum" => 1.05,
+        "tcp-rst-storm" => 1.00,
+        "oom-node" => 0.95,
+        "vm-pause-leader" => 0.90,
+        _ => 1.00,
+    }
+}
+
+/// Returns true when a fault-branch inconclusive reason reflects optional arm non-applicability
+/// (e.g., an OOM arm on an 8 MiB service or slow-disk/TCP chaos on a quiet link) rather than a
+/// fatal harness/soundness error.
+fn is_optional_cluster_arm_miss(reason: &str) -> bool {
+    [
+        "MEMORY_OOM_UNFIRED:",
+        "MEMORY_PRESSURE_UNFIRED:",
+        "TCP_CHAOS_UNFIRED:",
+        "NET_GRAY_UNFIRED:",
+        "SLOW_DISK_UNFIRED:",
+        "injected 0 faults",
+        "CLUSTER_FAULTS_INCOMPLETE:",
+    ]
+    .iter()
+    .any(|pat| reason.contains(pat))
+}
+
+fn shell_quote_if_needed(s: &str) -> String {
+    if s.is_empty()
+        || s.bytes().any(|b| {
+            !matches!(
+                b,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':' | b'+' | b'='
+            )
+        })
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    } else {
+        s.to_string()
+    }
+}
+
+fn cluster_branch_fingerprint(preset: &str, report: &ClusterByoReport) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(preset.as_bytes());
+    mix(&[u8::from(report.passed)]);
+    for (nid, sha) in &report.summary.node_crash_disk_sha_prefixes {
+        mix(&[*nid]);
+        mix(sha.as_bytes());
+    }
+    let sw = &report.summary.switch_stats;
+    mix(&[u8::from(sw.frames_dropped_partition > 0)]);
+    mix(&[u8::from(sw.gray_frames_affected > 0)]);
+    mix(&[u8::from(sw.tcp_rsts_injected > 0)]);
+    for v in &report.violations {
+        mix(format!("{:?}", v.kind).as_bytes());
+    }
+    h
+}
+
+/// Run cold-boot adaptive UCB1 multi-node cluster hunting (`nemesis hunt --config cluster.toml`).
+///
+/// 1. Executes a clean baseline (`preset = "none"`) ONCE — verifying cluster health, workload
+///    progress, and (for `[workload.byo]`) running the isolated phantom receipt canary once.
+/// 2. Explores distributed fault arms (`split-brain`, `power-cut-leader`, `partition-and-cut`,
+///    `asym-partition`, `fsyncgate-eio`, `clock-skew`, `clock-spike-360s`, `gc-pause-leader`,
+///    `slow-disk-leader`, `gray-link-quorum`, `tcp-rst-storm`, `oom-node`, `vm-pause-leader`) via
+///    priority-weighted UCB1, capping concurrency by both host vCPUs and available RAM so
+///    multi-node microVMs never thrash CPU or OOM.
+/// 3. Emits `multiverse.json`, `properties.json`, `verdict.json`, `check.md`, `cluster.seed` (+
+///    optional `.disks.json`), auto-computes `diff.json`, and renders `hunt.html` with `#mv-panel`
+///    and `#diff-panel`.
+pub async fn run_cluster_hunt(
+    assets: &GuestAssets,
+    base_disk: &Arc<BaseDisk>,
+    cfg: &ClusterHuntConfig,
+    caller_redactor: &Redactor,
+) -> Result<ClusterHuntReport> {
+    let total_start = Instant::now();
+    let mut base = cfg.base.clone();
+    base.fault_schedule = ClusterByoFaultSchedule::default();
+    validate_cluster_byo_config(&base)?;
+    assets.validate()?;
+    if base.fs_type == FsType::Xfs {
+        assets.validate_xfs()?;
+    }
+
+    let mut eff_redactor = caller_redactor.clone();
+    eff_redactor.merge_from(&build_cluster_byo_redactor(&base));
+
+    // Resolve `data_disk_img` ONCE before fanning out branches (shared via Arc across all branches
+    // and passed straight into auto `run_seed_diff`).
+    let effective_base_disk: Arc<BaseDisk> = match &base.data_disk_img {
+        Some(p) => Arc::new(
+            BaseDisk::from_file(Path::new(p))
+                .with_context(|| format!("failed loading cluster data_disk_img {p:?}"))?,
+        ),
+        None => Arc::clone(base_disk),
+    };
+
+    std::fs::create_dir_all(&cfg.out_dir).with_context(|| {
+        format!(
+            "failed creating cluster hunt out_dir {}",
+            cfg.out_dir.display()
+        )
+    })?;
+    // Clean stale artifacts from any prior hunt/gate run in the same output directory.
+    for stale in [
+        "bug.seed",
+        "bug.seed.cow.json",
+        "cluster.seed",
+        "cluster.seed.disks.json",
+        "trace.jsonl",
+        "multiverse.json",
+        "properties.json",
+        "diff.json",
+        "verdict.json",
+        "check.md",
+        "hunt.html",
+        "report.html",
+    ] {
+        let _ = std::fs::remove_file(cfg.out_dir.join(stale));
+    }
+    if let Ok(entries) = std::fs::read_dir(&cfg.out_dir) {
+        for entry in entries.flatten() {
+            let s = entry.file_name().to_string_lossy().into_owned();
+            if s.starts_with("branch-")
+                && (s.ends_with(".cluster.seed") || s.ends_with(".cluster.seed.disks.json"))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let host_vcpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let branch_vcpus: usize = base
+        .nodes
+        .iter()
+        .map(|n| usize::from(n.vcpus))
+        .sum::<usize>()
+        .saturating_add(1);
+    let branch_mem_mb: u32 = base
+        .nodes
+        .iter()
+        .map(|n| n.memory_mb)
+        .fold(base.client_memory_mb, |acc, m| acc.saturating_add(m));
+    let eff_jobs = if base.accel.is_tcg() || host_vcpus < branch_vcpus.saturating_mul(2).max(8) {
+        1usize
+    } else {
+        cap_jobs_for_memory(cfg.jobs.clamp(1, 2), branch_mem_mb).max(1)
+    };
+    let server_ids: Vec<u8> = base.nodes.iter().map(|n| n.id).collect();
+    let eligible_arms = eligible_cluster_hunt_presets(base.nodes.len());
+    let scratch = TempDirGuard::new("nemesis-cluster-hunt")?;
+
+    let mut branch_records: Vec<MultiverseBranchRecord> = Vec::new();
+    let mut timeline: Vec<TimelineEvent> = Vec::new();
+    let mut agg_props = PropertyLedger::from_config(&base.properties);
+    let mut all_violations: Vec<Violation> = Vec::new();
+    let mut seen_fps: BTreeSet<u64> = BTreeSet::new();
+    let mut arm_pulls: BTreeMap<String, u64> = BTreeMap::new();
+    let mut first_seed_path: Option<String> = None;
+    let mut first_disks_path: Option<String> = None;
+    let mut first_diff_seed_path: Option<PathBuf> = None;
+    let mut first_seed_sha256: Option<String> = None;
+    let mut first_fatal_inconc: Option<String> = None;
+    let mut optional_miss_notes: Vec<String> = Vec::new();
+    let mut passed_fault_branches: usize = 0;
+
+    let mut total_ops_attempted: u64 = 0;
+    let mut total_ops_committed: u64 = 0;
+    let mut total_nbd_writes: u64 = 0;
+    let mut total_barriers_dropped: u64 = 0;
+    let mut total_volatile_evicted: u64 = 0;
+    let mut total_trace_dropped: u64 = 0;
+    let mut any_oracle_budget_exceeded = false;
+    let mut total_mock_reqs: u64 = 0;
+    let mut total_mock_faults: u64 = 0;
+    let mut total_mock_dropped: u64 = 0;
+    let mut total_clock_steps: u64 = 0;
+    let mut total_cpu_freezes: u64 = 0;
+    let mut total_cpu_throttles: u64 = 0;
+    let mut total_mem_high: u64 = 0;
+    let mut total_oom_kills: u64 = 0;
+    let mut total_nbd_delays: u64 = 0;
+    let mut total_net_gray: u64 = 0;
+    let mut total_tcp_mss: u64 = 0;
+    let mut total_tcp_rsts: u64 = 0;
+    let mut total_faults_injected: u64 = 0;
+    let mut any_canary_expected = false;
+    let mut all_canaries_passed = true;
+    let mut any_receipt_read_verified = false;
+    let mut crash_states_eval: usize = 0;
+    let mut crash_states_fail: usize = 0;
+
+    // Helper to copy a failing branch's `cluster.seed` (+ optional `.disks.json`) into `cfg.out_dir`
+    // while strictly enforcing `verify_workload_integrity()` and the `<= 5120 B` seed budget.
+    let promote_branch_seed = |b_dir: &Path,
+                               b_id: usize,
+                               first_seed: &mut Option<String>,
+                               first_disks: &mut Option<String>,
+                               first_diff_seed: &mut Option<PathBuf>,
+                               first_sha: &mut Option<String>|
+     -> Result<Option<String>> {
+        let src_seed = b_dir.join("cluster.seed");
+        if !src_seed.is_file() {
+            return Ok(None);
+        }
+        let src_disks = b_dir.join("cluster.seed.disks.json");
+        let has_disks = src_disks.is_file();
+        let raw = read_file_capped(&src_seed, 16 * 1024 * 1024)?;
+        let seed_obj: ClusterByoSeed = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid branch seed {}", src_seed.display()))?;
+        seed_obj.verify_workload_integrity()?;
+
+        let offending_keys: BTreeSet<String> = seed_obj
+            .expected_failure
+            .offending_key
+            .iter()
+            .cloned()
+            .collect();
+
+        let branch_seed_name = format!("branch-{b_id}.cluster.seed");
+        let branch_seed_dst = cfg.out_dir.join(&branch_seed_name);
+        let mut branch_kept_disks = false;
+        if has_disks {
+            let branch_disks_name = format!("branch-{b_id}.cluster.seed.disks.json");
+            let mut branch_seed_obj = seed_obj.clone();
+            branch_seed_obj.exact_disks_patch_file = Some(branch_disks_name.clone());
+            let (serialized, cleared) =
+                serialize_cluster_seed_under_budget(&mut branch_seed_obj, &offending_keys)?;
+            if !cleared || branch_seed_obj.exact_disks_patch_file.is_some() {
+                std::fs::copy(&src_disks, cfg.out_dir.join(&branch_disks_name))?;
+                branch_kept_disks = true;
+            }
+            write_bytes_atomic(&branch_seed_dst, serialized.as_bytes())?;
+        } else {
+            std::fs::copy(&src_seed, &branch_seed_dst)?;
+        }
+
+        if first_seed.is_none() {
+            let canon_seed = cfg.out_dir.join("cluster.seed");
+            std::fs::copy(&src_seed, &canon_seed)?;
+            *first_sha = compute_file_sha256(&canon_seed).ok();
+            *first_seed = Some(canon_seed.display().to_string());
+            if has_disks && seed_obj.exact_disks_patch_file.is_some() {
+                let canon_disks = cfg.out_dir.join("cluster.seed.disks.json");
+                std::fs::copy(&src_disks, &canon_disks)?;
+                *first_disks = Some(canon_disks.display().to_string());
+                *first_diff_seed = Some(canon_seed);
+            }
+        } else if first_diff_seed.is_none() && branch_kept_disks {
+            *first_diff_seed = Some(branch_seed_dst.clone());
+        }
+        Ok(Some(branch_seed_name))
+    };
+
+    // 1. Clean Baseline (`branch 0`) — runs BYO phantom canary ONCE (if BYO mode).
+    let b0_dir = scratch.path().join("branch-0");
+    let mut b0_cfg = base.clone();
+    b0_cfg.fault_schedule = preset_cluster_byo_schedule("none", cfg.base_seed, &server_ids)?;
+    b0_cfg.out_dir = Some(b0_dir.clone());
+
+    let b0_report = match run_cluster_byo_gate_inner(
+        assets,
+        &effective_base_disk,
+        &b0_cfg,
+        false,
+        true,
+        Some(&eff_redactor),
+        true,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = eff_redactor.scrub_untrusted_output(&format!("{e:#}"));
+            let (err_tv, _) = TrialVerdict::finalize(
+                base.name.clone(),
+                base.accel,
+                base.fs_type,
+                total_start.elapsed().as_millis() as u64,
+                Some("cluster_hunt".to_string()),
+                Vec::new(),
+                Some(format!("clean baseline harness error: {msg}")),
+                CoverageProof::default(),
+                &CoverageRequirements::default(),
+                ArtifactPaths {
+                    config_sha256: base.config_sha256.clone(),
+                    ..Default::default()
+                },
+                None,
+            );
+            let _ = write_verdict_json_atomic(
+                &cfg.out_dir.join("verdict.json"),
+                &err_tv,
+                &eff_redactor,
+            );
+            let _ =
+                write_check_md_atomic(&cfg.out_dir.join("check.md"), &err_tv, &eff_redactor);
+            return Err(e);
+        }
+    };
+    let golden_boot_ms = b0_report.summary.boot_wall_ms;
+    if let Some(tv) = &b0_report.trial_verdict {
+        let c = &tv.coverage;
+        total_ops_attempted = total_ops_attempted.saturating_add(c.ops_attempted);
+        total_ops_committed = total_ops_committed.saturating_add(c.ops_committed);
+        total_nbd_writes = total_nbd_writes.saturating_add(c.nbd_writes_workload);
+        total_barriers_dropped = total_barriers_dropped.saturating_add(c.barriers_dropped);
+        total_volatile_evicted = total_volatile_evicted.saturating_add(c.volatile_bytes_evicted);
+        total_trace_dropped = total_trace_dropped.saturating_add(c.trace_events_dropped);
+        any_oracle_budget_exceeded |= c.oracle_budget_exceeded;
+        total_mock_reqs = total_mock_reqs.saturating_add(c.mock_requests_total);
+        total_mock_faults = total_mock_faults.saturating_add(c.mock_faults_fired);
+        total_mock_dropped = total_mock_dropped.saturating_add(c.mock_log_dropped);
+        if c.canary_expected {
+            any_canary_expected = true;
+            if !c.canary_passed {
+                all_canaries_passed = false;
+            }
+        }
+        any_receipt_read_verified |= c.receipt_read_verified;
+    }
+    let mut b0_props_met: usize = 0;
+    if let Ok(raw_p) = std::fs::read_to_string(b0_dir.join("properties.json")) {
+        if let Ok(pl) = serde_json::from_str::<PropertyLedger>(&raw_p) {
+            b0_props_met = pl.records.values().filter(|r| r.pass_count > 0).count();
+            agg_props.merge(&pl);
+        }
+    }
+    let b0_fp = cluster_branch_fingerprint("clean-baseline", &b0_report);
+    seen_fps.insert(b0_fp);
+
+    let b0_failed = !b0_report.violations.is_empty();
+    let b0_inconc = b0_report
+        .trial_verdict
+        .as_ref()
+        .and_then(|tv| tv.inconclusive_reason.clone());
+    let b0_seed = if b0_failed {
+        crash_states_eval += 1;
+        crash_states_fail += 1;
+        all_violations.extend(b0_report.violations.clone());
+        promote_branch_seed(
+            &b0_dir,
+            0,
+            &mut first_seed_path,
+            &mut first_disks_path,
+            &mut first_diff_seed_path,
+            &mut first_seed_sha256,
+        )?
+    } else {
+        None
+    };
+    let b0_status = if b0_failed {
+        "fail"
+    } else if b0_inconc.is_some() {
+        "inconclusive"
+    } else {
+        "pass"
+    };
+    timeline.push(TimelineEvent {
+        seq: 1,
+        lane: "client".to_string(),
+        label: "b0: clean-baseline".to_string(),
+        severity: if b0_failed { "fail" } else { "ok" }.to_string(),
+    });
+    branch_records.push(MultiverseBranchRecord {
+        branch_id: 0,
+        parent_id: None,
+        label: "clean-baseline".to_string(),
+        fault_summary: "Clean baseline + one-time BYO phantom canary".to_string(),
+        restore_wall_ms: b0_report.summary.boot_wall_ms,
+        run_wall_ms: b0_report.summary.total_wall_ms,
+        status: b0_status.to_string(),
+        new_edges: 1,
+        new_buckets: 1,
+        properties_met: b0_props_met,
+        violations: b0_report
+            .violations
+            .iter()
+            .map(|v| Violation {
+                kind: v.kind,
+                message: eff_redactor.scrub_untrusted_output(&v.message),
+            })
+            .collect(),
+        inconclusive_reason: b0_inconc
+            .as_deref()
+            .map(|r| eff_redactor.scrub_untrusted_output(r)),
+        seed_path: b0_seed,
+    });
+
+    let ran_fault_branches = !b0_failed && b0_inconc.is_none();
+    if !ran_fault_branches {
+        first_fatal_inconc = b0_inconc;
+    } else {
+        let arms_with_priors: Vec<(ClusterHuntArm, f64)> = eligible_arms
+            .iter()
+            .map(|&a| (ClusterHuntArm(a), cluster_hunt_arm_prior(a)))
+            .collect();
+        let mut sched: Ucb1Scheduler<ClusterHuntArm> = Ucb1Scheduler::new(arms_with_priors, 1.414);
+        let target_branches = cfg.branches.max(1);
+        let mut next_id: usize = 1;
+        while next_id <= target_branches {
+            let batch_end = (next_id + eff_jobs - 1).min(target_branches);
+            let wave_size = batch_end - next_id + 1;
+            let wave_arms = sched.select_batch(None, wave_size, true);
+            let mut batch_arms: Vec<(usize, &'static str, u64, PathBuf)> =
+                Vec::with_capacity(wave_size);
+            for (offset, b_id) in (next_id..=batch_end).enumerate() {
+                let arm_obj = wave_arms.get(offset).copied().unwrap_or(ClusterHuntArm(
+                    eligible_arms[(b_id - 1) % eligible_arms.len()],
+                ));
+                let arm = arm_obj.0;
+                *arm_pulls.entry(arm.to_string()).or_insert(0) += 1;
+                let b_seed = cfg
+                    .base_seed
+                    .wrapping_add((b_id as u64).wrapping_mul(0x9e37_79b9));
+                let b_dir = scratch.path().join(format!("branch-{b_id}"));
+                batch_arms.push((b_id, arm, b_seed, b_dir));
+            }
+            next_id = batch_end + 1;
+
+            let mut set = JoinSet::new();
+            for (b_id, arm, b_seed, b_dir) in batch_arms {
+                let assets_c = assets.clone();
+                let bd_c = Arc::clone(&effective_base_disk);
+                let redactor_c = eff_redactor.clone();
+                let mut b_cfg = base.clone();
+                b_cfg.fault_schedule = preset_cluster_byo_schedule(arm, b_seed, &server_ids)?;
+                b_cfg.out_dir = Some(b_dir.clone());
+                set.spawn(async move {
+                    let res = run_cluster_byo_gate_inner(
+                        &assets_c,
+                        &bd_c,
+                        &b_cfg,
+                        true,
+                        true,
+                        Some(&redactor_c),
+                        true,
+                    )
+                    .await;
+                    (b_id, arm, b_dir, res)
+                });
+            }
+
+            let mut batch_out = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                let (b_id, arm, b_dir, res) = joined.context("cluster hunt worker panicked")?;
+                batch_out.push((b_id, arm, b_dir, res));
+            }
+            batch_out.sort_by_key(|(id, _, _, _)| *id);
+
+            for (b_id, arm, b_dir, res) in batch_out {
+                let report = match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let msg = eff_redactor.scrub_untrusted_output(&format!("{e:#}"));
+                        sched.observe_dedup(&ClusterHuntArm(arm));
+                        if first_fatal_inconc.is_none() {
+                            first_fatal_inconc =
+                                Some(format!("branch {b_id} ({arm}) harness error: {msg}"));
+                        }
+                        branch_records.push(MultiverseBranchRecord {
+                            branch_id: b_id,
+                            parent_id: Some(0),
+                            label: arm.to_string(),
+                            fault_summary: format!("preset={arm}"),
+                            restore_wall_ms: 0,
+                            run_wall_ms: 0,
+                            status: "inconclusive".to_string(),
+                            new_edges: 0,
+                            new_buckets: 0,
+                            properties_met: 0,
+                            violations: Vec::new(),
+                            inconclusive_reason: Some(msg),
+                            seed_path: None,
+                        });
+                        continue;
+                    }
+                };
+                if let Some(tv) = &report.trial_verdict {
+                    let c = &tv.coverage;
+                    total_ops_attempted = total_ops_attempted.saturating_add(c.ops_attempted);
+                    total_ops_committed = total_ops_committed.saturating_add(c.ops_committed);
+                    total_nbd_writes = total_nbd_writes.saturating_add(c.nbd_writes_workload);
+                    total_barriers_dropped =
+                        total_barriers_dropped.saturating_add(c.barriers_dropped);
+                    total_volatile_evicted =
+                        total_volatile_evicted.saturating_add(c.volatile_bytes_evicted);
+                    total_trace_dropped =
+                        total_trace_dropped.saturating_add(c.trace_events_dropped);
+                    any_oracle_budget_exceeded |= c.oracle_budget_exceeded;
+                    total_mock_reqs = total_mock_reqs.saturating_add(c.mock_requests_total);
+                    total_mock_faults = total_mock_faults.saturating_add(c.mock_faults_fired);
+                    total_mock_dropped = total_mock_dropped.saturating_add(c.mock_log_dropped);
+                    total_clock_steps = total_clock_steps.saturating_add(c.clock_steps_applied);
+                    total_cpu_freezes = total_cpu_freezes.saturating_add(c.cpu_freezes_verified);
+                    total_cpu_throttles =
+                        total_cpu_throttles.saturating_add(c.cpu_throttles_applied);
+                    total_mem_high = total_mem_high.saturating_add(c.memory_high_events);
+                    total_oom_kills = total_oom_kills.saturating_add(c.memory_oom_kills);
+                    total_nbd_delays = total_nbd_delays.saturating_add(c.nbd_delays_injected);
+                    total_net_gray = total_net_gray.saturating_add(c.net_gray_frames_affected);
+                    total_tcp_mss = total_tcp_mss.saturating_add(c.tcp_mss_clamped);
+                    total_tcp_rsts = total_tcp_rsts.saturating_add(c.tcp_rsts_injected);
+                    total_faults_injected =
+                        total_faults_injected.saturating_add(c.faults_injected);
+                    any_receipt_read_verified |= c.receipt_read_verified;
+                }
+                let mut b_props_met: usize = 0;
+                if let Ok(raw_p) = std::fs::read_to_string(b_dir.join("properties.json")) {
+                    if let Ok(pl) = serde_json::from_str::<PropertyLedger>(&raw_p) {
+                        b_props_met = pl.records.values().filter(|r| r.pass_count > 0).count();
+                        agg_props.merge(&pl);
+                    }
+                }
+
+                let bug_found = !report.violations.is_empty();
+                let b_inconc = report
+                    .trial_verdict
+                    .as_ref()
+                    .and_then(|tv| tv.inconclusive_reason.clone());
+                let novel = if !bug_found && b_inconc.is_some() {
+                    // Never pollute `seen_fps` or reward inconclusive branches!
+                    sched.observe_dedup(&ClusterHuntArm(arm));
+                    false
+                } else {
+                    crash_states_eval += 1;
+                    let fp = cluster_branch_fingerprint(arm, &report);
+                    let is_novel = seen_fps.insert(fp);
+                    sched.observe(
+                        &ClusterHuntArm(arm),
+                        fp,
+                        report.summary.faults_executed as u64,
+                        bug_found,
+                    );
+                    is_novel
+                };
+
+                let b_seed_path = if bug_found {
+                    crash_states_fail += 1;
+                    all_violations.extend(report.violations.clone());
+                    promote_branch_seed(
+                        &b_dir,
+                        b_id,
+                        &mut first_seed_path,
+                        &mut first_disks_path,
+                        &mut first_diff_seed_path,
+                        &mut first_seed_sha256,
+                    )?
+                } else {
+                    None
+                };
+                if !bug_found {
+                    if let Some(reason) = &b_inconc {
+                        if is_optional_cluster_arm_miss(reason) {
+                            optional_miss_notes.push(format!("{arm}(b{b_id})"));
+                        } else if first_fatal_inconc.is_none() {
+                            first_fatal_inconc = Some(reason.clone());
+                        }
+                    } else {
+                        passed_fault_branches += 1;
+                    }
+                }
+
+                let status = if bug_found {
+                    "fail"
+                } else if b_inconc.is_some() {
+                    "inconclusive"
+                } else if novel {
+                    "interesting"
+                } else {
+                    "pass"
+                };
+                let lane = if arm.contains("partition")
+                    || arm.contains("split")
+                    || arm.contains("gray")
+                    || arm.contains("rst")
+                {
+                    "net"
+                } else if arm.contains("power") || arm.contains("disk") || arm.contains("eio") {
+                    "nbd"
+                } else {
+                    "client"
+                };
+                let tl_seq = (timeline.len() as u64) + 1;
+                timeline.push(TimelineEvent {
+                    seq: tl_seq,
+                    lane: lane.to_string(),
+                    label: format!("b{b_id}: {arm}"),
+                    severity: if bug_found { "fail" } else { "fault" }.to_string(),
+                });
+                branch_records.push(MultiverseBranchRecord {
+                    branch_id: b_id,
+                    parent_id: Some(0),
+                    label: arm.to_string(),
+                    fault_summary: format!("preset={arm}"),
+                    restore_wall_ms: report.summary.boot_wall_ms,
+                    run_wall_ms: report.summary.total_wall_ms,
+                    status: status.to_string(),
+                    new_edges: usize::from(novel),
+                    new_buckets: usize::from(novel),
+                    properties_met: b_props_met,
+                    violations: report
+                        .violations
+                        .iter()
+                        .map(|v| Violation {
+                            kind: v.kind,
+                            message: eff_redactor.scrub_untrusted_output(&v.message),
+                        })
+                        .collect(),
+                    inconclusive_reason: b_inconc
+                        .as_deref()
+                        .map(|r| eff_redactor.scrub_untrusted_output(r)),
+                    seed_path: b_seed_path,
+                });
+            }
+        }
+    }
+
+    let prop_eval = agg_props.evaluate(ran_fault_branches, base.strict_properties);
+    all_violations.extend(prop_eval.violations.clone());
+
+    let failed_branches = branch_records.iter().filter(|b| b.status == "fail").count();
+    let interesting_branches = branch_records
+        .iter()
+        .filter(|b| b.status == "interesting")
+        .count();
+
+    let multiverse = MultiverseTreeSummary {
+        target: base.name.clone(),
+        golden_boot_ms,
+        snapshot_save_ms: 0,
+        vmstate_bytes: 0,
+        used_ignore_shared: false,
+        total_branches: branch_records.len(),
+        failed_branches,
+        interesting_branches,
+        total_unique_edges: seen_fps.len(),
+        scheduler_arm_pulls: arm_pulls,
+        branches: branch_records,
+        aggregate_properties: agg_props.clone(),
+    };
+
+    let partial_coverage_note = if optional_miss_notes.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "optional_arms_unfired: {}",
+            optional_miss_notes.join(", ")
+        ))
+    };
+
+    let mut cov = CoverageProof {
+        ops_attempted: total_ops_attempted.max(total_ops_committed),
+        ops_committed: total_ops_committed,
+        nbd_writes_workload: total_nbd_writes,
+        barriers_dropped: total_barriers_dropped,
+        volatile_bytes_evicted: total_volatile_evicted,
+        trace_events_dropped: total_trace_dropped,
+        crash_states_evaluated: crash_states_eval,
+        crash_states_failed: crash_states_fail,
+        faults_injected: total_faults_injected,
+        oracle_budget_exceeded: any_oracle_budget_exceeded,
+        partial_coverage_note,
+        canary_expected: any_canary_expected,
+        canary_passed: any_canary_expected && all_canaries_passed,
+        receipt_read_verified: any_receipt_read_verified,
+        mock_requests_total: total_mock_reqs,
+        mock_faults_fired: total_mock_faults,
+        mock_log_dropped: total_mock_dropped,
+        clock_steps_applied: total_clock_steps,
+        cpu_freezes_verified: total_cpu_freezes,
+        cpu_throttles_applied: total_cpu_throttles,
+        memory_high_events: total_mem_high,
+        memory_oom_kills: total_oom_kills,
+        nbd_delays_injected: total_nbd_delays,
+        net_gray_frames_affected: total_net_gray,
+        tcp_mss_clamped: total_tcp_mss,
+        tcp_rsts_injected: total_tcp_rsts,
+        ..Default::default()
+    };
+    let mut reqs = CoverageRequirements {
+        min_committed_ops: 1,
+        require_nbd_writes: true,
+        require_crash_states_evaluated: true,
+        ..Default::default()
+    };
+    agg_props.apply_to_coverage(&prop_eval, ran_fault_branches, &mut cov, &mut reqs);
+
+    let explicit_inconc = if !all_violations.is_empty() {
+        None
+    } else if let Some(fatal) = first_fatal_inconc {
+        Some(fatal)
+    } else if ran_fault_branches && passed_fault_branches == 0 {
+        Some(
+            "0 fault branches completed cleanly (all scheduled cluster hunt arms were inconclusive)"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let repro_cmd = first_seed_path.as_ref().map(|p| {
+        let qp = shell_quote_if_needed(p);
+        if first_disks_path.is_some() {
+            format!("nemesis replay {qp} --exact-disk")
+        } else {
+            format!("nemesis replay {qp}")
+        }
+    });
+    let verify_fix_cmd = first_seed_path.as_ref().map(|p| {
+        let qp = shell_quote_if_needed(p);
+        if let Some(sha) = &first_seed_sha256 {
+            format!("nemesis verify-fix {qp} --config <nemesis.toml> --expect-seed-sha256 {sha}")
+        } else {
+            format!("nemesis verify-fix {qp} --config <nemesis.toml>")
+        }
+    });
+
+    let (verdict, _) = TrialVerdict::finalize(
+        base.name.clone(),
+        base.accel,
+        base.fs_type,
+        total_start.elapsed().as_millis() as u64,
+        Some("cluster_hunt".to_string()),
+        all_violations,
+        explicit_inconc,
+        cov,
+        &reqs,
+        ArtifactPaths {
+            bug_seed: first_seed_path.clone(),
+            exact_disk_patch: first_disks_path.clone(),
+            seed_sha256: first_seed_sha256,
+            config_sha256: base.config_sha256.clone(),
+            repro_cmd,
+            verify_fix_cmd,
+            ..Default::default()
+        },
+        None,
+    );
+
+    let mut mv_val = serde_json::to_value(&multiverse)?;
+    eff_redactor.scrub_json_value(&mut mv_val);
+    write_bytes_atomic(
+        &cfg.out_dir.join("multiverse.json"),
+        serde_json::to_string_pretty(&mv_val)?.as_bytes(),
+    )?;
+    let mut prop_val = serde_json::to_value(&agg_props)?;
+    eff_redactor.scrub_json_value(&mut prop_val);
+    write_bytes_atomic(
+        &cfg.out_dir.join("properties.json"),
+        serde_json::to_string_pretty(&prop_val)?.as_bytes(),
+    )?;
+    write_verdict_json_atomic(&cfg.out_dir.join("verdict.json"), &verdict, &eff_redactor)?;
+    write_check_md_atomic(&cfg.out_dir.join("check.md"), &verdict, &eff_redactor)?;
+
+    let disk_diff = if let Some(diff_seed) = first_diff_seed_path.as_deref() {
+        match crate::diff::run_seed_diff(
+            assets,
+            &effective_base_disk,
+            diff_seed,
+            &crate::diff::DiffOptions {
+                accel_override: Some(base.accel),
+                crashed_only: false,
+            },
+            &eff_redactor,
+        )
+        .await
+        {
+            Ok(rep) => {
+                if let Err(e) = crate::diff::write_diff_json_atomic(
+                    &cfg.out_dir.join("diff.json"),
+                    &rep,
+                    &eff_redactor,
+                ) {
+                    eprintln!(
+                        "nemesis hunt (cluster): warning: failed writing diff.json: {}",
+                        eff_redactor.scrub_untrusted_output(&format!("{e:#}"))
+                    );
+                }
+                Some(rep)
+            }
+            Err(e) => {
+                eprintln!(
+                    "nemesis hunt (cluster): warning: auto forensic diff skipped: {}",
+                    eff_redactor.scrub_untrusted_output(&format!("{e:#}"))
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let html_path = cfg
+        .report_out
+        .clone()
+        .unwrap_or_else(|| cfg.out_dir.join("hunt.html"));
+    let html_input = HtmlReportInput {
+        title: format!("Nemesis Multiverse Hunt — {}", base.name),
+        verdict: Some(verdict.clone()),
+        multiverse: Some(multiverse.clone()),
+        properties: Some(agg_props),
+        timeline,
+        check_md: Some(verdict.render_check_md(&eff_redactor)),
+        disk_diff,
+    };
+    write_html_report_atomic(&html_path, &html_input, &eff_redactor)?;
+
+    let mut report = ClusterHuntReport {
+        verdict,
+        multiverse,
+        report_html_path: Some(html_path.display().to_string()),
+    };
+    let mut rep_val = serde_json::to_value(&report)?;
+    eff_redactor.scrub_json_value(&mut rep_val);
+    if let Ok(scrubbed) = serde_json::from_value::<ClusterHuntReport>(rep_val) {
+        report = scrubbed;
+    }
+    Ok(report)
 }
 
 async fn join_all_vec<F, T>(futs: Vec<F>) -> Vec<Result<T>>
@@ -4288,7 +6450,7 @@ mod tests {
             client_user: String::new(),
             settle_ms: 1000,
             data_disk_img: None,
-            byo: ByoWorkloadSpec {
+            byo: Some(ByoWorkloadSpec {
                 workload_cmd: vec!["sh".into(), "/mnt/tools/scripts/w.sh".into()],
                 verify_cmd: vec!["sh".into(), "/mnt/tools/scripts/v.sh".into()],
                 exec_in: "auto".into(),
@@ -4300,7 +6462,8 @@ mod tests {
                 workload_timeout_ms: 30_000,
                 verify_timeout_ms: 15_000,
                 env: BTreeMap::new(),
-            },
+            }),
+            fuzz: None,
             byo_scripts_sha256: Some("1234".into()),
             fault_schedule: preset_cluster_byo_schedule("split-brain", 7, &[1, 2]).unwrap(),
             properties: None,
@@ -4318,6 +6481,8 @@ mod tests {
                 ambiguous_captured: 0,
                 markers_seen: 1,
                 faults_executed: 2,
+                fuzz_ops_executed: 0,
+                fuzz_ops_committed: 0,
                 boot_wall_ms: 400,
                 total_wall_ms: 2000,
                 switch_stats: NetSwitchStats::default(),
@@ -4327,6 +6492,7 @@ mod tests {
             exact_disks_patch_file: None,
             exact_disk_byo_receipts: vec![],
             exact_disk_byo_ambiguous: vec![],
+            fuzz_history: vec![],
             needs_env: vec![],
             config_sha256: Some("dddd".into()),
             workload_sha256: None,
@@ -4358,5 +6524,20 @@ mod tests {
         let mut s5 = seed.clone();
         s5.nodes[0].monotonic_offset_ms = Some(0);
         assert_eq!(s5.compute_workload_sha256().unwrap(), h1);
+
+        // `tcp-rst-storm` and `gray-link-quorum` presets require >= 2 nodes and impair ALL
+        // bidirectional server peer pairs (2 nodes -> 3 faults; 3 nodes -> 7 faults).
+        let rst2 = preset_cluster_byo_schedule("tcp-rst-storm", 99, &[1, 2]).unwrap();
+        assert_eq!(rst2.faults.len(), 3);
+        let rst3 = preset_cluster_byo_schedule("tcp-rst-storm", 99, &[1, 2, 3]).unwrap();
+        assert_eq!(rst3.faults.len(), 7);
+        let gray3 = preset_cluster_byo_schedule("gray-link-quorum", 99, &[1, 2, 3]).unwrap();
+        assert_eq!(gray3.faults.len(), 7);
+        assert!(preset_cluster_byo_schedule("tcp-rst-storm", 99, &[1]).is_err());
+        assert_eq!(eligible_cluster_hunt_presets(3).len(), 13);
+        assert_eq!(eligible_cluster_hunt_presets(2).len(), 12);
+        // Priority-ranked UCB1 priors place split-brain & power-cut-leader at the front.
+        assert!(cluster_hunt_arm_prior("split-brain") > cluster_hunt_arm_prior("power-cut-leader"));
+        assert!(cluster_hunt_arm_prior("power-cut-leader") > cluster_hunt_arm_prior("oom-node"));
     }
 }

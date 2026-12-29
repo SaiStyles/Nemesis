@@ -570,22 +570,22 @@ pub fn run_doctor(cache_dir: &Path, binary: Option<&Path>, json: bool) -> Result
 const NEMESIS_ACTION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 fn sanitize_docker_tag(name: &str) -> String {
-    let cleaned: String = name
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '.' || c == '-' || c == '_');
     if trimmed.is_empty() {
         "nemesis-app".to_string()
     } else {
-        trimmed.to_string()
+        trimmed.chars().take(64).collect()
     }
 }
 
@@ -760,18 +760,113 @@ fn normalize_init_binary_path(bin: &Path, out_dir: &Path) -> Result<String> {
     );
 }
 
+fn format_compose_sidecar_hints(compose_services: &[String], primary_name: &str) -> String {
+    let mut blocks = Vec::new();
+    let mut seen_names = std::collections::BTreeSet::new();
+    for raw in compose_services {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(64)
+            .collect();
+        if clean.is_empty() || clean.eq_ignore_ascii_case(primary_name) {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if !seen_names.insert(lower.clone()) {
+            continue;
+        }
+        let (img, ready_line, extra_lines): (String, String, Option<&str>) = if lower
+            .contains("postgres")
+            || lower == "pg"
+            || lower == "db"
+        {
+            (
+                "docker://postgres:16-alpine".to_string(),
+                "# ready_cmd = [\"pg_isready\", \"-U\", \"postgres\", \"-h\", \"127.0.0.1\", \"-p\", \"5432\"]\n"
+                    .to_string(),
+                Some("# env = { POSTGRES_PASSWORD = \"dev\", POSTGRES_DB = \"app\" }\n"),
+            )
+        } else if lower.contains("valkey") {
+            (
+                "docker://valkey/valkey:8-alpine".to_string(),
+                "# ready_tcp = \"127.0.0.1:6379\"\n".to_string(),
+                None,
+            )
+        } else if lower.contains("redis") {
+            (
+                "docker://redis:7-alpine".to_string(),
+                "# ready_tcp = \"127.0.0.1:6379\"\n".to_string(),
+                None,
+            )
+        } else if lower.contains("mariadb") {
+            (
+                "docker://mariadb:11".to_string(),
+                "# ready_tcp = \"127.0.0.1:3306\"\n".to_string(),
+                Some("# env = { MARIADB_ROOT_PASSWORD = \"dev\", MARIADB_DATABASE = \"app\" }\n"),
+            )
+        } else if lower.contains("mysql") {
+            (
+                "docker://mysql:8".to_string(),
+                "# ready_tcp = \"127.0.0.1:3306\"\n".to_string(),
+                Some("# env = { MYSQL_ROOT_PASSWORD = \"dev\", MYSQL_DATABASE = \"app\" }\n"),
+            )
+        } else if lower.contains("nats") {
+            (
+                "docker://nats:2-alpine".to_string(),
+                "# ready_tcp = \"127.0.0.1:4222\"\n".to_string(),
+                None,
+            )
+        } else if lower.contains("minio") {
+            (
+                "docker://minio/minio:latest".to_string(),
+                "# ready_tcp = \"127.0.0.1:9000\"\n".to_string(),
+                Some("# args = [\"server\", \"/data\"]\n"),
+            )
+        } else {
+            (
+                format!("docker://{lower}:latest"),
+                "# ready_tcp = \"127.0.0.1:8080\"\n".to_string(),
+                None,
+            )
+        };
+        let mut blk = format!(
+            "# [[service.sidecars]]\n\
+             # name = \"{clean}\"\n\
+             # image = \"{img}\"\n\
+             {ready_line}"
+        );
+        if let Some(extra) = extra_lines {
+            blk.push_str(extra);
+        }
+        blocks.push(blk);
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n# Detected compose services (uncomment any stateful sidecar your service needs):\n{}\n",
+            blocks.join("\n")
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_init(
     http: bool,
     container: bool,
     name: &str,
     binary: Option<&Path>,
-    port: u16,
+    port: Option<u16>,
     out_dir: &Path,
     force: bool,
 ) -> Result<()> {
     if http && container {
         bail!("--http and --container are mutually exclusive on `nemesis init`");
+    }
+    if port == Some(0) {
+        bail!("--port must be in 1..=65535 (got 0)");
     }
     crate::pack::validate_target_name(name)?;
     fs::create_dir_all(out_dir)?;
@@ -779,8 +874,14 @@ pub fn run_init(
     let toml_path = out_dir.join(toml_rel);
     let wf_rel = Path::new(".github/workflows/nemesis-gate.yml");
     let wf_path = out_dir.join(wf_rel);
+    let workload_rel = Path::new(".nemesis/scripts/workload.sh");
+    let verify_rel = Path::new(".nemesis/scripts/verify.sh");
 
+    // Pre-validate EVERY output path against symlink escapes BEFORE writing any file!
     ensure_no_symlink_components(out_dir, toml_rel)?;
+    ensure_no_symlink_components(out_dir, wf_rel)?;
+    ensure_no_symlink_components(out_dir, workload_rel)?;
+    ensure_no_symlink_components(out_dir, verify_rel)?;
     if fs::symlink_metadata(&toml_path).is_ok() && !force {
         bail!(
             "{} already exists (pass --force to overwrite)",
@@ -801,14 +902,13 @@ pub fn run_init(
     let scan = crate::scan::scan_repo(out_dir)?;
     let first_ctr = scan.containers.first();
     let use_container = container || (!http && binary.is_none() && first_ctr.is_some());
+    if use_container {
+        ensure_no_symlink_components(out_dir, Path::new(".dockerignore"))?;
+    }
 
-    let effective_port = if port == 8080 {
-        first_ctr
-            .and_then(|c| c.expose.first().copied())
-            .unwrap_or(port)
-    } else {
-        port
-    };
+    let effective_port = port
+        .or_else(|| first_ctr.and_then(|c| c.expose.first().copied()))
+        .unwrap_or(8080);
     let detected_mounts: Vec<String> = first_ctr
         .map(|c| c.volumes.clone())
         .filter(|v| !v.is_empty())
@@ -822,47 +922,44 @@ pub fn run_init(
         .map(|p| format!(" -f '{p}'"))
         .unwrap_or_default();
 
-    // Create universal BYO starter scripts under `.nemesis/scripts/` (locked by `byo_scripts_sha256`).
-    let workload_rel = Path::new(".nemesis/scripts/workload.sh");
-    let verify_rel = Path::new(".nemesis/scripts/verify.sh");
+    // Create runnable universal BYO starter scripts under `.nemesis/scripts/` (locked by `byo_scripts_sha256`).
     let workload_script = out_dir.join(workload_rel);
     let verify_script = out_dir.join(verify_rel);
-    let workload_body = if use_container {
-        format!(
-            "#!/bin/sh\n\
-             set -eu\n\
-             # Replace with real write calls against http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\n\
-             for i in 1 2 3; do\n\
-               echo \"NEMESIS_MARKER op_${{i}}\"\n\
-               # Example: nemesis-http -fsS -X POST \"http://${{NEMESIS_TARGET_HOST}}:${{NEMESIS_TARGET_PORT}}/items\" -d \"{{\\\"id\\\":\\\"item_${{i}}\\\"}}\"\n\
-               echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
-             done\n"
-        )
-    } else {
-        format!(
-            "#!/bin/sh\n\
-             set -eu\n\
-             # Replace with real write calls to your service (http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}})\n\
-             # or CLI binary (/mnt/tools/bin/app writing under $NEMESIS_DATA when oneshot = true; note guest HOME=/).\n\
-             for i in 1 2 3; do\n\
-               echo \"NEMESIS_MARKER op_${{i}}\"\n\
-               echo \"NEMESIS_RECEIPT item_${{i}} payload_${{i}}\"\n\
-             done\n"
-        )
-    };
+    let workload_body = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         BASE_URL=\"http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\"\n\
+         # Adjust /items/<id> to match your service's real durable write endpoint\n\
+         # (or for `oneshot = true` CLI targets, invoke /mnt/tools/bin/app writing under $NEMESIS_DATA).\n\
+         for i in 1 2 3; do\n\
+           rid=\"item_${{i}}\"\n\
+           payload=\"payload_${{i}}\"\n\
+           echo \"NEMESIS_MARKER op_${{i}}\"\n\
+           /usr/bin/nemesis-http -fsS -X PUT \"${{BASE_URL}}/items/${{rid}}\" -d \"${{payload}}\" >/dev/null\n\
+           echo \"NEMESIS_RECEIPT ${{rid}} ${{payload}}\"\n\
+         done\n"
+    );
     let wrote_workload =
         write_file_nofollow(out_dir, workload_rel, workload_body.as_bytes(), Some(0o755), force)?;
-    let verify_body = "#!/bin/sh\n\
+    let verify_body = format!(
+        "#!/bin/sh\n\
          set -eu\n\
-         # Read every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
-         # and exit non-zero if ANY committed receipt is missing or corrupted after crash recovery.\n\
-         while IFS=' ' read -r rid payload; do\n\
+         BASE_URL=\"http://${{NEMESIS_TARGET_HOST:-127.0.0.1}}:${{NEMESIS_TARGET_PORT:-{effective_port}}}\"\n\
+         # Reads every committed receipt from $NEMESIS_RECEIPT (0o444 RAM tmpfs; verified via inotify)\n\
+         # and verifies it survived crash recovery intact (also rejects phantom receipts on blank disks).\n\
+         # For `oneshot = true` CLI targets, query your database/files under $NEMESIS_DATA instead.\n\
+         while IFS=' ' read -r rid expected || [ -n \"${{rid:-}}\" ]; do\n\
            [ -z \"$rid\" ] && continue\n\
-           echo \"TODO: verify receipt $rid ($payload) exists intact in target state\" >&2\n\
-           exit 1\n\
-         done < \"$NEMESIS_RECEIPT\"\n";
+           actual=\"$(/usr/bin/nemesis-http -fsS \"${{BASE_URL}}/items/${{rid}}\")\"\n\
+           if [ \"$actual\" != \"$expected\" ]; then\n\
+             echo \"MISMATCH for ${{rid}}: expected '${{expected}}', got '${{actual}}'\" >&2\n\
+             exit 1\n\
+           fi\n\
+         done < \"$NEMESIS_RECEIPT\"\n"
+    );
     let wrote_verify =
         write_file_nofollow(out_dir, verify_rel, verify_body.as_bytes(), Some(0o755), force)?;
+    let sidecar_hints = format_compose_sidecar_hints(&scan.compose_services, name);
 
     let mut updated_dockerignore = false;
     let toml_content = if use_container {
@@ -874,6 +971,8 @@ pub fn run_init(
 #   docker build --platform linux/amd64{dockerfile_flag} -t {docker_tag}:nemesis .
 #   docker save {docker_tag}:nemesis -o .nemesis-app.tar
 #   nemesis gate nemesis.toml --accel auto
+# Or pull any public linux/amd64 OCI image directly without Docker:
+#   image = "docker://postgres:16-alpine"  (or `nemesis oci-import --pull <ref> --name <tag>`)
 
 [service]
 name = {name_lit}
@@ -882,12 +981,14 @@ port = {effective_port}
 health = "GET /healthz"
 data_mounts = {mounts_lit}
 # oneshot = true  # Uncomment for non-HTTP CLI / embedded DB containers (runs PID-1 idle_init)
-
+{sidecar_hints}
 [workload.byo]
 scripts_dir = ".nemesis/scripts"
 workload_cmd = ["/mnt/tools/scripts/workload.sh"]
 verify_cmd = ["/mnt/tools/scripts/verify.sh"]
-exec_in = "auto"
+# Containers share the guest microVM network namespace; `guest` provides `/bin/sh` + `/usr/bin/nemesis-http`
+# even for `FROM scratch` / distroless images. Switch to `auto` if your scripts invoke in-container tools (psql, python, etc.).
+exec_in = "guest"
 min_receipts = 1
 min_nbd_writes = 1
 min_barriers = 1
@@ -919,7 +1020,7 @@ port = {effective_port}
 health = "GET /healthz"
 # oneshot = true  # Uncomment for non-HTTP CLI / embedded DB binaries (omit port/health)
 memory_mb = 256
-
+{sidecar_hints}
 [workload.byo]
 scripts_dir = ".nemesis/scripts"
 workload_cmd = ["/mnt/tools/scripts/workload.sh"]
@@ -1000,9 +1101,10 @@ jobs:
 
     let mode_label = if use_container { "container" } else { "binary" };
     println!(
-        "[INIT] Mode: {mode_label} (scan: {} manifests, {} containers, {} storage signals)",
+        "[INIT] Mode: {mode_label} (scan: {} manifests, {} containers, {} compose services, {} storage signals)",
         scan.manifests.len(),
         scan.containers.len(),
+        scan.compose_services.len(),
         scan.storage_signals.len()
     );
     println!("[INIT] Created {}", toml_path.display());
@@ -1026,7 +1128,7 @@ jobs:
     );
     if use_container {
         println!(
-            "Next: (1) build & export `.nemesis-app.tar` (`docker build --platform linux/amd64 -t {name}:nemesis . && docker save {name}:nemesis -o .nemesis-app.tar`), (2) customize .nemesis/scripts/{{workload,verify}}.sh (run `nemesis skill` for coding-agent playbooks), then (3) run `nemesis gate {} --accel auto`",
+            "Next: (1) build & export `.nemesis-app.tar` (`docker build --platform linux/amd64{dockerfile_flag} -t {docker_tag}:nemesis . && docker save {docker_tag}:nemesis -o .nemesis-app.tar`), (2) customize .nemesis/scripts/{{workload,verify}}.sh (run `nemesis skill` for coding-agent playbooks), then (3) run `nemesis gate {} --accel auto`",
             toml_path.display()
         );
     } else {
@@ -1309,16 +1411,49 @@ mod tests {
             "FROM scratch\nEXPOSE 9090\nVOLUME [\"/var/lib/app\"]\n",
         )
         .unwrap();
-        run_init(false, false, "demo-ctr", None, 8080, &ctr_dir, false).unwrap();
+        fs::write(
+            ctr_dir.join("docker-compose.yml"),
+            "services:\n  demo-ctr:\n    build: .\n  postgres:\n    image: postgres:16\n  redis:\n    image: redis:7\n  minio:\n    image: minio/minio\n",
+        )
+        .unwrap();
+        run_init(false, false, "demo-ctr", None, None, &ctr_dir, false).unwrap();
         let ctr_toml = fs::read_to_string(ctr_dir.join("nemesis.toml")).unwrap();
         assert!(ctr_toml.contains("[workload.byo]"), "must emit BYO starter");
         assert!(ctr_toml.contains("port = 9090"), "must use Dockerfile EXPOSE");
         assert!(
+            ctr_toml.contains("exec_in = \"guest\""),
+            "container starter using /usr/bin/nemesis-http must default to exec_in = guest"
+        );
+        assert!(
             ctr_toml.contains("\"/var/lib/app\""),
             "must use Dockerfile VOLUME"
         );
+        assert!(
+            ctr_toml.contains("docker://postgres:16-alpine") && ctr_toml.contains("pg_isready"),
+            "must emit commented postgres sidecar hint with pg_isready from docker-compose.yml"
+        );
+        assert!(
+            ctr_toml.contains("docker://redis:7-alpine"),
+            "must emit commented redis sidecar hint from docker-compose.yml"
+        );
+        assert!(
+            ctr_toml.contains("args = [\"server\", \"/data\"]"),
+            "must emit MinIO server /data args hint"
+        );
+        // Explicit `--port 8080` must NOT be overwritten by Dockerfile EXPOSE 9090!
+        run_init(false, false, "demo-ctr", None, Some(8080), &ctr_dir, true).unwrap();
+        let ctr_toml_p8080 = fs::read_to_string(ctr_dir.join("nemesis.toml")).unwrap();
+        assert!(ctr_toml_p8080.contains("port = 8080"));
+        assert!(run_init(false, false, "demo-ctr", None, Some(0), &ctr_dir, true).is_err());
+
         assert!(ctr_dir.join(".nemesis/scripts/workload.sh").is_file());
-        assert!(ctr_dir.join(".nemesis/scripts/verify.sh").is_file());
+        let verify_sh = fs::read_to_string(ctr_dir.join(".nemesis/scripts/verify.sh")).unwrap();
+        assert!(
+            !verify_sh.contains("TODO:"),
+            "verify.sh must be a runnable scaffold, not an unconditional TODO exit 1 stub"
+        );
+        assert!(verify_sh.contains("/usr/bin/nemesis-http"));
+        assert!(verify_sh.contains("$NEMESIS_RECEIPT"));
         assert!(ctr_dir.join(".github/workflows/nemesis-gate.yml").is_file());
         assert!(
             !ctr_dir.join(".nemesis/Dockerfile").exists(),
@@ -1332,7 +1467,7 @@ mod tests {
             false,
             "demo-bin",
             Some(Path::new("./app")),
-            7070,
+            Some(7070),
             &bin_dir,
             false,
         )
@@ -1343,6 +1478,7 @@ mod tests {
         assert!(bin_toml.contains("port = 7070"));
         assert!(bin_dir.join(".nemesis/scripts/workload.sh").is_file());
         assert!(bin_dir.join(".nemesis/scripts/verify.sh").is_file());
+        assert_eq!(sanitize_docker_tag("_My__App._1_"), "my-app-1");
 
         // P0-6: dangling symlink inside target repo MUST be rejected (never writes outside repo)!
         #[cfg(unix)]
@@ -1355,7 +1491,7 @@ mod tests {
                 sym_dir.join(".nemesis/scripts/workload.sh"),
             )
             .unwrap();
-            assert!(run_init(false, false, "demo-sym", None, 8080, &sym_dir, true).is_err());
+            assert!(run_init(false, false, "demo-sym", None, None, &sym_dir, true).is_err());
             assert!(!outside.exists(), "nemesis init must never write through symlinks");
         }
         let _ = fs::remove_dir_all(&tmp);

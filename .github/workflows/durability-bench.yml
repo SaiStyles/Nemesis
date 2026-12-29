@@ -1,0 +1,84 @@
+name: DurabilityBench
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # Weekly Monday 06:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: durability-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  durability-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+          rustup default 1.100.1
+
+      - name: Install QEMU x86_64 & unlock /dev/kvm
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 zstd
+          if [ -e /dev/kvm ] && { [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; }; then
+            if [ -d /etc/udev/rules.d ] && command -v udevadm >/dev/null 2>&1; then
+              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+              sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm && sudo udevadm settle --timeout=5 || sudo chmod 0666 /dev/kvm || true
+            else
+              sudo chmod 0666 /dev/kvm || true
+            fi
+          fi
+
+      - name: Cache Cargo & Alpine guest downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .nemesis-cache/dl
+          key: bench-deps-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'scripts/build-guest.sh') }}
+          restore-keys: |
+            bench-deps-${{ runner.os }}-
+
+      - name: Build Nemesis release CLI & reproducible guest assets
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin nemesis
+          ./scripts/build-guest.sh
+          ./target/release/nemesis doctor
+
+      - name: Execute DurabilityBench (real microVMs, zero hardcoded verdicts)
+        run: |
+          set -euo pipefail
+          python3 bench/run.py --out-dir dist-bench
+          test -f dist-bench/index.html
+          test -f dist-bench/results.json
+
+      - name: Verify Zero Leaked QEMU Processes & Temp Dirs
+        if: always()
+        run: |
+          set -euo pipefail
+          MY_UID="$(id -u)"
+          LEAKED_QEMU="$(ps -eo uid=,args= | awk -v u="$MY_UID" '$1 == u && $0 ~ /[q]emu-system-x86_64.*nemesis-/' || true)"
+          test -z "$LEAKED_QEMU"
+          LEAKED_TMP="$(find /tmp -maxdepth 1 -user "$MY_UID" -name 'nemesis-*' 2>/dev/null | wc -l)"
+          test "$LEAKED_TMP" -eq 0
+
+      - name: Upload live static DurabilityBench HTML scoreboard & reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nemesis-durability-bench
+          path: dist-bench/
+          if-no-files-found: error

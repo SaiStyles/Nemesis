@@ -1,0 +1,25 @@
+# Zero-build oneshot CLI crash-consistency gate (fixed: WAL + PRAGMA synchronous=FULL)
+[service]
+name = "byo-sqlite-cli"
+binary = "app-fixed.sh"
+oneshot = true
+memory_mb = 192
+
+[workload.byo]
+scripts_dir = "scripts"
+workload_cmd = ["/mnt/tools/scripts/workload.sh"]
+verify_cmd = ["/mnt/tools/scripts/verify.sh"]
+exec_in = "guest"
+min_receipts = 4
+min_nbd_writes = 1
+min_barriers = 1
+
+[oracle]
+sqlite_integrity_check = "/mnt/data/ledger.db"
+
+[faults]
+power_cut = true
+torn_4k = true
+disk_eio = false
+enospc = false
+branches_per_barrier = 2

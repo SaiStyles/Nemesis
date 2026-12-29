@@ -70,10 +70,22 @@ pub fn build_seed_redactor_from_value(val: &serde_json::Value, caller: &Redactor
                     if let Some(rc) = &n.ready_cmd {
                         r.ingest_args(rc);
                     }
+                    for m in &n.mocks {
+                        for rule in &m.rules {
+                            r.ingest_kv_map(&rule.headers);
+                            r.ingest_kv_map(&rule.response_headers);
+                            r.ingest_kv_map(&rule.json_match);
+                        }
+                    }
                 }
-                r.ingest_kv_map(&seed.byo.env);
-                r.ingest_args(&seed.byo.workload_cmd);
-                r.ingest_args(&seed.byo.verify_cmd);
+                if let Some(byo) = &seed.byo {
+                    r.ingest_kv_map(&byo.env);
+                    r.ingest_args(&byo.workload_cmd);
+                    r.ingest_args(&byo.verify_cmd);
+                }
+                if let Some(fuzz) = &seed.fuzz {
+                    r.ingest_kv_map(&fuzz.headers);
+                }
             }
         }
         Some("cluster_seed") => {
@@ -1084,6 +1096,9 @@ fn resolve_cluster_base_disk(
     data_disk_img: Option<&str>,
     base_disk_sha256: &str,
 ) -> Result<BaseDisk> {
+    if !base_disk_sha256.is_empty() && caller_base_disk.sha256() == base_disk_sha256 {
+        return Ok(caller_base_disk.clone());
+    }
     if let Some(raw_img) = data_disk_img.filter(|s| !s.trim().is_empty()) {
         let cache_dir = assets.base_ext4.parent().and_then(|p| p.parent());
         let resolver = ArtifactResolver::new_confined(
@@ -1091,6 +1106,20 @@ fn resolve_cluster_base_disk(
             Some(seed_dir.to_path_buf()),
         );
         let expected_sha = (!base_disk_sha256.is_empty()).then_some(base_disk_sha256);
+        if let Ok((resolved, _)) = resolver.resolve_and_verify(
+            "cluster data_disk_img",
+            raw_img,
+            expected_sha,
+            None,
+            expected_sha.is_some(),
+        ) {
+            return BaseDisk::from_file(&resolved);
+        }
+        // Fallback to standard pinned guest base disks (e.g. base-ext4-256m.img / base-xfs.img)
+        // if SHA matches; otherwise re-run confined resolver so caller gets the exact error.
+        if let Ok(disk) = select_base_disk_for_fs(assets, caller_base_disk, fs_type, expected_sha) {
+            return Ok(disk);
+        }
         let (resolved, _) = resolver.resolve_and_verify(
             "cluster data_disk_img",
             raw_img,
@@ -1146,6 +1175,14 @@ async fn diff_cluster_disks(
 
     // Restrict cluster diff strictly to declared seed node IDs (bounded by MAX_CLUSTER_DIFF_NODES)
     // so a crafted `.disks.json` with 255 keys cannot spawn 255 VMs.
+    let total_matching_nodes = if declared_nodes.is_empty() {
+        sidecar.node_patches.len()
+    } else {
+        declared_nodes
+            .iter()
+            .filter(|id| sidecar.node_patches.contains_key(id))
+            .count()
+    };
     let mut node_ids: Vec<u8> = if declared_nodes.is_empty() {
         sidecar
             .node_patches
@@ -1173,6 +1210,11 @@ async fn diff_cluster_disks(
     let mut per_node_files: Vec<(u8, SnapshotScanResult, BTreeSet<u64>)> = Vec::new();
     let mut node_diffs = Vec::new();
     let mut notes = Vec::new();
+    if total_matching_nodes > node_ids.len() {
+        notes.push(format!(
+            "cluster disk diff capped at {MAX_CLUSTER_DIFF_NODES} of {total_matching_nodes} recorded node disks"
+        ));
+    }
     let mut any_mount_err = None;
     let mut any_degraded = None;
     let mut all_mount_ok = true;
@@ -1261,9 +1303,16 @@ async fn diff_cluster_disks(
         .unwrap_or(0);
     let ref_node_id = per_node_files[ref_idx].0;
     let ref_files = &per_node_files[ref_idx].1.files;
-    notes.push(format!(
-        "cluster cross-node diff compares peer node disks against healthiest reference node {ref_node_id}"
-    ));
+    if per_node_files.len() == 1 {
+        notes.push(format!(
+            "single-node cluster diff inspected node {ref_node_id} crashed disk inventory ({} files)",
+            ref_files.len()
+        ));
+    } else {
+        notes.push(format!(
+            "cluster cross-node diff compares peer node disks against healthiest reference node {ref_node_id}"
+        ));
+    }
 
     let mut missing_files = Vec::new();
     let mut all_zero_files = Vec::new();
@@ -1336,7 +1385,11 @@ async fn diff_cluster_disks(
         dirty_sectors_attributed_to_files: total_attr,
         dirty_sectors_unattributed_metadata: total_dirty.saturating_sub(total_attr),
         clean_file_count: ref_files.len(),
-        crashed_file_count: compared_peer_file_count,
+        crashed_file_count: if per_node_files.len() == 1 {
+            ref_files.len()
+        } else {
+            compared_peer_file_count
+        },
         identical_file_count,
         missing_files,
         all_zero_files,

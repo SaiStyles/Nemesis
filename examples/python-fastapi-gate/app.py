@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Fixed Python 3.12 + SQLite WAL Idempotent Webhook Service.
 
-Uses durable SQLite WAL (`PRAGMA synchronous=FULL`) and an ACID PRIMARY KEY
+Uses Python's stdlib `ThreadingHTTPServer` + `sqlite3` (zero external pip/FastAPI deps
+so this example builds and runs cleanly offline) to demonstrate the webhook persistence
+pattern: durable SQLite WAL (`PRAGMA synchronous=FULL`) and an ACID PRIMARY KEY
 constraint on `event_id` (`INSERT OR IGNORE`) under `/app/data/events.db`.
 Survives NBD power-cut barriers, 4 KiB torn writes, -ENOSPC, network blackholes,
 and post-crash webhook redeliveries with zero lost writes and zero duplicates.
@@ -80,6 +82,9 @@ class WebhookHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            seq = int(data.get("seq", 0))
         except Exception as e:
             self._send_json(400, {"error": f"bad json: {e}"})
             return
@@ -88,7 +93,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if not isinstance(event_id, str) or not event_id:
             self._send_json(400, {"error": "missing event_id"})
             return
-        seq = int(data.get("seq", 0))
 
         with DB_LOCK:
             try:

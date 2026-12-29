@@ -367,9 +367,12 @@ pub fn is_sensitive_key_name(key: &str) -> bool {
     if matches!(
         ku.as_str(),
         "POSTGRES_HOST_AUTH_METHOD"
+            | "DELETE_KEY"
             | "IDEMPOTENCY_KEY"
             | "KEY_SPACE"
             | "MATCH_KEY"
+            | "OFFENDING_KEY"
+            | "POST_CRASH_REPLAY_KEY"
             | "PUBLIC_KEY"
             | "PRIMARY_KEY"
     ) {

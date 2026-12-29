@@ -169,6 +169,8 @@ pub(super) async fn run_http_service_gate_inner(
     // Execute live phase inside a closure-equivalent async block so ANY early `?` error
     // tears down Server VM, Client VM, NBD servers, and net switch cleanly!
     let mut attempts: Vec<TransferAttempt> = Vec::new();
+    let mut skew_keys: Vec<String> = Vec::new();
+    let mut client_mux_opt: Option<Arc<nemesis_vm::MultiplexedVm>> = None;
     let mut op_trace_milestones: Vec<(u64, u64, usize, usize)> = Vec::new();
     let mut post_seed_trace_seq = 0u64;
     let mount_end_op_seq = srv_nbd.with_store(|st| st.op_seq());
@@ -486,6 +488,10 @@ pub(super) async fn run_http_service_gate_inner(
             op_trace_milestones.push((trace_before, trace_after, att_before, attempts.len()));
         }
 
+        // Clear any live v0.5 chaos (cgroup freeze / CPU throttle / memory pressure / OOM-kill
+        // restart) and defensively heal the L2 switch BEFORE firing the concurrent write-skew
+        // wave so resource starvation never causes false timeouts or silent probe skips.
+        let mut chaos_cleared_ok = true;
         if let Err(e) = clear_http_v05_live_chaos(
             &mut srv_vm,
             &cfg.service,
@@ -498,11 +504,190 @@ pub(super) async fn run_http_service_gate_inner(
         )
         .await
         {
+            chaos_cleared_ok = false;
             live_violations.push(Violation {
                 kind: ViolationKind::RecoveryHealthViolation,
                 message: format!("{e:#}"),
             });
         }
+        if let Some(s) = sw.as_ref() {
+            s.heal_all();
+        }
+
+        // Concurrent distinct-debit contention wave (0-FP write-skew / lost-update probe):
+        // Fire 3 genuinely parallel distinct-key debits (each > half of available spendable
+        // headroom above `min_balance`) over Client VM 10 (`MultiplexedVm`). Correctly locked
+        // servers commit at most 1 and reject the others (`400/409/422`), whereas check-then-act
+        // / READ COMMITTED races overdraft into `NegativeBalance` or lose updates.
+        if chaos_cleared_ok
+            && cfg.faults.network_chaos
+            && !cfg.faults.enospc
+            && !srv_nbd.is_sticky_write_fault_active()
+            && cfg.workload.accounts.len() >= 2
+            && client_vm_opt.is_some()
+        {
+            // Upgrade Client VM 10 to `MultiplexedVm` BEFORE `pre_skew_wave` so virtio-serial
+            // stream poisoning can never hide a harness transport error as an app violation.
+            let mux = Arc::new(client_vm_opt.take().unwrap().into_multiplexed()?);
+            client_mux_opt = Some(mux.clone());
+
+            let pre_wave_bal = query_ledger_snapshot_via_mux(
+                &mux,
+                &base_url,
+                &cfg.workload.http,
+                &cfg.service.headers,
+                &[],
+                0,
+                "pre_skew_wave",
+                start,
+            )
+            .await?
+            .ok();
+
+            if let Some(snap) = pre_wave_bal {
+                if let Some((src_acct, &src_bal)) = snap
+                    .balances
+                    .iter()
+                    .filter(|(k, _)| cfg.workload.accounts.contains(k))
+                    .max_by(|(ka, ba), (kb, bb)| ba.cmp(bb).then_with(|| kb.cmp(ka)))
+                {
+                    let available = i128::from(src_bal) - i128::from(cfg.workload.min_balance);
+                    if available >= 2 {
+                        let raw_skew = ((available * 2) / 3).max(available / 2 + 1);
+                        if let Ok(skew_amount) = i64::try_from(raw_skew) {
+                            if let Some(dst_acct) = cfg
+                                .workload
+                                .accounts
+                                .iter()
+                                .find(|a| a.as_str() != src_acct.as_str())
+                            {
+                                // Use numeric milestone index `transfers.len()` so `parse_op_marker_id`
+                                // maps `tx:{skew_idx}` / `after_tx:{skew_idx}` 1-to-1 onto
+                                // `op_trace_milestones[skew_idx]` (preserving FUA, async-flush,
+                                // and `verify-fix` +/-1 causal window semantics!).
+                                let skew_idx = transfers.len();
+                                stamp_http_marker(
+                                    &mut srv_vm,
+                                    &srv_nbd,
+                                    &format!("tx:{skew_idx}"),
+                                    Some(skew_idx as u64),
+                                    MarkerFence::QuiesceInflight,
+                                )
+                                .await;
+                                let att_before = attempts.len();
+                                let trace_before = srv_nbd.with_store(|st| st.trace_seq());
+
+                                let mut wave_specs = Vec::with_capacity(3);
+                                for w in 0..3u8 {
+                                    let key = format!("skew-{}-{w}", cfg.workload.workload_seed);
+                                    let body = render_template(
+                                        &cfg.workload.http.transfer_body,
+                                        &[
+                                            ("from", src_acct.clone()),
+                                            ("to", dst_acct.clone()),
+                                            ("amount", skew_amount.to_string()),
+                                            ("idempotency_key", key.clone()),
+                                        ],
+                                    );
+                                    let mut headers = cfg.service.headers.clone();
+                                    headers.insert(
+                                        cfg.workload.http.idempotency_header.clone(),
+                                        key.clone(),
+                                    );
+                                    wave_specs.push((w, key, headers, body));
+                                }
+
+                                let inv = start.elapsed().as_nanos() as u64;
+                                let f0 = send_http_via_mux(
+                                    &mux,
+                                    wave_specs[0].0,
+                                    &tx_method,
+                                    &tx_url,
+                                    &wave_specs[0].2,
+                                    &wave_specs[0].3,
+                                    1,
+                                    5_000,
+                                );
+                                let f1 = send_http_via_mux(
+                                    &mux,
+                                    wave_specs[1].0,
+                                    &tx_method,
+                                    &tx_url,
+                                    &wave_specs[1].2,
+                                    &wave_specs[1].3,
+                                    1,
+                                    5_000,
+                                );
+                                let f2 = send_http_via_mux(
+                                    &mux,
+                                    wave_specs[2].0,
+                                    &tx_method,
+                                    &tx_url,
+                                    &wave_specs[2].2,
+                                    &wave_specs[2].3,
+                                    1,
+                                    5_000,
+                                );
+                                let (r0, r1, r2) = tokio::join!(f0, f1, f2);
+                                let ret = start.elapsed().as_nanos() as u64;
+
+                                for (idx_w, res_w) in [r0, r1, r2].into_iter().enumerate() {
+                                    // Propagate virtio-serial transport `Err` as harness error (exit 1),
+                                    // never masking a dead Client VM as an application failure.
+                                    let (_, parsed_opt) = res_w?;
+                                    let key = wave_specs[idx_w].1.clone();
+                                    skew_keys.push(key.clone());
+                                    let out = match parsed_opt {
+                                        Some(resp) => resp
+                                            .attempts
+                                            .into_iter()
+                                            .next()
+                                            .map(|a| classify_http_attempt(&a))
+                                            .unwrap_or(TransferOutcome::Indeterminate {
+                                                reason: "write-skew wave empty attempts".to_string(),
+                                            }),
+                                        None => TransferOutcome::Indeterminate {
+                                            reason: "write-skew wave unparseable response"
+                                                .to_string(),
+                                        },
+                                    };
+                                    attempts.push(TransferAttempt {
+                                        attempt_id: attempt_seq,
+                                        idempotency_key: key,
+                                        from_account: src_acct.clone(),
+                                        to_account: dst_acct.clone(),
+                                        amount: skew_amount,
+                                        client_id: 10,
+                                        target_node: 1,
+                                        invoke_ns: inv,
+                                        return_ns: ret,
+                                        outcome: out,
+                                    });
+                                    attempt_seq += 1;
+                                }
+
+                                stamp_http_marker(
+                                    &mut srv_vm,
+                                    &srv_nbd,
+                                    &format!("after_tx:{skew_idx}"),
+                                    Some(skew_idx as u64),
+                                    MarkerFence::QuiesceInflight,
+                                )
+                                .await;
+                                let trace_after = srv_nbd.with_store(|st| st.trace_seq());
+                                op_trace_milestones.push((
+                                    trace_before,
+                                    trace_after,
+                                    att_before,
+                                    attempts.len(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         drain_vm_properties(&mut srv_vm, &mut v05_ev.properties, &redactor).await;
         stamp_http_marker(
             &mut srv_vm,
@@ -513,21 +698,36 @@ pub(super) async fn run_http_service_gate_inner(
         )
         .await;
 
-        let all_keys: Vec<String> = transfers.iter().map(|t| t.key.clone()).collect();
-        let live_snap = {
-            let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
-            query_ledger_snapshot(
-                caller,
-                &base_url,
-                &cfg.workload.http,
-                &cfg.service.headers,
-                &all_keys,
-                1,
-                "live",
-                start,
-            )
-            .await
-        };
+        let mut all_keys: Vec<String> = transfers.iter().map(|t| t.key.clone()).collect();
+        all_keys.extend(skew_keys.iter().cloned());
+        let live_snap: std::result::Result<BalanceSnapshot, String> =
+            if let Some(mux) = client_mux_opt.as_ref() {
+                query_ledger_snapshot_via_mux(
+                    mux,
+                    &base_url,
+                    &cfg.workload.http,
+                    &cfg.service.headers,
+                    &all_keys,
+                    1,
+                    "live",
+                    start,
+                )
+                .await?
+            } else {
+                let caller = client_vm_opt.as_mut().unwrap_or(&mut srv_vm);
+                query_ledger_snapshot(
+                    caller,
+                    &base_url,
+                    &cfg.workload.http,
+                    &cfg.service.headers,
+                    &all_keys,
+                    1,
+                    "live",
+                    start,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))
+            };
 
         match live_snap {
             Ok(snap) => {
@@ -539,10 +739,10 @@ pub(super) async fn run_http_service_gate_inner(
                     live_violations.extend(lv.violations);
                 }
             }
-            Err(e) => {
+            Err(msg) => {
                 live_violations.push(Violation {
                     kind: ViolationKind::RecoveryHealthViolation,
-                    message: format!("live balances query failed: {e:#}"),
+                    message: format!("live balances query failed: {msg}"),
                 });
             }
         }
@@ -581,6 +781,9 @@ pub(super) async fn run_http_service_gate_inner(
     // ALWAYS freeze NBD, SIGKILL VMs, and shut down switch cleanly (even on live_res Err!).
     v05_ev.nbd_delays_injected = srv_nbd.delays_injected();
     srv_nbd.freeze();
+    if let Some(cm) = client_mux_opt.take() {
+        let _ = cm.kill_hard().await;
+    }
     if let Some(cv) = client_vm_opt.take() {
         let _ = cv.kill_hard().await;
     }
@@ -606,12 +809,28 @@ pub(super) async fn run_http_service_gate_inner(
     live_violations.extend(boot1_prop_eval.violations);
     v05_ev.persist_properties_if_any(cfg.out_dir.as_deref());
 
-    let live_committed = attempts
-        .iter()
-        .filter(|a| matches!(a.outcome, TransferOutcome::Committed { .. }))
-        .map(|a| a.idempotency_key.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    // Count planned committed transfers ONLY (excluding concurrent `skew_keys` where a buggy
+    // server commits 2..3 conflicting debits while a fixed server legitimately commits 0..1!),
+    // preventing false `Inconclusive` on `nemesis verify-fix` while preserving anti-cheat floors.
+    let planned_keys: BTreeSet<&str> = transfers.iter().map(|t| t.key.as_str()).collect();
+    let live_committed = if planned_keys.is_empty() {
+        attempts
+            .iter()
+            .filter(|a| matches!(a.outcome, TransferOutcome::Committed { .. }))
+            .map(|a| a.idempotency_key.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    } else {
+        attempts
+            .iter()
+            .filter(|a| {
+                matches!(a.outcome, TransferOutcome::Committed { .. })
+                    && planned_keys.contains(a.idempotency_key.as_str())
+            })
+            .map(|a| a.idempotency_key.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
 
     let nbd_writes_delta = writes_after_workload.saturating_sub(writes_before_workload);
     let total_post_mount_writes = writes_after_workload.saturating_sub(mount_end_writes);

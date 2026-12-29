@@ -1,6 +1,6 @@
 # Python 3.12 + SQLite WAL Webhook PR Gate (Zero SDKs, Zero Docker Inside Nemesis)
 
-Demonstrates Nemesis's 5-minute AI-Agent PR Merge Gate on an unmodified Python 3.12 container (`python:3.12-alpine`) implementing an idempotent webhook endpoint (`POST /v1/webhooks`, `GET /v1/events`, `GET /healthz`).
+Demonstrates Nemesis's 5-minute AI-Agent PR Merge Gate on an unmodified Python 3.12 container (`python:3.12-alpine`) implementing an idempotent webhook endpoint (`POST /v1/webhooks`, `GET /v1/events`, `GET /healthz`). To keep the example 100% self-contained and offline-buildable with zero `pip` installs, `app.py` uses Python 3.12's stdlib `ThreadingHTTPServer` + `sqlite3` while modeling the exact FastAPI/Python webhook persistence pattern.
 
 ## Variants
 - `app.py` (Fixed): `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRIMARY KEY (event_id)` + `INSERT OR IGNORE`. Passes all power-cut, 4 KiB torn-write, `-ENOSPC`, network blackhole, and post-crash retry checks with **0 false positives**.

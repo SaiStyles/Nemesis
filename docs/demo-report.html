@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <title>Nemesis Interactive Report</title>
 <style>
 :root{--bg:#0b0f17;--card:#121926;--border:#233047;--fg:#e5eefc;--muted:#8aa0c2;--pass:#22c55e;--fail:#ef4444;--warn:#f59e0b;--cyan:#06b6d4;--accent:#38bdf8;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}
@@ -51,6 +51,13 @@ button.copy:hover{background:#273b5e}
   <h2>Antithesis-Style Property Assertions</h2>
   <table><thead><tr><th>Property ID</th><th>Kind</th><th>Pass</th><th>Fail</th><th>Hits</th><th>Min Guidance</th><th>Witness / Location</th></tr></thead><tbody id="prop-body"></tbody></table>
 </section>
+<section id="diff-panel" class="panel" style="display:none">
+  <h2>Forensic Clean-vs-Crashed Disk &amp; Extent Diff</h2>
+  <div id="diff-summary" class="detail-box" style="margin-top:0;margin-bottom:12px"></div>
+  <table><thead><tr><th>Category</th><th>File Path</th><th id="diff-col-clean">Clean (Size / SHA)</th><th id="diff-col-crashed">Crashed (Size / SHA)</th><th>Dirty Sec / 4K Pages</th><th>Diagnosis</th></tr></thead><tbody id="diff-body"></tbody></table>
+  <div id="diff-nodes" style="margin-top:12px"></div>
+  <ul id="diff-notes" style="margin:12px 0 0;padding-left:18px;color:var(--muted);font:12px var(--mono);display:none"></ul>
+</section>
 <section id="cmd-panel" class="panel" style="display:none">
   <h2>Reproduce &amp; Verify-Fix Commands</h2>
   <div id="cmd-list"></div>
@@ -59,7 +66,7 @@ button.copy:hover{background:#273b5e}
   <h2>Verification Summary (check.md)</h2>
   <pre id="check-pre"></pre>
 </section>
-<script id="nemesis-data" type="application/json">{"check_md":"fail: violation: LostAcknowledgedWrite @ multiverse_hunt (lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"]))\nseed_sha256: 9174dffd890baa6ae348400aaa65dde069d2b7ee7a1a56fae96e0560035bf758\n\n## Verdict\n- status: fail | exit_code: 2 | schema: 3 | target: kv-naive | accel: Kvm | fs: Ext4 | wall_ms: 3652\n- coverage: committed=12/12 nbd_writes=10 barriers=0/0 dropped=0 evicted_bytes=0 trace_dropped=0 crash_states=7 failed=2 fiemap_quirk=false\n\n## Violations\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n\n## Artifacts\n- bug_seed: `hunt-demo/bug.seed`\n- exact_disk_patch: `hunt-demo/bug.seed.cow.json`\n- repro: `nemesis replay hunt-demo/bug.seed --exact-disk`\n- verify_fix: `nemesis verify-fix hunt-demo/bug.seed --expect-seed-sha256 9174dffd890baa6ae348400aaa65dde069d2b7ee7a1a56fae96e0560035bf758`\n","multiverse":{"aggregate_properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"branches":[{"branch_id":1,"fault_summary":"SIGKILL + DropAllUnflushed(seed=2654440819) cold recovery","label":"power-cut:#819","new_buckets":1,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":65,"run_wall_ms":697,"seed_path":"hunt-demo/branch-1.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":2,"fault_summary":"NBD EIO injection on WRITE (seed=5308876588)","label":"disk-eio-write:#6588","new_buckets":0,"new_edges":3,"parent_id":null,"properties_met":0,"restore_wall_ms":62,"run_wall_ms":630,"seed_path":"hunt-demo/branch-2.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":3,"fault_summary":"Guest VFS fill_disk(-ENOSPC) + cold recovery (seed=7963312357)","label":"enospc:#2357","new_buckets":1,"new_edges":5,"parent_id":null,"properties_met":0,"restore_wall_ms":62,"run_wall_ms":681,"status":"interesting","violations":[]},{"branch_id":4,"fault_summary":"clock_settime(CLOCK_REALTIME, +65000ms)","label":"clock:+65000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":61,"run_wall_ms":556,"status":"pass","violations":[]},{"branch_id":5,"fault_summary":"NBD pre-commit delay [40..120]ms","label":"slow-disk:40-120ms","new_buckets":0,"new_edges":7,"parent_id":null,"properties_met":0,"restore_wall_ms":55,"run_wall_ms":947,"status":"interesting","violations":[]},{"branch_id":6,"fault_summary":"clock_settime(CLOCK_REALTIME, -30000ms)","label":"clock:-30000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":53,"run_wall_ms":562,"status":"pass","violations":[]},{"branch_id":7,"fault_summary":"QMP stop/cont for 300ms (hypervisor pause)","label":"vm-pause:300ms","new_buckets":1,"new_edges":1,"parent_id":null,"properties_met":0,"restore_wall_ms":53,"run_wall_ms":571,"status":"interesting","violations":[]}],"failed_branches":2,"golden_boot_ms":548,"interesting_branches":3,"scheduler_arm_pulls":{"clock_backward":1,"clock_forward":1,"disk_eio":1,"enospc":1,"power_cut":1,"qmp_vm_pause":1,"slow_disk":1},"snapshot_save_ms":7,"target":"kv-naive","total_branches":7,"total_unique_edges":27,"used_ignore_shared":true,"vmstate_bytes":70614},"properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"timeline":[{"label":"b1: power-cut:#819","lane":"nbd","seq":1,"severity":"fail"},{"label":"b2: disk-eio-write:#6588","lane":"nbd","seq":2,"severity":"fail"},{"label":"b3: enospc:#2357","lane":"nbd","seq":3,"severity":"fault"},{"label":"b4: clock:+65000ms","lane":"client","seq":4,"severity":"fault"},{"label":"b5: slow-disk:40-120ms","lane":"nbd","seq":5,"severity":"fault"},{"label":"b6: clock:-30000ms","lane":"client","seq":6,"severity":"fault"},{"label":"b7: vm-pause:300ms","lane":"client","seq":7,"severity":"fault"}],"title":"Nemesis Multiverse Hunt — kv-naive","verdict":{"accel":"kvm","artifacts":{"bug_seed":"hunt-demo/bug.seed","exact_disk_patch":"hunt-demo/bug.seed.cow.json","repro_cmd":"nemesis replay hunt-demo/bug.seed --exact-disk","seed_sha256":"9174dffd890baa6ae348400aaa65dde069d2b7ee7a1a56fae96e0560035bf758","verify_fix_cmd":"nemesis verify-fix hunt-demo/bug.seed --expect-seed-sha256 9174dffd890baa6ae348400aaa65dde069d2b7ee7a1a56fae96e0560035bf758"},"coverage":{"anchored_window_captured":0,"anchored_window_evaluated":0,"barriers_captured":0,"barriers_dropped":0,"barriers_evaluated":0,"canary_expected":false,"canary_passed":false,"clock_steps_applied":2,"cpu_freezes_verified":1,"cpu_throttles_applied":0,"crash_states_evaluated":7,"crash_states_failed":2,"faults_expected":true,"faults_injected":2,"fiemap_quirk":false,"freeze_expected":false,"frozen_by_barrier":false,"fua_writes_in_window":0,"live_verify_attempts":0,"memory_high_events":0,"memory_oom_kills":0,"mock_faults_fired":0,"mock_log_dropped":0,"mock_requests_total":0,"nbd_delays_injected":2,"nbd_writes_workload":10,"net_gray_frames_affected":0,"ops_attempted":12,"ops_committed":12,"oracle_budget_exceeded":false,"properties_always_failed":0,"properties_always_unevaluated":0,"properties_declared":0,"properties_dropped":0,"properties_reachable_missed":0,"properties_sometimes_met":0,"properties_sometimes_unmet":0,"receipt_read_verified":false,"tcp_mss_clamped":0,"tcp_rsts_injected":0,"torn_required":false,"trace_events_dropped":0,"volatile_bytes_evicted":0,"volatile_ops_torn":0},"exit_code":2,"failing_phase":"multiverse_hunt","fs_type":"ext4","schema_version":3,"status":"fail","target":"kv-naive","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"},{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}],"wall_ms":3652}}</script>
+<script id="nemesis-data" type="application/json">{"check_md":"fail: violation: LostAcknowledgedWrite @ multiverse_hunt (lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"]))\nseed_sha256: cffb8a46573e81993ea3d1a4d783aec872214bb0ba78b30e5cbab319985f2c56\n\n## Verdict\n- status: fail | exit_code: 2 | schema: 3 | target: kv-naive | accel: Kvm | fs: Ext4 | wall_ms: 4129\n- coverage: committed=12/12 nbd_writes=11 barriers=0/0 dropped=0 evicted_bytes=0 trace_dropped=0 crash_states=8 failed=3 fiemap_quirk=false\n\n## Violations\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n\n## Artifacts\n- bug_seed: `hunt-demo/bug.seed`\n- exact_disk_patch: `hunt-demo/bug.seed.cow.json`\n- repro: `nemesis replay hunt-demo/bug.seed --exact-disk`\n- verify_fix: `nemesis verify-fix hunt-demo/bug.seed --expect-seed-sha256 cffb8a46573e81993ea3d1a4d783aec872214bb0ba78b30e5cbab319985f2c56`\n","disk_diff":{"baseline_kind":"clean_workload","clean_file_count":4,"crashed_file_count":2,"crashed_mount_ok":true,"dirty_sectors_attributed_to_files":16,"dirty_sectors_total":280,"dirty_sectors_unattributed_metadata":264,"fs_type":"ext4","identical_file_count":2,"missing_files":[{"all_zero_crashed":false,"clean_sha256_prefix":"68dea498ee227538","clean_size":64,"diagnosis":"missing on crashed disk (unflushed file creation or missing parent-dir fsync)","dirty_sectors_in_extents":0,"rel_path":"kv/k0003.val","unwritten_extents_crashed":0},{"all_zero_crashed":false,"clean_sha256_prefix":"c10a563ca6d2487c","clean_size":64,"diagnosis":"missing on crashed disk (unflushed file creation or missing parent-dir fsync)","dirty_sectors_in_extents":0,"rel_path":"kv/k0004.val","unwritten_extents_crashed":0}],"schema_version":3,"seed_kind":"bug_seed","target":"kv-naivenofsync","wall_ms":726},"multiverse":{"aggregate_properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"branches":[{"branch_id":1,"fault_summary":"SIGKILL + DropAllUnflushed(seed=2654437795) cold recovery","label":"power-cut:#7795","new_buckets":1,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":59,"run_wall_ms":796,"seed_path":"hunt-demo/branch-1.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":2,"fault_summary":"0-RAM mid-recovery double-crash (Crash #2=DropAllUnflushed, seed=5308873564)","label":"rec-crash-drop:#3564","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":59,"run_wall_ms":1093,"seed_path":"hunt-demo/branch-2.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":3,"fault_summary":"Compound Depth-2: fill_disk(-ENOSPC) -\u003e PowerCut(seed=7963309333)","label":"enospc+cut:#9333","new_buckets":1,"new_edges":5,"parent_id":null,"properties_met":0,"restore_wall_ms":59,"run_wall_ms":797,"status":"interesting","violations":[]},{"branch_id":4,"fault_summary":"NBD FIEMAP-guided EIO injection on WRITE (seed=10617745102)","label":"disk-eio-fiemap-write:#5102","new_buckets":0,"new_edges":2,"parent_id":null,"properties_met":0,"restore_wall_ms":60,"run_wall_ms":785,"seed_path":"hunt-demo/branch-4.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":5,"fault_summary":"Guest VFS fill_disk(-ENOSPC) + cold recovery (seed=13272180871)","label":"enospc:#871","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":54,"run_wall_ms":582,"status":"pass","violations":[]},{"branch_id":6,"fault_summary":"clock_settime(CLOCK_REALTIME, +65000ms)","label":"clock:+65000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":47,"run_wall_ms":630,"status":"pass","violations":[]},{"branch_id":7,"fault_summary":"NBD pre-commit delay [40..120]ms","label":"slow-disk:40-120ms","new_buckets":0,"new_edges":7,"parent_id":null,"properties_met":0,"restore_wall_ms":54,"run_wall_ms":984,"status":"interesting","violations":[]},{"branch_id":8,"fault_summary":"clock_settime(CLOCK_REALTIME, -30000ms)","label":"clock:-30000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":54,"run_wall_ms":607,"status":"pass","violations":[]}],"failed_branches":3,"golden_boot_ms":557,"interesting_branches":2,"scheduler_arm_pulls":{"clock_backward":1,"clock_forward":1,"compound_fault":1,"disk_eio":1,"enospc":1,"power_cut":1,"recovery_crash":1,"slow_disk":1},"snapshot_save_ms":7,"target":"kv-naive","total_branches":8,"total_unique_edges":25,"used_ignore_shared":true,"vmstate_bytes":60162},"properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"timeline":[{"label":"b1: power-cut:#7795","lane":"nbd","seq":1,"severity":"fail"},{"label":"b2: rec-crash-drop:#3564","lane":"nbd","seq":2,"severity":"fail"},{"label":"b3: enospc+cut:#9333","lane":"nbd","seq":3,"severity":"fault"},{"label":"b4: disk-eio-fiemap-write:#5102","lane":"nbd","seq":4,"severity":"fail"},{"label":"b5: enospc:#871","lane":"nbd","seq":5,"severity":"fault"},{"label":"b6: clock:+65000ms","lane":"client","seq":6,"severity":"fault"},{"label":"b7: slow-disk:40-120ms","lane":"nbd","seq":7,"severity":"fault"},{"label":"b8: clock:-30000ms","lane":"client","seq":8,"severity":"fault"}],"title":"Nemesis Multiverse Hunt — kv-naive","verdict":{"accel":"kvm","artifacts":{"bug_seed":"hunt-demo/bug.seed","exact_disk_patch":"hunt-demo/bug.seed.cow.json","repro_cmd":"nemesis replay hunt-demo/bug.seed --exact-disk","seed_sha256":"cffb8a46573e81993ea3d1a4d783aec872214bb0ba78b30e5cbab319985f2c56","verify_fix_cmd":"nemesis verify-fix hunt-demo/bug.seed --expect-seed-sha256 cffb8a46573e81993ea3d1a4d783aec872214bb0ba78b30e5cbab319985f2c56"},"coverage":{"anchored_window_captured":0,"anchored_window_evaluated":0,"barriers_captured":0,"barriers_dropped":0,"barriers_evaluated":0,"canary_expected":false,"canary_passed":false,"clock_steps_applied":2,"cpu_freezes_verified":0,"cpu_throttles_applied":0,"crash_states_evaluated":8,"crash_states_failed":3,"faults_expected":true,"faults_injected":1,"fiemap_quirk":false,"freeze_expected":false,"frozen_by_barrier":false,"fua_writes_in_window":0,"live_verify_attempts":0,"memory_high_events":0,"memory_oom_kills":0,"mock_faults_fired":0,"mock_log_dropped":0,"mock_requests_total":0,"nbd_delays_injected":2,"nbd_writes_workload":11,"net_gray_frames_affected":0,"ops_attempted":12,"ops_committed":12,"oracle_budget_exceeded":false,"properties_always_failed":0,"properties_always_unevaluated":0,"properties_declared":0,"properties_dropped":0,"properties_reachable_missed":0,"properties_sometimes_met":0,"properties_sometimes_unmet":0,"receipt_read_verified":false,"tcp_mss_clamped":0,"tcp_rsts_injected":0,"torn_required":false,"trace_events_dropped":0,"volatile_bytes_evicted":0,"volatile_ops_torn":0},"exit_code":2,"failing_phase":"multiverse_hunt","fs_type":"ext4","schema_version":3,"status":"fail","target":"kv-naive","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"},{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"},{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}],"wall_ms":4129}}</script>
 <script>
 (function(){
   const raw = document.getElementById("nemesis-data").textContent;
@@ -81,7 +88,31 @@ button.copy:hover{background:#273b5e}
   document.getElementById("title").textContent = data.title || "Nemesis Report";
   const v = data.verdict;
   const badge = document.getElementById("status-badge");
-  const status = (v && v.status) ? v.status : (data.multiverse && data.multiverse.failed_branches > 0 ? "fail" : "pass");
+  const countDiffAnomalies = (dd) => {
+    if (!dd) return 0;
+    const extra = dd.baseline_kind === "base_disk_only" ? 0 : (dd.extra_uncleaned_files || []).length;
+    return (dd.missing_files || []).length
+      + (dd.all_zero_files || []).length
+      + (dd.truncated_or_shrunk_files || []).length
+      + (dd.modified_or_corrupted_files || []).length
+      + extra;
+  };
+  let status = "pass";
+  if (v && v.status) {
+    status = v.status;
+  } else if (data.multiverse) {
+    status = data.multiverse.failed_branches > 0 ? "fail" : "pass";
+  } else if (data.disk_diff) {
+    const dd = data.disk_diff;
+    const anom = countDiffAnomalies(dd);
+    if (!dd.crashed_mount_ok || dd.crashed_fs_degraded || anom > 0) {
+      status = "fail";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      status = "inconclusive";
+    } else {
+      status = "pass";
+    }
+  }
   badge.textContent = status;
   badge.className = "badge " + (status === "pass" ? "pass" : status === "fail" ? "fail" : "inconclusive");
 
@@ -103,6 +134,14 @@ button.copy:hover{background:#273b5e}
     if (v.coverage.cpu_freezes_verified) addStat("CPU Freezes", v.coverage.cpu_freezes_verified);
     if (v.coverage.memory_oom_kills) addStat("OOM Kills", v.coverage.memory_oom_kills);
     if (v.coverage.nbd_delays_injected) addStat("Slow Disk Ops", v.coverage.nbd_delays_injected);
+  } else if (!data.multiverse && data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("subtitle").textContent =
+      "seed=" + dd.seed_kind + " | baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type + " | wall=" + dd.wall_ms + "ms";
+    addStat("Mount OK", dd.crashed_mount_ok ? "yes" : "FAILED");
+    addStat("Dirty Sectors", dd.dirty_sectors_total || 0);
+    addStat("Anomalies", countDiffAnomalies(dd));
+    addStat("Identical Files", dd.identical_file_count || 0);
   }
   if (data.multiverse) {
     const m = data.multiverse;
@@ -210,6 +249,92 @@ button.copy:hover{background:#273b5e}
         tr.appendChild(el("td", "", r.min_guidance !== null && r.min_guidance !== undefined ? Number(r.min_guidance).toFixed(3) : "-"));
         tr.appendChild(el("td", "", r.first_failure_witness || r.last_loc || "-"));
         tbody.appendChild(tr);
+      }
+    }
+  }
+
+  if (data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("diff-panel").style.display = "block";
+    if (dd.baseline_kind === "cluster_nodes") {
+      document.getElementById("diff-col-clean").textContent = "Reference Node (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Peer Node (Size / SHA)";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      document.getElementById("diff-col-clean").textContent = "Base Disk (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Crashed Disk (Size / SHA)";
+    }
+    const sumEl = document.getElementById("diff-summary");
+    sumEl.textContent = "baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type +
+      " | mount_ok=" + dd.crashed_mount_ok +
+      (dd.crashed_mount_err ? " (mount_err: " + dd.crashed_mount_err + ")" : "") +
+      " | dirty_sectors=" + dd.dirty_sectors_total +
+      " (file_extents=" + dd.dirty_sectors_attributed_to_files +
+      ", metadata/journal=" + dd.dirty_sectors_unattributed_metadata + ")" +
+      " | files: clean=" + dd.clean_file_count + ", crashed=" + dd.crashed_file_count +
+      ", identical=" + dd.identical_file_count +
+      (dd.crashed_fs_degraded ? " | FS_DEGRADED: " + dd.crashed_fs_degraded : "");
+    const tbody = document.getElementById("diff-body");
+    const fmtSide = (sz, sha) => (sz === null || sz === undefined) ? "absent" : (sz + "B / " + (sha || "-"));
+    const addRows = (cat, rows) => {
+      for (const r of (rows || [])) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", cat));
+        tr.appendChild(el("td", "", r.rel_path));
+        tr.appendChild(el("td", "", fmtSide(r.clean_size, r.clean_sha256_prefix)));
+        tr.appendChild(el("td", "", fmtSide(r.crashed_size, r.crashed_sha256_prefix)));
+        const pages = (r.differing_4k_pages && r.differing_4k_pages.length > 0)
+          ? " | p[" + r.differing_4k_pages.slice(0, 8).join(",") + (r.differing_4k_pages.length > 8 ? ",..." : "") + "]"
+          : "";
+        const unwr = r.unwritten_extents_crashed ? " | u=" + r.unwritten_extents_crashed : "";
+        tr.appendChild(el("td", "", (r.dirty_sectors_in_extents || 0) + "s" + unwr + pages));
+        tr.appendChild(el("td", "", r.diagnosis || ""));
+        tbody.appendChild(tr);
+      }
+    };
+    addRows("MISSING", dd.missing_files);
+    addRows("ALL-ZERO", dd.all_zero_files);
+    addRows("TRUNCATED", dd.truncated_or_shrunk_files);
+    addRows("MODIFIED", dd.modified_or_corrupted_files);
+    addRows(dd.baseline_kind === "base_disk_only" ? "INVENTORY" : "EXTRA", dd.extra_uncleaned_files);
+    if (tbody.children.length === 0) {
+      const tr = el("tr");
+      const msg = !dd.crashed_mount_ok
+        ? "Crashed filesystem failed to mount" + (dd.crashed_mount_err ? ": " + dd.crashed_mount_err : ".")
+        : "No file-level divergences detected under /mnt/data.";
+      const td = el("td", "", msg);
+      td.setAttribute("colspan", "6");
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    if (dd.node_diffs && dd.node_diffs.length > 0) {
+      const ndBox = document.getElementById("diff-nodes");
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Node", "Mount OK", "Files", "All-Zero", "Dirty Sectors", "FS Health"]) {
+        hr.appendChild(el("th", "", h));
+      }
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const nb = el("tbody");
+      for (const nd of dd.node_diffs) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", "node-" + nd.node_id));
+        tr.appendChild(el("td", "", String(nd.mount_ok)));
+        tr.appendChild(el("td", "", nd.file_count));
+        tr.appendChild(el("td", "", nd.all_zero_file_count));
+        tr.appendChild(el("td", "", nd.dirty_sectors_total + " (" + nd.dirty_sectors_attributed + " file)"));
+        tr.appendChild(el("td", "", nd.fs_degraded || nd.mount_err || "ok"));
+        nb.appendChild(tr);
+      }
+      tbl.appendChild(nb);
+      ndBox.appendChild(tbl);
+    }
+    if (dd.notes && dd.notes.length > 0) {
+      const notesEl = document.getElementById("diff-notes");
+      notesEl.style.display = "block";
+      for (const note of dd.notes) {
+        notesEl.appendChild(el("li", "", note));
       }
     }
   }

@@ -44,13 +44,28 @@ This document tracks what has shipped in Nemesis and what is planned next.
 - Unified causal & compound multiverse (`nemesis hunt` v2 across 14 arm families): FIEMAP WAL/Manifest `DiskEio`, interior `PreFlushBarrier` `TornWrite4K`, 0-RAM-snapshot mid-recovery double crashes (`RecoveryCrash`), replayable compound chains (`Enospc -> PowerCut`, `OomKill -> PowerCut`, `Clock -> Freeze -> PowerCut`), zero-recompile read-only eBPF `raw_syscalls/sys_exit` UCB1 coverage, per-TID `SCHED_IDLE` jitter, zero-RAM `pread(2)` `BaseDisk`, `rdseed=off` + post-restore `RNDADDENTROPY`/`RNDRESEEDCRNG` CRNG reseed, and multi-page 4 KiB–256 KiB + RFC-2046 `multipart/form-data` payloads in `[workload.fuzz]`.
 - Pure forensic clean-vs-crashed disk & extent diffing (`nemesis diff <seed>`) across `BugSeed`, `HttpServiceSeed`, `ClusterSeed`, and `ClusterByoSeed`, read-only SHA-256 + 4 KiB page hashing in `FiemapScan`, side-by-side HTML diff panel embedded in `report.html` (including `nemesis demo`), and unlocked `nemesis inspect <seed> --trace` across all 4 seed kinds.
 
+### `v0.6.1` — Auto-diff CI wiring, write-skew concurrency oracle, macOS Lima, and `DurabilityBench`
+- Wired automatic clean-vs-crashed forensic diffing (`diff.json` + HTML `#diff-panel`) directly into `nemesis hunt`, `nemesis-action`, and `docs/demo-report.html`.
+- Added a 0-FP 3-way concurrent distinct-debit write-skew wave to the HTTP payment ledger gate (`MultiplexedVm`), exposing missing row-locking / `SERIALIZABLE` overdraft bugs with full `replay` and 3-attempt `verify-fix` parity.
+- Shipped a pinned, checksum-verified x86_64 macOS Lima quick-start template (`scripts/nemesis-lima.yaml`).
+- Shipped live-verified `DurabilityBench` (`bench/cases.json`, `bench/run.py`, `.github/workflows/durability-bench.yml`, `docs/bench/index.html`), generating every scoreboard row and embedded forensic diff directly from real KVM executions with zero hardcoded metrics.
+
+### `v0.7.0` — Zero-adapter multi-node `[workload.fuzz]` and adaptive cluster hunting
+- Hardened S3 conditional CAS classification so HTTP `409 Conflict` maps to `Indeterminate` (only HTTP `412 Precondition Failed` proves `swapped = false`).
+- Unlocked `[workload.fuzz]` inside `[cluster]` (`[[cluster.nodes]]` + 3-wave concurrent multi-node execution + Porcupine linearizability + `<5 KB` `cluster.seed` with sound witness-prefix trimming + `<5 ms` offline `--check-history` + `--exact-disks` + `inspect --trace` fuzz history + quorum-safe 3-attempt `verify-fix`).
+- Added cold-boot priority-weighted UCB1 multi-node cluster hunting (`nemesis hunt --config cluster.toml`) across 13 distributed presets (including bidirectional `gray-link-quorum` and `tcp-rst-storm`), with automatic `diff.json` + `hunt.html` generation and non-poisoning handling of optional arm-applicability misses.
+
+### `v0.7.1` — Rootless `curl` OCI pull, runnable `nemesis init`, and modern examples
+- Added zero-crate-bloat, `curl`-powered rootless OCI pulling (`nemesis oci-import --pull <ref>` and `image = "docker://..."` in `nemesis.toml`) with HTTPS-only public-DNS validation, manual cross-origin auth-stripping redirects, stdin-only Bearer header config, streaming byte caps, and end-to-end SHA-256 verification of manifests, configs, and layer blobs.
+- Replaced the `nemesis init` `verify.sh` `TODO exit 1` stub with a runnable `/usr/bin/nemesis-http` verification scaffold and added commented `[[service.sidecars]]` hints detected from `docker-compose.yml`.
+- Added runnable `examples/byo-sqlite-cli/` (zero-build oneshot SQLite CLI) and `examples/cluster-3node-kv/` (zero-adapter 3-node cluster linearizability & hunt) examples, and clarified `examples/python-fastapi-gate/`.
+
 ---
 
 ## Next
 
-- **`DurabilityBench`:** A version-pinned, reproducible multi-engine scoreboard (`FAIL @ vX.Y.Z -> PASS @ fixed`) generated directly from `verdict.json` over committed `<5 KB` seeds.
 - **Additional real-world targets:** Expand verified reproducers on real storage engines (such as `cockroachdb/pebble`) and full-stack container services.
-- **CI adoption:** Refine `nemesis-action` ergonomics based on feedback from external repositories running it on pull requests and nightlies.
+- **CI adoption:** Refine `nemesis-action` and `DurabilityBench` ergonomics based on feedback from external repositories running them on pull requests and nightlies.
 
 ---
 

@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<title>Nemesis Interactive Report</title>
+<style>
+:root{--bg:#0b0f17;--card:#121926;--border:#233047;--fg:#e5eefc;--muted:#8aa0c2;--pass:#22c55e;--fail:#ef4444;--warn:#f59e0b;--cyan:#06b6d4;--accent:#38bdf8;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:20px}
+h1{margin:0;font-size:20px;letter-spacing:.2px}
+.badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font:600 12px var(--mono);text-transform:uppercase}
+.badge.pass{background:#052e16;color:var(--pass);border:1px solid #166534}
+.badge.fail{background:#450a0a;color:var(--fail);border:1px solid #991b1b}
+.badge.inconclusive{background:#451a03;color:var(--warn);border:1px solid #92400e}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.stat .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+.stat .v{font:700 20px var(--mono);margin-top:4px}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:20px;overflow-x:auto}
+.panel h2{margin:0 0 12px;font-size:14px;text-transform:uppercase;letter-spacing:.8px;color:var(--accent)}
+table{width:100%;border-collapse:collapse;font:12.5px var(--mono)}
+th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:600}
+pre{background:#080c13;border:1px solid var(--border);border-radius:8px;padding:12px;overflow-x:auto;font:12px/1.45 var(--mono);margin:8px 0 0;white-space:pre-wrap}
+.cmd-row{display:flex;gap:8px;align-items:center;margin:8px 0}
+.cmd-row code{flex:1;background:#080c13;border:1px solid var(--border);padding:8px 10px;border-radius:6px;font:12px var(--mono);overflow-x:auto}
+button.copy{background:#1d2b44;color:var(--fg);border:1px solid #334a73;border-radius:6px;padding:7px 11px;cursor:pointer;font:600 12px var(--mono)}
+button.copy:hover{background:#273b5e}
+.detail-box{margin-top:12px;padding:10px 12px;background:#080c13;border:1px solid var(--border);border-radius:8px;font:12px var(--mono);color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title">Nemesis Report</h1><div id="subtitle" style="color:var(--muted);font:12px var(--mono);margin-top:4px"></div></div>
+  <span id="status-badge" class="badge"></span>
+</header>
+<section id="stats" class="grid"></section>
+<section id="mv-panel" class="panel" style="display:none">
+  <h2>Multiverse Exploration DAG (Depth-1 CoW Forks)</h2>
+  <svg id="mv-svg" width="100%" height="260" role="img" aria-label="Multiverse Exploration Tree"></svg>
+  <div id="mv-detail" class="detail-box">Click any branch node to inspect restore latency, fault mode, coverage gain, and violations.</div>
+</section>
+<section id="tl-panel" class="panel" style="display:none">
+  <h2>Synchronized Causal Swimlane Timeline</h2>
+  <svg id="tl-svg" width="100%" height="210" role="img" aria-label="Causal Swimlane Timeline"></svg>
+</section>
+<section id="prop-panel" class="panel" style="display:none">
+  <h2>Antithesis-Style Property Assertions</h2>
+  <table><thead><tr><th>Property ID</th><th>Kind</th><th>Pass</th><th>Fail</th><th>Hits</th><th>Min Guidance</th><th>Witness / Location</th></tr></thead><tbody id="prop-body"></tbody></table>
+</section>
+<section id="diff-panel" class="panel" style="display:none">
+  <h2>Forensic Clean-vs-Crashed Disk &amp; Extent Diff</h2>
+  <div id="diff-summary" class="detail-box" style="margin-top:0;margin-bottom:12px"></div>
+  <table><thead><tr><th>Category</th><th>File Path</th><th id="diff-col-clean">Clean (Size / SHA)</th><th id="diff-col-crashed">Crashed (Size / SHA)</th><th>Dirty Sec / 4K Pages</th><th>Diagnosis</th></tr></thead><tbody id="diff-body"></tbody></table>
+  <div id="diff-nodes" style="margin-top:12px"></div>
+  <ul id="diff-notes" style="margin:12px 0 0;padding-left:18px;color:var(--muted);font:12px var(--mono);display:none"></ul>
+</section>
+<section id="cmd-panel" class="panel" style="display:none">
+  <h2>Reproduce &amp; Verify-Fix Commands</h2>
+  <div id="cmd-list"></div>
+</section>
+<section id="check-panel" class="panel" style="display:none">
+  <h2>Verification Summary (check.md)</h2>
+  <pre id="check-pre"></pre>
+</section>
+<script id="nemesis-data" type="application/json">{"check_md":"fail: violation: LostAcknowledgedWrite @ multiverse_hunt (lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"]))\nseed_sha256: 4818ab1064fce22ee13433ae685ff10b5b814af900651e9b7fe17b43fd051198\n\n## Verdict\n- status: fail | exit_code: 2 | schema: 3 | target: kv-naive | accel: Kvm | fs: Ext4 | wall_ms: 5403\n- coverage: committed=12/12 nbd_writes=11 barriers=0/0 dropped=0 evicted_bytes=0 trace_dropped=0 crash_states=8 failed=3 fiemap_quirk=false\n\n## Violations\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n- `LostAcknowledgedWrite` [multiverse_hunt]: lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])\n\n## Artifacts\n- bug_seed: `hunt-buggy/bug.seed`\n- exact_disk_patch: `hunt-buggy/bug.seed.cow.json`\n- repro: `nemesis replay hunt-buggy/bug.seed --exact-disk`\n- verify_fix: `nemesis verify-fix hunt-buggy/bug.seed --expect-seed-sha256 4818ab1064fce22ee13433ae685ff10b5b814af900651e9b7fe17b43fd051198`\n","disk_diff":{"baseline_kind":"clean_workload","clean_file_count":4,"crashed_file_count":2,"crashed_mount_ok":true,"dirty_sectors_attributed_to_files":16,"dirty_sectors_total":280,"dirty_sectors_unattributed_metadata":264,"fs_type":"ext4","identical_file_count":2,"missing_files":[{"all_zero_crashed":false,"clean_sha256_prefix":"4efa853923f9d5c0","clean_size":64,"diagnosis":"missing on crashed disk (unflushed file creation or missing parent-dir fsync)","dirty_sectors_in_extents":0,"rel_path":"kv/k0003.val","unwritten_extents_crashed":0},{"all_zero_crashed":false,"clean_sha256_prefix":"a00548bb470c629b","clean_size":64,"diagnosis":"missing on crashed disk (unflushed file creation or missing parent-dir fsync)","dirty_sectors_in_extents":0,"rel_path":"kv/k0004.val","unwritten_extents_crashed":0}],"schema_version":3,"seed_kind":"bug_seed","target":"kv-naivenofsync","wall_ms":927},"multiverse":{"aggregate_properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"branches":[{"branch_id":1,"fault_summary":"SIGKILL + DropAllUnflushed(seed=2654436469) cold recovery","label":"power-cut:#6469","new_buckets":1,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":66,"run_wall_ms":1116,"seed_path":"hunt-buggy/branch-1.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":2,"fault_summary":"0-RAM mid-recovery double-crash (Crash #2=DropAllUnflushed, seed=5308872238)","label":"rec-crash-drop:#2238","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":66,"run_wall_ms":1544,"seed_path":"hunt-buggy/branch-2.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":3,"fault_summary":"Compound Depth-2: fill_disk(-ENOSPC) -\u003e PowerCut(seed=7963308007)","label":"enospc+cut:#8007","new_buckets":1,"new_edges":5,"parent_id":null,"properties_met":0,"restore_wall_ms":58,"run_wall_ms":1035,"status":"interesting","violations":[]},{"branch_id":4,"fault_summary":"NBD FIEMAP-guided EIO injection on WRITE (seed=10617743776)","label":"disk-eio-fiemap-write:#3776","new_buckets":0,"new_edges":2,"parent_id":null,"properties_met":0,"restore_wall_ms":58,"run_wall_ms":824,"seed_path":"hunt-buggy/branch-4.bug.seed","status":"fail","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}]},{"branch_id":5,"fault_summary":"Guest VFS fill_disk(-ENOSPC) + cold recovery (seed=13272179545)","label":"enospc:#9545","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":59,"run_wall_ms":674,"status":"pass","violations":[]},{"branch_id":6,"fault_summary":"clock_settime(CLOCK_REALTIME, +65000ms)","label":"clock:+65000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":65,"run_wall_ms":799,"status":"pass","violations":[]},{"branch_id":7,"fault_summary":"NBD pre-commit delay [40..120]ms","label":"slow-disk:40-120ms","new_buckets":0,"new_edges":7,"parent_id":null,"properties_met":0,"restore_wall_ms":66,"run_wall_ms":1170,"status":"interesting","violations":[]},{"branch_id":8,"fault_summary":"clock_settime(CLOCK_REALTIME, -30000ms)","label":"clock:-30000ms","new_buckets":0,"new_edges":0,"parent_id":null,"properties_met":0,"restore_wall_ms":64,"run_wall_ms":812,"status":"pass","violations":[]}],"failed_branches":3,"golden_boot_ms":752,"interesting_branches":2,"scheduler_arm_pulls":{"clock_backward":1,"clock_forward":1,"compound_fault":1,"disk_eio":1,"enospc":1,"power_cut":1,"recovery_crash":1,"slow_disk":1},"snapshot_save_ms":7,"target":"kv-naive","total_branches":8,"total_unique_edges":25,"used_ignore_shared":true,"vmstate_bytes":60162},"properties":{"dropped_events":0,"malformed_lines":0,"on_unmet_sometimes":"inconclusive","records":{},"truncated":false},"timeline":[{"label":"b1: power-cut:#6469","lane":"nbd","seq":1,"severity":"fail"},{"label":"b2: rec-crash-drop:#2238","lane":"nbd","seq":2,"severity":"fail"},{"label":"b3: enospc+cut:#8007","lane":"nbd","seq":3,"severity":"fault"},{"label":"b4: disk-eio-fiemap-write:#3776","lane":"nbd","seq":4,"severity":"fail"},{"label":"b5: enospc:#9545","lane":"nbd","seq":5,"severity":"fault"},{"label":"b6: clock:+65000ms","lane":"client","seq":6,"severity":"fault"},{"label":"b7: slow-disk:40-120ms","lane":"nbd","seq":7,"severity":"fault"},{"label":"b8: clock:-30000ms","lane":"client","seq":8,"severity":"fault"}],"title":"Nemesis Multiverse Hunt — kv-naive","verdict":{"accel":"kvm","artifacts":{"bug_seed":"hunt-buggy/bug.seed","exact_disk_patch":"hunt-buggy/bug.seed.cow.json","repro_cmd":"nemesis replay hunt-buggy/bug.seed --exact-disk","seed_sha256":"4818ab1064fce22ee13433ae685ff10b5b814af900651e9b7fe17b43fd051198","verify_fix_cmd":"nemesis verify-fix hunt-buggy/bug.seed --expect-seed-sha256 4818ab1064fce22ee13433ae685ff10b5b814af900651e9b7fe17b43fd051198"},"coverage":{"anchored_window_captured":0,"anchored_window_evaluated":0,"barriers_captured":0,"barriers_dropped":0,"barriers_evaluated":0,"canary_expected":false,"canary_passed":false,"clock_steps_applied":2,"cpu_freezes_verified":0,"cpu_throttles_applied":0,"crash_states_evaluated":8,"crash_states_failed":3,"faults_expected":true,"faults_injected":1,"fiemap_quirk":false,"freeze_expected":false,"frozen_by_barrier":false,"fua_writes_in_window":0,"live_verify_attempts":0,"memory_high_events":0,"memory_oom_kills":0,"mock_faults_fired":0,"mock_log_dropped":0,"mock_requests_total":0,"nbd_delays_injected":2,"nbd_writes_workload":11,"net_gray_frames_affected":0,"ops_attempted":12,"ops_committed":12,"oracle_budget_exceeded":false,"properties_always_failed":0,"properties_always_unevaluated":0,"properties_declared":0,"properties_dropped":0,"properties_reachable_missed":0,"properties_sometimes_met":0,"properties_sometimes_unmet":0,"receipt_read_verified":false,"tcp_mss_clamped":0,"tcp_rsts_injected":0,"torn_required":false,"trace_events_dropped":0,"volatile_bytes_evicted":0,"volatile_ops_torn":0},"exit_code":2,"failing_phase":"multiverse_hunt","fs_type":"ext4","schema_version":3,"status":"fail","target":"kv-naive","violations":[{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"},{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"},{"kind":"lost_acknowledged_write","message":"lost 2/4 acknowledged writes (first missing: [\"k0003\", \"k0004\"])"}],"wall_ms":5403}}</script>
+<script>
+(function(){
+  const raw = document.getElementById("nemesis-data").textContent;
+  const data = JSON.parse(raw);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const el = (tag, cls, txt) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt !== undefined && txt !== null) n.textContent = String(txt);
+    return n;
+  };
+  const svgEl = (tag, attrs) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k,v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    return n;
+  };
+
+  document.title = data.title || "Nemesis Report";
+  document.getElementById("title").textContent = data.title || "Nemesis Report";
+  const v = data.verdict;
+  const badge = document.getElementById("status-badge");
+  const countDiffAnomalies = (dd) => {
+    if (!dd) return 0;
+    const extra = dd.baseline_kind === "base_disk_only" ? 0 : (dd.extra_uncleaned_files || []).length;
+    return (dd.missing_files || []).length
+      + (dd.all_zero_files || []).length
+      + (dd.truncated_or_shrunk_files || []).length
+      + (dd.modified_or_corrupted_files || []).length
+      + extra;
+  };
+  let status = "pass";
+  if (v && v.status) {
+    status = v.status;
+  } else if (data.multiverse) {
+    status = data.multiverse.failed_branches > 0 ? "fail" : "pass";
+  } else if (data.disk_diff) {
+    const dd = data.disk_diff;
+    const anom = countDiffAnomalies(dd);
+    if (!dd.crashed_mount_ok || dd.crashed_fs_degraded || anom > 0) {
+      status = "fail";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      status = "inconclusive";
+    } else {
+      status = "pass";
+    }
+  }
+  badge.textContent = status;
+  badge.className = "badge " + (status === "pass" ? "pass" : status === "fail" ? "fail" : "inconclusive");
+
+  const statsEl = document.getElementById("stats");
+  const addStat = (k, val) => {
+    const c = el("div", "stat");
+    c.appendChild(el("div", "k", k));
+    c.appendChild(el("div", "v", val));
+    statsEl.appendChild(c);
+  };
+  if (v) {
+    document.getElementById("subtitle").textContent =
+      "schema v" + v.schema_version + " | accel=" + v.accel + " | fs=" + v.fs_type + " | wall=" + v.wall_ms + "ms";
+    addStat("Committed Ops", (v.coverage.ops_committed || 0) + "/" + (v.coverage.ops_attempted || 0));
+    addStat("NBD Writes", v.coverage.nbd_writes_workload || 0);
+    addStat("Crash States", v.coverage.crash_states_evaluated || 0);
+    addStat("Violations", (v.violations || []).length);
+    if (v.coverage.clock_steps_applied) addStat("Clock Steps", v.coverage.clock_steps_applied);
+    if (v.coverage.cpu_freezes_verified) addStat("CPU Freezes", v.coverage.cpu_freezes_verified);
+    if (v.coverage.memory_oom_kills) addStat("OOM Kills", v.coverage.memory_oom_kills);
+    if (v.coverage.nbd_delays_injected) addStat("Slow Disk Ops", v.coverage.nbd_delays_injected);
+  } else if (!data.multiverse && data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("subtitle").textContent =
+      "seed=" + dd.seed_kind + " | baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type + " | wall=" + dd.wall_ms + "ms";
+    addStat("Mount OK", dd.crashed_mount_ok ? "yes" : "FAILED");
+    addStat("Dirty Sectors", dd.dirty_sectors_total || 0);
+    addStat("Anomalies", countDiffAnomalies(dd));
+    addStat("Identical Files", dd.identical_file_count || 0);
+  }
+  if (data.multiverse) {
+    const m = data.multiverse;
+    addStat("Snap Save", m.snapshot_save_ms + "ms");
+    addStat("Branches", m.total_branches);
+    addStat("Unique Edges", m.total_unique_edges);
+    addStat("Failed Branches", m.failed_branches);
+
+    const panel = document.getElementById("mv-panel");
+    panel.style.display = "block";
+    const svg = document.getElementById("mv-svg");
+    const branches = m.branches || [];
+    const colW = 164;
+    const width = Math.max(760, branches.length * colW + 80);
+    svg.setAttribute("viewBox", "0 0 " + width + " 260");
+    const rootX = width / 2, rootY = 44;
+    const startX = (width - Math.max(0, branches.length - 1) * colW) / 2;
+
+    branches.forEach((b, idx) => {
+      const bx = startX + idx * colW;
+      const by = 175;
+      const color = b.status === "fail" ? "#ef4444" : b.status === "interesting" ? "#06b6d4" : b.status === "inconclusive" ? "#f59e0b" : "#22c55e";
+      svg.appendChild(svgEl("path", {
+        d: "M " + rootX + " " + (rootY + 20) + " C " + rootX + " 110, " + bx + " 110, " + bx + " " + (by - 20),
+        fill: "none", stroke: color, "stroke-width": 2, opacity: 0.75
+      }));
+      const g = svgEl("g", { style: "cursor:pointer" });
+      const title = svgEl("title");
+      title.textContent = "Branch #" + b.branch_id + " (" + b.label + "): " + b.fault_summary;
+      g.appendChild(title);
+      g.appendChild(svgEl("rect", { x: bx - 74, y: by - 22, width: 148, height: 54, rx: 8, fill: "#0d1522", stroke: color, "stroke-width": 2 }));
+      const t1 = svgEl("text", { x: bx, y: by - 4, "text-anchor": "middle", fill: "#e5eefc", "font-size": 10.5, "font-family": "monospace" });
+      t1.textContent = b.label.length > 21 ? b.label.slice(0, 20) + "\u2026" : b.label;
+      const t2 = svgEl("text", { x: bx, y: by + 13, "text-anchor": "middle", fill: color, "font-size": 10, "font-family": "monospace" });
+      t2.textContent = b.restore_wall_ms + "ms | +" + b.new_edges + "e";
+      g.appendChild(t1); g.appendChild(t2);
+      g.addEventListener("click", () => {
+        const d = document.getElementById("mv-detail");
+        const vtxt = (b.violations || []).map(x => x.kind + ": " + x.message).join(" ; ");
+        d.textContent = "Branch #" + b.branch_id + " [" + b.label + "] status=" + b.status +
+          " | fault=" + b.fault_summary + " | restore=" + b.restore_wall_ms + "ms | run=" + b.run_wall_ms + "ms | +edges=" + b.new_edges +
+          (vtxt ? " | VIOLATIONS: " + vtxt : (b.inconclusive_reason ? " | inconclusive: " + b.inconclusive_reason : ""));
+      });
+      svg.appendChild(g);
+    });
+
+    svg.appendChild(svgEl("rect", { x: rootX - 110, y: rootY - 22, width: 220, height: 44, rx: 10, fill: "#172554", stroke: "#38bdf8", "stroke-width": 2 }));
+    const rt = svgEl("text", { x: rootX, y: rootY + 4, "text-anchor": "middle", fill: "#e5eefc", "font-size": 12, "font-family": "monospace" });
+    rt.textContent = "Golden Snap (" + m.snapshot_save_ms + "ms, " + Math.round(m.vmstate_bytes/1024) + "KiB)";
+    svg.appendChild(rt);
+  }
+
+  if (data.timeline && data.timeline.length > 0) {
+    document.getElementById("tl-panel").style.display = "block";
+    const svg = document.getElementById("tl-svg");
+    const lanes = ["client", "net", "nbd", "mock", "prop"];
+    const w = 960;
+    svg.setAttribute("viewBox", "0 0 " + w + " 210");
+    lanes.forEach((ln, idx) => {
+      const y = 26 + idx * 38;
+      svg.appendChild(svgEl("line", { x1: 80, y1: y, x2: w - 20, y2: y, stroke: "#233047", "stroke-width": 1 }));
+      const lbl = svgEl("text", { x: 10, y: y + 4, fill: "#8aa0c2", "font-size": 11, "font-family": "monospace" });
+      lbl.textContent = ln.toUpperCase();
+      svg.appendChild(lbl);
+    });
+    const evs = data.timeline.slice(0, 120);
+    const span = Math.max(1, evs.length - 1);
+    evs.forEach((ev, idx) => {
+      const li = Math.max(0, lanes.indexOf(ev.lane));
+      const x = evs.length === 1 ? w / 2 : 100 + (idx / span) * (w - 160);
+      const y = 26 + li * 38;
+      const c = ev.severity === "fail" ? "#ef4444" : ev.severity === "fault" ? "#f59e0b" : "#38bdf8";
+      const dot = svgEl("circle", { cx: x, cy: y, r: ev.severity === "ok" ? 3.5 : 5.5, fill: c });
+      const title = svgEl("title");
+      title.textContent = "#" + ev.seq + " [" + ev.lane + "] " + ev.label;
+      dot.appendChild(title);
+      svg.appendChild(dot);
+      if (evs.length <= 16) {
+        const lbl = svgEl("text", {
+          x: x,
+          y: idx % 2 === 0 ? y - 10 : y + 16,
+          "text-anchor": "middle",
+          fill: "#9fb3d3",
+          "font-size": 9.5,
+          "font-family": "monospace"
+        });
+        lbl.textContent = ev.label.length > 20 ? ev.label.slice(0, 19) + "\u2026" : ev.label;
+        svg.appendChild(lbl);
+      }
+    });
+  }
+
+  if (data.properties && data.properties.records) {
+    const entries = Object.values(data.properties.records);
+    if (entries.length > 0) {
+      document.getElementById("prop-panel").style.display = "block";
+      const tbody = document.getElementById("prop-body");
+      for (const r of entries) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", r.id));
+        tr.appendChild(el("td", "", r.kind || "unknown"));
+        tr.appendChild(el("td", "", r.pass_count));
+        tr.appendChild(el("td", "", r.fail_count));
+        tr.appendChild(el("td", "", r.hit_count));
+        tr.appendChild(el("td", "", r.min_guidance !== null && r.min_guidance !== undefined ? Number(r.min_guidance).toFixed(3) : "-"));
+        tr.appendChild(el("td", "", r.first_failure_witness || r.last_loc || "-"));
+        tbody.appendChild(tr);
+      }
+    }
+  }
+
+  if (data.disk_diff) {
+    const dd = data.disk_diff;
+    document.getElementById("diff-panel").style.display = "block";
+    if (dd.baseline_kind === "cluster_nodes") {
+      document.getElementById("diff-col-clean").textContent = "Reference Node (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Peer Node (Size / SHA)";
+    } else if (dd.baseline_kind === "base_disk_only") {
+      document.getElementById("diff-col-clean").textContent = "Base Disk (Size / SHA)";
+      document.getElementById("diff-col-crashed").textContent = "Crashed Disk (Size / SHA)";
+    }
+    const sumEl = document.getElementById("diff-summary");
+    sumEl.textContent = "baseline=" + dd.baseline_kind + " | fs=" + dd.fs_type +
+      " | mount_ok=" + dd.crashed_mount_ok +
+      (dd.crashed_mount_err ? " (mount_err: " + dd.crashed_mount_err + ")" : "") +
+      " | dirty_sectors=" + dd.dirty_sectors_total +
+      " (file_extents=" + dd.dirty_sectors_attributed_to_files +
+      ", metadata/journal=" + dd.dirty_sectors_unattributed_metadata + ")" +
+      " | files: clean=" + dd.clean_file_count + ", crashed=" + dd.crashed_file_count +
+      ", identical=" + dd.identical_file_count +
+      (dd.crashed_fs_degraded ? " | FS_DEGRADED: " + dd.crashed_fs_degraded : "");
+    const tbody = document.getElementById("diff-body");
+    const fmtSide = (sz, sha) => (sz === null || sz === undefined) ? "absent" : (sz + "B / " + (sha || "-"));
+    const addRows = (cat, rows) => {
+      for (const r of (rows || [])) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", cat));
+        tr.appendChild(el("td", "", r.rel_path));
+        tr.appendChild(el("td", "", fmtSide(r.clean_size, r.clean_sha256_prefix)));
+        tr.appendChild(el("td", "", fmtSide(r.crashed_size, r.crashed_sha256_prefix)));
+        const pages = (r.differing_4k_pages && r.differing_4k_pages.length > 0)
+          ? " | p[" + r.differing_4k_pages.slice(0, 8).join(",") + (r.differing_4k_pages.length > 8 ? ",..." : "") + "]"
+          : "";
+        const unwr = r.unwritten_extents_crashed ? " | u=" + r.unwritten_extents_crashed : "";
+        tr.appendChild(el("td", "", (r.dirty_sectors_in_extents || 0) + "s" + unwr + pages));
+        tr.appendChild(el("td", "", r.diagnosis || ""));
+        tbody.appendChild(tr);
+      }
+    };
+    addRows("MISSING", dd.missing_files);
+    addRows("ALL-ZERO", dd.all_zero_files);
+    addRows("TRUNCATED", dd.truncated_or_shrunk_files);
+    addRows("MODIFIED", dd.modified_or_corrupted_files);
+    addRows(dd.baseline_kind === "base_disk_only" ? "INVENTORY" : "EXTRA", dd.extra_uncleaned_files);
+    if (tbody.children.length === 0) {
+      const tr = el("tr");
+      const msg = !dd.crashed_mount_ok
+        ? "Crashed filesystem failed to mount" + (dd.crashed_mount_err ? ": " + dd.crashed_mount_err : ".")
+        : "No file-level divergences detected under /mnt/data.";
+      const td = el("td", "", msg);
+      td.setAttribute("colspan", "6");
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    if (dd.node_diffs && dd.node_diffs.length > 0) {
+      const ndBox = document.getElementById("diff-nodes");
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Node", "Mount OK", "Files", "All-Zero", "Dirty Sectors", "FS Health"]) {
+        hr.appendChild(el("th", "", h));
+      }
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const nb = el("tbody");
+      for (const nd of dd.node_diffs) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "", "node-" + nd.node_id));
+        tr.appendChild(el("td", "", String(nd.mount_ok)));
+        tr.appendChild(el("td", "", nd.file_count));
+        tr.appendChild(el("td", "", nd.all_zero_file_count));
+        tr.appendChild(el("td", "", nd.dirty_sectors_total + " (" + nd.dirty_sectors_attributed + " file)"));
+        tr.appendChild(el("td", "", nd.fs_degraded || nd.mount_err || "ok"));
+        nb.appendChild(tr);
+      }
+      tbl.appendChild(nb);
+      ndBox.appendChild(tbl);
+    }
+    if (dd.notes && dd.notes.length > 0) {
+      const notesEl = document.getElementById("diff-notes");
+      notesEl.style.display = "block";
+      for (const note of dd.notes) {
+        notesEl.appendChild(el("li", "", note));
+      }
+    }
+  }
+
+  if (v && v.artifacts && (v.artifacts.repro_cmd || v.artifacts.verify_fix_cmd)) {
+    document.getElementById("cmd-panel").style.display = "block";
+    const list = document.getElementById("cmd-list");
+    const addCmd = (label, cmd) => {
+      if (!cmd) return;
+      const row = el("div", "cmd-row");
+      row.appendChild(el("span", "", label + ":"));
+      row.appendChild(el("code", "", cmd));
+      const btn = el("button", "copy", "Copy");
+      btn.addEventListener("click", () => {
+        const setLabel = (txt) => {
+          btn.textContent = txt;
+          setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+        };
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = cmd;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            setLabel(ok ? "Copied" : "Copy failed");
+          } catch (_) {
+            setLabel("Copy failed");
+          }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmd).then(() => setLabel("Copied")).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
+        }
+      });
+      row.appendChild(btn);
+      list.appendChild(row);
+    };
+    addCmd("Replay", v.artifacts.repro_cmd);
+    addCmd("Verify-Fix", v.artifacts.verify_fix_cmd);
+  }
+
+  if (data.check_md) {
+    document.getElementById("check-panel").style.display = "block";
+    document.getElementById("check-pre").textContent = data.check_md;
+  }
+})();
+</script>
+</body>
+</html>

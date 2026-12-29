@@ -8,7 +8,7 @@ Demonstrates Nemesis running a **multi-container microVM Pod** (100% rootless, z
 - `server.mjs` (Fixed): `PRIMARY KEY (event_id)` + `INSERT ... ON CONFLICT (event_id) DO NOTHING`. Passes KVM (`~11s`) and non-KVM `--accel tcg-fast` (`~47s`) with **0 false positives**.
 - `server_buggy_mem_idemp.mjs` (Buggy AI PR): In-memory `new Set()` idempotency without a Postgres `UNIQUE` constraint. Caught in `~3.3s` (`IdempotencyViolation`) with a `<5 KB` `bug.seed`, and patch-verified in one command:
   ```bash
-  nemesis replay bug.seed --image oci:node-pg-fixed   # exit 0: [FIX VERIFIED]
+  nemesis verify-fix bug.seed --config nemesis-buggy-mem-idemp.toml --image oci:node-pg-fixed   # exit 0: [FIX VERIFIED]
   ```
 
 ## Run 100% Rootless Without Docker (from `examples/node-postgres-gate/`)
