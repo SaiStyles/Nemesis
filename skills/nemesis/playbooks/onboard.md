@@ -20,7 +20,7 @@ Read the `<2 KB` JSON manifest:
 
 | Target Kind | `[service]` Config | Notes |
 |---|---|---|
-| Existing `Dockerfile` / dynamic runtime (Python, Node, JVM, Ruby, multi-file) | `image = ".nemesis-app.tar"` + `data_mounts = ["..."]` | Build with `docker build --platform linux/amd64 -t <tag>:nemesis . && docker save <tag>:nemesis -o .nemesis-app.tar` (or pipe into `nemesis oci-import - --name <tag>` and set `image = "oci:<tag>"`). |
+| Existing `Dockerfile` / dynamic runtime (Python, Node, JVM, Ruby, multi-file) | `image = ".nemesis-app.tar"` (or `"docker://<ref>"`) + `data_mounts = ["..."]` | Build with `docker build --platform linux/amd64 -t <tag>:nemesis . && docker save <tag>:nemesis -o .nemesis-app.tar`, pipe into `nemesis oci-import - --name <tag>` (`image = "oci:<tag>"`), or pull any public `linux/amd64` image rootlessly via `nemesis oci-import --pull <ref>` / `image = "docker://<ref>"`. |
 | Static Linux `x86_64` musl/CGO=0 single binary | `binary = "./path/to/bin"` + `args = [...]` | Verify static ELF via `nemesis doctor --binary ./path/to/bin` (zero glibc `PT_INTERP`). For Rust crates with C deps (`ring`, `zstd-sys`) on glibc hosts, pass `CC_x86_64_unknown_linux_musl=gcc`. |
 | Multi-binary static pack (e.g., daemon + CLI client) | `pack_dir = ".nemesis-pack"` + `program = "bin/<daemon>"` | Stage static binaries under `.nemesis-pack/bin/`; guest mounts them at `/mnt/tools/bin/<name>`. |
 | Non-HTTP daemon (Unix socket / gRPC / queue) | Omit `port` and `health`; set `ready_cmd` to probe the socket/CLI | Put ephemeral sockets & PID files in `/tmp` (writable RAM tmpfs, never `/mnt/data` or non-existent subdirs) and keep durable state under `/mnt/data`. |
@@ -93,7 +93,7 @@ nemesis gate nemesis.toml --accel auto --out-dir "$RUN_DIR" --check-out "$RUN_DI
 ```
 
 Interpret exit codes:
-- `exit 3` with `PRE_CRASH_VERIFY_FAILED`: `verify_cmd` exited non-zero even on intact pre-crash state (note: the default `nemesis init` starter `verify.sh` exits `1` on purpose until you replace its `TODO`).
+- `exit 3` with `PRE_CRASH_VERIFY_FAILED`: `verify_cmd` exited non-zero even on intact pre-crash state (update the starter `nemesis init` `workload.sh` / `verify.sh` routes to match your app's actual endpoints or storage commands).
 - `exit 3` with `RECEIPT_NOT_READ`: `verify_cmd` never opened `$NEMESIS_RECEIPT`.
 - `exit 3` with `TAUTOLOGICAL_VERIFY_CMD`: `verify_cmd` exited `0` either on the **Blank-Disk Canary** (post-setup schema, zero workload writes) or on the **CSPRNG Phantom-Receipt Canary** (which replaces one real receipt at a random position with an unguessable phantom ID). Tighten `verify_cmd` to check every exact receipt ID and payload.
 - `exit 3` with `MOCK_UNUSED` / `MOCK_FAULT_NEVER_FIRED` / `EFFECTS_OUT_MISSING`: app did not point to `$NEMESIS_MOCK_<NAME>_URL`, rule matcher never matched, or `verify_cmd` did not write `$NEMESIS_EFFECTS_OUT`.

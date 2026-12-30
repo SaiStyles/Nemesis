@@ -32,7 +32,7 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
 4. **External side-effect & stream chaos (`[[service.mocks]]`):**
    - Configure `commit_before_fault = true` with `fault = "drop_after_bytes:12"` (payments/webhooks) or `fault = "sse_drop_after_chunk:1"` (LLM streams), plus `dedup_by_effect_id = true`.
    - Catches `ExternalSideEffectDivergence`: **Orphan** (external committed, DB rolled back on crash), **Duplicate** (retry without idempotency key double-charged), **Phantom** (DB claims effect external never saw).
-5. **Live non-`fsync` chaos, Depth-1 CoW multiverse hunt & properties (v0.5):**
+5. **Live non-`fsync` chaos, Depth-1 CoW multiverse hunt, eBPF coverage & properties:**
    - Probe clock/scheduler/OOM/slow-disk bugs directly via CLI overrides (keeping `config_sha256` locked):
      `nemesis gate nemesis.toml --clock-step -30000 --cpu-freeze-ms 250 --cpu-throttle-pct 25 --mem-pressure-pct 80 --slow-disk-ms 60 --report-out "$RUN_DIR/report.html"`
    - Add `--oom-kill` (and optionally set `oom_headroom_mb = 4` under `[faults]` in `nemesis.toml`) to test Linux cgroup v2 OOMKill + automatic restart recovery on persistent `/mnt/data`.
@@ -43,7 +43,7 @@ If baseline `power_cut + torn_4k` on `ext4` passes, expand fault coverage system
    - Once the smoke onboarding workload passes, design workloads that actually stress the repo's real state transitions: compaction/checkpoint/snapshot triggers, deletes & tombstones, schema migrations, cold bootstrap, concurrent retries, `[workload.fuzz]` concurrent ETag CAS, or multi-step transactions.
 7. **Guided search & multi-node distributed clusters (full engine access):**
    - For deep fault discovery on pack/DB targets, escalate to `nemesis search` (multi-modal Cost-Aware UCB1 combining FIEMAP-guided CoW amnesia, causal live `WriteEio`/`FlushEio`/`ReadEio`, and `ENOSPC`) or `nemesis sweep` (exhaustive parallel barrier sweep).
-   - For replicated/consensus systems (Raft, gossip, leader election, distributed queues), run `nemesis cluster --nodes 3 --preset partition-and-cut|split-brain|asym-partition|power-cut-leader|fsyncgate-eio|clock-skew|gc-pause-leader|vm-pause-leader|slow-disk-leader|gray-link-quorum|oom-node|tcp-rst-storm` to hunt linearizability violations via Porcupine (`nemesis replay <cluster.seed> --check-history`).
+   - For replicated/consensus systems (Raft, gossip, leader election, distributed queues), define declarative multi-node topologies with `[cluster]` + `[[cluster.nodes]]` + `[workload.byo]` or `[workload.fuzz]` (`nemesis gate cluster.toml`, `nemesis hunt --config cluster.toml --branches 8`), or run lower-level `nemesis cluster --nodes 3 --preset partition-and-cut|split-brain|asym-partition|power-cut-leader|fsyncgate-eio|clock-skew|gc-pause-leader|vm-pause-leader|slow-disk-leader|gray-link-quorum|oom-node|tcp-rst-storm` to hunt linearizability violations via Porcupine (`nemesis replay <cluster.seed> --check-history`).
 
 ## Step 3 — Verify Reproducibility & Kernel Attribution Before Claiming a Bug
 
@@ -62,11 +62,12 @@ Whenever `nemesis gate` exits `2` and saves `$RUN_DIR/*.seed`:
 3. **Check FIEMAP kernel attribution in `check.md` / `verdict.json`:**
    - If Nemesis emits an `ext4-uninit-guard` advisory (e.g., Row 1: `ext4` `FIEMAP_EXTENT_UNWRITTEN` / data-blocks-dropped on torn preallocation), re-run with `nemesis gate nemesis.toml --fs xfs` to separate an `ext4`-specific behavior from a filesystem-independent application bug.
    - Load `_shared/patterns/ext4-uninit-guard.md` whenever FIEMAP flags unwritten extents.
-4. **Inspect the causal NBD barrier & map to code:**
+4. **Inspect the causal NBD barrier, forensic disk diff & map to code:**
    ```bash
-   nemesis inspect "$RUN_DIR/<seed>.seed"
+   nemesis diff "$RUN_DIR/<seed>.seed"
+   nemesis inspect "$RUN_DIR/<seed>.seed" --trace
    ```
-   Cross-reference the failing `barrier_idx`, `op_marker`, `violation_kind`, and `sync_sites` from `nemesis scan --dir . --json`.
+   Cross-reference the missing/corrupt files, dirty NBD sectors, failing `barrier_idx`, `op_marker`, `violation_kind`, and `sync_sites` from `nemesis scan --dir . --json`.
 
 ## Step 4 — Classify via Pattern Compass (or First Principles)
 
